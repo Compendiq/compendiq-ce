@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Request } from '@playwright/test';
+import { uniqueUsername } from './helpers/auth';
 
 /**
  * E2E: Refresh/reload session retention test
@@ -11,7 +12,8 @@ const isRefreshPost = (request: Request) =>
 
 /** Registers a fresh user and signs in through the login form; resolves the username. */
 async function signInThroughUi(page: Page): Promise<string> {
-  const testUser = `ui_reload_user_${Date.now()}`;
+  // Unique per call: both tests register, and local runs are fully parallel.
+  const testUser = uniqueUsername('ui_reload_user');
   const testPass = 'TestPassword123!';
 
   // 1. Register user via API
@@ -52,8 +54,12 @@ test.describe('Session refresh retention', () => {
   // #2013: while the backend cannot reach its database, refresh answers an
   // unmarked 503. The SPA must keep the session and must not present the
   // cookie again in the same document; a later reload restores the session.
-  // The 503 is injected at the network boundary with the backend's exact
+  // The 503 is injected at the network boundary with the handler's exact
   // body, so the cookie is never consumed and this passes for the SPA alone.
+  //
+  // "Not presented again" is decided on refresh REQUESTS, counted while the
+  // fault is still installed and only after a second protected caller has
+  // visibly finished failing: a replay it started would keep it pending.
   test('a reload whose refresh answers 503 keeps the session without replaying the cookie, and the next reload recovers', async ({ page }) => {
     const testUser = await signInThroughUi(page);
     const userMenu = page.getByRole('button', { name: `${testUser} menu` });
@@ -65,14 +71,13 @@ test.describe('Session refresh retention', () => {
       const state = stored === null ? null : JSON.parse(stored).state;
       return { isAuthenticated: state?.isAuthenticated, username: state?.user?.username };
     });
-    const isProtectedCall = (request: Request) => {
-      const { pathname } = new URL(request.url());
-      return pathname.startsWith('/api/') && !pathname.startsWith('/api/auth/');
-    };
+    const pagesError = page.getByTestId('pages-error-state');
+    const retryPages = page.getByTestId('pages-error-retry');
+    const refreshUnavailable = 'Your session could not be refreshed safely';
 
-    const refreshPosts: number[] = [];
-    page.on('response', (response) => {
-      if (isRefreshPost(response.request())) refreshPosts.push(response.status());
+    let refreshRequests = 0;
+    page.on('request', (request) => {
+      if (isRefreshPost(request)) refreshRequests += 1;
     });
     await page.route('**/api/auth/refresh', (route) => route.fulfill({
       status: 503,
@@ -86,36 +91,54 @@ test.describe('Session refresh retention', () => {
 
     // (a) The reloaded document refreshes once and receives the 503.
     const unavailable = page.waitForResponse((response) => isRefreshPost(response.request()));
-    const firstProtectedCall = page.waitForResponse((response) =>
-      isProtectedCall(response.request()) && response.status() === 401);
     await page.reload();
     expect((await unavailable).status()).toBe(503);
 
-    // (b) Settled: a protected call was refused for lack of a token and the
-    // app is still signed in, in its shell and in its persisted identity.
-    await firstProtectedCall;
+    // (b) Settled: the Library's own read has failed as "refresh unavailable"
+    // (not as a lost session) and the app is still signed in, in its shell
+    // and in its persisted identity.
+    await expect(pagesError).toContainText(refreshUnavailable);
+    await expect(retryPages).toBeEnabled();
     await expect(userMenu).toBeVisible();
     await expect(page).not.toHaveURL(/\/login/);
     expect(await persistedSession()).toEqual({ isAuthenticated: true, username: testUser });
+    expect(refreshRequests).toBe(1);
 
-    // (c) A second caller in the same document: an in-app navigation whose
-    // own protected request is refused, and still no further refresh POST.
-    // The request's referer shows it was issued from the Settings route, so
-    // it is not a late request of the reload itself. A document keeps its
-    // `performance.timeOrigin`; a reload gets a new one.
+    // (c) A second caller in the same document: Retry re-reads the page list.
+    // Its request is held so the pending state is observed (the error gives
+    // way to the loading rows), then released to the real backend, which
+    // refuses it for lack of a token. The read is over only when the error
+    // is rendered again; a refresh it had started would have been requested
+    // by then. A document keeps its `performance.timeOrigin`; a reload gets
+    // a new one.
     const documentOrigin = await page.evaluate(() => performance.timeOrigin);
-    const secondCaller = page.waitForRequest((request) =>
-      isProtectedCall(request) && new URL(request.headers().referer ?? 'about:blank').pathname.startsWith('/settings'));
-    await userMenu.click();
-    await page.getByRole('menuitem', { name: 'Settings' }).click();
-    await expect(page).toHaveURL(/\/settings/);
-    expect((await (await secondCaller).response())?.status()).toBe(401);
+    const isPageList = (url: URL) => url.pathname === '/api/pages';
+    const heldRead = Promise.withResolvers<void>();
+    const releaseRead = Promise.withResolvers<void>();
+    const readStatuses: number[] = [];
+    await page.route(isPageList, async (route) => {
+      heldRead.resolve();
+      await releaseRead.promise;
+      const response = await route.fetch();
+      readStatuses.push(response.status());
+      await route.fulfill({ response });
+    });
+    await retryPages.click();
+    await heldRead.promise;
+    await expect(pagesError).toBeHidden();
+    releaseRead.resolve();
+    await expect(pagesError).toContainText(refreshUnavailable);
+    await expect(retryPages).toBeEnabled();
+
+    expect(new Set(readStatuses)).toEqual(new Set([401]));
+    expect(refreshRequests).toBe(1);
     await expect(userMenu).toBeVisible();
+    await expect(page).not.toHaveURL(/\/login/);
     expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentOrigin);
     expect(await persistedSession()).toEqual({ isAuthenticated: true, username: testUser });
-    expect(refreshPosts).toEqual([503]);
 
     // Recovery: with the fault gone, an explicit reload refreshes for real.
+    await page.unroute(isPageList);
     await page.unroute('**/api/auth/refresh');
     const recovered = page.waitForResponse((response) => isRefreshPost(response.request()));
     await page.reload();

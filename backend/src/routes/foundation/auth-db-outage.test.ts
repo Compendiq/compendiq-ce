@@ -25,12 +25,13 @@ import { generateAccessToken, generateRefreshToken } from '../../core/plugins/au
  * #2013: a refresh or login that cannot get, or loses, its database
  * connection answers an unmarked 503 instead of 401 (refresh) or 500 (login).
  *
- * Everything runs through the production app (`buildApp()`: production error
- * serializer, rate-limit plugin and legacy-client guard) against real
- * PostgreSQL. Every fault is produced by the real driver: the app's own pool
- * is re-pointed (closed port, a role at its connection limit, a role without
- * privileges, a wire proxy that cuts the connection) or a real backend is
- * terminated. No query result is fabricated.
+ * The refresh and login cases run through the production app (`buildApp()`:
+ * production error serializer, rate-limit plugin and legacy-client guard)
+ * against real PostgreSQL. Every fault is produced by the real driver: the
+ * app's own pool is re-pointed (closed port, a role at its connection limit,
+ * a role without privileges, a wire proxy that cuts the connection) or a real
+ * backend is terminated. No query result is fabricated. The last group does
+ * not go through the app: it checks the driver's own error messages.
  */
 
 const dbAvailable = await isDbAvailable();
