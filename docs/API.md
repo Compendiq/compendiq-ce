@@ -304,15 +304,21 @@ submitted gets exactly one outcome, so `succeeded + failed` equals
 `ids.length`: a repeated id, or two names for one page (`7` and `007`, a
 page's id and its own Confluence id), counts once per occurrence, and each
 failed occurrence has its own `errors` line. Not-found and ambiguous ids are
-failures. The work itself runs once per page: one update, and for sync one
-Confluence request per Confluence page. With `filter` there are no requested
-ids; the unit is each page the selection returned, and the sum equals that
-number (not `expectedCount`).
+failures. The work runs once per page: one update, and for sync one logical
+Confluence `getPage` per eligible Confluence page (the client's transient GET
+retries still apply). With `filter` there are no requested ids; the unit is
+each page the selection returned, and the sum equals that number (not
+`expectedCount`).
 
 A page trashed between selection and update is a failure on quality
-(`Page <id> not found`). Bulk sync only re-syncs Confluence pages: a standalone
-page fails with `Page <id>: not a Confluence page, nothing to re-sync` and is
-never sent to Confluence. `POST /api/pages/bulk/embed` and the other bulk
+(`Page <id> not found`). Bulk sync only re-syncs Confluence pages. A resolved
+page without a Confluence id, which previously appeared in neither count,
+fails with `Page <id>: not a Confluence page, nothing to re-sync` and is never
+sent to Confluence. A standalone page that kept a historical Confluence id was
+already refused by the source check before any request and still is. A failed
+page's `errors` line carries a bounded public reason (a fixed page-write
+refusal, or the upstream HTTP status), never upstream response text; the full
+error is in the server log. `POST /api/pages/bulk/embed` and the other bulk
 routes keep counting unique pages plus rejected inputs.
 
 ### Get a Page

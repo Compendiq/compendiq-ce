@@ -4432,6 +4432,20 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       ),
     );
 
+    // One bounded public reason per failed row, built once and repeated for
+    // each requested occurrence: deliberate page-write refusals keep their
+    // fixed message, an upstream failure is reduced to its status, and
+    // anything else is generic. The full error goes to the server log only.
+    const publicSyncReason = (confluenceId: string, reason: unknown): string => {
+      logger.warn({ err: reason, userId, confluenceId }, 'Bulk sync: page re-sync failed');
+      if (reason instanceof PageWriteError) return reason.message.slice(0, 500);
+      if (reason instanceof ConfluenceError) {
+        if (reason.statusCode === 403) return 'Insufficient permissions';
+        if (reason.statusCode === 404) return 'Resource not found';
+        return `Confluence request failed (HTTP ${reason.statusCode})`;
+      }
+      return 'Re-sync failed';
+    };
     const ownedIdArray = [...ownedIds];
     for (let i = 0; i < syncResults.length; i++) {
       const result = syncResults[i]!;
@@ -4439,7 +4453,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
         numericIdsByConfluenceId.get(ownedIdArray[i]!)!,
         result.status === 'fulfilled'
           ? null
-          : `Page ${ownedIdArray[i]!}: ${result.reason instanceof Error ? result.reason.message : 'Unknown error'}`,
+          : `Page ${ownedIdArray[i]!}: ${publicSyncReason(ownedIdArray[i]!, result.reason)}`,
       );
     }
     // One outcome per requested id (per resolved row in filter mode), not per

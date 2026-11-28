@@ -14,21 +14,12 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import { createClient, type RedisClientType } from 'redis';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type * as QualityWorker from '../../domains/knowledge/services/quality-worker.js';
-
-const { triggerQualityBatch } = vi.hoisted(() => ({
-  triggerQualityBatch: vi.fn(async () => undefined),
-}));
-vi.mock('../../domains/knowledge/services/quality-worker.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof QualityWorker>()),
-  triggerQualityBatch,
-}));
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { getPool, query } from '../../core/db/postgres.js';
 import { resolveBulkSelection } from '../../core/services/bulk-page-selection.js';
 import { getUserAccessibleSpaces } from '../../core/services/rbac-service.js';
-import { setRedisClient } from '../../core/services/redis-cache.js';
+import { acquireWorkerLock, releaseWorkerLock, setRedisClient } from '../../core/services/redis-cache.js';
 import { encryptPat } from '../../core/utils/crypto.js';
 import {
   isDbAvailable,
@@ -44,6 +35,8 @@ import { pagesCrudRoutes } from './pages-crud.js';
 const [dbAvailable, redisAvailable] = await Promise.all([isDbAvailable(), isRedisAvailable()]);
 
 const AMBIGUOUS_ID = 777777;
+/** A distinctive upstream diagnostic that must never reach the bulk response. */
+const UPSTREAM_SENTINEL = 'SECRET-UPSTREAM-DIAGNOSTIC';
 
 let app: FastifyInstance;
 let redis: RedisClientType;
@@ -51,15 +44,17 @@ let confluence: Server;
 let confluenceBaseUrl: string;
 let upstreamGets: string[] = [];
 let userId: string;
+let qualityLease: string | null = null;
 
 async function insertSynced(confluenceId: string, id?: number): Promise<number> {
   const result = await query<{ id: number }>(
-    `INSERT INTO pages (${id !== undefined ? 'id, ' : ''}confluence_id, source, space_key,
+    `INSERT INTO pages (id, confluence_id, source, space_key,
                         title, body_text, body_storage, body_html, inherit_perms, version)
-     VALUES (${id !== undefined ? `${id}, ` : ''}$1, 'confluence', 'DEV', $2,
+     VALUES (COALESCE($3::int, nextval(pg_get_serial_sequence('pages', 'id'))::int),
+             $1, 'confluence', 'DEV', $2,
              'text', '<p>x</p>', '<p>x</p>', TRUE, 1)
      RETURNING id`,
-    [confluenceId, `Synced ${confluenceId}`],
+    [confluenceId, `Synced ${confluenceId}`, id ?? null],
   );
   return result.rows[0]!.id;
 }
@@ -67,12 +62,13 @@ async function insertSynced(confluenceId: string, id?: number): Promise<number> 
 /** `confluenceId` set on a standalone row is the historical id of its synced past. */
 async function insertStandalone(opts: { id?: number; confluenceId?: string } = {}): Promise<number> {
   const result = await query<{ id: number }>(
-    `INSERT INTO pages (${opts.id !== undefined ? 'id, ' : ''}confluence_id, source, space_key,
+    `INSERT INTO pages (id, confluence_id, source, space_key,
                         title, body_text, body_html, created_by_user_id, visibility, version, page_type)
-     VALUES (${opts.id !== undefined ? `${opts.id}, ` : ''}$1, 'standalone', 'LOCAL', $2,
+     VALUES (COALESCE($4::int, nextval(pg_get_serial_sequence('pages', 'id'))::int),
+             $1, 'standalone', 'LOCAL', $2,
              'text', '<p>x</p>', $3, 'private', 1, 'page')
      RETURNING id`,
-    [opts.confluenceId ?? null, `Standalone ${randomUUID()}`, userId],
+    [opts.confluenceId ?? null, `Standalone ${randomUUID()}`, userId, opts.id ?? null],
   );
   return result.rows[0]!.id;
 }
@@ -147,6 +143,13 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
         const match = (request.url ?? '').match(/^\/rest\/api\/content\/([^/?]+)/);
         const id = match ? decodeURIComponent(match[1]!) : null;
         if (request.method === 'GET' && id) upstreamGets.push(id);
+        if (request.method === 'GET' && id?.startsWith('boom-')) {
+          // A proxy-style HTML error page with a diagnostic inside the part
+          // the client would otherwise copy into its error message.
+          response.writeHead(400, { 'content-type': 'text/html' });
+          response.end(`<html><body>${UPSTREAM_SENTINEL}</body></html>${'x'.repeat(50_000)}`);
+          return;
+        }
         if (request.method === 'GET' && id && !id.startsWith('gone-')) {
           response.writeHead(200, { 'content-type': 'application/json' });
           response.end(JSON.stringify({
@@ -190,7 +193,12 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
       await truncateAllTables();
       await redis.flushDb();
       upstreamGets = [];
-      triggerQualityBatch.mockClear();
+      // The route's fire-and-forget quality trigger goes through the real
+      // worker. Holding its Redis lease makes processBatch return before it
+      // claims any row, so the rows the route queued stay `pending` for the
+      // assertions below.
+      qualityLease = await acquireWorkerLock('quality-worker', 300, { failClosed: true });
+      expect(qualityLease).not.toBeNull();
 
       userId = await insertUser(`bulk-accounting-${randomUUID()}`);
       await insertLocalSpace('LOCAL', userId);
@@ -214,6 +222,11 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
          VALUES ($1, $2, $3, TRUE)`,
         [userId, confluenceBaseUrl, encryptPat('bulk-accounting-test-pat')],
       );
+    });
+
+    afterEach(async () => {
+      if (qualityLease) await releaseWorkerLock('quality-worker', qualityLease);
+      qualityLease = null;
     });
 
     describe('resolveBulkSelection request mapping', () => {
@@ -277,7 +290,6 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
         expect(response.statusCode, response.body).toBe(200);
         expect(response.json()).toEqual({ succeeded: 3, failed: 0, errors: [] });
         expect(await qualityStatus(page)).toBe('pending');
-        expect(triggerQualityBatch).toHaveBeenCalledTimes(1);
       });
 
       it('accounts for every id of a mixed request', async () => {
@@ -330,7 +342,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
           failed: 3,
           errors: ['Page 727273 not found', 'Page 727273 not found', 'Page 727273 not found'],
         });
-        expect(triggerQualityBatch).not.toHaveBeenCalled();
+        expect(await qualityStatus(vanishing)).toBe('analyzed');
       });
 
       it('counts resolved rows in filter mode, including one trashed mid-request', async () => {
@@ -339,7 +351,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
 
         const response = await qualityWithPageTrashedMidRequest(rows[1]!, {
           filter: { spaceKey: 'DEV' },
-          expectedCount: 3,
+          expectedCount: 4, // accepted one-row drift: the selection returns three
         });
 
         expect(response.statusCode, response.body).toBe(200);
@@ -432,10 +444,27 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
         expect(body.succeeded).toBe(2);
         expect(body.failed).toBe(2);
         expect(body.errors).toEqual([
-          expect.stringMatching(/^Page gone-6200: /),
-          expect.stringMatching(/^Page gone-6200: /),
+          'Page gone-6200: Resource not found',
+          'Page gone-6200: Resource not found',
         ]);
         expect([...upstreamGets].sort()).toEqual(['6201', 'gone-6200']);
+      });
+
+      it('bounds an upstream failure to its status and keeps the body out of every repeated line', async () => {
+        await insertSynced('boom-6300');
+        const ids = ['boom-6300', 'boom-6300', 'boom-6300'];
+
+        const response = await post('/api/pages/bulk/sync', { ids });
+
+        expect(response.statusCode, response.body).toBe(200);
+        expect(response.json()).toEqual({
+          succeeded: 0,
+          failed: 3,
+          errors: Array(3).fill('Page boom-6300: Confluence request failed (HTTP 400)'),
+        });
+        expect(response.body).not.toContain(UPSTREAM_SENTINEL);
+        expect(response.body.length).toBeLessThan(500);
+        expect(upstreamGets).toEqual(['boom-6300']);
       });
 
       it('counts resolved rows in filter mode with a mixed result', async () => {
@@ -443,7 +472,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
         await insertSynced('7001');
         await insertSynced('gone-7002');
 
-        const response = await post('/api/pages/bulk/sync', { filter: {}, expectedCount: 3 });
+        const response = await post('/api/pages/bulk/sync', { filter: {}, expectedCount: 4 });
 
         const body = response.json() as { succeeded: number; failed: number; errors: string[] };
         expect(response.statusCode, response.body).toBe(200);
@@ -451,7 +480,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
         expect(body.succeeded).toBe(1);
         expect(body.errors).toHaveLength(2);
         expect(body.errors).toContain(`Page ${standalone}: not a Confluence page, nothing to re-sync`);
-        expect(body.errors).toContainEqual(expect.stringMatching(/^Page gone-7002: /));
+        expect(body.errors).toContain('Page gone-7002: Resource not found');
         expect([...upstreamGets].sort()).toEqual(['7001', 'gone-7002']);
       });
 
