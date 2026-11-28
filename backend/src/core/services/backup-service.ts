@@ -551,7 +551,10 @@ export async function createEncryptedBackupStream(
     const teardown = () => {
       dump.stream.destroy();
       inFlight.stream?.destroy();
-      void release().catch((err: unknown) => logger.error({ err }, 'Failed to release backup resources'));
+      // Both error and close can fire. Only the first starts and observes release.
+      if (!releasePromise) {
+        void release().catch((err: unknown) => logger.error({ err }, 'Failed to release backup resources'));
+      }
     };
     encrypted.once('close', teardown);
     encrypted.once('error', teardown);

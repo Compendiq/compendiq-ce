@@ -19,16 +19,11 @@ function unavailable(reply: FastifyReply, message: string) {
   reply.code(503).send({ error: 'Service Unavailable', message, statusCode: 503 });
 }
 
-function dispose({ stream, release }: EncryptedBackupStream) {
-  stream.destroy();
-  void release().catch((err: unknown) => logger.error({ err }, 'Failed to release backup resources'));
-}
-
 async function waitForStart({ ready, stream }: EncryptedBackupStream, disconnect: AbortSignal) {
   let onError!: (err: Error) => void;
   const interrupted = new Promise<never>((_resolve, reject) => { onError = reject; });
   const onClose = () => onError(stream.errored ?? new Error('Backup stream closed before download'));
-  const onDisconnect = () => onError(new Error(DISCONNECTED));
+  const onDisconnect = () => onError(disconnect.reason);
   if (disconnect.aborted) onDisconnect();
   else if (stream.destroyed || stream.errored) onClose();
   else {
@@ -114,7 +109,10 @@ export async function backupDownloadRoutes(fastify: FastifyInstance) {
     } catch (err) {
       await record('BACKUP_EXPORT_FAILED', disconnect.signal.aborted ? DISCONNECTED
         : err instanceof Error ? err.message : EXPORT_FAILED);
-      if (disconnect.signal.aborted) return reply.hijack();
+      if (disconnect.signal.aborted) {
+        logger.error({ err }, 'Backup creation failed after client disconnect');
+        return reply.hijack();
+      }
       if (err instanceof BackupLockError) {
         return reply.code(409).send({
           error: 'Conflict',
@@ -131,18 +129,22 @@ export async function backupDownloadRoutes(fastify: FastifyInstance) {
 
     const { filename, stream } = backup;
     try {
-      if (!disconnect.signal.aborted) await waitForStart(backup, disconnect.signal);
-      if (disconnect.signal.aborted) throw new Error(DISCONNECTED);
+      await waitForStart(backup, disconnect.signal);
       if (stream.errored) throw stream.errored;
+      disconnect.signal.throwIfAborted();
       if (stream.destroyed) throw new Error('Backup stream closed before download');
     } catch (err) {
       const message = disconnect.signal.aborted ? DISCONNECTED
         : err instanceof BackupDumpStartError ? err.message
         : err instanceof BackupDumpError ? DUMP_FAILED : EXPORT_FAILED;
       const audit = record('BACKUP_EXPORT_FAILED', message);
-      dispose(backup);
+      // The factory owns member teardown, release and cleanup-error logging on close.
+      stream.destroy();
       await audit;
-      if (disconnect.signal.aborted) return reply.hijack();
+      if (disconnect.signal.aborted) {
+        if (err !== disconnect.signal.reason) logger.error({ err }, 'Backup download failed after client disconnect');
+        return reply.hijack();
+      }
       if (err instanceof BackupDumpStartError || err instanceof BackupDumpError) {
         logger.error({ err }, 'Backup download failed before response headers');
         unavailable(reply, message);

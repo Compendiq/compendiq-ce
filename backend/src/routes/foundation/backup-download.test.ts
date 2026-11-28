@@ -6,6 +6,7 @@ import { get, type IncomingMessage, type ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, pipeline, type Readable } from 'node:stream';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import Fastify from 'fastify';
 import { createClient, type RedisClientType } from 'redis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -15,6 +16,7 @@ import { createBackupExportTicket } from '../../core/services/backup-export-tick
 import { BackupDumpError, BackupLockError, createEncryptedBackupStream } from '../../core/services/backup-service.js';
 import type * as BackupService from '../../core/services/backup-service.js';
 import { setRedisClient } from '../../core/services/redis-cache.js';
+import { logger } from '../../core/utils/logger.js';
 import { isDbAvailable, setupTestDb } from '../../test-db-helper.js';
 import { isRedisAvailable } from '../../test-redis-helper.js';
 import { backupDownloadRoutes } from './backup-download.js';
@@ -123,10 +125,14 @@ describe.skipIf(!available)('ticketed backup downloads', () => {
 
   it('does not consume a ticket on HEAD or audit requests without a redeemed ticket', async () => {
     const app = await routeApp();
+    const redeem = vi.spyOn(redis, 'eval');
+    onTestFinished(() => redeem.mockRestore());
     expect((await app.inject({ method: 'HEAD', url })).statusCode).toBe(404);
     expect((await app.inject('/api/backup/download/not-a-ticket')).statusCode).toBe(404);
+    expect(redeem).not.toHaveBeenCalled();
     expect(await redis.exists(`backup:export-ticket:${ticket}`)).toBe(1);
     const unknown = await app.inject(`/api/backup/download/${'0'.repeat(64)}`);
+    expect(redeem).toHaveBeenCalledOnce();
     expect(unknown.statusCode).toBe(404);
     expect(unknown.headers).toMatchObject({ 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
     expect(factory).not.toHaveBeenCalled();
@@ -185,13 +191,25 @@ describe.skipIf(!available)('ticketed backup downloads', () => {
     { exit: null, message: 'pg_dump was terminated before producing output' },
   ])('keeps stderr and cleanup errors out of a pre-output 503 ($exit)', async ({ exit, message }) => {
     const child = controlledDump();
-    const release = vi.fn(async () => { throw new Error('cleanup failed'); });
+    const cleanupError = new Error('cleanup failed');
+    const logged = vi.spyOn(logger, 'error');
+    onTestFinished(() => logged.mockRestore());
     factory.mockImplementationOnce(async (secret) => {
-      const backup = await actual.createEncryptedBackupStream(secret, { attachmentsRoot, spawnFn: child.spawnFn });
+      const backup = await actual.createEncryptedBackupStream(secret, {
+        attachmentsRoot, spawnFn: child.spawnFn,
+        snapshotPool: {
+          async connect() {
+            const client = await getPool().connect();
+            const release = client.release.bind(client);
+            client.release = (err) => { release(err); throw cleanupError; };
+            return client;
+          },
+        },
+      });
       child.exit(exit);
       // Exercise a source which has already errored before the route sees it.
       await once(backup.stream, 'error');
-      return { ...backup, release: async () => { await backup.release(); await release(); } };
+      return backup;
     });
     const app = await routeApp();
     const response = await app.inject(url);
@@ -204,7 +222,9 @@ describe.skipIf(!available)('ticketed backup downloads', () => {
     });
     expect(response.body).not.toContain(STDERR);
     await expectOneAudit('BACKUP_EXPORT_FAILED', { error: message });
-    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(logged).toHaveBeenCalledWith({ err: cleanupError }, 'Failed to release backup resources'));
+    await nextTurn();
+    expect(logged.mock.calls.filter(([, message]) => message === 'Failed to release backup resources')).toHaveLength(1);
   });
 
   it.each(['ready rejection', 'source error', 'premature close'])('handles %s before dump readiness', async (fault) => {
@@ -220,8 +240,31 @@ describe.skipIf(!available)('ticketed backup downloads', () => {
     expect(response.statusCode).toBe(500);
     expect(response.headers['content-type']).toMatch(/^application\/json/);
     expect(response.headers['content-disposition']).toBeUndefined();
-    expect(backup.release).toHaveBeenCalledOnce();
+    expect(backup.stream.destroyed).toBe(true);
     await expectOneAudit('BACKUP_EXPORT_FAILED');
+  });
+
+  it.each(['creation', 'readiness'])('logs the original %s failure when the client disconnects', async (phase) => {
+    const fault = new Error(`${phase} failed`);
+    const failure = Promise.withResolvers<never>();
+    const factoryCalled = Promise.withResolvers<void>();
+    const logged = vi.spyOn(logger, 'error');
+    onTestFinished(() => logged.mockRestore());
+    factory.mockImplementationOnce(async () => {
+      factoryCalled.resolve();
+      return phase === 'creation' ? failure.promise : fixtureStream(failure.promise);
+    });
+    // Reject before the close latch fires in the same event dispatch. The route
+    // gets the original failure, but the response is gone when its catch runs.
+    const app = await routeApp({ onRequest: (res) => res.once('close', () => failure.reject(fault)) });
+    const addr = await app.listen({ host: '127.0.0.1', port: 0 });
+    const client = new AbortController();
+    const pending = fetch(addr + url, { signal: client.signal });
+    await factoryCalled.promise;
+    client.abort();
+    await expect(pending).rejects.toThrow();
+    await expectOneAudit('BACKUP_EXPORT_FAILED', { error: 'Download client disconnected' });
+    await vi.waitFor(() => expect(logged).toHaveBeenCalledWith({ err: fault }, expect.any(String)));
   });
 
   it('does not start the factory when the response closes during redemption', async () => {
@@ -302,6 +345,14 @@ describe.skipIf(!available)('ticketed backup downloads', () => {
   });
 
   it('aborts a committed response after a real client receives data', async () => {
+    const escaped: unknown[] = [];
+    const capture = (err: unknown) => { escaped.push(err); };
+    process.on('uncaughtException', capture);
+    process.on('unhandledRejection', capture);
+    onTestFinished(() => {
+      process.off('uncaughtException', capture);
+      process.off('unhandledRejection', capture);
+    });
     const child = controlledDump();
     factory.mockImplementationOnce(async (secret) => {
       const backup = await actual.createEncryptedBackupStream(secret, { attachmentsRoot, spawnFn: child.spawnFn });
@@ -323,6 +374,8 @@ describe.skipIf(!available)('ticketed backup downloads', () => {
     expect(response.complete).toBe(false);
     await expectOneAudit('BACKUP_EXPORT_FAILED');
     await vi.waitFor(async () => expect(await redis.exists('worker:lock:backup')).toBe(0));
+    await nextTurn();
+    expect(escaped).toEqual([]);
   });
 
   it('answers a missing binary through the production serializer and releases all resources', async () => {
