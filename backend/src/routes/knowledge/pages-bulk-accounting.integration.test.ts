@@ -5,9 +5,9 @@
  * the requested id as submitted: each element of `ids` (repeated, aliased,
  * missing or ambiguous included) lands in exactly one of `succeeded` and
  * `failed`, so their sum is `ids.length`. In filter mode the unit is the
- * resolved row. Confluence is a loopback HTTP server, the only external system;
- * the quality worker trigger is stubbed because it is background work outside
- * the accounting under test.
+ * resolved row. Confluence is a loopback HTTP server, the only external system.
+ * The route's quality trigger is the real worker, held off by a Redis lease the
+ * suite owns so queued rows stay `pending`.
  */
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';

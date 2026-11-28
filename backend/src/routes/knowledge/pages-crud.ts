@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { query, getPool } from '../../core/db/postgres.js';
 import { withEmbeddingDraftContinuity } from '../../core/services/embedding-draft-continuity.js';
 import { observeIngestionAdmission, publishIngestionPolicyOnClient } from '../../core/services/ai-policy-deferred-ingestion.js';
-import { admitAutomaticIngestionPolicy } from '../../core/services/ai-policy-ingestion.js';
+import { admitAutomaticIngestionPolicy, FreshPublicationDeferredError } from '../../core/services/ai-policy-ingestion.js';
 import { livePageVersion, snapshotLocalVersionBeforeOverwrite } from '../../core/services/version-snapshot.js';
 import { getFtsLanguage } from '../../core/services/fts-language.js';
 import { RedisCache } from '../../core/services/redis-cache.js';
@@ -4434,11 +4434,24 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
 
     // One bounded public reason per failed row, built once and repeated for
     // each requested occurrence: deliberate page-write refusals keep their
-    // fixed message, an upstream failure is reduced to its status, and
-    // anything else is generic. The full error goes to the server log only.
+    // fixed message, an intentional AI-policy deferral or refusal gets a fixed
+    // description, an upstream failure is reduced to its status, and anything
+    // else is generic. The server log gets bounded metadata only (the Confluence
+    // client already logs a 500-character excerpt of the response).
     const publicSyncReason = (confluenceId: string, reason: unknown): string => {
-      logger.warn({ err: reason, userId, confluenceId }, 'Bulk sync: page re-sync failed');
+      const err = reason instanceof Error ? reason : null;
+      logger.warn({
+        userId,
+        confluenceId,
+        errorName: err?.name ?? typeof reason,
+        statusCode: (err as { statusCode?: unknown } | null)?.statusCode,
+        message: err?.message.slice(0, 500),
+      }, 'Bulk sync: page re-sync failed');
       if (reason instanceof PageWriteError) return reason.message.slice(0, 500);
+      if (reason instanceof FreshPublicationDeferredError) {
+        return `Publication deferred by AI policy enforcement (${reason.reason})`;
+      }
+      if (reason instanceof AiPolicyRefusalError) return 'Refused by AI policy enforcement';
       if (reason instanceof ConfluenceError) {
         if (reason.statusCode === 403) return 'Insufficient permissions';
         if (reason.statusCode === 404) return 'Resource not found';
