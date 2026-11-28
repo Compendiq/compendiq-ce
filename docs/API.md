@@ -316,9 +316,10 @@ page without a Confluence id, which previously appeared in neither count,
 fails with `Page <id>: not a Confluence page, nothing to re-sync` and is never
 sent to Confluence. A standalone page that kept a historical Confluence id was
 already refused by the source check before any request and still is. A failed
-page's `errors` line carries a bounded public reason (a fixed page-write
-refusal, or the upstream HTTP status), never upstream response text; the full
-error is in the server log. `POST /api/pages/bulk/embed` and the other bulk
+page's `errors` line carries a bounded public reason (a fixed page-write or
+AI-policy description, or the upstream HTTP status), never upstream response
+text. The server warning includes a bounded diagnostic excerpt. `POST
+/api/pages/bulk/embed` and the other bulk
 routes keep counting unique pages plus rejected inputs.
 
 ### Get a Page
