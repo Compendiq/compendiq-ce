@@ -296,6 +296,25 @@ disabled). PostgreSQL could round a seven-digit bulk-delete bound and select
 and trash a row under the existing drift tolerance. Such bounds are now
 rejected, not silently rounded; the valid-filter count-drift behavior is unchanged.
 
+### Bulk quality and bulk sync responses (#1984)
+
+`POST /api/pages/bulk/quality` and `POST /api/pages/bulk/sync` answer
+`{ succeeded, failed, errors }`. With `ids`, every element of `ids` as
+submitted gets exactly one outcome, so `succeeded + failed` equals
+`ids.length`: a repeated id, or two names for one page (`7` and `007`, a
+page's id and its own Confluence id), counts once per occurrence, and each
+failed occurrence has its own `errors` line. Not-found and ambiguous ids are
+failures. The work itself runs once per page: one update, and for sync one
+Confluence request per Confluence page. With `filter` there are no requested
+ids; the unit is each page the selection returned, and the sum equals that
+number (not `expectedCount`).
+
+A page trashed between selection and update is a failure on quality
+(`Page <id> not found`). Bulk sync only re-syncs Confluence pages: a standalone
+page fails with `Page <id>: not a Confluence page, nothing to re-sync` and is
+never sent to Confluence. `POST /api/pages/bulk/embed` and the other bulk
+routes keep counting unique pages plus rejected inputs.
+
 ### Get a Page
 
 ```bash
