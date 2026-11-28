@@ -484,7 +484,13 @@ describe.skipIf(!canRun)('inbound publication ends the collaborative lineage (#2
       await upstreamMoves(writer, BODY_J);
       await failPublicationCommit();
 
-      await expect(publish(writer)).rejects.toThrow('publication commit refused (test)');
+      const failure = await publish(writer).then(() => null, (error: unknown) => error as Error);
+      if (writer === 'bulk Re-sync') {
+        // Bulk Re-sync reports a bounded public reason, never the driver text.
+        expect(failure?.message).toBe(`Page ${CONFLUENCE_ID}: Re-sync failed`);
+      } else {
+        expect(failure?.message).toContain('publication commit refused (test)');
+      }
 
       // Body and lineage roll back together.
       expect(await pageRow()).toEqual(before);
