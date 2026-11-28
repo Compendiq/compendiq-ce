@@ -8,13 +8,6 @@ vi.hoisted(() => {
   vi.stubEnv('SMTP_SECURE', 'true');
 });
 
-// admin.ts imports the cluster-wide LLM queue setters (Redis cache-bus).
-// They are not under test here — keep Redis out of this suite.
-vi.mock('../../domains/llm/services/llm-queue.js', () => ({
-  setLlmConcurrencyClusterWide: vi.fn().mockResolvedValue(undefined),
-  setLlmMaxQueueDepthClusterWide: vi.fn().mockResolvedValue(undefined),
-}));
-
 import {
   setupTestDb,
   truncateAllTables,
@@ -101,7 +94,7 @@ describe.skipIf(!dbAvailable)('SMTP secure falls back to SMTP_SECURE without an 
     expect(await smtpRows()).toEqual({ smtp_host: 'smtp.partial.local' });
   });
 
-  it('lets a stored smtp_secure row win over the environment, in both directions', async () => {
+  it('updates a persisted smtp_secure row: false stored over env true, then true again', async () => {
     expect((await put({ host: 'smtp.partial.local', secure: false })).statusCode).toBe(200);
     expect((await smtpRows()).smtp_secure).toBe('false');
     expect(await getConfig()).toMatchObject({ secure: false });

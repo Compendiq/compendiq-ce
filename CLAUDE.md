@@ -134,7 +134,7 @@ live transport and the rows unchanged; keep any new step after the upsert.
 After a save that wrote rows it awaits `reloadSmtpConfigFromDb('writer')` (if that
 returns `false`, it applies the body again), audits, then fires
 `publish('smtp:config:changed', {})` without awaiting it (#1757); every replica
-re-reads the rows on that signal. Never put a setting on the bus.
+re-reads the rows on that signal. Never put a setting on the bus. On every load an absent `smtp_secure` row uses `SMTP_SECURE`; a present row is true only for the stored string `true` (#2011).
 
 Confluence retries transport failures only for GET and HEAD. Check undici and OS error codes through causes and aggregate connection attempts (#1916).
 
