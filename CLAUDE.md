@@ -270,7 +270,23 @@ logout answers 503 with `code: "logout_busy"` and keeps the cookie, and
 `logoutApi()` keeps client auth and rejects on that marked 503 only (an
 unmarked proxy 503 still clears auth) so the user menu can offer a retry. Never
 rebuild rotation from `verifyRefreshToken` + `revokeToken` +
-`generateRefreshToken`. In the SPA every request that presents or sets the
+`generateRefreshToken`. A rotation that cannot get, or loses, its database
+connection (`isDatabaseConnectionUnavailableError`, the closed allow-list in
+`core/db/database-connection-errors.ts`) answers an **unmarked** 503
+`Service temporarily unavailable` (#2013): never `refresh_busy`, which
+promises a rollback, and never 401, which says the session is gone. That one
+answer covers two outcomes the server cannot tell apart: a refusal before the
+claim or a certain rollback (nothing consumed, the same cookie works once a
+connection is available), and a connection lost at COMMIT (the rotation or a
+revocation may have committed, so a later reload may get 401 by the reuse
+rule). The route sets no cookie, retries nothing and revokes nothing there.
+Login answers the same 503 for a connection-class failure of its own user
+lookup or refresh-token insert; every other database error stays 500. The
+message is fixed: a 503 body is sent unmasked, so never put driver text in
+it. Deadline codes, class 28 and TLS errors are deliberately not in the
+list; widening it or adding a public `code` is a design change. Register,
+setup-admin, OIDC exchange and logout are not covered.
+In the SPA every request that presents or sets the
 refresh cookie (refresh, login, register, setup-admin, OIDC exchange, logout)
 goes through `withAuthCookieLock` (Web Locks, IndexedDB lease on plain HTTP);
 it is not re-entrant, so hold it around the request only.
