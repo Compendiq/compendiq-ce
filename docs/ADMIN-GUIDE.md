@@ -564,8 +564,8 @@ Compendiq can send email notifications for key events. Configure SMTP in **Setti
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SMTP_HOST` | _(empty)_ | SMTP server hostname |
-| `SMTP_PORT` | `587` | SMTP port (587 for STARTTLS, 465 for TLS) |
-| `SMTP_SECURE` | `false` | Use TLS/SSL |
+| `SMTP_PORT` | `587` | SMTP port (587 for STARTTLS, 465 for implicit TLS) |
+| `SMTP_SECURE` | `false` | Implicit TLS on connect (typically port 465). `false` means no implicit TLS; STARTTLS still applies when the server offers it |
 | `SMTP_USER` | _(empty)_ | SMTP username |
 | `SMTP_PASS` | _(empty)_ | SMTP password |
 | `SMTP_FROM` | `noreply@compendiq.local` | Sender address |
@@ -578,7 +578,7 @@ Compendiq can send email notifications for key events. Configure SMTP in **Setti
 
 Settings configured via the admin UI are persisted in the `admin_settings` database table and take precedence over environment variables. Use the **Send Test** button to verify SMTP connectivity.
 
-A save applies on every backend replica without a restart: the replica that handles it writes the rows first, then re-reads them, and signals the others through Redis (`smtp:config:changed`) to re-read them too; a replica whose Redis connection was interrupted re-reads them when it reconnects. A failed save changes nothing: neither the stored settings nor the mail transport in use. A field that has no stored row falls back to that replica's `SMTP_*` environment variable, so keep those identical on every replica. The exception is `secure`: once any `smtp_*` row exists, TLS is off unless an `smtp_secure` row says `true`, even when `SMTP_SECURE=true` (unchanged behaviour). Saving from the admin UI always writes that row.
+A save applies on every backend replica without a restart: the replica that handles it writes the rows first, then re-reads them, and signals the others through Redis (`smtp:config:changed`) to re-read them too; a replica whose Redis connection was interrupted re-reads them when it reconnects. A failed save changes nothing: neither the stored settings nor the mail transport in use. A field that has no stored row falls back to that replica's `SMTP_*` environment variable, so keep those identical on every replica. This includes `secure`: without a stored `smtp_secure` row it follows `SMTP_SECURE`, and a stored row wins in both directions. Saving from the admin UI always writes that row.
 
 Edits made while a save is in progress remain in the form and require a subsequent save; the completed request only saves the values submitted with it.
 
