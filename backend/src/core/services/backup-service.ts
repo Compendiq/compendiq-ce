@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
+import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { pipeline, Readable, Transform } from 'node:stream';
 import type { PoolClient } from 'pg';
@@ -55,7 +56,16 @@ export class BackupDumpError extends Error {
   }
 }
 
+/** Only this message, never the diagnostic stream error, may describe a start failure to a client. */
+export class BackupDumpStartError extends Error {
+  constructor(message: string, diagnostic: BackupDumpError) {
+    super(message, { cause: diagnostic });
+    this.name = 'BackupDumpStartError';
+  }
+}
+
 export interface EncryptedBackupStream {
+  ready: Promise<void>;
   stream: Readable;
   filename: string;
   release(): Promise<void>;
@@ -262,21 +272,46 @@ export function terminatePgDumpAndWait(
   return lifecycle.termination;
 }
 
-export function dumpStreamFromProcess(child: ChildProcess): Readable {
+export function dumpStreamFromProcess(child: ChildProcess): Readable & { ready: Promise<void> } {
   // Both before anything below can throw (#1709): a failed spawn reports its
   // 'error' and then 'close' on process.nextTick. Without an 'error' listener
   // that crashes the process; without the lifecycle the 'close' is missed and
   // release() waits for it forever.
   const lifecycle = pgDumpLifecycle(child);
-  const out = new Transform({
+  let settleStart: ((error?: Error) => void) | undefined;
+  const ready = new Promise<void>((resolve, reject) => {
+    settleStart = (error) => {
+      settleStart = undefined;
+      child.stdout?.off('data', started);
+      out.off('close', cancelled);
+      if (error) reject(error);
+      else resolve();
+    };
+  });
+  // S3 reads only the stream. Observe rejection now, but expose the original promise.
+  void ready.catch(() => {});
+  const out = Object.assign(new Transform({
     transform(chunk, _enc, cb) {
       this.push(chunk);
       cb();
     },
-  });
+  }), { ready });
+  function started() {
+    settleStart?.();
+  }
+  function cancelled() {
+    settleStart?.(new Error('Backup export cancelled'));
+  }
+  function failDump(message: string, diagnostic: BackupDumpError) {
+    settleStart?.(new BackupDumpStartError(message, diagnostic));
+    out.destroy(diagnostic);
+  }
+  out.once('close', cancelled);
   child.on('error', (err) => {
     // The message only: the error object's spawnargs carry --dbname=<POSTGRES_URL>.
-    out.destroy(new BackupDumpError(`pg_dump failed to start: ${err.message}`));
+    const code = (err as NodeJS.ErrnoException).code;
+    const errno = code && Object.hasOwn(osConstants.errno, code) ? ` (${code})` : '';
+    failDump(`pg_dump could not be started${errno}`, new BackupDumpError(`pg_dump failed to start: ${err.message}`));
   });
   if (!child.stdout) {
     // spawn() returns a child without pid or stdio when it fails before it
@@ -303,6 +338,8 @@ export function dumpStreamFromProcess(child: ChildProcess): Readable {
   const maybeComplete = () => {
     if (stdoutEnded && childClosed && exitCode === 0) {
       completed = true;
+      // A clean empty dump ended normally; readiness does not establish archive integrity.
+      started();
       out.end();
     }
   };
@@ -318,6 +355,8 @@ export function dumpStreamFromProcess(child: ChildProcess): Readable {
     }
   });
 
+  // The forwarding listener below already consumes stdout; readiness never reads ahead.
+  child.stdout.once('data', started);
   child.stdout.on('data', (chunk: Buffer) => {
     if (!out.write(chunk)) child.stdout?.pause();
   });
@@ -327,15 +366,18 @@ export function dumpStreamFromProcess(child: ChildProcess): Readable {
     maybeComplete();
   });
   child.stdout.on('error', (err) => {
-    out.destroy(new BackupDumpError(`pg_dump stdout failed: ${err.message}`));
+    failDump('pg_dump output could not be read', new BackupDumpError(`pg_dump stdout failed: ${err.message}`));
   });
   child.on('close', (code) => {
     childClosed = true;
     exitCode = code;
+    if (cancellationStarted || lifecycle.termination) cancelled();
     if (code !== 0 && !cancellationStarted && !lifecycle.termination) {
       exitError = new BackupDumpError('');
       updateExitError();
-      out.destroy(exitError);
+      failDump(code === null
+        ? 'pg_dump was terminated before producing output'
+        : `pg_dump exited with status ${code} before producing output`, exitError);
       return;
     }
     maybeComplete();
@@ -496,7 +538,8 @@ export async function createEncryptedBackupStream(
     const files = await listAttachmentFiles(options.attachmentsRoot ?? attachmentsRoot());
     child = spawnPgDump(postgresUrl, options.spawnFn ?? spawn, snapshot.snapshotId);
     // No await between spawn and composition (D-1709-1).
-    const dump = composeDumpMember(dumpStreamFromProcess(child));
+    const output = dumpStreamFromProcess(child);
+    const dump = composeDumpMember(output);
     const inFlight: InFlightAttachment = {};
     const packed = packArchive(
       backupMembers(dump, files, { schemaMigration, patFingerprint, createdAt }, inFlight),
@@ -512,7 +555,7 @@ export async function createEncryptedBackupStream(
     };
     encrypted.once('close', teardown);
     encrypted.once('error', teardown);
-    return { stream: encrypted, filename, release };
+    return { stream: encrypted, filename, release, ready: output.ready };
   } catch (err) {
     await release();
     throw err;

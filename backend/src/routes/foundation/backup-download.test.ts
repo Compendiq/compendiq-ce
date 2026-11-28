@@ -1,388 +1,367 @@
-import type { ChildProcess, spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { get, type IncomingMessage, type ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
-import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
+import { PassThrough, pipeline, type Readable } from 'node:stream';
 import Fastify from 'fastify';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createClient, type RedisClientType } from 'redis';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { buildApp } from '../../app.js';
+import { getPool, query } from '../../core/db/postgres.js';
+import { createBackupExportTicket } from '../../core/services/backup-export-ticket.js';
+import { BackupDumpError, BackupLockError, createEncryptedBackupStream } from '../../core/services/backup-service.js';
 import type * as BackupService from '../../core/services/backup-service.js';
-import type { BackupSecret } from '../../core/services/backup-stream.js';
+import { setRedisClient } from '../../core/services/redis-cache.js';
 import { isDbAvailable, setupTestDb } from '../../test-db-helper.js';
+import { isRedisAvailable } from '../../test-redis-helper.js';
 import { backupDownloadRoutes } from './backup-download.js';
 
-const consumeBackupExportTicket = vi.fn();
-vi.mock('../../core/services/backup-export-ticket.js', () => ({
-  consumeBackupExportTicket: (...args: unknown[]) => consumeBackupExportTicket(...args),
+vi.mock('../../core/services/backup-service.js', async (importOriginal) => ({
+  ...await importOriginal<typeof BackupService>(),
+  createEncryptedBackupStream: vi.fn(),
 }));
+const actual = await vi.importActual<typeof BackupService>(
+  '../../core/services/backup-service.js',
+);
+const factory = vi.mocked(createEncryptedBackupStream);
+const available = await isDbAvailable() && await isRedisAvailable();
+const STDERR = 'synthetic-stderr-credential-2004';
 
-const { BackupLockError, BackupDumpError } = vi.hoisted(() => ({
-  BackupLockError: class BackupLockError extends Error {},
-  BackupDumpError: class BackupDumpError extends Error {},
-}));
+function controlledDump() {
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const child = new EventEmitter();
+  function exit(code: number | null) {
+    stderr.end(STDERR);
+    stdout.end();
+    setImmediate(() => child.emit('close', code, code === null ? 'SIGTERM' : null));
+  }
+  const kill = vi.fn(() => { exit(null); return true; });
+  const process = Object.assign(child, { stdout, stderr, kill }) as unknown as ChildProcess;
+  return { stdout, exit, kill, spawnFn: (() => process) as typeof spawn };
+}
 
-const createEncryptedBackupStream = vi.fn();
-vi.mock('../../core/services/backup-service.js', () => ({
-  createEncryptedBackupStream: (...args: unknown[]) => createEncryptedBackupStream(...args),
-  BackupLockError,
-  BackupDumpError,
-}));
+function fixtureStream(ready: Promise<void> = Promise.resolve()) {
+  return { stream: new PassThrough(), filename: 'backup.enc', ready, release: vi.fn(async () => {}) };
+}
 
-const logAuditEvent = vi.fn(async () => undefined);
-vi.mock('../../core/services/audit-service.js', () => ({
-  logAuditEvent: (...args: unknown[]) => logAuditEvent(...args),
-}));
+interface ResponseHooks {
+  onRequest?: (response: ServerResponse) => void;
+  afterHandlerStarts?: (response: ServerResponse) => void;
+}
 
-const TICKET = 'a'.repeat(64);
-const SECRET = { kind: 'passphrase' as const, passphrase: 'correct horse battery staple' };
-const dbAvailable = await isDbAvailable();
-
-async function build(onRequest?: (response: ServerResponse) => void) {
+async function routeApp(hooks: ResponseHooks = {}) {
   const app = Fastify();
-  if (onRequest) {
-    app.addHook('onRequest', async (_request, reply) => onRequest(reply.raw));
+  app.setErrorHandler((_err, _request, reply) => {
+    reply.code(500).send({ statusCode: 500, message: 'instance handler' });
+  });
+  if (hooks.onRequest) {
+    app.addHook('onRequest', async (_request, reply) => hooks.onRequest!(reply.raw));
+  }
+  if (hooks.afterHandlerStarts) {
+    app.addHook('preHandler', (_request, reply, done) => {
+      done(); // The route is now suspended on its first Redis await.
+      hooks.afterHandlerStarts!(reply.raw);
+    });
   }
   await app.register(backupDownloadRoutes, { prefix: '/api' });
-  await app.ready();
+  onTestFinished(() => app.close());
   return app;
 }
 
-describe('backup download routes (#1420)', () => {
-  beforeEach(() => {
-    consumeBackupExportTicket.mockResolvedValue({ userId: 'admin-1', secret: SECRET });
-  });
-
-  afterEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it('rejects malformed ticket paths before consulting Redis', async () => {
-    const app = await build();
-    try {
-      const response = await app.inject({
-        method: 'GET',
-        url: '/api/backup/download/NOT-A-TICKET',
-      });
-
-      expect(response.statusCode).toBe(404);
-      expect(consumeBackupExportTicket).not.toHaveBeenCalled();
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('does not expose implicit HEAD redemption for download tickets', async () => {
-    const app = await build();
-    try {
-      const response = await app.inject({
-        method: 'HEAD',
-        url: `/api/backup/download/${TICKET}`,
-      });
-
-      expect(response.statusCode).toBe(404);
-      expect(consumeBackupExportTicket).not.toHaveBeenCalled();
-      expect(createEncryptedBackupStream).not.toHaveBeenCalled();
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('streams a ticket once and returns 404 when it is reused', async () => {
-    consumeBackupExportTicket
-      .mockResolvedValueOnce({ userId: 'admin-1', secret: SECRET })
-      .mockResolvedValueOnce(null);
-    createEncryptedBackupStream.mockResolvedValue({
-      stream: PassThrough.from([Buffer.from('encrypted-backup')]),
-      filename: 'compendiq-backup.enc',
-    });
-    const app = await build();
-    try {
-      const first = await app.inject({
-        method: 'GET',
-        url: `/api/backup/download/${TICKET}`,
-      });
-      const reused = await app.inject({
-        method: 'GET',
-        url: `/api/backup/download/${TICKET}`,
-      });
-
-      expect(first.statusCode).toBe(200);
-      expect(first.rawPayload).toEqual(Buffer.from('encrypted-backup'));
-      expect(first.headers).toMatchObject({
-        'cache-control': 'no-store',
-        'content-type': 'application/octet-stream',
-        'content-disposition': 'attachment; filename="compendiq-backup.enc"',
-        'referrer-policy': 'no-referrer',
-      });
-      expect(reused.statusCode).toBe(404);
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('records completion only after the response finishes', async () => {
-    const stream = new PassThrough();
-    let responseFinished = false;
-    let responseFinishedWhenAudited: boolean | undefined;
-    logAuditEvent.mockImplementationOnce(async () => {
-      responseFinishedWhenAudited = responseFinished;
-    });
-    createEncryptedBackupStream.mockResolvedValue({
-      stream,
-      filename: 'compendiq-backup.enc',
-    });
-    const app = await build((response) => {
-      response.once('finish', () => {
-        responseFinished = true;
-      });
-    });
-    try {
-      const responsePromise = app.inject({
-        method: 'GET',
-        url: `/api/backup/download/${TICKET}`,
-      });
-      await vi.waitFor(() => expect(createEncryptedBackupStream).toHaveBeenCalledOnce());
-
-      expect(logAuditEvent).not.toHaveBeenCalled();
-      stream.end('encrypted-backup');
-      const response = await responsePromise;
-
-      expect(response.statusCode).toBe(200);
-      await vi.waitFor(() => {
-        expect(logAuditEvent).toHaveBeenCalledOnce();
-        expect(responseFinishedWhenAudited).toBe(true);
-        expect(logAuditEvent).toHaveBeenCalledWith(
-          'admin-1',
-          'BACKUP_EXPORTED',
-          'backup',
-          'compendiq-backup.enc',
-          { filename: 'compendiq-backup.enc' },
-        );
-      });
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('records failure when the response disconnects after the readable ends', async () => {
-    const stream = new PassThrough();
-    let rawResponse: ServerResponse | undefined;
-    let finishResponse: (() => void) | undefined;
-    createEncryptedBackupStream.mockResolvedValue({
-      stream,
-      filename: 'compendiq-backup.enc',
-    });
-    const app = await build((response) => {
-      rawResponse = response;
-      const end = response.end;
-      response.end = ((...args: unknown[]) => {
-        finishResponse = () => {
-          Reflect.apply(end, response, args);
-        };
-        return response;
-      }) as typeof response.end;
-    });
-    try {
-      const responsePromise = app
-        .inject({ method: 'GET', url: `/api/backup/download/${TICKET}` })
-        .catch(() => undefined);
-      await vi.waitFor(() => expect(createEncryptedBackupStream).toHaveBeenCalledOnce());
-
-      stream.end('encrypted-backup');
-      await vi.waitFor(() => expect(finishResponse).toBeTypeOf('function'));
-      rawResponse?.emit('close');
-      await vi.waitFor(() => expect(logAuditEvent).toHaveBeenCalledOnce());
-
-      expect(logAuditEvent).toHaveBeenCalledWith(
-        'admin-1',
-        'BACKUP_EXPORT_FAILED',
-        'backup',
-        'compendiq-backup.enc',
-        { filename: 'compendiq-backup.enc' },
-      );
-      expect(logAuditEvent).not.toHaveBeenCalledWith(
-        expect.anything(),
-        'BACKUP_EXPORTED',
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-      );
-
-      finishResponse?.();
-      await responsePromise;
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('records a stream error as one failed export and never as completed', async () => {
-    const stream = new PassThrough();
-    createEncryptedBackupStream.mockResolvedValue({
-      stream,
-      filename: 'compendiq-backup.enc',
-    });
-    const app = await build();
-    try {
-      const responsePromise = app
-        .inject({ method: 'GET', url: `/api/backup/download/${TICKET}` })
-        .catch(() => undefined);
-      await vi.waitFor(() => expect(createEncryptedBackupStream).toHaveBeenCalledOnce());
-
-      stream.destroy(new Error('pg_dump failed'));
-      await responsePromise;
-      await vi.waitFor(() => expect(logAuditEvent).toHaveBeenCalledOnce());
-
-      expect(logAuditEvent).toHaveBeenCalledWith(
-        'admin-1',
-        'BACKUP_EXPORT_FAILED',
-        'backup',
-        'compendiq-backup.enc',
-        { filename: 'compendiq-backup.enc' },
-      );
-      expect(logAuditEvent).not.toHaveBeenCalledWith(
-        expect.anything(),
-        'BACKUP_EXPORTED',
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-      );
-    } finally {
-      await app.close();
-    }
-  });
-
-  it.each([
-    ['lock failure', new BackupLockError('A backup is already running'), 409],
-    ['dump failure', new BackupDumpError('pg_dump failed'), 503],
-    ['unexpected failure', new Error('unexpected setup failure'), 500],
-  ])('audits a %s exactly once after ticket consumption', async (_name, error, statusCode) => {
-    createEncryptedBackupStream.mockRejectedValueOnce(error);
-    const app = await build();
-    try {
-      const response = await app.inject({
-        method: 'GET',
-        url: `/api/backup/download/${TICKET}`,
-      });
-
-      expect(response.statusCode).toBe(statusCode);
-      expect(logAuditEvent).toHaveBeenCalledOnce();
-      expect(logAuditEvent).toHaveBeenCalledWith(
-        'admin-1',
-        'BACKUP_EXPORT_FAILED',
-        'backup',
-        undefined,
-        { error: error.message },
-      );
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('waits for creation-failure auditing before returning the error response', async () => {
-    createEncryptedBackupStream.mockRejectedValueOnce(new BackupLockError('A backup is already running'));
-    let finishAudit: (() => void) | undefined;
-    logAuditEvent.mockReturnValueOnce(new Promise<void>((resolve) => {
-      finishAudit = resolve;
-    }));
-    const app = await build();
-    try {
-      let responseSettled = false;
-      const responsePromise = app
-        .inject({ method: 'GET', url: `/api/backup/download/${TICKET}` })
-        .then((response) => {
-          responseSettled = true;
-          return response;
-        });
-
-      await vi.waitFor(() => expect(logAuditEvent).toHaveBeenCalledOnce());
-      expect(responseSettled).toBe(false);
-
-      finishAudit?.();
-      expect((await responsePromise).statusCode).toBe(409);
-    } finally {
-      await app.close();
-    }
-  });
-});
-
-// The real createEncryptedBackupStream (real Postgres snapshot, real archive
-// and encryption) behind the real route, with a pg_dump that fails mid-stream.
-describe.skipIf(!dbAvailable)('backup download with a failing pg_dump (#1709)', () => {
+describe.skipIf(!available)('ticketed backup downloads', () => {
+  let redis: RedisClientType;
+  let userId: string;
+  let ticket: string;
+  let url: string;
   let attachmentsRoot: string;
-  const escaped: unknown[] = [];
-  const recordEscape = (reason: unknown) => {
-    escaped.push(reason);
-  };
 
   beforeAll(async () => {
     await setupTestDb();
+    redis = createClient({ url: process.env.REDIS_URL }) as RedisClientType;
+    await redis.connect();
+    setRedisClient(redis);
   });
-
+  afterAll(async () => {
+    setRedisClient(null);
+    await redis?.quit();
+  });
   beforeEach(async () => {
-    consumeBackupExportTicket.mockResolvedValue({ userId: 'admin-1', secret: SECRET });
-    attachmentsRoot = await mkdtemp(path.join(os.tmpdir(), 'backup-download-1709-'));
-    escaped.length = 0;
-    process.on('uncaughtException', recordEscape);
-    process.on('unhandledRejection', recordEscape);
-  });
-
-  afterEach(async () => {
-    process.off('uncaughtException', recordEscape);
-    process.off('unhandledRejection', recordEscape);
-    vi.clearAllMocks();
-    await rm(attachmentsRoot, { recursive: true, force: true });
-  });
-
-  it('aborts the response body and records BACKUP_EXPORT_FAILED once', async () => {
-    const actual = await vi.importActual<typeof BackupService>('../../core/services/backup-service.js');
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    const pgDump = Object.assign(new EventEmitter(), {
-      stdout,
-      stderr,
-      kill: vi.fn(() => true),
-    }) as unknown as ChildProcess;
-    const spawnPgDump = () => {
-      process.nextTick(() => stdout.write(randomBytes(64 * 1024)));
-      return pgDump;
-    };
-    // One function cannot implement spawn's overloads; the backup only needs a child back.
-    const spawnFn = spawnPgDump as unknown as typeof spawn;
-    createEncryptedBackupStream.mockImplementationOnce((secret: BackupSecret) =>
-      actual.createEncryptedBackupStream(secret, { spawnFn, attachmentsRoot }),
+    const user = await query<{ id: string }>(
+      `INSERT INTO users (username, display_name, password_hash, role)
+       VALUES ($1, 'Backup Admin', 'x', 'admin') RETURNING id`, [randomUUID()],
     );
-    const app = await build();
+    userId = user.rows[0]!.id;
+    ticket = await createBackupExportTicket({ userId, secret: { kind: 'passphrase', passphrase: 'test export passphrase' } });
+    url = `/api/backup/download/${ticket}`;
+    attachmentsRoot = await mkdtemp(path.join(os.tmpdir(), 'backup-download-'));
+    factory.mockReset();
+  });
+  afterEach(async () => {
+    await rm(attachmentsRoot, { recursive: true, force: true });
+    await redis.del(`backup:export-ticket:${ticket}`);
+    await query('DELETE FROM audit_log WHERE user_id = $1', [userId]);
+    await query('DELETE FROM users WHERE id = $1', [userId]);
+  });
+
+  async function audits() {
+    return (await query<{ action: string; metadata: Record<string, unknown> }>(
+      `SELECT action, metadata FROM audit_log WHERE user_id = $1 AND resource_type = 'backup'`, [userId],
+    )).rows;
+  }
+
+  async function expectOneAudit(action: string, metadata?: Record<string, unknown>) {
+    await vi.waitFor(async () => {
+      const rows = await audits();
+      expect(rows).toEqual([{ action, metadata: expect.objectContaining(metadata ?? {}) }]);
+      expect(JSON.stringify(rows)).not.toContain(STDERR);
+    });
+  }
+
+  it('does not consume a ticket on HEAD or audit requests without a redeemed ticket', async () => {
+    const app = await routeApp();
+    expect((await app.inject({ method: 'HEAD', url })).statusCode).toBe(404);
+    expect((await app.inject('/api/backup/download/not-a-ticket')).statusCode).toBe(404);
+    expect(await redis.exists(`backup:export-ticket:${ticket}`)).toBe(1);
+    const unknown = await app.inject(`/api/backup/download/${'0'.repeat(64)}`);
+    expect(unknown.statusCode).toBe(404);
+    expect(unknown.headers).toMatchObject({ 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+    expect(factory).not.toHaveBeenCalled();
+    expect(await audits()).toEqual([]);
+  });
+
+  it('streams a ticket once and audits success only after the download finishes', async () => {
+    const backup = fixtureStream();
+    factory.mockResolvedValueOnce(backup);
+    const handoff = Promise.withResolvers<void>();
+    const app = await routeApp({ onRequest: (res) => res.once('pipe', handoff.resolve) });
+    const pending = app.inject({ url }).then(response => response);
+    await handoff.promise;
+    expect(await audits()).toEqual([]);
+    backup.stream.end('encrypted-backup');
+    const response = await pending;
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toBe('encrypted-backup');
+    expect(response.headers).toMatchObject({
+      'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="backup.enc"',
+      'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+    });
+    expect((await app.inject(url)).statusCode).toBe(404);
+    await expectOneAudit('BACKUP_EXPORTED', { filename: 'backup.enc' });
+  });
+
+  it('audits a disconnect after source end but before response finish as failed', async () => {
+    const backup = fixtureStream();
+    factory.mockResolvedValueOnce(backup);
+    const app = await routeApp({ onRequest: (res) => {
+      const end = res.end;
+      res.end = function (...args: unknown[]) {
+        res.emit('close');
+        return Reflect.apply(end, res, args);
+      } as typeof end;
+    } });
+    backup.stream.end('backup');
+    await expect(app.inject(url)).rejects.toThrow('response destroyed before completion');
+    await expectOneAudit('BACKUP_EXPORT_FAILED');
+  });
+
+  it.each([
+    [new BackupLockError(), 409], [new BackupDumpError('Snapshot unavailable'), 503],
+    [new Error('Unexpected setup failure'), 500],
+  ] as const)('persists the creation failure before answering (%s)', async (error, status) => {
+    factory.mockRejectedValueOnce(error);
+    const app = await routeApp();
+    const response = await app.inject(url);
+    expect(response.statusCode).toBe(status);
+    expect(response.headers['content-disposition']).toBeUndefined();
+    expect(await audits()).toEqual([{ action: 'BACKUP_EXPORT_FAILED', metadata: { error: error.message } }]);
+  });
+
+  it.each([
+    { exit: 23, message: 'pg_dump exited with status 23 before producing output' },
+    { exit: null, message: 'pg_dump was terminated before producing output' },
+  ])('keeps stderr and cleanup errors out of a pre-output 503 ($exit)', async ({ exit, message }) => {
+    const child = controlledDump();
+    const release = vi.fn(async () => { throw new Error('cleanup failed'); });
+    factory.mockImplementationOnce(async (secret) => {
+      const backup = await actual.createEncryptedBackupStream(secret, { attachmentsRoot, spawnFn: child.spawnFn });
+      child.exit(exit);
+      // Exercise a source which has already errored before the route sees it.
+      await once(backup.stream, 'error');
+      return { ...backup, release: async () => { await backup.release(); await release(); } };
+    });
+    const app = await routeApp();
+    const response = await app.inject(url);
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ error: 'Service Unavailable', message, statusCode: 503 });
+    expect(response.headers['content-disposition']).toBeUndefined();
+    expect(response.headers).toMatchObject({
+      'content-type': expect.stringMatching(/^application\/json/),
+      'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+    });
+    expect(response.body).not.toContain(STDERR);
+    await expectOneAudit('BACKUP_EXPORT_FAILED', { error: message });
+    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+  });
+
+  it.each(['ready rejection', 'source error', 'premature close'])('handles %s before dump readiness', async (fault) => {
+    const gate = Promise.withResolvers<void>();
+    const backup = fixtureStream(gate.promise);
+    factory.mockResolvedValueOnce(backup);
+    const app = await routeApp();
+    const pending = app.inject({ url }).then(response => response);
+    await vi.waitFor(() => expect(factory).toHaveBeenCalledOnce());
+    if (fault === 'ready rejection') gate.reject(new Error('unexpected'));
+    else backup.stream.destroy(fault === 'source error' ? new Error('source failed') : undefined);
+    const response = await pending;
+    expect(response.statusCode).toBe(500);
+    expect(response.headers['content-type']).toMatch(/^application\/json/);
+    expect(response.headers['content-disposition']).toBeUndefined();
+    expect(backup.release).toHaveBeenCalledOnce();
+    await expectOneAudit('BACKUP_EXPORT_FAILED');
+  });
+
+  it('does not start the factory when the response closes during redemption', async () => {
+    const app = await routeApp({ afterHandlerStarts: (res) => res.destroy() });
+    const addr = await app.listen({ host: '127.0.0.1', port: 0 });
+    await expect(fetch(addr + url)).rejects.toThrow();
+    await expectOneAudit('BACKUP_EXPORT_FAILED');
+    expect(await redis.exists(`backup:export-ticket:${ticket}`)).toBe(0);
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it.each(['during creation', 'while waiting for stdout'])('cancels a silent child on disconnect %s', async (when) => {
+    const child = controlledDump();
+    const created = Promise.withResolvers<BackupService.EncryptedBackupStream>();
+    const handoff = Promise.withResolvers<void>();
+    factory.mockImplementationOnce(async (secret) => {
+      const backup = await actual.createEncryptedBackupStream(secret, { attachmentsRoot, spawnFn: child.spawnFn });
+      created.resolve(backup);
+      if (when === 'during creation') await handoff.promise;
+      return backup;
+    });
+    const closed = Promise.withResolvers<void>();
+    const app = await routeApp({ onRequest: (res) => res.once('close', closed.resolve) });
+    const addr = await app.listen({ host: '127.0.0.1', port: 0 });
+    const controller = new AbortController();
+    const pending = fetch(addr + url, { signal: controller.signal });
+    const backup = await created.promise;
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+    await closed.promise;
+    handoff.resolve();
+    await expectOneAudit('BACKUP_EXPORT_FAILED');
+    await vi.waitFor(async () => expect(await redis.exists('worker:lock:backup')).toBe(0));
+    expect(backup.stream.destroyed).toBe(true);
+    expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+  });
+
+  it.each(['dump failure', 'generic error', 'premature close'])('serializes a phase-B %s without attachment headers', async (fault) => {
+    const child = controlledDump();
+    if (fault === 'dump failure') {
+      factory.mockImplementationOnce(async (secret) => {
+        const backup = await actual.createEncryptedBackupStream(secret, { attachmentsRoot, spawnFn: child.spawnFn });
+        // Hold encrypted bytes, not child stdout or source errors. Fastify
+        // must attach to this output before we fail the real dump below.
+        const held = new PassThrough();
+        held.cork();
+        pipeline(backup.stream, held, () => {});
+        child.stdout.write('first dump byte');
+        return { ...backup, stream: held };
+      });
+    } else {
+      factory.mockResolvedValueOnce(fixtureStream());
+    }
+    const app = await routeApp({ onRequest: (res) => {
+      // sendStream copies headers to the raw response before connecting its source.
+      res.once('pipe', (source: Readable) => {
+        expect(res.getHeader('content-disposition')).toMatch(/^attachment;/);
+        expect(res.headersSent).toBe(false);
+        if (fault === 'dump failure') child.exit(7);
+        else source.destroy(fault === 'generic error' ? new Error('other stream error') : undefined);
+      });
+    } });
+    const response = await app.inject(url);
+    expect(response.headers['content-disposition']).toBeUndefined();
+    expect(response.headers['content-type']).toMatch(/^application\/json/);
+    expect(response.body).not.toContain(STDERR);
+    if (fault === 'dump failure') {
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toEqual({
+        error: 'Service Unavailable', message: 'pg_dump failed during export', statusCode: 503,
+      });
+      await expectOneAudit('BACKUP_EXPORT_FAILED', { error: 'pg_dump failed during export' });
+    } else {
+      expect(response.statusCode).toBe(500);
+      expect(response.json()).toEqual({ statusCode: 500, message: 'instance handler' });
+      await expectOneAudit('BACKUP_EXPORT_FAILED');
+    }
+  });
+
+  it('aborts a committed response after a real client receives data', async () => {
+    const child = controlledDump();
+    factory.mockImplementationOnce(async (secret) => {
+      const backup = await actual.createEncryptedBackupStream(secret, { attachmentsRoot, spawnFn: child.spawnFn });
+      child.stdout.write(randomBytes(64 * 1024));
+      return backup;
+    });
+    const app = await routeApp();
+    const addr = await app.listen({ host: '127.0.0.1', port: 0 });
+    const received = Promise.withResolvers<IncomingMessage>();
+    get(addr + url, received.resolve).once('error', received.reject);
+    const response = await received.promise;
+    const closed = Promise.withResolvers<void>();
+    response.once('close', closed.resolve);
+    response.on('error', () => {});
+    expect(response.statusCode).toBe(200);
+    await once(response, 'data');
+    child.exit(1);
+    await closed.promise;
+    expect(response.complete).toBe(false);
+    await expectOneAudit('BACKUP_EXPORT_FAILED');
+    await vi.waitFor(async () => expect(await redis.exists('worker:lock:backup')).toBe(0));
+  });
+
+  it('answers a missing binary through the production serializer and releases all resources', async () => {
+    const app = await buildApp();
+    let childClosed = false;
+    let snapshotReleased = false;
+    await writeFile(path.join(attachmentsRoot, 'listed.png'), 'file');
+    const spawnMissing = (_cmd: string, args: readonly string[], options: SpawnOptions) => {
+      const child = spawn(path.join(attachmentsRoot, 'no-pg_dump'), args, options);
+      child.once('close', () => { childClosed = true; });
+      return child;
+    };
+    factory.mockImplementationOnce((secret) => actual.createEncryptedBackupStream(secret, {
+      attachmentsRoot, spawnFn: spawnMissing as typeof spawn,
+      snapshotPool: {
+        async connect() {
+          const client = await getPool().connect();
+          const release = client.release.bind(client);
+          client.release = (err) => { release(err); snapshotReleased = true; };
+          return client;
+        },
+      },
+    }));
     try {
-      const url = await app.listen({ host: '127.0.0.1', port: 0 });
-      const responseReady = Promise.withResolvers<IncomingMessage>();
-      get(`${url}/api/backup/download/${TICKET}`, responseReady.resolve).once('error', responseReady.reject);
-      const response = await responseReady.promise;
-      const responseClosed = Promise.withResolvers<void>();
-      response.once('close', () => responseClosed.resolve());
-      response.on('error', () => {});
-
-      expect(response.statusCode).toBe(200);
-      await once(response, 'data');
-      stderr.end('pg_dump: error: connection to server was lost');
-      await nextEventLoopTurn();
-      stdout.end();
-      pgDump.emit('close', 1, null);
-      await responseClosed.promise;
-
-      expect(response.complete).toBe(false);
-      await vi.waitFor(() => expect(logAuditEvent).toHaveBeenCalledOnce());
-      expect(logAuditEvent).toHaveBeenCalledWith(
-        'admin-1',
-        'BACKUP_EXPORT_FAILED',
-        'backup',
-        expect.stringMatching(/^compendiq-backup-\d{8}T\d{6}Z\.enc$/),
-        { filename: expect.stringMatching(/^compendiq-backup-.*\.enc$/) },
-      );
-      for (let i = 0; i < 5; i += 1) await nextEventLoopTurn();
-      expect(escaped).toEqual([]);
+      const response = await app.inject({ method: 'GET', url });
+      expect(response.statusCode, response.body).toBe(503);
+      expect(response.json()).toEqual({
+        error: 'Service Unavailable', message: 'pg_dump could not be started (ENOENT)', statusCode: 503,
+      });
+      expect(response.headers['content-disposition']).toBeUndefined();
+      expect(response.headers['content-type']).toMatch(/^application\/json/);
+      expect(await redis.exists(`backup:export-ticket:${ticket}`)).toBe(0);
+      await vi.waitFor(async () => {
+        expect(await redis.exists('worker:lock:backup')).toBe(0);
+        expect(snapshotReleased && childClosed).toBe(true);
+        expect(await audits()).toEqual([{ action: 'BACKUP_EXPORT_FAILED', metadata: expect.objectContaining({
+          error: 'pg_dump could not be started (ENOENT)',
+        }) }]);
+      });
     } finally {
       await app.close();
     }
