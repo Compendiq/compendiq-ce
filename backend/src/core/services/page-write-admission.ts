@@ -1339,17 +1339,33 @@ export async function lockPageWrites(
   await assertNoCompetingIntent(client, ids, undefined, options.ownCollabCommit);
 }
 
+/**
+ * The #1116 shadow-migration DDL order (`page_embeddings`, then `pages`), in
+ * the mode embedding publication and settlement use (#1981). A local literal:
+ * `core` must not import the domain's copy.
+ */
+const PURGE_VECTOR_TABLES_LOCK = 'LOCK TABLE page_embeddings, pages IN ROW EXCLUSIVE MODE';
+
 /** Policy-only supersession may obsolete an acknowledged generated label effect.
  * Ordinary writes and unacknowledged remote effects retain their existing fence.
  * Rebase only recovery's row token; the retained AI stage is never rewritten.
+ *
+ * `purgesDerivedAiState` is the caller's statement that this write can delete
+ * the pages' derived AI state (a target policy of `none`). It then takes
+ * `page_embeddings` before `pages`, right after the lifecycle locks and
+ * before the first `pages` access, so the write never holds a `pages` lock
+ * while queueing for `page_embeddings` behind the #1116 DDL (40P01). Other
+ * writes skip it, so they never wait out a `CREATE INDEX` on the vectors.
  */
 export async function withAiPolicyWriteTransaction<T>(
   pageIds: readonly number[], operation: (client: PoolClient) => Promise<T>,
-  replacesPolicyLabelDebt = false,
+  options: { replacesPolicyLabelDebt?: boolean; purgesDerivedAiState?: boolean } = {},
 ): Promise<T> {
+  const { replacesPolicyLabelDebt = false, purgesDerivedAiState = false } = options;
   return withPageWriterOperation(() => inTransaction(async (client) => {
     await lockPageWriterRuntime(client, processRuntimeId);
     await lockPageLifecycle(client, pageIds);
+    if (purgesDerivedAiState) await client.query(PURGE_VECTOR_TABLES_LOCK);
     assertEditable(await loadPageStates(client, pageIds));
     const pending = await client.query<IntentRow>(
       `SELECT * FROM page_write_intents WHERE status = 'pending' AND page_ids && $1::int[] FOR UPDATE`,

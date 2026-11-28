@@ -632,7 +632,8 @@ export async function updatePageAiPolicies(
   // #281 review (direct-setter authority): the explicit policy endpoints run
   // under the SAME page-write fence as every other label writer
   // (`withAiPolicyWriteTransaction`: runtime epoch → hierarchy SHARE → lifecycle
-  // locks → frozen check → no pending external intent on the row) BEFORE the
+  // locks → for `none`, `page_embeddings` then `pages` ROW EXCLUSIVE (#1981)
+  // → frozen check → no pending external intent on the row) BEFORE the
   // AI-policy lock, so a row with an unresolved Confluence write answers 409
   // `page_write_busy` and a frozen row 423 `page_is_frozen`, instead of a
   // label mirror settling later that contradicts the new policy. The
@@ -652,7 +653,11 @@ export async function updatePageAiPolicies(
       );
       await onCommittedRows?.(client, result.rows);
       return result;
-    }, onCommittedRows !== undefined);
+    }, {
+      replacesPolicyLabelDebt: onCommittedRows !== undefined,
+      // `none` purges derived state, an explicit reassertion of it too (#1981).
+      purgesDerivedAiState: policy === 'none',
+    });
     return { ok: true, rows: committed.rows };
   } catch (err) {
     if (err instanceof AiPolicyMutationRollback) return err.result;
