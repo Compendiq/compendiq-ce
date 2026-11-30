@@ -54,7 +54,6 @@ async function streamDirtyPages(reply: FastifyReply, userId: string, reset?: num
     // A committed reset must launch its drain even if the observer has left.
     await processDirtyPages(userId, progress.write);
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') return;
     logger.error({ err, userId }, 'Embedding processing failed');
     progress.write({ type: 'error', error: reset === undefined ? 'Embedding processing failed' : 'Retry processing failed', done: true });
   } finally {

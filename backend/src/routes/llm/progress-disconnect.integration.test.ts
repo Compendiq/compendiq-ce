@@ -27,6 +27,7 @@ describe('progress streams over HTTP (#2020)', () => {
   let hold: { path: string; entered: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
   let entryGate: { entered: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
   let observed = observation();
+  let failWrite: ((frame: string) => boolean) | undefined;
   let jobId: string;
 
   function observation() {
@@ -86,6 +87,12 @@ describe('progress streams over HTTP (#2020)', () => {
         const write = raw.write;
         raw.write = function (...args: Parameters<ServerResponse['write']>) {
           if (raw.destroyed) obs.lateWrites.push(String(args[0]));
+          // Fault only this transport write. Keep the socket open so the
+          // route can report the failure on its next (real) write.
+          if (failWrite?.(String(args[0]))) {
+            failWrite = undefined;
+            throw new DOMException('Injected progress write failure', 'AbortError');
+          }
           return write.apply(raw, args);
         } as ServerResponse['write'];
         raw.once('close', obs.closed.resolve);
@@ -107,6 +114,7 @@ describe('progress streams over HTTP (#2020)', () => {
     hold = undefined;
     entryGate?.release.resolve();
     entryGate = undefined;
+    failWrite = undefined;
     calls.length = 0;
     if (jobId) await app.redis.del(['list','cancel','meta','seq'].map((kind) => `bulk-page-progress:${kind}:${jobId}`));
     observed = observation();
@@ -159,6 +167,19 @@ describe('progress streams over HTTP (#2020)', () => {
   }
 
   for (const route of ['process', 'retry-failed']) {
+    it(`${route} reports an AbortError to a still-connected client`, async () => {
+      await seedPages(route === 'retry-failed');
+      // Fail the completion callback inside the real scan, after publication.
+      failWrite = (frame) => dataEvents(frame)[0]?.type === 'complete';
+      const events = dataEvents(await open(`/embeddings/${route}`, {}).finished);
+      expect(events.at(-1)).toEqual({
+        type: 'error', done: true,
+        error: route === 'retry-failed' ? 'Retry processing failed' : 'Embedding processing failed',
+      });
+      expect(await embeddedPages()).toEqual(['child', 'root']);
+      expect(await app.redis.exists(`embedding:lock:${userId}`)).toBe(0);
+    });
+
     for (const body of [undefined, {}]) {
       const shape = body ? 'JSON {}' : 'bodyless';
       it(`${route} (${shape}) drains both pages but stops writing on loss`, async () => {
@@ -270,7 +291,10 @@ describe('progress streams over HTTP (#2020)', () => {
       await vi.waitFor(async () => expect(await subscribers()).toBe(1));
       if (end === 'done') await publishProgress(jobId, { done: true, completed: 2 });
       else if (end === 'cancelled') await cancelBulkJob(jobId);
-      else await app.redis.publish(channel(), 'null'); // Malformed producer event: server-side stream failure.
+      else {
+        failWrite = (frame) => frame.startsWith('event: progress\n');
+        await publishProgress(jobId, { completed: 1 });
+      }
       const text = await finished;
       await observed.settled.promise;
       await observed.closed.promise;
