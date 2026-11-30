@@ -148,7 +148,7 @@ export async function llmEmbeddingRoutes(fastify: FastifyInstance) {
 
       const rootPage = await client.getPage(pageId);
       if (progress.closed) return;
-      const descendants = await client.getDescendantPages(pageId);
+      const descendants = await client.getDescendantPages(pageId, undefined, () => progress.closed);
       if (progress.closed) return;
       const allPages = [rootPage, ...descendants];
       const total = allPages.length;

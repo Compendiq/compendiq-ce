@@ -839,12 +839,12 @@ export class ConfluenceClient {
     );
   }
 
-  async getAllChildPages(parentId: string): Promise<ConfluencePage[]> {
+  async getAllChildPages(parentId: string, shouldStop?: () => boolean): Promise<ConfluencePage[]> {
     const pages: ConfluencePage[] = [];
     let start = 0;
     const limit = 50;
 
-    while (true) {
+    while (!shouldStop?.()) {
       const response = await this.getChildPages(parentId, start, limit);
       pages.push(...response.results);
       // See getAllSpaces: follow `_links.next` rather than `size < limit` (#903).
@@ -861,17 +861,18 @@ export class ConfluenceClient {
    * @param maxPages - Maximum number of descendant pages to return (default 200).
    *                   Prevents runaway traversal on large page trees.
    */
-  async getDescendantPages(parentId: string, maxPages = 200): Promise<ConfluencePage[]> {
+  async getDescendantPages(parentId: string, maxPages = 200, shouldStop?: () => boolean): Promise<ConfluencePage[]> {
     const allDescendants: ConfluencePage[] = [];
     const queue: string[] = [parentId];
 
-    while (queue.length > 0) {
+    while (queue.length > 0 && !shouldStop?.()) {
       if (allDescendants.length >= maxPages) {
         logger.warn({ parentId, maxPages, collected: allDescendants.length }, 'getDescendantPages hit maxPages limit');
         break;
       }
       const currentId = queue.shift()!;
-      const children = await this.getAllChildPages(currentId);
+      const children = await this.getAllChildPages(currentId, shouldStop);
+      if (shouldStop?.()) break;
       for (const child of children) {
         allDescendants.push(child);
         if (allDescendants.length >= maxPages) {

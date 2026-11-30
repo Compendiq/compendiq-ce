@@ -306,9 +306,6 @@ export async function* streamBulkProgress(
     // Scope even the TCP handshake to this observer, never the shared client.
     const socket = { ...redis.options?.socket, signal };
     const sub = redis.duplicate({ socket });
-    sub.on('error', (err) => {
-      if (!signal.aborted) logger.debug({ err, jobId }, 'bulk-progress: subscriber connection error');
-    });
 
     let lastEvent: BulkProgressEvent | null = null;
     let lastSeq = 0;
@@ -316,6 +313,11 @@ export async function* streamBulkProgress(
     const legacyReplayed: string[] = [];
     const queue: BulkProgressEvent[] = [];
     let resolveWaiter: (() => void) | null = null;
+    // Pub/sub does not replay messages lost on reconnect. Once subscribed,
+    // only a fresh GET can safely resume from the durable list.
+    let subscribed = false;
+    let gap: Error | undefined;
+    let interruptReplay: (() => void) | undefined;
 
     const wake = (): void => {
       const r = resolveWaiter;
@@ -333,22 +335,40 @@ export async function* streamBulkProgress(
       wake();
     };
 
-    const onAbort = (): void => {
+    const stopSubscriber = (): void => {
+      subscribed = false; // Our own destroy emits 'end'; it isn't a gap.
       if (sub.isOpen) sub.destroy();
+      interruptReplay?.();
       wake();
     };
-    signal.addEventListener('abort', onAbort, { once: true });
+    const onGap = (cause?: Error): void => {
+      if (!subscribed || signal.aborted) return;
+      gap = new Error('Bulk progress subscription interrupted', { cause });
+      stopSubscriber();
+    };
+    sub.on('error', (err) => {
+      if (subscribed) onGap(err);
+      else if (!signal.aborted) logger.debug({ err, jobId }, 'bulk-progress: subscriber connection error');
+    });
+    sub.on('reconnecting', onGap);
+    sub.on('end', onGap);
+    signal.addEventListener('abort', stopSubscriber, { once: true });
 
     try {
       await sub.connect();
       if (signal.aborted) return;
       await sub.subscribe(channelKey(jobId), onMessage);
       if (signal.aborted) return;
+      subscribed = true;
 
       // Replay history — the SSE client may connect after the POST has
       // already completed several chunks.
-      for (const ev of await readEventList(redis, jobId)) {
+      const interrupted = new Promise<void>((resolve) => { interruptReplay = resolve; });
+      const history = await Promise.race([readEventList(redis, jobId), interrupted]);
+      interruptReplay = undefined;
+      for (const ev of history ?? []) {
         if (signal.aborted) return;
+        if (gap) throw gap;
         lastEvent = ev;
         if (ev.seq === undefined) legacyReplayed.push(JSON.stringify(ev));
         else lastSeq = ev.seq;
@@ -357,6 +377,7 @@ export async function* streamBulkProgress(
       }
 
       while (!signal.aborted) {
+        if (gap) throw gap;
         const ev = queue.shift();
         if (ev !== undefined) {
           if (ev.seq === undefined) {
@@ -393,6 +414,7 @@ export async function* streamBulkProgress(
         });
 
         if (signal.aborted) return;
+        if (gap) throw gap;
         if (queue.length > 0) continue;
 
         // Keepalive tick — yield the last known event with a marker note.
@@ -403,9 +425,8 @@ export async function* streamBulkProgress(
     } catch (err) {
       if (!signal.aborted) throw err;
     } finally {
-      signal.removeEventListener('abort', onAbort);
-      // A dedicated subscriber has no pending writes to flush.
-      if (sub.isOpen) sub.destroy();
+      signal.removeEventListener('abort', stopSubscriber);
+      stopSubscriber();
     }
     return;
   }

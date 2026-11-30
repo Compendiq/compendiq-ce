@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { createServer, request as httpRequest, type ServerResponse } from 'node:http';
+import { createServer, request as httpRequest, type ClientRequest, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import Fastify from 'fastify';
@@ -11,15 +11,19 @@ import redisPlugin from '../../core/plugins/redis.js';
 import { cancelBulkJob, isBulkJobCancelled, newJobId, publishProgress, startBulkJob } from '../../core/services/bulk-page-progress.js';
 import { prefixedRedisChannel } from '../../core/utils/prefixed-redis-channel.js';
 import { encryptPat } from '../../core/utils/crypto.js';
-import { setupTestDb, teardownTestDb, truncateAllTables } from '../../test-db-helper.js';
+import { isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '../../test-db-helper.js';
+import { isRedisAvailable } from '../../test-redis-helper.js';
 import { pagesBulkProgressRoutes } from '../knowledge/pages-bulk-progress.js';
 import { llmEmbeddingRoutes } from './llm-embeddings.js';
+
+const available = await isDbAvailable() && await isRedisAvailable();
 
 // Actual route handlers, bearer verification, DB, Redis leases and pub/sub. Only
 // Confluence and the embedding endpoint are fixtures. Hold their reply until
 // Node has observed the client disconnect (not merely client.destroy()).
-describe('progress streams over HTTP (#2020)', () => {
+describe.skipIf(!available)('progress streams over HTTP (#2020)', () => {
   const app = Fastify();
+  const clients = new Set<ClientRequest>();
   let base: string;
   let userId: string;
   let token: string;
@@ -42,8 +46,10 @@ describe('progress streams over HTTP (#2020)', () => {
   const rootPath = '/rest/api/content/root';
   const embedPath = '/v1/embeddings';
   const upstream = createServer(async (req, res) => {
-    const path = new URL(req.url!, 'http://localhost').pathname;
-    calls.push(path);
+    const url = new URL(req.url!, 'http://localhost');
+    const path = url.pathname;
+    const start = url.searchParams.get('start');
+    calls.push(start === null ? path : `${path}?start=${start}`);
     const gate = hold;
     if (path === gate?.path) {
       gate.entered.resolve();
@@ -58,8 +64,9 @@ describe('progress streams over HTTP (#2020)', () => {
       res.end(JSON.stringify({ data: body.input.map((_, index) => ({ index, embedding: new Array(1024).fill(0.01) })) }));
     } else if (path === rootPath) res.end(JSON.stringify(page('root')));
     else if (path.endsWith('/child/page')) {
-      const results = path === `${rootPath}/child/page` ? [page('child')] : [];
-      res.end(JSON.stringify({ results, size: results.length, _links: {} }));
+      const first = path === `${rootPath}/child/page` && start === '0';
+      const results = first ? [page('child')] : [];
+      res.end(JSON.stringify({ results, size: results.length, _links: first ? { next: `${path}?start=1` } : {} }));
     } else { res.writeHead(404); res.end(); }
   });
 
@@ -110,6 +117,9 @@ describe('progress streams over HTTP (#2020)', () => {
   }, 60_000);
 
   afterEach(async () => {
+    // A failed assertion can leave a zero-event SSE open. Destroying the
+    // request also closes its incoming response before app.close() waits.
+    for (const client of clients) client.destroy();
     hold?.release.resolve();
     hold = undefined;
     entryGate?.release.resolve();
@@ -136,6 +146,8 @@ describe('progress streams over HTTP (#2020)', () => {
     const bulk = path.startsWith('/pages/');
     const client = httpRequest(`${base}/api${path}`, { method: bulk ? 'GET' : 'POST', agent: false,
       headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) } });
+    clients.add(client);
+    client.once('close', () => clients.delete(client));
     const finished = Promise.withResolvers<string>();
     client.on('error', finished.reject);
     void finished.promise.catch(() => {}); // Destroying a zero-event stream can precede the headers.
@@ -241,7 +253,7 @@ describe('progress streams over HTTP (#2020)', () => {
     expect(state.rows).toEqual([{ embedding_status: failed ? 'failed' : 'not_embedded' }]);
     if (route === 'bulk GET') {
       await vi.waitFor(async () => expect(await history()).toEqual([expect.objectContaining({ seq: 1, cancelled: true })]));
-      expect(await subscribers()).toBe(0);
+      await vi.waitFor(async () => expect(await subscribers()).toBe(0));
     }
   });
 
@@ -257,6 +269,7 @@ describe('progress streams over HTTP (#2020)', () => {
       await observed.settled.promise;
       expect.soft(await embeddedPages()).toEqual(path === embedPath ? ['root'] : []);
       if (path === rootPath) expect.soft(calls).toEqual([rootPath]);
+      if (path === `${rootPath}/child/page`) expect(calls).toEqual([rootPath, `${path}?start=0`]);
       expect(observed.lateWrites).toEqual([]);
     });
   }
@@ -265,11 +278,48 @@ describe('progress streams over HTTP (#2020)', () => {
     const events = dataEvents(await open('/embeddings/force-embed-tree', { pageId: 'root' }).finished);
     expect(events.at(-1)).toEqual({ phase: 'complete', total: 2, completed: 2, errors: 0, done: true });
     expect(await embeddedPages()).toEqual(['child', 'root']);
+    expect(calls).toEqual([rootPath, `${rootPath}/child/page?start=0`, `${rootPath}/child/page?start=1`,
+      '/rest/api/content/child/child/page?start=0', embedPath, embedPath]);
   });
 
   const channel = () => prefixedRedisChannel(`bulk-page-progress:channel:${jobId}`);
   async function subscribers() { return (await app.redis.pubSubNumSub(channel()))[channel()] ?? 0; }
   async function history() { return (await app.redis.lRange(`bulk-page-progress:list:${jobId}`, 0, -1)).map((row) => JSON.parse(row)); }
+
+  it('fails only the GET whose Redis subscription was lost; a new GET replays the missed terminal', async () => {
+    jobId = newJobId();
+    await startBulkJob(jobId, 2, userId, 'tag');
+    // Name just this duplicate so CLIENT KILL ID cannot target another
+    // observer, even if it subscribes to the very same job.
+    const duplicate = app.redis.duplicate.bind(app.redis);
+    const tag = vi.spyOn(app.redis, 'duplicate').mockImplementationOnce((opts) => duplicate({ ...opts, name: jobId }));
+    const path = `/pages/bulk/${jobId}/progress`;
+    const lost = open(path);
+    try {
+      await once(lost.client, 'response'); // First (replayed) progress arrived.
+    } finally { tag.mockRestore(); }
+    const peer = open(path);
+    await once(peer.client, 'response');
+    const named = (await app.redis.clientList({ TYPE: 'PUBSUB' })).filter((row) => row.name === jobId);
+    expect(named).toHaveLength(1);
+    expect(await subscribers()).toBe(2);
+    expect(await app.redis.clientKill({ filter: 'ID', id: named[0]!.id })).toBe(1);
+    await publishProgress(jobId, { completed: 1 });
+    await publishProgress(jobId, { completed: 2, done: true });
+
+    const text = await lost.finished;
+    expect(text.split('\n')).toContain('event: error');
+    expect(dataEvents(text)).toEqual([expect.objectContaining({ completed: 0, done: false, cancelled: false }), { message: 'stream error' }]);
+    const stored = (await history()).reverse();
+    expect(stored.map(({ completed, done, cancelled }) => [completed, done, cancelled])).toEqual([
+      [0, false, false], [1, false, false], [2, true, false],
+    ]);
+    expect(dataEvents(await peer.finished)).toEqual(stored);
+    await vi.waitFor(async () => expect(await subscribers()).toBe(0));
+    expect(dataEvents(await open(path).finished)).toEqual(stored);
+    await vi.waitFor(async () => expect(await subscribers()).toBe(0));
+    expect(await isBulkJobCancelled(jobId)).toBe(false);
+  });
 
   it('cancels once when a zero-event GET disconnects, including before POST', async () => {
     jobId = newJobId();
@@ -278,7 +328,7 @@ describe('progress streams over HTTP (#2020)', () => {
     client.destroy();
     await observed.settled.promise;
     await vi.waitFor(async () => expect(await history()).toEqual([expect.objectContaining({ seq: 1, cancelled: true })]));
-    expect(await subscribers()).toBe(0);
+    await vi.waitFor(async () => expect(await subscribers()).toBe(0));
     await startBulkJob(jobId, 1, userId, 'tag');
     expect(await isBulkJobCancelled(jobId)).toBe(true);
   });
@@ -300,7 +350,7 @@ describe('progress streams over HTTP (#2020)', () => {
       await observed.closed.promise;
       await nextTurn();
       expect(text).toContain(end === 'stream error' ? 'event: error' : `"${end}":true`);
-      expect(await subscribers()).toBe(0);
+      await vi.waitFor(async () => expect(await subscribers()).toBe(0));
       expect(await isBulkJobCancelled(jobId)).toBe(end === 'cancelled');
       expect((await history()).filter((ev) => ev.cancelled)).toHaveLength(end === 'cancelled' ? 1 : 0);
     });

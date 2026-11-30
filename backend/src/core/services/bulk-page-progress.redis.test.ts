@@ -137,6 +137,51 @@ describe.skipIf(!redisAvailable)('streamBulkProgress (real Redis) — replay/sub
     }
   });
 
+  it.each([false, true])('loss during the history read wakes the iterator (simultaneous abort: %s)', async (abort) => {
+    const { jobId, controller, signal } = newJob();
+    await startBulkJob(jobId, 1, 'user', 'tag');
+    const duplicate = vi.spyOn(main!, 'duplicate');
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const read = main!.lRange.bind(main!);
+    vi.spyOn(main!, 'lRange').mockImplementationOnce(async (...args) => {
+      const rows = await read(...args);
+      entered.resolve();
+      await release.promise;
+      return rows;
+    });
+    const gen = streamBulkProgress(jobId, signal);
+    const first = gen.next();
+    try {
+      await within(entered.promise, 'subscribed; replay held');
+      duplicate.mock.results[0]!.value.destroy(); // External end, not iterator teardown.
+      if (abort) {
+        controller.abort(); // Both signals arrived before the iterator resumed.
+        expect((await within(first, 'aborted replay')).done).toBe(true);
+      } else {
+        await expect(within(first, 'interrupted replay')).rejects.toThrow('Bulk progress subscription interrupted');
+      }
+      await vi.waitFor(async () => expect((await main!.pubSubNumSub(channelKey(jobId)))[channelKey(jobId)] ?? 0).toBe(0));
+    } finally {
+      controller.abort();
+      release.resolve();
+      await gen.return(undefined);
+    }
+  });
+
+  it('does not yield even a buffered replay terminal after a reconnect notification', async () => {
+    const { jobId, signal } = newJob();
+    await startBulkJob(jobId, 1, 'user', 'tag');
+    await publishProgress(jobId, { done: true, completed: 1 });
+    const duplicate = vi.spyOn(main!, 'duplicate');
+    const gen = streamBulkProgress(jobId, signal);
+    expect(await nextEvent(gen, 'first replayed event')).toMatchObject({ done: false });
+    const sub = duplicate.mock.results[0]!.value;
+    sub.emit('reconnecting'); // Isolate this notification from the preceding socket error.
+    await expect(within(gen.next(), 'gap before next replayed event')).rejects.toThrow('Bulk progress subscription interrupted');
+    expect(sub.isOpen).toBe(false);
+  });
+
   it('terminal event published between history read and subscribe still terminates the stream (issue repro)', async () => {
     const { jobId, signal } = newJob();
     await startBulkJob(jobId, 1, 'user-1', 'replace-tags');

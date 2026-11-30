@@ -110,6 +110,8 @@ Embedding progress streams do not own the global dirty scan (#2020): once
 started, or once Retry has reset failed rows, finish it even if the observer
 disconnects. Force-tree stops between discovery calls and pages. Closing a
 live bulk progress GET requests cancellation; a server-ended stream does not.
+A Redis subscriber gap ends that observer with a stream error, even during
+history replay. A new GET can replay the stored progress; the job continues.
 
 The `body_text` backfill (#1965, `core/services/body-text-backfill.ts`) keeps
 the pre-#1940 `he.decode(textContent)` derivation frozen in
