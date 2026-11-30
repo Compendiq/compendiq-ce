@@ -1856,9 +1856,12 @@ for restore verification.
   History refreshes while a run is active.
 - **Failures:** if `pg_dump` fails to start or exits non-zero, or an attachment
   vanishes or becomes unreadable mid-backup, the backup fails without affecting
-  the server: a download is cut off and audited as `BACKUP_EXPORT_FAILED`, an
-  S3 run is marked `failed` with the `pg_dump` or file error and its multipart
-  upload is aborted. The lock is released at once, so the next run can retry.
+  the server. Before download headers are sent, the server returns a JSON error
+  (503 for a dump failure) without starting a download. The message gives a
+  safe cause; diagnostic details are in the server log. After the download
+  starts, a failure cuts it off. Both outcomes are audited as `BACKUP_EXPORT_FAILED`.
+  An S3 run is marked `failed` with the `pg_dump` or file error and its multipart
+  upload is aborted. The lock is released so the next run can retry.
 - **Retention prune failures (#1710):** once the upload has completed, the run
   is recorded as `success` with its object key and size, and `backup_last_run_at`
   is set, so the schedule interval is honoured. Retention (keep-last-N and
