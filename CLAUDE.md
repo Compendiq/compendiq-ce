@@ -233,6 +233,10 @@ Fastify 5 · pgvector (HNSW; `bge-m3` 1024-dim default, Qwen3-Embedding-4B 2560-
 6. **Infra isolation** — Postgres / Redis / Ollama must not bind `0.0.0.0` in production. Use Docker internal networks.
 7. **Query-string credentials** — a route that reads a credential from the query string must add its parameter name to `REDACTED_SERVER_QUERY_PARAMS` in `backend/src/telemetry.ts`, or OpenTelemetry exports it in the server span's `url.query`.
 
+The vision probe treats closed inline reasoning with no visible answer as
+unconfirmed, not text-only (#2021). Keep the verdict order and request options
+in `docs/claude/llm-and-rag.md`.
+
 **Page date filters (#1738).** Lists, search and bulk filters use the shared
 contracts `PageDateFilterSchema`; invalid/out-of-profile dates return400 before
 filter SQL. Keep raw strings, inclusive bounds and date-only `dateTo` at session

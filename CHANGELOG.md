@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A vision check that receives only reasoning no longer marks the model text-only for 30 days. Image support stays unconfirmed; Re-check can test the model again (#2021).
+
 - **SMTP `secure` follows `SMTP_SECURE` when no `smtp_secure` row is stored (#2011).** Previously, once any other `smtp_*` row existed (for example after saving only the host), `secure` was `false` on every load even with `SMTP_SECURE=true`, so a save that did not include `secure` silently dropped implicit TLS. Behaviour change at boot: a deployment that sets `SMTP_SECURE=true`, has at least one stored `smtp_*` row and no `smtp_secure` row now connects with implicit TLS (it connected without it before). A stored `smtp_secure` row still wins in both directions; saving from the admin UI always writes it. Set the row to `false` (save with the TLS toggle off) if the server only offers STARTTLS.
 
 - **Bulk quality and bulk sync now report every requested id (#1984).** `succeeded + failed` equals the number of submitted ids (the number of selected pages in filter mode). A page trashed between selection and update fails on quality with `Page <id> not found`; a page without a Confluence id in a bulk sync, which was dropped from both counts, fails with `Page <id>: not a Confluence page, nothing to re-sync`. A repeated id or two names for one page count once per occurrence; the work still runs once per page. A failed sync page's error line now carries a bounded reason (page-write refusal or upstream HTTP status) instead of the raw upstream message. Bulk embed and the other bulk routes are unchanged.

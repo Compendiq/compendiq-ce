@@ -155,6 +155,33 @@ describe('probeVision', () => {
     expect(await probeVision(CFG, 'm')).toEqual({ vision: false });
   });
 
+  it.each([
+    '<think>Looks like yellow, purple, green</think>',
+    'yellow purple green</think>',
+    '<think>private</think>   ',
+    '<think></think>',
+  ])('treats a completed reasoning-only reply as inconclusive: %j', async (text) => {
+    reply(text);
+    expect(await probeVision(CFG, 'm')).toEqual({
+      vision: null, error: 'Vision probe reply had reasoning but no visible answer',
+    });
+  });
+
+  it.each(['', '   '])('keeps an empty reply without inline reasoning negative: %j', async (text) => {
+    reply(text);
+    expect(await probeVision(CFG, 'm')).toEqual({ vision: false });
+  });
+
+  it.each([
+    ['Maybe yellow then purple then green', { vision: true }],
+    ['Maybe yellow then green', { vision: null, error: 'Vision probe reply was cut off by the token limit' }],
+    ['<think></think>', { vision: null, error: 'Vision probe reply was cut off by the token limit' }],
+    ['<think>yellow purple green', { vision: null, error: 'Vision probe reply ended inside a reasoning block' }],
+  ] as const)('uses the first applicable verdict on truncation: %j', async (text, expected) => {
+    reply(text, 'length');
+    expect(await probeVision(CFG, 'm')).toEqual(expected);
+  });
+
   it('returns vision:false when the provider rejects the image part', async () => {
     mockChat.mockRejectedValue(httpError(
       400, '{"error":{"message":"Invalid content type image_url for this model"}}',
