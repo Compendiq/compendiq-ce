@@ -1049,10 +1049,11 @@ export function ArticleRightPane({
   // Calls the /pages/bulk/sync endpoint with a singleton ID; the bulk route
   // already does the right per-page validation (auth, ownership, queue gating).
   //
-  // The bulk endpoint can return `{succeeded: 0, failed: 0, errors: []}` when
-  // the page silently no-ops (e.g. confluenceId became null between render
-  // and click, or the user lost access mid-session). Treat that case as info,
-  // not an error — there's nothing wrong, just nothing to do.
+  // A single-id request always returns `succeeded + failed === 1`: a page
+  // without a Confluence id, a missing or inaccessible page, or a failed
+  // upstream fetch comes back as `failed: 1` with its reason in `errors`
+  // (shown by the error toast below). The empty `{0, 0, []}` branch is kept
+  // as a defensive fallback only.
   const handleConfirmResync = useCallback(() => {
     setConfirmResyncOpen(false);
     if (!id) return;
