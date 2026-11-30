@@ -1856,9 +1856,12 @@ for restore verification.
   History refreshes while a run is active.
 - **Failures:** if `pg_dump` fails to start or exits non-zero, or an attachment
   vanishes or becomes unreadable mid-backup, the backup fails without affecting
-  the server: a download is cut off and audited as `BACKUP_EXPORT_FAILED`, an
-  S3 run is marked `failed` with the `pg_dump` or file error and its multipart
-  upload is aborted. The lock is released at once, so the next run can retry.
+  the server. Before download headers are sent, the server returns a JSON error
+  (503 for a dump failure) without starting a download. The message gives a
+  safe cause; diagnostic details are in the server log. After the download
+  starts, a failure cuts it off. Both outcomes are audited as `BACKUP_EXPORT_FAILED`.
+  An S3 run is marked `failed` with the `pg_dump` or file error and its multipart
+  upload is aborted. The lock is released so the next run can retry.
 - **Retention prune failures (#1710):** once the upload has completed, the run
   is recorded as `success` with its object key and size, and `backup_last_run_at`
   is set, so the schedule interval is honoured. Retention (keep-last-N and
@@ -2122,6 +2125,8 @@ Compendiq provides Kubernetes-compatible health probes:
 | `GET /api/llm/circuit-breaker-status` | Per-provider circuit-breaker state | Returns a provider-keyed flat map: `{ [providerId]: { state, failureCount, nextRetryTime } }`. Requires auth. |
 
 During a database outage, rate limits stay in force: each backend process keeps applying the rate limits it last loaded (or the built-in defaults if it never loaded any) and retries the settings read at most once every 10 seconds instead of on every request.
+
+Sign-in and session refresh answer `503 Service temporarily unavailable` while the backend has no database connection for the request (PostgreSQL stopped or unreachable, or the backend's connection pool exhausted). A signed-in user who reloads the page during the outage stays signed in: the page reports that the session could not be refreshed, and a reload after the database is back restores it without signing in again. The sign-in page shows "Cannot reach the server" for an attempt made during the outage. One limit remains: if the connection is lost at the instant a refresh is being committed, the server cannot know whether it committed, and that browser may be asked to sign in again on its next reload. Sign-out, registration, first-admin setup and SSO sign-in are not covered by this and keep their previous behaviour during an outage.
 
 Example response from `GET /api/health`:
 

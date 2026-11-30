@@ -123,7 +123,10 @@ runs on the transaction it already holds:
 - **Lock order**: runtime epoch → hierarchy → per-page lifecycle →
   `lockAiPolicyForPages` (advisory `AI_POLICY_LOCK_NAMESPACE`, ids ascending)
   → `pages` row `FOR UPDATE`. Callers that lock the row themselves
-  (`loadAuthorizedContentWriteState`) take the policy lock first.
+  (`loadAuthorizedContentWriteState`) take the policy lock first. A purging
+  policy write (`updatePageAiPolicies` to `none`) takes `LOCK TABLE
+  page_embeddings, pages IN ROW EXCLUSIVE MODE` right after the lifecycle
+  locks, before its first `pages` access: the #1116 DDL order (#1981).
 - **Events** (`policy_changed`) are returned as `changes` and emitted only
   after COMMIT. A reconciler's applied/not-applied result may carry an
   `afterCommit` side effect; `reconcilePageWriteIntent` awaits it strictly

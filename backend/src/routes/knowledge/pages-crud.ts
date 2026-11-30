@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { query, getPool } from '../../core/db/postgres.js';
 import { withEmbeddingDraftContinuity } from '../../core/services/embedding-draft-continuity.js';
 import { observeIngestionAdmission, publishIngestionPolicyOnClient } from '../../core/services/ai-policy-deferred-ingestion.js';
-import { admitAutomaticIngestionPolicy } from '../../core/services/ai-policy-ingestion.js';
+import { admitAutomaticIngestionPolicy, FreshPublicationDeferredError } from '../../core/services/ai-policy-ingestion.js';
 import { livePageVersion, snapshotLocalVersionBeforeOverwrite } from '../../core/services/version-snapshot.js';
 import { getFtsLanguage } from '../../core/services/fts-language.js';
 import { RedisCache } from '../../core/services/redis-cache.js';
@@ -51,6 +51,7 @@ import {
   BulkPageFilterSchema,
   resolveBulkSelection,
   bulkResolutionFailures,
+  projectBulkOutcomes,
   BulkSelectionError,
   type BulkSelection,
 } from '../../core/services/bulk-page-selection.js';
@@ -4296,14 +4297,19 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
     }
 
     // Sync only operates on Confluence-sourced pages (standalone pages have no
-    // upstream to re-sync from).
-    const syncableRows = resolved.rows.filter((r) => r.confluenceId !== null);
+    // upstream to re-sync from). A resolved row without a `confluence_id` is
+    // never sent upstream; it fails with its own line so every requested id
+    // lands in `succeeded` or `failed` (#1984).
+    const outcomes = new Map<number, string | null>();
+    const syncableRows = resolved.rows.filter((r) => {
+      if (r.confluenceId !== null) return true;
+      outcomes.set(r.id, `Page ${r.id}: not a Confluence page, nothing to re-sync`);
+      return false;
+    });
     const ownedIds = new Set(syncableRows.map((r) => r.confluenceId as string));
     const numericIdsByConfluenceId = new Map(
       syncableRows.map((row) => [row.confluenceId as string, row.id]),
     );
-    const { errors, failed: resolutionFailed } = bulkResolutionFailures(resolved);
-    let failed = resolutionFailed;
 
     // #1779: one id per request, stamped on queued pending_sync_versions rows
     // and on the conflict audit metadata, like one scheduled sync run.
@@ -4426,19 +4432,46 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       ),
     );
 
-    let succeeded = 0;
+    // One bounded public reason per failed row, built once and repeated for
+    // each requested occurrence: deliberate page-write refusals keep their
+    // fixed message, an intentional AI-policy deferral or refusal gets a fixed
+    // description, an upstream failure is reduced to its status, and anything
+    // else is generic. The server log gets bounded metadata only (the Confluence
+    // client already logs a 500-character excerpt of the response).
+    const publicSyncReason = (confluenceId: string, reason: unknown): string => {
+      const err = reason instanceof Error ? reason : null;
+      logger.warn({
+        userId,
+        confluenceId,
+        errorName: err?.name ?? typeof reason,
+        statusCode: (err as { statusCode?: unknown } | null)?.statusCode,
+        message: err?.message.slice(0, 500),
+      }, 'Bulk sync: page re-sync failed');
+      if (reason instanceof PageWriteError) return reason.message.slice(0, 500);
+      if (reason instanceof FreshPublicationDeferredError) {
+        return `Publication deferred by AI policy enforcement (${reason.reason})`;
+      }
+      if (reason instanceof AiPolicyRefusalError) return 'Refused by AI policy enforcement';
+      if (reason instanceof ConfluenceError) {
+        if (reason.statusCode === 403) return 'Insufficient permissions';
+        if (reason.statusCode === 404) return 'Resource not found';
+        return `Confluence request failed (HTTP ${reason.statusCode})`;
+      }
+      return 'Re-sync failed';
+    };
     const ownedIdArray = [...ownedIds];
     for (let i = 0; i < syncResults.length; i++) {
       const result = syncResults[i]!;
-      if (result.status === 'fulfilled') {
-        succeeded++;
-      } else {
-        failed++;
-        errors.push(
-          `Page ${ownedIdArray[i]!}: ${result.reason instanceof Error ? result.reason.message : 'Unknown error'}`,
-        );
-      }
+      outcomes.set(
+        numericIdsByConfluenceId.get(ownedIdArray[i]!)!,
+        result.status === 'fulfilled'
+          ? null
+          : `Page ${ownedIdArray[i]!}: ${publicSyncReason(ownedIdArray[i]!, result.reason)}`,
+      );
     }
+    // One outcome per requested id (per resolved row in filter mode), not per
+    // physical row: a repeated or aliased id is counted once each time.
+    const { succeeded, failed, errors } = projectBulkOutcomes(resolved, outcomes);
 
     await cache.invalidate(userId, 'pages');
 
@@ -4554,22 +4587,33 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       throw err;
     }
 
-    const eligibleIds = resolved.rows.map((r) => r.id);
-    let succeeded = 0;
-    if (eligibleIds.length > 0) {
-      const result = await query(
+    // One UPDATE for the physical rows. A row trashed or purged after the
+    // resolver read it is not returned and fails like the embed route's
+    // (#1745); projection then counts every requested id once (#1984).
+    const outcomes = new Map<number, string | null>();
+    if (resolved.rows.length > 0) {
+      const updated = await query<{ id: number }>(
         `UPDATE pages
             SET quality_status = 'pending',
                 quality_score = NULL,
                 quality_error = NULL,
                 quality_retry_count = 0
-          WHERE id = ANY($1::int[]) AND deleted_at IS NULL`,
-        [eligibleIds],
+          WHERE id = ANY($1::int[]) AND deleted_at IS NULL
+          RETURNING id`,
+        [resolved.rows.map((r) => r.id)],
       );
-      succeeded = result.rowCount ?? 0;
+      const updatedIds = new Set(updated.rows.map((r) => r.id));
+      for (const row of resolved.rows) {
+        outcomes.set(
+          row.id,
+          updatedIds.has(row.id)
+            ? null
+            : `Page ${row.source === 'standalone' ? row.id : (row.confluenceId ?? row.id)} not found`,
+        );
+      }
     }
 
-    const { errors, failed } = bulkResolutionFailures(resolved);
+    const { succeeded, failed, errors } = projectBulkOutcomes(resolved, outcomes);
 
     await cache.invalidate(userId, 'pages');
 

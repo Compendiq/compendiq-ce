@@ -231,6 +231,28 @@ curl -X POST http://localhost:3051/api/auth/refresh \
   }'
 ```
 
+#### Login and refresh statuses
+
+The refresh token travels in the HttpOnly `kb_refresh` cookie. Besides `200`:
+
+| Status | Route | Meaning |
+|--------|-------|---------|
+| `401` | login | Wrong credentials or a deactivated account. |
+| `401` | refresh | The session is gone (invalid, unknown, reused or revoked token; missing or deactivated user). Sign in again. |
+| `429` | login | Rate limited. |
+| `503` with `"code": "refresh_busy"` | refresh | The rotation timed out and was rolled back. The same cookie is still valid; retrying is safe. |
+| `503` without `code` | login, refresh | The request could not be served right now. When the login or refresh handler itself had no database connection, the body is `{"error":"ServiceUnavailableError","message":"Service temporarily unavailable","statusCode":503}` and no cookie is set. Other layers answer an unmarked `503` on these URLs with a different body, for example the client-version check (`"error": "ai_policy_unavailable"`) or a proxy. |
+| `500` | login | Any other server error. |
+
+Do not rely on a particular body for an unmarked `503`, and do not read the
+missing `code` as "safe to retry": only `refresh_busy` promises a rollback.
+From refresh, an unmarked `503` does not say the session is gone, and it does
+not promise that nothing happened: when the connection is lost while the
+rotation commits, the server cannot know the outcome. Keep the session and do
+not retry automatically with the same cookie. A later attempt (the web app
+makes one on reload) either succeeds, or answers `401` if the earlier rotation
+had committed.
+
 ### Download an article PDF
 
 `POST /api/pages/:id/export/pdf` returns `application/pdf` for a visible page.
@@ -295,6 +317,32 @@ precondition could already return400 (for example, bulk sync with Confluence
 disabled). PostgreSQL could round a seven-digit bulk-delete bound and select
 and trash a row under the existing drift tolerance. Such bounds are now
 rejected, not silently rounded; the valid-filter count-drift behavior is unchanged.
+
+### Bulk quality and bulk sync responses (#1984)
+
+`POST /api/pages/bulk/quality` and `POST /api/pages/bulk/sync` answer
+`{ succeeded, failed, errors }`. With `ids`, every element of `ids` as
+submitted gets exactly one outcome, so `succeeded + failed` equals
+`ids.length`: a repeated id, or two names for one page (`7` and `007`, a
+page's id and its own Confluence id), counts once per occurrence, and each
+failed occurrence has its own `errors` line. Not-found and ambiguous ids are
+failures. The work runs once per page: one update, and for sync one logical
+Confluence `getPage` per eligible Confluence page (the client's transient GET
+retries still apply). With `filter` there are no requested ids; the unit is
+each page the selection returned, and the sum equals that number (not
+`expectedCount`).
+
+A page trashed between selection and update is a failure on quality
+(`Page <id> not found`). Bulk sync only re-syncs Confluence pages. A resolved
+page without a Confluence id, which previously appeared in neither count,
+fails with `Page <id>: not a Confluence page, nothing to re-sync` and is never
+sent to Confluence. A standalone page that kept a historical Confluence id was
+already refused by the source check before any request and still is. A failed
+page's `errors` line carries a bounded public reason (a fixed page-write or
+AI-policy description, or the upstream HTTP status), never upstream response
+text. The server warning includes a bounded diagnostic excerpt. `POST
+/api/pages/bulk/embed` and the other bulk
+routes keep counting unique pages plus rejected inputs.
 
 ### Get a Page
 
