@@ -12,9 +12,8 @@ import { setupTestDb, teardownTestDb } from '../../../test-db-helper.js';
 export class AuthenticatedChatFixture {
   app!: FastifyInstance;
   provider!: Server;
-  userId!: string;
   providerId!: string;
-  token!: string;
+  private readonly userIds: string[] = [];
   private prior?: { provider_id: string | null; model: string | null };
 
   async start(handleRequest: RequestListener) {
@@ -24,11 +23,6 @@ export class AuthenticatedChatFixture {
     await once(this.provider, 'listening');
     const port = (this.provider.address() as AddressInfo).port;
     const name = `audit-${randomUUID()}`;
-    this.userId = (await query<{ id: string }>(
-      `INSERT INTO users (username, password_hash, role) VALUES ($1, 'fakehash', 'admin') RETURNING id`, [name],
-    )).rows[0]!.id;
-    await query('INSERT INTO user_settings (user_id) VALUES ($1)', [this.userId]);
-    this.token = await generateAccessToken({ sub: this.userId, username: name, role: 'admin' });
     this.providerId = (await query<{ id: string }>(
       `INSERT INTO llm_providers (name, base_url, auth_type, default_model) VALUES ($1, $2, 'none', 'synthetic') RETURNING id`,
       [name, `http://127.0.0.1:${port}/v1`],
@@ -42,31 +36,52 @@ export class AuthenticatedChatFixture {
     await this.app.listen({ host: '127.0.0.1', port: 0 });
   }
 
-  async close() {
-    if (this.provider?.listening) {
+  async createUser() {
+    const username = `audit-user-${randomUUID()}`;
+    const userId = (await query<{ id: string }>(
+      `INSERT INTO users (username, password_hash, role) VALUES ($1, 'fakehash', 'admin') RETURNING id`, [username],
+    )).rows[0]!.id;
+    this.userIds.push(userId); // Own the row even if settings or token creation fails.
+    await query('INSERT INTO user_settings (user_id) VALUES ($1)', [userId]);
+    const token = await generateAccessToken({ sub: userId, username, role: 'admin' });
+    return { userId, token };
+  }
+
+  async close(requestKeys: string[] = []) {
+    // Redis must still be connected for DEL, and SQL must still be connected
+    // to restore the chat assignment. Keep that order without short-circuiting.
+    const errors: unknown[] = [];
+    const attempt = async (cleanup: () => Promise<unknown>) => {
+      try { await cleanup(); } catch (error) { errors.push(error); }
+    };
+    if (this.provider?.listening) await attempt(async () => {
       const closed = once(this.provider, 'close');
       this.provider.close();
       this.provider.closeAllConnections();
       await closed;
-    }
+    });
     if (this.app) {
-      const keys = await this.app.redis.keys(`*${this.userId}*`);
-      if (keys.length) await this.app.redis.del(keys);
-      await this.app.close();
+      const keys = [...requestKeys, ...this.userIds.flatMap((id) => [
+        `llm:streams:${id}`, `rbac:admin:${id}`, `rbac:global:${id}`, `rbac:spaces:${id}`,
+      ])];
+      if (keys.length) await attempt(() => this.app.redis.del(keys));
+      await attempt(() => this.app.close());
     }
-    if (this.providerId) {
+    if (this.providerId) await attempt(async () => {
       if (this.prior) {
         await query(`UPDATE llm_usecase_assignments SET provider_id = $1, model = $2 WHERE usecase = 'chat' AND provider_id = $3`,
           [this.prior.provider_id, this.prior.model, this.providerId]);
       } else {
         await query(`DELETE FROM llm_usecase_assignments WHERE usecase = 'chat' AND provider_id = $1`, [this.providerId]);
       }
+      // Only remove our provider after restoring the assignment it replaced.
       await query('DELETE FROM llm_providers WHERE id = $1', [this.providerId]);
+    });
+    if (this.userIds.length) {
+      await attempt(() => query('DELETE FROM llm_audit_log WHERE user_id = ANY($1)', [this.userIds]));
+      await attempt(() => query('DELETE FROM users WHERE id = ANY($1)', [this.userIds]));
     }
-    if (this.userId) {
-      await query('DELETE FROM llm_audit_log WHERE user_id = $1', [this.userId]);
-      await query('DELETE FROM users WHERE id = $1', [this.userId]);
-    }
-    await teardownTestDb();
+    await attempt(teardownTestDb);
+    if (errors.length) throw new AggregateError(errors, 'Authenticated chat fixture cleanup failed');
   }
 }

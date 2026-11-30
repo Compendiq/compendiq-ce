@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { query } from '../../core/db/postgres.js';
 import { IMPROVE_CONVERTER_VERSION } from '../../core/services/content-converter.js';
 import { logger } from '../../core/utils/logger.js';
@@ -12,27 +12,27 @@ import { AuthenticatedChatFixture } from './__fixtures__/test-authenticated-chat
 
 describe('client disconnect before provider headers (#2022)', () => {
   const fixture = new AuthenticatedChatFixture();
-  let pageId: number;
   let calls = 0;
   const keysToClean: string[] = [];
 
   beforeAll(async () => {
     expect(await isRedisAvailable(), 'stream accounting requires real Redis').toBe(true);
     await fixture.start(() => { calls++; }); // Never send headers or body.
-    pageId = (await query<{ id: number }>(
-      `INSERT INTO pages (title, source, visibility, created_by_user_id, owner_id)
-       VALUES ('Held headers', 'standalone', 'private', $1, $1) RETURNING id`, [fixture.userId],
-    )).rows[0]!.id;
   }, 60_000);
 
-  afterAll(async () => {
-    if (pageId) await query('DELETE FROM pages WHERE id = $1', [pageId]);
-    if (keysToClean.length) await fixture.app.redis.del(keysToClean);
-    await fixture.close();
-  });
+  afterAll(() => fixture.close(keysToClean));
 
   it.each(['generate', 'improve'] as const)('%s cancels the upstream request without publishing a result', async (action) => {
-    const { app, userId, provider, providerId, token } = fixture;
+    const { app, provider, providerId } = fixture;
+    const { userId, token } = await fixture.createUser();
+    let pageId: number | undefined;
+    if (action === 'improve') {
+      pageId = (await query<{ id: number }>(
+        `INSERT INTO pages (title, source, visibility, created_by_user_id, owner_id)
+         VALUES ('Held headers', 'standalone', 'private', $1, $1) RETURNING id`, [userId],
+      )).rows[0]!.id;
+      onTestFinished(async () => { await query('DELETE FROM pages WHERE id = $1', [pageId]); });
+    }
     const callsBefore = calls;
     const prompt = `${action} ${randomUUID()}`;
     const content = `<p>${prompt}</p>`;

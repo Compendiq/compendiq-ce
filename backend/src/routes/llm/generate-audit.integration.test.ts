@@ -57,7 +57,8 @@ describe.skipIf(!available)('Generate prompt audit fingerprint', () => {
         nextProviderResponse = undefined;
       });
     });
-    ({ app, userId, token, providerId } = fixture);
+    ({ app, providerId } = fixture);
+    ({ userId, token } = await fixture.createUser());
   }, 60_000);
 
   afterAll(() => fixture.close());
