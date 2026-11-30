@@ -13,6 +13,7 @@ function isCookieSecure(request: FastifyRequest): boolean {
 import bcrypt from 'bcrypt';
 import { RegisterSchema, LoginSchema, REFRESH_BUSY_CODE, LOGOUT_BUSY_CODE } from '@compendiq/contracts';
 import { query } from '../../core/db/postgres.js';
+import { isDatabaseConnectionUnavailableError } from '../../core/db/database-connection-errors.js';
 import { createRegistrationUser } from '../../core/services/account-bootstrap-service.js';
 import {
   generateAccessToken,
@@ -31,6 +32,10 @@ import { getEffectiveRegistrationPolicy } from '../../core/services/registration
 const SALT_ROUNDS = 12;
 const REFRESH_COOKIE = 'kb_refresh';
 const REFRESH_MAX_AGE = 7 * 24 * 60 * 60; // 7 days in seconds
+// The whole public explanation of a database connection failure (#2013). The
+// global error handler sends a 503's message as it is, so the driver's text
+// (host, port, SQLSTATE) must never be put there.
+const DATABASE_UNAVAILABLE_MESSAGE = 'Service temporarily unavailable';
 
 import { getRateLimits } from '../../core/services/rate-limit-service.js';
 
@@ -38,6 +43,21 @@ import { getRateLimits } from '../../core/services/rate-limit-service.js';
 const AUTH_RATE_LIMIT = { config: { rateLimit: { max: async () => (await getRateLimits()).auth.max, timeWindow: '1 minute' } } };
 
 export async function authRoutes(fastify: FastifyInstance) {
+  /** The unmarked 503 for a route whose own database call got or kept no connection (#2013). */
+  const databaseUnavailable = (err: unknown, operation: string) => {
+    logger.warn({ err, operation }, 'Database connection unavailable');
+    return fastify.httpErrors.serviceUnavailable(DATABASE_UNAVAILABLE_MESSAGE);
+  };
+
+  /** Runs one database call of a route; only a connection-class failure changes into that 503. */
+  const orDatabaseUnavailable = async <T>(operation: string, call: () => Promise<T>): Promise<T> => {
+    try {
+      return await call();
+    } catch (err) {
+      throw isDatabaseConnectionUnavailableError(err) ? databaseUnavailable(err, operation) : err;
+    }
+  };
+
   fastify.post('/register', AUTH_RATE_LIMIT, async (request, reply) => {
     const body = RegisterSchema.parse(request.body);
 
@@ -143,7 +163,7 @@ export async function authRoutes(fastify: FastifyInstance) {
   fastify.post('/login', AUTH_RATE_LIMIT, async (request, reply) => {
     const body = LoginSchema.parse(request.body);
 
-    const result = await query<{
+    const result = await orDatabaseUnavailable('login user lookup', () => query<{
       id: string;
       username: string;
       password_hash: string;
@@ -154,7 +174,7 @@ export async function authRoutes(fastify: FastifyInstance) {
     }>(
       'SELECT id, username, password_hash, role, email, display_name, deactivated_at FROM users WHERE username = $1',
       [body.username],
-    );
+    ));
 
     if (result.rows.length === 0) {
       await logAuditEvent(null, 'LOGIN_FAILED', 'user', undefined, { auth_method: 'local', username: body.username, reason: 'user_not_found' }, request);
@@ -187,11 +207,12 @@ export async function authRoutes(fastify: FastifyInstance) {
       username: user.username,
       role: user.role as 'user' | 'admin',
     });
-    const { token: refreshToken } = await generateRefreshToken({
-      sub: user.id,
-      username: user.username,
-      role: user.role as 'user' | 'admin',
-    });
+    const { token: refreshToken } = await orDatabaseUnavailable('login refresh-token insert', () =>
+      generateRefreshToken({
+        sub: user.id,
+        username: user.username,
+        role: user.role as 'user' | 'admin',
+      }));
 
     // Stamp last_login_at (#307 P0a). Fire-and-forget — audit emission
     // + session creation must not be blocked on this write. Wrapped in an
@@ -277,6 +298,14 @@ export async function authRoutes(fastify: FastifyInstance) {
         throw Object.assign(fastify.httpErrors.serviceUnavailable('Refresh temporarily unavailable'), {
           code: REFRESH_BUSY_CODE,
         });
+      }
+      if (isDatabaseConnectionUnavailableError(err)) {
+        // The rotation got no connection or lost it. Unmarked on purpose:
+        // `refresh_busy` promises a rollback, and a connection lost at COMMIT
+        // may have committed the rotation or a revocation. No cookie is set,
+        // nothing is retried and nothing is revoked here; the client keeps
+        // its session and does not present the cookie again in this document.
+        throw databaseUnavailable(err, 'refresh rotation');
       }
       logger.debug({ err }, 'Refresh token verification failed');
       throw fastify.httpErrors.unauthorized('Invalid refresh token');

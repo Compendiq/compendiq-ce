@@ -231,6 +231,28 @@ curl -X POST http://localhost:3051/api/auth/refresh \
   }'
 ```
 
+#### Login and refresh statuses
+
+The refresh token travels in the HttpOnly `kb_refresh` cookie. Besides `200`:
+
+| Status | Route | Meaning |
+|--------|-------|---------|
+| `401` | login | Wrong credentials or a deactivated account. |
+| `401` | refresh | The session is gone (invalid, unknown, reused or revoked token; missing or deactivated user). Sign in again. |
+| `429` | login | Rate limited. |
+| `503` with `"code": "refresh_busy"` | refresh | The rotation timed out and was rolled back. The same cookie is still valid; retrying is safe. |
+| `503` without `code` | login, refresh | The request could not be served right now. When the login or refresh handler itself had no database connection, the body is `{"error":"ServiceUnavailableError","message":"Service temporarily unavailable","statusCode":503}` and no cookie is set. Other layers answer an unmarked `503` on these URLs with a different body, for example the client-version check (`"error": "ai_policy_unavailable"`) or a proxy. |
+| `500` | login | Any other server error. |
+
+Do not rely on a particular body for an unmarked `503`, and do not read the
+missing `code` as "safe to retry": only `refresh_busy` promises a rollback.
+From refresh, an unmarked `503` does not say the session is gone, and it does
+not promise that nothing happened: when the connection is lost while the
+rotation commits, the server cannot know the outcome. Keep the session and do
+not retry automatically with the same cookie. A later attempt (the web app
+makes one on reload) either succeeds, or answers `401` if the earlier rotation
+had committed.
+
 ### Download an article PDF
 
 `POST /api/pages/:id/export/pdf` returns `application/pdf` for a visible page.
