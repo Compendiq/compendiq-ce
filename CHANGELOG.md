@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A vision check that receives only reasoning no longer marks the model text-only for 30 days. Image support stays unconfirmed; Re-check can test the model again (#2021).
+- A vision check that receives completed inline `<think>` reasoning without a visible answer now leaves image support unconfirmed. Use Re-check to test again. An empty `stop` completion with only a separate `reasoning_content` field still counts as text-only (#2021).
 
 - **SMTP `secure` follows `SMTP_SECURE` when no `smtp_secure` row is stored (#2011).** Previously, once any other `smtp_*` row existed (for example after saving only the host), `secure` was `false` on every load even with `SMTP_SECURE=true`, so a save that did not include `secure` silently dropped implicit TLS. Behaviour change at boot: a deployment that sets `SMTP_SECURE=true`, has at least one stored `smtp_*` row and no `smtp_secure` row now connects with implicit TLS (it connected without it before). A stored `smtp_secure` row still wins in both directions; saving from the admin UI always writes it. Set the row to `false` (save with the TLS toggle off) if the server only offers STARTTLS.
 
