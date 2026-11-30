@@ -304,7 +304,7 @@ export async function* streamBulkProgress(
     // We use a duplicate connection because pub/sub mode disables normal
     // commands on a redis-client v4+ instance.
     // Scope even the TCP handshake to this observer, never the shared client.
-    const socket = { ...redis.options?.socket, signal };
+    const socket = { ...redis.options?.socket, signal, reconnectStrategy: false as const };
     const sub = redis.duplicate({ socket });
 
     let lastEvent: BulkProgressEvent | null = null;

@@ -14,13 +14,14 @@
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { createClient, type RedisClientType } from 'redis';
-import { isRedisAvailable } from '../../test-redis-helper.js';
+import { isRedisAvailable, refusedRedisEndpoint } from '../../test-redis-helper.js';
 import { setRedisClient } from './redis-cache.js';
 import { prefixedRedisChannel } from '../utils/prefixed-redis-channel.js';
 import {
   startBulkJob,
   publishProgress,
   cancelBulkJob,
+  isBulkJobCancelled,
   streamBulkProgress,
   newJobId,
   type BulkProgressEvent,
@@ -115,6 +116,34 @@ describe.skipIf(!redisAvailable)('streamBulkProgress (real Redis) — replay/sub
       expect((await streamBulkProgress(jobId, controller.signal).next()).done).toBe(true);
     } finally {
       setRedisClient(main);
+    }
+  });
+
+  it('rejects a refused first connection without interrupting a concurrent observer', async () => {
+    const { jobId, controller } = newJob();
+    await startBulkJob(jobId, 2, 'user', 'tag');
+    const peer = streamBulkProgress(jobId, controller.signal);
+    const observer = new AbortController();
+    const gen = streamBulkProgress(jobId, observer.signal);
+    try {
+      expect(await nextEvent(peer, 'connected peer')).toMatchObject({ completed: 0 });
+      const target = await refusedRedisEndpoint();
+      const duplicate = main!.duplicate.bind(main!);
+      // The inherited URL would otherwise overwrite the duplicate's target.
+      const redirect = vi.spyOn(main!, 'duplicate').mockImplementationOnce((opts) =>
+        duplicate({ ...opts, url: undefined, socket: { ...opts?.socket, ...target } }));
+      await expect(within(gen.next(), 'refused first connection')).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+      expect(redirect.mock.results[0]!.value.isOpen).toBe(false);
+      expect(await main!.ping()).toBe('PONG');
+      expect(await isBulkJobCancelled(jobId)).toBe(false);
+      await publishProgress(jobId, { completed: 2, done: true });
+      expect(await nextEvent(peer, 'peer terminal')).toMatchObject({ completed: 2, done: true, cancelled: false });
+      await expectEnd(peer, 'normal peer end');
+    } finally {
+      observer.abort(); // Cleanup only, after the bounded assertion has settled.
+      controller.abort();
+      await gen.return(undefined);
+      await peer.return(undefined);
     }
   });
 

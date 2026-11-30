@@ -12,7 +12,7 @@ import { cancelBulkJob, isBulkJobCancelled, newJobId, publishProgress, startBulk
 import { prefixedRedisChannel } from '../../core/utils/prefixed-redis-channel.js';
 import { encryptPat } from '../../core/utils/crypto.js';
 import { isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '../../test-db-helper.js';
-import { isRedisAvailable } from '../../test-redis-helper.js';
+import { isRedisAvailable, refusedRedisEndpoint } from '../../test-redis-helper.js';
 import { pagesBulkProgressRoutes } from '../knowledge/pages-bulk-progress.js';
 import { llmEmbeddingRoutes } from './llm-embeddings.js';
 
@@ -285,6 +285,29 @@ describe.skipIf(!available)('progress streams over HTTP (#2020)', () => {
   const channel = () => prefixedRedisChannel(`bulk-page-progress:channel:${jobId}`);
   async function subscribers() { return (await app.redis.pubSubNumSub(channel()))[channel()] ?? 0; }
   async function history() { return (await app.redis.lRange(`bulk-page-progress:list:${jobId}`, 0, -1)).map((row) => JSON.parse(row)); }
+
+  it('ends a refused first connection with only an SSE error; a fresh GET replays the job', async () => {
+    jobId = newJobId();
+    await startBulkJob(jobId, 2, userId, 'tag');
+    const target = await refusedRedisEndpoint();
+    const duplicate = app.redis.duplicate.bind(app.redis);
+    const redirect = vi.spyOn(app.redis, 'duplicate').mockImplementationOnce((opts) =>
+      duplicate({ ...opts, url: undefined, socket: { ...opts?.socket, ...target } }));
+    const path = `/pages/bulk/${jobId}/progress`;
+    const { client, finished } = open(path);
+    try {
+      // A response-less, retrying GET must fail, not pass through a client abort.
+      client.setTimeout(2_000, () => client.destroy(new Error('timed out waiting for refused first connection')));
+      expect(await finished).toBe('event: error\ndata: {"message":"stream error"}\n\n');
+    } finally { redirect.mockRestore(); }
+    expect(await isBulkJobCancelled(jobId)).toBe(false);
+    await publishProgress(jobId, { completed: 2, done: true });
+    const stored = (await history()).reverse();
+    expect(stored.map(({ completed, done, cancelled }) => [completed, done, cancelled])).toEqual([
+      [0, false, false], [2, true, false],
+    ]);
+    expect(dataEvents(await open(path).finished)).toEqual(stored);
+  });
 
   it('fails only the GET whose Redis subscription was lost; a new GET replays the missed terminal', async () => {
     jobId = newJobId();
