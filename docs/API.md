@@ -64,6 +64,12 @@ The same-local-space check, ownership-agnostic parent validation and separate
 cascade owner/source guards are unchanged. Existing padded parent rows are not
 repaired by this new-creation fix.
 
+### Closing a progress stream
+
+- `POST /api/embeddings/process` and `POST /api/embeddings/retry-failed` report on a shared backlog. Once the scan starts (or failed pages are reset), closing the stream stops progress delivery, not indexing.
+- `POST /api/embeddings/force-embed-tree` is request-scoped. Closing its stream stops the walk after the current discovery call or admitted page; it does not roll back a page already being embedded.
+- `GET /api/pages/bulk/:jobId/progress` doubles as the bulk cancellation control. Closing a live stream requests cancellation at the next chunk boundary, even if its POST has not started yet. A server-ended stream (done, already cancelled, or stream error) does **not** request cancellation.
+
 ### Standalone Trash and restore (#1742)
 
 `GET /api/pages/trash` lists only the caller's deleted standalone articles.

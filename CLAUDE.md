@@ -106,6 +106,11 @@ revision only rejects the result when the embedded title or `body_html` differs
 from the locked row; a stale result rolls back without clearing the new page's
 dirty flag. Keep the separate image-analysis revision and schema-epoch fences.
 
+Embedding progress streams do not own the global dirty scan (#2020): once
+started, or once Retry has reset failed rows, finish it even if the observer
+disconnects. Force-tree stops between discovery calls and pages. Closing a
+live bulk progress GET requests cancellation; a server-ended stream does not.
+
 The `body_text` backfill (#1965, `core/services/body-text-backfill.ts`) keeps
 the pre-#1940 `he.decode(textContent)` derivation frozen in
 `body-text-backfill-parser.ts`; never update it to the current converter, or

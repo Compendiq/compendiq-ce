@@ -37,12 +37,12 @@ let main: RedisClientType | null = null;
 const jobIds: string[] = [];
 const controllers: AbortController[] = [];
 
-function newJob(): { jobId: string; signal: AbortSignal } {
+function newJob() {
   const jobId = newJobId();
   jobIds.push(jobId);
   const controller = new AbortController();
   controllers.push(controller);
-  return { jobId, signal: controller.signal };
+  return { jobId, controller, signal: controller.signal };
 }
 
 async function within<T>(promise: Promise<T>, label: string): Promise<T> {
@@ -99,6 +99,42 @@ describe.skipIf(!redisAvailable)('streamBulkProgress (real Redis) — replay/sub
     setRedisClient(null);
     await main?.quit();
     main = null;
+  });
+
+  it('memory fallback does not replay buffered progress to a disconnected observer', async () => {
+    const jobId = newJobId();
+    setRedisClient(null);
+    try {
+      await startBulkJob(jobId, 2, 'user-1', 'tag');
+      await publishProgress(jobId, { completed: 1 });
+      const controller = new AbortController();
+      const gen = streamBulkProgress(jobId, controller.signal);
+      expect((await gen.next()).value).toMatchObject({ completed: 0 });
+      controller.abort();
+      expect((await gen.next()).done).toBe(true);
+      expect((await streamBulkProgress(jobId, controller.signal).next()).done).toBe(true);
+    } finally {
+      setRedisClient(main);
+    }
+  });
+
+  it.each(['before connect', 'during connect', 'while waiting'])('aborts %s without a cancel publication or heartbeat', async (when) => {
+    const { jobId, controller, signal } = newJob();
+    if (when === 'before connect') controller.abort();
+    const gen = streamBulkProgress(jobId, signal);
+    const first = gen.next();
+    try {
+      if (when === 'while waiting') {
+        await vi.waitFor(async () => expect((await main!.pubSubNumSub(channelKey(jobId)))[channelKey(jobId)]).toBe(1));
+      }
+      controller.abort();
+      expect((await within(first, when)).done).toBe(true);
+      await vi.waitFor(async () => expect((await main!.pubSubNumSub(channelKey(jobId)))[channelKey(jobId)] ?? 0).toBe(0));
+    } finally {
+      // Free a regressed iterator that missed the abort and is still waiting.
+      await publishProgress(jobId, { done: true });
+      await gen.return(undefined);
+    }
   });
 
   it('terminal event published between history read and subscribe still terminates the stream (issue repro)', async () => {
