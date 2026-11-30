@@ -2543,9 +2543,10 @@ LLM providers → **Image analysis (vision)**.
   vision-capable model) and **image support could not be confirmed**
   (the probe got no usable visible answer, not proof the model is text-only).
   A provider failure, a cut-off reply, or a reply containing only reasoning
-  can all leave support unconfirmed. Save again to retry a proposed model,
-  or choose a vision-capable one. For a saved model, inspect the probe error
-  and use **Re-check**.
+  can all leave support unconfirmed. If the provider did not respond or denied
+  access, check its endpoint and credentials. Save again to retry the proposed
+  model, or choose a vision-capable one. For a saved model, inspect the probe
+  error and use **Re-check**.
 - **Pause, not purge.** Unassigning stops new analysis; descriptions already
   indexed and still valid stay searchable. The **Index identity** line shows
   the model identity the index was built under; if the provider's endpoint

@@ -303,7 +303,11 @@ describe.skipIf(!dbAvailable)('PUT /api/admin/llm-usecases — image_analysis is
     it('unconfirmed — closed reasoning alone cannot replace the saved pair', async () => {
       const res = await put({ image_analysis: { providerId: liveId, model: 'reasoning-only' } });
       expect(res.statusCode).toBe(422);
-      expect(res.json()).toMatchObject({ reason: 'unconfirmed', error: expect.stringContaining('no usable visible answer') });
+      const refusal = res.json();
+      expect(refusal).toMatchObject({ reason: 'unconfirmed', error: expect.stringContaining('no usable visible answer') });
+      expect(refusal.error).toContain('does not mean the model is text-only');
+      expect(refusal.error).toContain('The previous assignment is unchanged');
+      expect(refusal).not.toHaveProperty('probeError');
       await expectUntouched();
       const stored = await query(
         `SELECT vision, probe_error, probed_at >= NOW() - INTERVAL '1 minute' AS fresh
@@ -324,7 +328,10 @@ describe.skipIf(!dbAvailable)('PUT /api/admin/llm-usecases — image_analysis is
       const id = await seedProvider('deadbox', DEAD_URL, 'qwen3-vl');
       const res = await put({ image_analysis: { providerId: id } });
       expect(res.statusCode).toBe(422);
-      expect(res.json()).toMatchObject({ reason: 'unconfirmed' });
+      expect(res.json()).toMatchObject({
+        reason: 'unconfirmed',
+        error: expect.stringContaining('If the provider did not respond or denied access, check its endpoint and credentials'),
+      });
       await expectUntouched();
     });
   });
