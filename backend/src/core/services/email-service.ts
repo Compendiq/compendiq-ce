@@ -251,9 +251,9 @@ function mapSmtpRows(settings: Record<string, string>): SmtpLoad {
       host: settings['smtp_host'] ?? DEFAULT_CONFIG.host,
       // An empty smtp_port row falls back like an absent one.
       port: settings['smtp_port'] ? parseInt(settings['smtp_port'], 10) : DEFAULT_CONFIG.port,
-      // Unchanged (O-1): with at least one row but no smtp_secure row this is
-      // false even when SMTP_SECURE=true.
-      secure: settings['smtp_secure'] === 'true',
+      // A present smtp_secure row wins in both directions (an empty one is
+      // present and means false); an absent row falls back to SMTP_SECURE.
+      secure: settings['smtp_secure'] !== undefined ? settings['smtp_secure'] === 'true' : DEFAULT_CONFIG.secure,
       user: settings['smtp_user'] ?? DEFAULT_CONFIG.user,
       pass: passResult ? passResult.pass : DEFAULT_CONFIG.pass,
       from: settings['smtp_from'] ?? DEFAULT_CONFIG.from,

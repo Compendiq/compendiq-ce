@@ -155,9 +155,8 @@ describe('email-service SMTP reload (#1757)', () => {
       expect(svc.getSmtpConfig()).toEqual({
         host: 'db.example.com',
         port: ENV_CONFIG.port,
-        // O-1 (unchanged): with at least one row and no smtp_secure row the
-        // mapping is false even though SMTP_SECURE=true.
-        secure: false,
+        // No smtp_secure row: falls back to the environment (SMTP_SECURE=true).
+        secure: true,
         user: ENV_CONFIG.user,
         pass: svc.SMTP_PASS_MASK,
         from: ENV_CONFIG.from,
@@ -192,6 +191,22 @@ describe('email-service SMTP reload (#1757)', () => {
       await svc.reloadSmtpConfigFromDb('bus');
 
       expect(svc.getSmtpConfig().enabled).toBe(false);
+    });
+
+    it.each([
+      { name: 'env true, no smtp_secure row', env: 'true', row: undefined, expected: true },
+      { name: 'env true, row false', env: 'true', row: 'false', expected: false },
+      { name: 'env false, row true', env: 'false', row: 'true', expected: true },
+      { name: 'env false, no smtp_secure row', env: 'false', row: undefined, expected: false },
+      { name: 'env true, empty row (a present row)', env: 'true', row: '', expected: false },
+    ])('secure precedence: $name -> $expected', async ({ env, row, expected }) => {
+      vi.stubEnv('SMTP_SECURE', env);
+      const svc = await import('./email-service.js');
+      smtpRows = { smtp_host: 'db.example.com', ...(row !== undefined ? { smtp_secure: row } : {}) };
+
+      await svc.reloadSmtpConfigFromDb('bus');
+
+      expect(svc.getSmtpConfig().secure).toBe(expected);
     });
   });
 
