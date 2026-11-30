@@ -61,7 +61,11 @@ describe.skipIf(!available)('Generate prompt audit fingerprint', () => {
     ({ userId, token } = await fixture.createUser());
   }, 60_000);
 
-  afterAll(() => fixture.close());
+  afterAll(() => fixture.close(received.flatMap(([system, user]) => {
+    if (typeof system?.content !== 'string' || typeof user?.content !== 'string') return [];
+    const key = buildLlmCacheKey('synthetic', system.content, user.content, providerId);
+    return [key, `llm:lock:${key}`];
+  })));
 
   async function waitForProviderCalls(expected: number): Promise<void> {
     const deadline = Date.now() + 5_000;
