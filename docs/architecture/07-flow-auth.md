@@ -35,6 +35,8 @@ sequenceDiagram
             BE->>DB: INSERT refresh_tokens
             BE->>DB: INSERT audit_log (login_success)
             BE-->>FE: 200 { accessToken }<br/>Set-Cookie: refreshToken (httpOnly)
+        else no database connection for the lookup or the insert
+            BE-->>FE: 503 (fixed message, no code, no cookie)
         end
     end
 
@@ -52,9 +54,20 @@ sequenceDiagram
     else already revoked (replay or concurrent loser)
         BE->>DB: revoke whole family, COMMIT
         BE-->>FE: 401
+    else no database connection, or connection lost (#2013)
+        BE-->>FE: 503 without code, no Set-Cookie
+        Note over FE: Keep auth, reject RefreshUnavailableError,<br/>no replay in this document
     end
     FE->>FE: release lock
 ```
+
+Login maps a connection-class failure of its own two database calls (the user
+lookup and the refresh-token insert) to `503` with the fixed message
+`Service temporarily unavailable` (#2013); any other database error stays
+`500`, and the `401` answers and their `LOGIN_FAILED` audits are unchanged.
+The rate limiter keeps answering `429` during the outage because
+`getRateLimits()` soft-fails (#1755). Register, setup-admin, the OIDC exchange
+and logout keep their previous behaviour during an outage.
 
 ### Token purpose (access vs refresh)
 
@@ -128,6 +141,34 @@ holds the user's row lock (`SELECT … FROM users … FOR NO KEY UPDATE`):
   every revocation had before the lock. If the unlocked `UPDATE` timed out as
   well, nothing was revoked and the call fails with `RefreshSessionBusyError`
   (logout then answers `503`, see below).
+- **No database connection (#2013).** When the rotation cannot get a
+  connection or loses it, the route answers `503` **without** a `code`, with
+  the fixed message `Service temporarily unavailable` and no `Set-Cookie`.
+  The class is a closed allow-list, `isDatabaseConnectionUnavailableError`
+  (`core/db/database-connection-errors.ts`): SQLSTATE class `08`, `53300`,
+  `57P01`–`57P03`, the socket and DNS codes (`ECONNREFUSED`, `ECONNRESET`,
+  `ENOTFOUND`, `EAI_AGAIN`, `ETIMEDOUT`, `EHOSTUNREACH`, `ENETUNREACH`,
+  `EPIPE`) and four code-less driver messages (pool checkout timeout,
+  connection timeout, connection terminated unexpectedly, client not
+  queryable). It is about this operation's connection, not database health:
+  an exhausted pool in front of a healthy server counts. The deadline codes
+  above keep precedence and stay `refresh_busy`; authentication (class `28`)
+  and TLS failures, every other error, a bad token, a missing or deactivated
+  user, an unknown JTI and reuse stay `401`.
+
+  This answer is deliberately not `refresh_busy`. That code promises "rolled
+  back, safe to retry", and one answer here covers two outcomes the server
+  cannot tell apart:
+
+  | Outcome | What happened | Later |
+  |---|---|---|
+  | Refused before the claim, or rolled back for certain (connection refused, pool or capacity refusal, backend terminated while the transaction was open) | Nothing consumed, nothing revoked | The same cookie rotates once a connection is available |
+  | Unknown commit outcome (connection lost at or after `COMMIT`, before its acknowledgment) | The rotation, a reuse-driven family revocation or a deactivation revocation may have committed | A later reload presents the old cookie and may get `401` by the reuse rule |
+
+  The route never sets a cookie, retries or issues a compensating revocation
+  on this path. The SPA handles it as any unmarked `5xx` (below): it keeps
+  the session and does not present the cookie again in the same document; an
+  explicit reload once the database is back starts a new attempt.
 
 ### Client-side token refresh
 
