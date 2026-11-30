@@ -54,7 +54,7 @@ sequenceDiagram
     else already revoked (replay or concurrent loser)
         BE->>DB: revoke whole family, COMMIT
         BE-->>FE: 401
-    else no database connection, or connection lost (#2013)
+    else no database connection, or connection lost
         BE-->>FE: 503 without code, no Set-Cookie
         Note over FE: Keep auth, reject RefreshUnavailableError,<br/>no replay in this document
     end
