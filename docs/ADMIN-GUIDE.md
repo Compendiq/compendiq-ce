@@ -2123,6 +2123,8 @@ Compendiq provides Kubernetes-compatible health probes:
 
 During a database outage, rate limits stay in force: each backend process keeps applying the rate limits it last loaded (or the built-in defaults if it never loaded any) and retries the settings read at most once every 10 seconds instead of on every request.
 
+Sign-in and session refresh answer `503 Service temporarily unavailable` while the backend has no database connection for the request (PostgreSQL stopped or unreachable, or the backend's connection pool exhausted). A signed-in user who reloads the page during the outage stays signed in: the page reports that the session could not be refreshed, and a reload after the database is back restores it without signing in again. The sign-in page shows "Cannot reach the server" for an attempt made during the outage. One limit remains: if the connection is lost at the instant a refresh is being committed, the server cannot know whether it committed, and that browser may be asked to sign in again on its next reload. Sign-out, registration, first-admin setup and SSO sign-in are not covered by this and keep their previous behaviour during an outage.
+
 Example response from `GET /api/health`:
 
 ```json
