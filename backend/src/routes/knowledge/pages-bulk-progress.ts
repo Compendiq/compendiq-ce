@@ -18,13 +18,6 @@
  * because future async features (e.g. an admin watching a long sync) need
  * cross-user visibility. The unguessability of the jobId is the access
  * control.
- *
- * SSE pattern follows `routes/knowledge/pages-presence.ts:85-138` and
- * `routes/llm/_helpers.ts:151-220`. Specifically:
- *   - `reply.hijack()` BEFORE writing headers
- *   - `request.raw.on('close')` registers an AbortController abort
- *   - the route returns a never-resolving Promise so Fastify doesn't
- *     finalise the reply early; the abort listener resolves on disconnect
  */
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -32,7 +25,6 @@ import { logger } from '../../core/utils/logger.js';
 import {
   streamBulkProgress,
   cancelBulkJob,
-  type BulkProgressEvent,
 } from '../../core/services/bulk-page-progress.js';
 
 const JobIdParamSchema = z.object({ jobId: z.string().uuid() });
@@ -43,22 +35,10 @@ export async function pagesBulkProgressRoutes(fastify: FastifyInstance) {
   fastify.get('/pages/bulk/:jobId/progress', async (request, reply) => {
     const { jobId } = JobIdParamSchema.parse(request.params);
 
-    // --- SSE stream ---
-    reply.hijack();
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-      // Suppress NGINX / cloud-LB buffering so chunked progress reaches the
-      // browser in real time. Critical for the cancel-button UX.
-      'X-Accel-Buffering': 'no',
-    });
-
     const controller = new AbortController();
-    let closed = false;
+    let terminal = false;
     const onClose = (): void => {
-      if (closed) return;
-      closed = true;
+      if (terminal || controller.signal.aborted) return;
       controller.abort();
       // Fire-and-forget: surface cancellation to the in-flight POST. We do
       // NOT await this — the SSE socket is already gone.
@@ -66,48 +46,36 @@ export async function pagesBulkProgressRoutes(fastify: FastifyInstance) {
         logger.debug({ err, jobId }, 'pages-bulk-progress: cancel-on-disconnect failed');
       });
     };
-    request.raw.on('close', onClose);
-
-    const writeEvent = (ev: BulkProgressEvent): void => {
-      try {
-        // Use the SSE `event:` field for keepalive ticks so the client can
-        // ignore them in its progress UI without parsing the JSON.
-        const eventName = ev.note === 'keepalive' ? 'keepalive' : 'progress';
-        reply.raw.write(`event: ${eventName}\ndata: ${JSON.stringify(ev)}\n\n`);
-      } catch (err) {
-        logger.debug({ err, jobId }, 'pages-bulk-progress: SSE write failed (client disconnected)');
-        controller.abort();
-      }
-    };
+    reply.hijack();
+    reply.raw.once('close', onClose);
+    if (reply.raw.destroyed) onClose();
 
     try {
+      if (controller.signal.aborted) return;
+      reply.raw.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
       for await (const ev of streamBulkProgress(jobId, controller.signal)) {
-        writeEvent(ev);
-        if (ev.done || ev.cancelled) break;
+        if (reply.raw.destroyed) onClose();
+        if (controller.signal.aborted) break;
+        const eventName = ev.note === 'keepalive' ? 'keepalive' : 'progress';
+        reply.raw.write(`event: ${eventName}\ndata: ${JSON.stringify(ev)}\n\n`);
+        if (ev.done || ev.cancelled) {
+          terminal = true; // Subscriber teardown isn't client intent.
+          break;
+        }
       }
     } catch (err) {
       logger.error({ err, jobId }, 'pages-bulk-progress: stream error');
-      try {
+      if (!controller.signal.aborted && !reply.raw.destroyed) {
         reply.raw.write(`event: error\ndata: ${JSON.stringify({ message: 'stream error' })}\n\n`);
-      } catch {
-        // socket gone
       }
     } finally {
-      try {
-        reply.raw.end();
-      } catch {
-        // already torn down
-      }
-    }
-
-    // Promise resolves on client disconnect via the registered close handler.
-    if (!closed) {
-      await new Promise<void>((resolve) => {
-        request.raw.on('close', () => {
-          onClose();
-          resolve();
-        });
-      });
+      reply.raw.removeListener('close', onClose);
+      if (!reply.raw.destroyed) reply.raw.end();
     }
   });
 }

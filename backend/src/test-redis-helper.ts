@@ -11,9 +11,22 @@
  * and bounds the initial connect.
  */
 
+import { once } from 'node:events';
+import { createServer, type AddressInfo } from 'node:net';
 import { createClient } from 'redis';
 
 let _redisAvailable: boolean | null = null;
+
+/** A closed TCP endpoint for testing one refused Redis connection without stopping Redis. */
+export async function refusedRedisEndpoint() {
+  const server = createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { address: host, port } = server.address() as AddressInfo;
+  const closed = once(server, 'close');
+  server.close();
+  await closed;
+  return { host, port };
+}
 
 /**
  * Check whether a Redis instance is reachable. Never throws, never retries,

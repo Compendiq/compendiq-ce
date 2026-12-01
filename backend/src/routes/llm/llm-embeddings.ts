@@ -1,15 +1,14 @@
-import { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import { query } from '../../core/db/postgres.js';
 
 import { assertNoShadowMigration, getEmbeddingStatus, processDirtyPages, reEmbedAll, isProcessingUser, embedPage, resetFailedEmbeddings, getAdminChunkSettings } from '../../domains/llm/services/embedding-service.js';
-import type { EmbeddingProgressEvent } from '../../domains/llm/services/embedding-service.js';
 import { isEmbeddingLocked } from '../../core/services/redis-cache.js';
 import { isConfluenceEnabled } from '../../core/services/confluence-integration.js';
 import { getClientForUser } from '../../domains/confluence/services/sync-service.js';
 import { CONFLUENCE_DISABLED_MESSAGE } from '../../domains/confluence/services/standalone-mode.js';
 import { ForceEmbedTreeRequestSchema } from '@compendiq/contracts';
 import { logger } from '../../core/utils/logger.js';
-import { EMBEDDING_RATE_LIMIT } from './_helpers.js';
+import { EMBEDDING_RATE_LIMIT, startSseResponse } from './_helpers.js';
 import { getRateLimits } from '../../core/services/rate-limit-service.js';
 
 /**
@@ -23,6 +22,43 @@ async function conflictMessage(): Promise<string> {
     return 'A global re-embed is in progress — per-user triggers are temporarily disabled. Try again in a few minutes.';
   }
   return 'Embedding processing is already in progress for this user';
+}
+
+/** The response owns only progress delivery, not a worker lease or an admitted page. */
+function embeddingProgress(reply: FastifyReply) {
+  const raw = reply.raw;
+  let closed = raw.destroyed;
+  const onClose = () => { closed = true; };
+  raw.once('close', onClose);
+  if (closed) reply.hijack();
+  else startSseResponse(reply);
+  return {
+    get closed() { return closed || raw.destroyed; },
+    write(event: object) {
+      if (!closed && !raw.destroyed) raw.write(`data: ${JSON.stringify(event)}\n\n`);
+    },
+    end() {
+      raw.removeListener('close', onClose);
+      if (!closed && !raw.destroyed) raw.end();
+    },
+  };
+}
+
+async function streamDirtyPages(reply: FastifyReply, userId: string, reset?: number) {
+  const progress = embeddingProgress(reply);
+  try {
+    if (reset === undefined && progress.closed) return;
+    progress.write(reset === undefined
+      ? { type: 'started', message: 'Embedding processing started' }
+      : { type: 'started', message: `Reset ${reset} failed pages, reprocessing...`, reset });
+    // A committed reset must launch its drain even if the observer has left.
+    await processDirtyPages(userId, progress.write);
+  } catch (err) {
+    logger.error({ err, userId }, 'Embedding processing failed');
+    progress.write({ type: 'error', error: reset === undefined ? 'Embedding processing failed' : 'Retry processing failed', done: true });
+  } finally {
+    progress.end();
+  }
 }
 
 export async function llmEmbeddingRoutes(fastify: FastifyInstance) {
@@ -43,41 +79,7 @@ export async function llmEmbeddingRoutes(fastify: FastifyInstance) {
       throw fastify.httpErrors.conflict(await conflictMessage());
     }
 
-    // Set up SSE response
-    const controller = new AbortController();
-    const onClose = () => controller.abort();
-    request.raw.on('close', onClose);
-
-    reply.hijack();
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
-
-    // Send initial event
-    reply.raw.write(`data: ${JSON.stringify({ type: 'started', message: 'Embedding processing started' })}\n\n`);
-
-    try {
-      const onProgress = (event: EmbeddingProgressEvent) => {
-        if (!controller.signal.aborted) {
-          reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
-        }
-      };
-
-      await processDirtyPages(userId, onProgress);
-    } catch (err) {
-      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-        logger.debug('Embedding process SSE aborted by client disconnect');
-      } else {
-        logger.error({ err, userId }, 'Embedding processing failed');
-        reply.raw.write(`data: ${JSON.stringify({ type: 'error', error: 'Embedding processing failed', done: true })}\n\n`);
-      }
-    } finally {
-      request.raw.removeListener('close', onClose);
-      reply.raw.end();
-    }
+    await streamDirtyPages(reply, userId);
   });
 
   // POST /api/embeddings/retry-failed - reset failed embeddings and reprocess
@@ -90,47 +92,23 @@ export async function llmEmbeddingRoutes(fastify: FastifyInstance) {
       throw fastify.httpErrors.conflict(await conflictMessage());
     }
 
+    if (reply.raw.destroyed) {
+      reply.hijack();
+      return;
+    }
+
     // Reset all failed pages back to 'not_embedded'
     const resetCount = await resetFailedEmbeddings();
 
     if (resetCount === 0) {
+      if (reply.raw.destroyed) {
+        reply.hijack();
+        return;
+      }
       return { message: 'No failed embeddings to retry', reset: 0 };
     }
 
-    // Set up SSE response for reprocessing
-    const controller = new AbortController();
-    const onClose = () => controller.abort();
-    request.raw.on('close', onClose);
-
-    reply.hijack();
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
-
-    reply.raw.write(`data: ${JSON.stringify({ type: 'started', message: `Reset ${resetCount} failed pages, reprocessing...`, reset: resetCount })}\n\n`);
-
-    try {
-      const onProgress = (event: EmbeddingProgressEvent) => {
-        if (!controller.signal.aborted) {
-          reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
-        }
-      };
-
-      await processDirtyPages(userId, onProgress);
-    } catch (err) {
-      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-        logger.debug('Retry-failed SSE aborted by client disconnect');
-      } else {
-        logger.error({ err, userId }, 'Retry-failed embedding processing failed');
-        reply.raw.write(`data: ${JSON.stringify({ type: 'error', error: 'Retry processing failed', done: true })}\n\n`);
-      }
-    } finally {
-      request.raw.removeListener('close', onClose);
-      reply.raw.end();
-    }
+    await streamDirtyPages(reply, userId, resetCount);
   });
 
   // POST /api/embeddings/force-embed-tree - force-embed a page and all its sub-pages via SSE
@@ -161,29 +139,21 @@ export async function llmEmbeddingRoutes(fastify: FastifyInstance) {
       throw fastify.httpErrors.conflict(await conflictMessage());
     }
 
-    // Set up SSE response
-    const controller = new AbortController();
-    const onClose = () => controller.abort();
-    request.raw.on('close', onClose);
-
-    reply.hijack();
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
+    const progress = embeddingProgress(reply);
 
     try {
+      if (progress.closed) return;
       // Phase 1: Discover all pages in the tree
-      reply.raw.write(`data: ${JSON.stringify({ phase: 'discovering', total: 0, completed: 0, done: false })}\n\n`);
+      progress.write({ phase: 'discovering', total: 0, completed: 0, done: false });
 
       const rootPage = await client.getPage(pageId);
-      const descendants = await client.getDescendantPages(pageId);
+      if (progress.closed) return;
+      const descendants = await client.getDescendantPages(pageId, undefined, () => progress.closed);
+      if (progress.closed) return;
       const allPages = [rootPage, ...descendants];
       const total = allPages.length;
 
-      reply.raw.write(`data: ${JSON.stringify({ phase: 'embedding', total, completed: 0, done: false })}\n\n`);
+      progress.write({ phase: 'embedding', total, completed: 0, done: false });
 
       // Phase 2: Embed each page, reporting progress
       let completed = 0;
@@ -192,7 +162,7 @@ export async function llmEmbeddingRoutes(fastify: FastifyInstance) {
       const chunkOpts = await getAdminChunkSettings();
 
       for (const page of allPages) {
-        if (controller.signal.aborted) break;
+        if (progress.closed) return;
 
         let warning: string | undefined;
         try {
@@ -202,6 +172,7 @@ export async function llmEmbeddingRoutes(fastify: FastifyInstance) {
             "SELECT id, title, space_key, body_html, content_revision::text FROM pages WHERE confluence_id = $1 AND source = 'confluence' AND deleted_at IS NULL",
             [page.id],
           );
+          if (progress.closed) return;
           const row = local.rows[0];
           if (!row) {
             // Only on a miss: is the Confluence row in the trash (sync soft-deletes)?
@@ -235,7 +206,7 @@ export async function llmEmbeddingRoutes(fastify: FastifyInstance) {
 
         // Exactly one progress event per discovered page; every branch counts.
         completed++;
-        reply.raw.write(`data: ${JSON.stringify({
+        progress.write({
           phase: 'embedding',
           total,
           completed,
@@ -243,29 +214,20 @@ export async function llmEmbeddingRoutes(fastify: FastifyInstance) {
           currentPage: page.title,
           ...(warning ? { warning } : {}),
           done: false,
-        })}\n\n`);
+        });
       }
 
       // Final event
-      if (!controller.signal.aborted) {
-        reply.raw.write(`data: ${JSON.stringify({
-          phase: 'complete',
-          total,
-          completed,
-          errors,
-          done: true,
-        })}\n\n`);
-      }
+      progress.write({ phase: 'complete', total, completed, errors, done: true });
     } catch (err) {
-      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      if (progress.closed || (err instanceof Error && err.name === 'AbortError')) {
         logger.debug('Force embed tree SSE aborted by client disconnect');
       } else {
         logger.error({ err, pageId }, 'Force embed tree failed');
-        reply.raw.write(`data: ${JSON.stringify({ error: 'Failed to embed page tree', done: true })}\n\n`);
+        progress.write({ error: 'Failed to embed page tree', done: true });
       }
     } finally {
-      request.raw.removeListener('close', onClose);
-      reply.raw.end();
+      progress.end();
     }
   });
 
