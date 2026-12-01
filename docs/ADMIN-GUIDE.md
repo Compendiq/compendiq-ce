@@ -2541,10 +2541,12 @@ LLM providers → **Image analysis (vision)**.
   previous assignment untouched: **provider not found**, **no model
   resolves**, **the model refused the test image** (text-only — pick a
   vision-capable model) and **image support could not be confirmed**
-  (the provider did not answer — unreachable, auth, 429, open breaker — or it
-  answered but the reply was cut off before a visible answer, as a reasoning
-  model can when it uses up the probe's token budget; not a verdict about the
-  model; fix the endpoint and save again, or **Re-check**).
+  (the probe got no usable visible answer, not proof the model is text-only).
+  A provider failure, a cut-off reply, or a reply containing only reasoning
+  can all leave support unconfirmed. If the provider did not respond or denied
+  access, check its endpoint and credentials. Save again to retry the proposed
+  model, or choose a vision-capable one. For a saved model, inspect the probe
+  error and use **Re-check**.
 - **Pause, not purge.** Unassigning stops new analysis; descriptions already
   indexed and still valid stay searchable. The **Index identity** line shows
   the model identity the index was built under; if the provider's endpoint
