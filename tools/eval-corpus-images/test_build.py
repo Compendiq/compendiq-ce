@@ -127,10 +127,11 @@ class DropOrphanMarkers(unittest.TestCase):
 
 
 def png(pixels: list[tuple[int, int, int]], width: int = 4, **save) -> bytes:
+    """An opaque palette PNG, the mode the builder writes; exact for <= 256 colours."""
     img = Image.new("RGB", (width, len(pixels) // width))
     img.putdata(pixels)
     buf = io.BytesIO()
-    img.save(buf, format="PNG", **save)
+    img.quantize(colors=256, method=Image.MEDIANCUT, dither=Image.NONE).save(buf, format="PNG", **save)
     return buf.getvalue()
 
 
@@ -163,8 +164,33 @@ class PixelDigest(unittest.TestCase):
         self.assertNotEqual(pixel_digest(png(PIXELS, width=4)), pixel_digest(png(PIXELS, width=8)))
         img = Image.new("RGB", (4, 4), (10, 20, 30))
         as_png, as_jpeg = io.BytesIO(), io.BytesIO()
-        img.save(as_png, format="PNG"); img.save(as_jpeg, format="JPEG", quality=100)
+        img.quantize(colors=1).save(as_png, format="PNG"); img.save(as_jpeg, format="JPEG", quality=100)
         self.assertNotEqual(pixel_digest(as_png.getvalue()), pixel_digest(as_jpeg.getvalue()))
+
+    def test_encodings_the_builder_does_not_write_are_refused_not_normalised(self):
+        # Each of these digested equal to a different image, or differently from
+        # the same one, before the refusal (review A-7).
+        for label, data in unsupported_pngs().items():
+            with self.subTest(label), self.assertRaises(ValueError) as refused:
+                pixel_digest(data)
+            self.assertIn(label, str(refused.exception))
+
+
+def unsupported_pngs() -> dict[str, bytes]:
+    """PNG encodings outside `SUPPORTED_IMAGE_MODES`, keyed by the mode the refusal names."""
+    rgb = Image.new("RGB", (4, 4), (1, 2, 3))
+
+    def save(img: Image.Image, **options) -> bytes:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", **options)
+        return buf.getvalue()
+
+    return {
+        "PNG mode RGB with transparency": save(rgb, transparency=(1, 2, 3)),  # tRNS on truecolour
+        "PNG mode P with transparency": save(rgb.quantize(colors=1), transparency=0),  # tRNS on a palette
+        "PNG mode I;16": save(Image.new("I;16", (4, 4), 500)),
+        "PNG mode RGBA": save(rgb.convert("RGBA")),
+    }
 
 
 def sha256(data: bytes) -> str:
@@ -297,6 +323,17 @@ class Reconcile(unittest.TestCase):
             build.tree_drift(self.corpus, self.staging),
             ["seite.md: not in the rebuild", "LICENSE-ATTRIBUTION.md: new in the rebuild"],
         )
+
+    def test_an_unsupported_rebuilt_encoding_fails_and_is_never_retained(self):
+        for label, data in unsupported_pngs().items():
+            with self.subTest(label):
+                _, verdict = self.run_build(self.TEXT, data)
+                self.assertTrue(verdict.new_drift)
+                self.assertEqual(verdict.reencoded + verdict.accepted, [])
+                self.assertEqual(len(verdict.unsupported), 1)
+                self.assertIn(self.IMG, verdict.unsupported[0])
+                self.assertIn(f"rebuilt {label}", verdict.unsupported[0])
+                self.assertEqual(self.staged(self.IMG), data)
 
 
 class PinnedRun(unittest.TestCase):
@@ -626,6 +663,85 @@ class PinnedRun(unittest.TestCase):
         with mock.patch.object(build, "tree_digest", wraps=build.tree_digest) as digest:
             self.assertEqual(self.run_build()[0], 0)
         digest.assert_not_called()
+
+    def test_an_unsupported_upstream_encoding_fails_the_run(self):
+        before = self.snapshot()
+        rgba = Image.open(io.BytesIO(self.upstream["Seite"][1])).convert("RGBA")  # same, opaque pixels
+        buf = io.BytesIO()
+        rgba.save(buf, format="PNG")
+        self.upstream["Seite"] = (self.TEXT, buf.getvalue(), "a" * 40)
+        code, err = self.run_build()
+        self.assert_rejected(code, before)
+        self.assertIn("images/seite__1.png (File:Seite.svg): rebuilt PNG mode RGBA", err)
+
+    def alias_layouts(self):
+        """Root layouts the builder must refuse: (label, make). `make()` builds the
+        layout in a fresh temporary corpus and returns the real canonical tree."""
+        def patch(name: str, value: Path) -> None:
+            patcher = mock.patch.object(build, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def link(path: Path, target: Path) -> None:
+            path.symlink_to(target, target_is_directory=True)
+
+        def corpus_links_to_staging():  # review A-2's control
+            self.corpus.rename(self.staging)
+            link(self.corpus, self.staging)
+            return self.staging
+
+        def staging_inside_corpus():
+            patch("STAGING_DIR", self.corpus / "nested.staging")
+            return self.corpus
+
+        def corpus_inside_previous():
+            patch("PREVIOUS_DIR", self.root)
+            return self.corpus
+
+        def staging_is_corpus_by_another_name():
+            patch("STAGING_DIR", self.corpus / ".." / self.corpus.name)
+            return self.corpus
+
+        return [
+            ("corpus links to staging", corpus_links_to_staging),
+            ("staging links to corpus", lambda: (link(self.staging, self.corpus), self.corpus)[1]),
+            ("previous links to corpus", lambda: (link(self.previous, self.corpus), self.corpus)[1]),
+            ("dangling staging link", lambda: (link(self.staging, self.root / "nowhere"), self.corpus)[1]),
+            ("dangling previous link", lambda: (link(self.previous, self.root / "nowhere"), self.corpus)[1]),
+            ("staging inside corpus", staging_inside_corpus),
+            ("corpus inside previous", corpus_inside_previous),
+            ("staging is the corpus by another name", staging_is_corpus_by_another_name),
+        ]
+
+    def assert_aliased_layout_is_refused(self, label: str, make, args: tuple[str, ...], with_git: bool) -> None:
+        self.setUp()  # a fresh temporary corpus for every layout
+        sentinel = f"SENTINEL-{label.replace(' ', '-')}-{'-'.join(args) or 'pinned'}.txt"
+        (self.corpus / sentinel).write_text("only copy")
+        if with_git:
+            self.commit_corpus()
+        real = make()
+        before = self.snapshot(real)
+        code, err = self.run_build(*args)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(self.snapshot(real), before, "the canonical tree changed")
+        self.assertEqual((real / sentinel).read_text(), "only copy")
+        self.assertFalse((self.root / "nowhere").exists())
+        self.assertRegex(err, "is a symbolic link|overlap")
+        self.assertIn("nothing was fetched, created or deleted", err)
+
+    def test_aliased_roots_are_refused_before_any_cleanup(self):
+        for label, make in self.alias_layouts():
+            for args in ((), ("--update",)):
+                with self.subTest(layout=label, args=args):
+                    self.assert_aliased_layout_is_refused(label, make, args, with_git=False)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_aliased_roots_are_refused_in_a_checkout_too(self):
+        for label, make in self.alias_layouts():
+            for args in ((), ("--update",)):
+                with self.subTest(layout=label, args=args):
+                    self.assert_aliased_layout_is_refused(label, make, args, with_git=True)
 
 
 class AcceptedDriftRecord(unittest.TestCase):

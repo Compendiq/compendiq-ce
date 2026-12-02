@@ -102,8 +102,13 @@ deleted, so the old bytes survive whatever happens between the re-check and the
 renames. A run interrupted between the two renames leaves no corpus beside
 `.previous`; the next run recognises that as an interrupted refresh, not a
 first build, refuses, and prints how to restore or promote — it never promotes
-an unreviewed staging tree itself. Any refusal leaves the corpus untouched and,
-once built, the refresh in staging. A real first build (no corpus, no staging,
+an unreviewed staging tree itself. Any refusal before promotion leaves the
+corpus untouched and, once built, the refresh in staging. The image budget is
+checked after promotion: an over-budget `--update` exits 1 with the refresh in
+place and the old tree in `.previous` (restore it from there to undo). Every
+writing run first refuses a corpus, staging or `.previous` root that is a
+symbolic link or overlaps another, before anything is deleted or created.
+A real first build (no corpus, no staging,
 no `.previous`) has nothing to lose and needs no git. It still promotes only
 once every article has succeeded: a run that loses three articles to a flaky
 network would otherwise leave a thinner corpus behind AND destroy the revision
@@ -1137,21 +1142,43 @@ def lost_since(manifest: dict[str, Any], pages: list[dict[str, Any]]) -> list[st
     return lost
 
 
+#: The encodings this builder writes (`encode`: an opaque palette PNG or an RGB
+#: JPEG, flattened onto white) and the only ones `pixel_digest` represents
+#: exactly. Anything else — an alpha channel, a `tRNS` chunk, 16-bit samples,
+#: greyscale — would be normalised away by the RGB conversion, so it is
+#: refused rather than digested.
+SUPPORTED_IMAGE_MODES = {("PNG", "P"), ("JPEG", "RGB")}
+
+
+def unsupported_image(data: bytes) -> str | None:
+    """Why `pixel_digest` cannot represent `data` exactly, or None when it can."""
+    with Image.open(io.BytesIO(data)) as img:
+        shape = (img.format, img.mode)
+        transparent = "transparency" in img.info
+    if shape in SUPPORTED_IMAGE_MODES and not transparent:
+        return None
+    return f"{shape[0]} mode {shape[1]}" + (" with transparency" if transparent else "")
+
+
 def pixel_digest(data: bytes) -> str:
     """SHA-256 over what a viewer sees: container format, size and decoded pixels.
 
-    Palette images are expanded to RGB (RGBA when they carry transparency), so
-    two PNGs that differ only in deflate output or palette order digest alike,
-    while one changed pixel, a resize or a PNG -> JPEG switch does not.
-    PNG decoding is lossless; JPEG decoding goes through the libjpeg-turbo the
-    pinned Pillow wheel bundles and decoded identically on macOS arm64 and
-    Linux arm64/amd64 for all 187 corpus images (#2057).
+    Defined only for `SUPPORTED_IMAGE_MODES` and refuses anything else, because
+    the RGB expansion below would hide an alpha channel, a `tRNS` chunk or the
+    low byte of a 16-bit sample. Within that set it is exact: two PNGs that
+    differ only in deflate output or palette order digest alike, while one
+    changed pixel, a resize or a PNG -> JPEG switch does not. PNG decoding is
+    lossless; JPEG decoding goes through the libjpeg-turbo the pinned Pillow
+    wheel bundles and decoded identically on macOS arm64 and Linux arm64/amd64
+    for all 187 corpus images (#2057).
     """
+    problem = unsupported_image(data)
+    if problem:
+        raise ValueError(f"pixel_digest cannot represent {problem} exactly")
     with Image.open(io.BytesIO(data)) as img:
         img.load()
         fmt = img.format
-        alpha = img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info)
-        pixels = img.convert("RGBA" if alpha else "RGB")
+        pixels = img.convert("RGB")
     head = f"{fmt} {pixels.width}x{pixels.height} {pixels.mode}\n".encode("ascii")
     return hashlib.sha256(head + pixels.tobytes()).hexdigest()
 
@@ -1251,6 +1278,31 @@ def tree_digest(base: Path) -> str:
         digest.update(path.read_bytes() if path.is_file() else b"symlink")
         digest.update(b"\0")
     return digest.hexdigest()
+
+
+def root_overlaps(roots: dict[str, Path]) -> list[str]:
+    """Why the corpus, staging and `.previous` roots are unsafe to clean up or rename.
+
+    The builder deletes staging at the start of every writing run and renames
+    the corpus to `.previous` on promotion. If one root is a symbolic link
+    (dangling or not), or two resolve to the same directory or one inside the
+    other, that deletion or rename can hit the corpus itself. Empty when all
+    three are distinct, non-nested and not links.
+    """
+    problems = [f"{label} {path} is a symbolic link" for label, path in roots.items() if path.is_symlink()]
+    resolved: dict[str, Path] = {}
+    for label, path in roots.items():
+        try:
+            resolved[label] = path.resolve()
+        except (OSError, RuntimeError) as error:  # a symlink loop, an unreadable parent
+            problems.append(f"{label} {path} cannot be resolved: {error}")
+    labels = list(resolved)
+    for index, first in enumerate(labels):
+        for second in labels[index + 1 :]:
+            a, b = resolved[first], resolved[second]
+            if a == b or a.is_relative_to(b) or b.is_relative_to(a):
+                problems.append(f"{first} {roots[first]} and {second} {roots[second]} overlap ({a}, {b})")
+    return problems
 
 
 def interrupted_refresh(corpus_dir: Path, staging_dir: Path, previous_dir: Path) -> list[str]:
@@ -1374,12 +1426,14 @@ class Reconciliation:
     accepted: list[str] = field(default_factory=list)
     #: Images whose bytes differ but whose pixels do not; committed bytes kept.
     reencoded: list[str] = field(default_factory=list)
+    #: Images outside `SUPPORTED_IMAGE_MODES`: not compared, so never accepted.
+    unsupported: list[str] = field(default_factory=list)
     #: Records this run did not observe: upstream moved back, or moved again.
     unused: list[str] = field(default_factory=list)
 
     @property
     def new_drift(self) -> bool:
-        return bool(self.text or self.sources or self.images)
+        return bool(self.text or self.sources or self.images or self.unsupported)
 
 
 def reconcile(
@@ -1445,6 +1499,11 @@ def reconcile(
             path = out_dir / image["file"]
             new = path.read_bytes()
             if new == old:
+                continue
+            modes = [f"{side} {problem}" for side, data in (("committed", old), ("rebuilt", new))
+                     if (problem := unsupported_image(data))]
+            if modes:
+                result.unsupported.append(f"{image['file']} ({title}): {'; '.join(modes)}")
                 continue
             before, after = pixel_digest(old), pixel_digest(new)
             entry = f"{image['file']} ({title}): pixels {before[:12]} -> {after[:12]}"
@@ -1906,6 +1965,17 @@ def main() -> int:
     pins = {} if args.update else read_pins(manifest)
     pinned = not (args.update or args.probe)
 
+    # Before anything is cleaned up or created, in every writing mode: the
+    # three roots must be real, distinct, non-nested directories, or deleting
+    # "staging" could delete the corpus.
+    if not args.probe:
+        aliased = root_overlaps({"corpus": CORPUS_DIR, "staging": STAGING_DIR, "previous": PREVIOUS_DIR})
+        if aliased:
+            for line in aliased:
+                print(f"! {line}", file=sys.stderr)
+            print("! nothing was fetched, created or deleted.", file=sys.stderr)
+            return 1
+
     # The corpus missing while refresh artefacts are left is an interrupted
     # refresh, not a first build: refuse before staging is deleted or created.
     if not args.probe:
@@ -2193,6 +2263,17 @@ def main() -> int:
             "(requirements.txt) changed the output. Inspect the staged images.",
             file=sys.stderr,
         )
+        exit_code = 1
+    if verdict.unsupported:
+        print(file=sys.stderr)
+        print(
+            f"! {len(verdict.unsupported)} image(s) use an encoding pixel comparison cannot represent "
+            f"exactly (supported: {', '.join(f'{f} {m}' for f, m in sorted(SUPPORTED_IMAGE_MODES))}, "
+            "no transparency):",
+            file=sys.stderr,
+        )
+        for entry in verdict.unsupported:
+            print(f"!   {entry}", file=sys.stderr)
         exit_code = 1
     if drift:
         print(file=sys.stderr)

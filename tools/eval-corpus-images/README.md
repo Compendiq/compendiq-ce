@@ -21,7 +21,7 @@ python3 -m venv .venv
 .venv/bin/python build.py            # rebuild at the PINNED revisions
 .venv/bin/python build.py --update   # move to current revisions (obliges a re-label)
 
-.venv/bin/python -m unittest test_build   # offline; PR Check runs it (job `eval-corpus-tools`)
+.venv/bin/python -m unittest test_build   # offline tests; PR Check runs them (job `eval-corpus-tools`)
 ```
 
 `test_build.py` is stdlib `unittest` rather than pytest on purpose:
@@ -29,7 +29,9 @@ python3 -m venv .venv
 and a test runner nobody builds with does not belong in it. It runs from the
 same venv because `build.py` imports Pillow and friends at module scope. It
 makes no network request — it fails any HTTP call through the builder's
-session — and drives `main()` itself with canned article builds.
+session — and drives `main()` itself with canned article builds. The builder
+itself is not offline: every build, pinned or `--update`, fetches from
+Wikipedia and Wikimedia Commons.
 
 `--probe --articles some.yaml` runs the same selection over a candidate list
 without touching `articles.yaml`; that is how the shipped list was pruned. Its
@@ -57,8 +59,9 @@ into a container whose `.git` points outside the mount — it refuses. A leftove
 atomic swap: the old corpus to `corpus-de-images.previous/`, then the staged
 tree into place. Nothing is deleted, so the old bytes survive whatever happens
 between the re-check and the renames; delete `.previous` once the refresh is
-reviewed. Every refusal leaves the corpus untouched and, once built, the
-refresh in staging.
+reviewed. Every refusal **before promotion** leaves the corpus untouched and,
+once built, the refresh in staging. The one failure after promotion is the
+image budget (below).
 
 A run interrupted between the two renames leaves no corpus beside `.previous`
 and staging; a first build that never finished leaves staging alone. The next
@@ -68,6 +71,12 @@ old corpus (`mv corpus-de-images.previous corpus-de-images`) or, after
 reviewing the staged tree in full, promote it. The builder never promotes or
 deletes either tree itself. A real first build — no corpus, no staging, no
 `.previous` — has nothing to lose and needs no git.
+
+Before cleaning up or creating anything, every run except `--probe` refuses
+when `corpus-de-images/` or its `.staging`/`.previous` sibling is a symbolic
+link (dangling or not), or two of the three resolve to the same directory or
+one inside the other: deleting staging or renaming the corpus would then reach
+the corpus.
 
 **A pinned run never writes the corpus.** Before its first request it refuses
 a corpus with modified, untracked or ignored files (`git status`) or one that
@@ -123,8 +132,12 @@ never the recovery from a failed pinned run.
 
    The **pixels need their own check**: Commons can render an unchanged SVG
    differently, and a Pillow upgrade can alter resampling or encoding. The run
-   decodes every regenerated image and compares format, size and RGB(A)
+   decodes every regenerated image and compares format, size and RGB
    values (`pixel_digest`) with the committed file; one changed pixel fails.
+   That comparison is defined only for the two encodings the builder writes, an
+   opaque palette (`P`) PNG and an RGB JPEG: any other mode or transparency
+   (an alpha channel, a `tRNS` chunk, 16-bit samples) fails the run, naming the
+   file and the mode, instead of being normalised.
    Encoded *bytes* are not compared: Pillow's PNG writer deflates through the
    zlib its wheel bundles — zlib-ng on macOS, zlib 1.2.13 on manylinux — so 85
    unchanged PNGs encode to different bytes on Linux with identical pixels
@@ -142,7 +155,12 @@ never the recovery from a failed pinned run.
 
    The **fifth** is not about reproduction: the corpus has a total image
    budget, and a build over it exits non-zero. It is the only check
-   `--update` does not skip — the four above are gated on a pinned run.
+   `--update` does not skip — the four above are gated on a pinned run. It runs
+   after promotion: an over-budget `--update` has already moved the refresh
+   into `corpus-de-images/` and the old tree to `corpus-de-images.previous/`,
+   then prints `! over the image budget` and exits 1. To undo it, move the
+   refresh aside and restore the old tree:
+   `mv corpus-de-images corpus-de-images.over-budget && mv corpus-de-images.previous corpus-de-images`.
 
    Last, when all of the above passed, the whole staged tree is compared with
    the corpus byte for byte. That catches the live fields no check names —
@@ -252,14 +270,17 @@ committed and upstream Commons `sha1`, an image's committed and upstream
 pair keeps the committed file; any other digest fails — another moved number on
 the same page, a thumbnail re-rendered again. `--update` ignores the file.
 
-To add an entry: run the pinned build, read the staged page diff and open the
-old and new images, decide that the committed version stays, and add the pair
+To record drift: run the pinned build, read the staged page diff and open the
+old and new images, decide that the committed version stays, and take the pair
 the run printed (full digests from the staged `MANIFEST.json` or
-`pixel_digest`) with its cause, in a reviewed change. `photovoltaik.md` moves
-on every `Vorlage:Wechselkursdaten` update, so it needs a new entry each time.
-A refresh that replaces a recorded file removes its entry in the same change;
-`test_build`'s consistency test fails on an entry whose committed side no
-longer matches the corpus.
+`pixel_digest`). A file or source has at most one entry — the loader refuses a
+key listed twice — so when it already has one, **replace** that pair with the
+committed side unchanged and the new upstream side, and update its cause; add
+an entry only for a key that has none. `photovoltaik.md` moves on every
+`Vorlage:Wechselkursdaten` update, so its entry is replaced each time. Either
+way, in a reviewed change. A refresh that replaces a recorded file removes its
+entry in the same change; `test_build`'s consistency test fails on an entry
+whose committed side no longer matches the corpus.
 
 ## Controlled encoder refresh
 
