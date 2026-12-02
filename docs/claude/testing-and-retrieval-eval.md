@@ -511,9 +511,9 @@ alt and no caption, and no query may restate a manifest caption — a page that
 captions its own figures is answerable from text alone, so a leg measured on it
 scores a win it did not earn. Each page pins a `textSha256` and each image the
 upstream Commons `sha1`, because a revision id renders through the CURRENT
-templates and never pinned the pictures at all. Pinned rebuilds compare decoded
-pixels, never encoded bytes. The vendored corpus is canonical: reviewed upstream
-drift is accepted only as exact pairs in
+templates and never pinned the pictures at all. Pinned rebuilds compare
+byte-different images by decoded pixels. The vendored corpus is canonical:
+reviewed upstream drift is accepted only as exact pairs in
 `tools/eval-corpus-images/accepted-drift.json`, and pinned runs never write it.
 Detail and controlled encoder refresh: `tools/eval-corpus-images/README.md`.
 `corpus-de-images.test.ts` pins the wiring, captions, licence allow-list, named

@@ -62,10 +62,10 @@ The upstream sha1 does not pin Commons' thumbnail renderer or Pillow's output.
 A pinned run therefore also decodes every regenerated image whose bytes differ
 from the committed file (a byte-identical one needs no decoding) and compares its
 pixels (format, size and RGB values, `pixel_digest`) with the committed file.
-Encoded BYTES are not compared: Pillow's PNG writer deflates through the zlib
-its wheel bundles (zlib-ng on macOS, zlib 1.2.13 on manylinux), so identical
-pixels encode to different bytes per platform. Such an image keeps its
-committed bytes; one changed pixel fails the run.
+A byte difference alone is not a mismatch: Pillow's PNG writer deflates
+through the zlib its wheel bundles (zlib-ng on macOS, zlib 1.2.13 on
+manylinux), so identical pixels encode to different bytes per platform. Such
+an image keeps its committed bytes; one changed pixel fails the run.
 
 Upstream drift that was reviewed and deliberately NOT absorbed is listed in
 `accepted-drift.json` (#2057) as exact before/after digest pairs. A pinned run

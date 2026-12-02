@@ -143,11 +143,11 @@ never the recovery from a failed pinned run.
    pixels are compared, any other mode, transparency or frame count (an alpha
    channel, a `tRNS` chunk, 16-bit samples, an animated PNG) fails the run,
    naming the file and the reason, instead of being normalised.
-   Encoded *bytes* are not compared: Pillow's PNG writer deflates through the
-   zlib its wheel bundles — zlib-ng on macOS, zlib 1.2.13 on manylinux — so 85
-   unchanged PNGs encode to different bytes on Linux with identical pixels
-   (#2057). Such an image is staged with its committed bytes, so a passing run
-   reproduces the corpus byte for byte on either platform.
+   A byte difference alone is not a mismatch: Pillow's PNG writer deflates
+   through the zlib its wheel bundles — zlib-ng on macOS, zlib 1.2.13 on
+   manylinux — so 85 unchanged PNGs encode to different bytes on Linux with
+   identical pixels (#2057). Such an image is staged with its committed bytes,
+   so a passing run reproduces the corpus byte for byte on either platform.
 
    And an **inventory check covers what digests cannot**: whether a figure is
    still *usable*. Commons metadata is live, so a licence retagged, an author

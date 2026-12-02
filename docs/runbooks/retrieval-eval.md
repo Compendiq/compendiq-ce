@@ -628,8 +628,8 @@ the page text against `textSha256`, each source image against its Commons
 committed file (byte-identical files need no decoding), the inventory against
 the manifest, and the total image budget. Pixel checks catch
 thumbnail-renderer and Pillow changes even when the source hash and file size
-do not move; encoded bytes are not compared, because Pillow's bundled zlib
-differs between macOS and Linux. A pinned run refuses an uncommitted or
+do not move; a byte difference alone is not a mismatch, because Pillow's
+bundled zlib differs between macOS and Linux. A pinned run refuses an uncommitted or
 inconsistent corpus before fetching and never writes the corpus: a failed run
 leaves its output in `corpus-de-images.staging/` for `git diff --no-index`, and
 re-running fails the same way. Reviewed upstream drift the corpus deliberately
