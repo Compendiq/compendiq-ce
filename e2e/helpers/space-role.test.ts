@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { temporarySpaceRole } from './space-role';
 
-let server: Server | undefined;
+const servers: Server[] = [];
 
 beforeEach(() => {
   vi.stubEnv('E2E_CI', '');
@@ -13,28 +13,62 @@ beforeEach(() => {
 
 afterEach(async () => {
   vi.unstubAllEnvs();
-  if (server) {
+  for (const server of servers.splice(0)) {
     server.closeAllConnections();
-    await new Promise<void>((resolve, reject) => server!.close(error => error ? reject(error) : resolve()));
-    server = undefined;
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   }
 });
 
 type Row = { id: number; principalType: string; principalId: string; roleId: number };
-type GrantMode = 'ok' | 'lost' | 'malformed' | 'missing-id' | 'refused';
+type GrantMode = 'ok' | 'lost' | 'malformed' | 'missing-id' | 'refused' | { body: unknown };
+type Route = 'login' | 'roles' | 'list' | 'grant' | 'revoke' | 'deleteUser';
 
 const UNRELATED: Row = { id: 7, principalType: 'user', principalId: 'other-user', roleId: 5 };
 
+/** Markers that a failure body, header or diagnostic may carry; none may reach an error message. */
+const SECRETS = ['SECRET-PW-41', 'SECRET-TOKEN-42', 'SECRET-COOKIE-43', 'SECRET-STACK-44'];
+const SECRET_BODY = JSON.stringify({
+  message: 'refused',
+  echo: { username: 'fixture_admin', password: SECRETS[0] },
+  accessToken: SECRETS[1],
+  diagnostic: `Error: refused\n    at handler (/srv/${SECRETS[3]}.js:1:1)\n    at next`,
+});
+
+/** A loopback server that only records what reaches it. */
+async function recordingServer() {
+  const calls: string[] = [];
+  const server = createServer((req, res) => {
+    calls.push(`${req.method} ${req.url}`);
+    res.statusCode = 200;
+    res.end('{}');
+  });
+  servers.push(server);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  return { calls, baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+}
+
 /**
  * A fake admin API on loopback that keeps the space's assignments. `grant`
- * selects what happens to the POST: committed then answered normally, committed
- * then the connection dropped, committed with an unreadable or id-less 201, or
- * refused without committing.
+ * selects what happens to the POST: committed then answered with the full
+ * identity, committed then the connection dropped, committed with an
+ * unreadable, id-less or custom 201, or refused without committing. `fail`
+ * answers a route with that status and a secret-bearing body and cookie;
+ * `redirect` answers a route with a 302 to `redirectTo`.
  */
-async function adminServer(options: { grant?: GrantMode; revoke?: number; deleteUser?: number | 'hang'; listHangsAfterGrant?: boolean; rows?: Row[] } = {}) {
+async function adminServer(options: {
+  grant?: GrantMode;
+  revoke?: number;
+  deleteUser?: number | 'hang';
+  listHangsAfterGrant?: boolean;
+  hideAfterGrant?: boolean;
+  rows?: Row[];
+  fail?: Partial<Record<Route, number>>;
+  redirect?: Route;
+  redirectTo?: string;
+} = {}) {
   const calls: string[] = [];
   const rows: Row[] = [...(options.rows ?? [])];
-  server = createServer((req, res) => {
+  const server = createServer((req, res) => {
     let body = '';
     req.on('data', chunk => { body += chunk; });
     req.on('end', () => {
@@ -44,24 +78,49 @@ async function adminServer(options: { grant?: GrantMode; revoke?: number; delete
         res.statusCode = status;
         res.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
       };
-      if (req.method === 'POST' && req.url === '/api/auth/login') {
+      const route: Route | undefined =
+        req.method === 'POST' && req.url === '/api/auth/login' ? 'login'
+        : req.method === 'GET' && req.url === '/api/roles' ? 'roles'
+        : req.method === 'GET' && req.url === '/api/spaces/INLINE1/roles' ? 'list'
+        : req.method === 'POST' && req.url === '/api/spaces/INLINE1/roles' ? 'grant'
+        : req.method === 'DELETE' && req.url?.startsWith('/api/spaces/INLINE1/roles/') ? 'revoke'
+        : req.method === 'DELETE' && req.url === '/api/admin/users/user-1' ? 'deleteUser'
+        : undefined;
+      const granted = calls.some(call => call.startsWith('POST /api/spaces/'));
+      if (route && options.redirect === route) {
+        res.statusCode = 302;
+        res.setHeader('Location', `${options.redirectTo}${req.url}`);
+        return res.end();
+      }
+      const failure = route ? options.fail?.[route] : undefined;
+      // A failing list fails only after the grant, so the ownership snapshot stays healthy.
+      if (failure && !(route === 'list' && !granted)) {
+        res.setHeader('Set-Cookie', `refreshToken=${SECRETS[2]}; HttpOnly`);
+        if (route === 'grant') rows.push({ id: 41, ...JSON.parse(body) });
+        return send(failure, SECRET_BODY);
+      }
+      if (route === 'login') {
+        res.setHeader('Set-Cookie', 'refreshToken=admin-refresh-cookie; HttpOnly');
         send(200, { accessToken: 'admin-token', user: { id: 'admin-id', username: 'fixture_admin', role: 'admin' } });
-      } else if (req.method === 'GET' && req.url === '/api/roles') {
+      } else if (route === 'roles') {
         send(200, [{ id: 3, name: 'editor' }, { id: 5, name: 'viewer' }]);
-      } else if (req.method === 'GET' && req.url === '/api/spaces/INLINE1/roles') {
+      } else if (route === 'list') {
         // A stalled read: never answer once the grant was issued.
-        if (options.listHangsAfterGrant && calls.some(call => call.startsWith('POST /api/spaces/'))) return;
-        send(200, rows.map(row => ({ ...row, spaceKey: 'INLINE1', principalName: null, roleName: 'viewer' })));
-      } else if (req.method === 'POST' && req.url === '/api/spaces/INLINE1/roles') {
+        if (options.listHangsAfterGrant && granted) return;
+        const visible = options.hideAfterGrant && granted ? rows.filter(row => row.id !== 41) : rows;
+        send(200, visible.map(row => ({ ...row, spaceKey: 'INLINE1', principalName: null, roleName: 'viewer' })));
+      } else if (route === 'grant') {
         const mode = options.grant ?? 'ok';
         if (mode === 'refused') return send(500, { message: 'grant refused' });
         const { principalType, principalId, roleId } = JSON.parse(body);
         rows.push({ id: 41, principalType, principalId, roleId });
         if (mode === 'lost') return req.socket.destroy();
         if (mode === 'malformed') return send(201, 'not json');
-        send(201, mode === 'missing-id' ? { spaceKey: 'INLINE1' } : { id: 41 });
-      } else if (req.method === 'DELETE' && req.url?.startsWith('/api/spaces/INLINE1/roles/')) {
-        const id = Number(req.url.split('/').at(-1));
+        if (mode === 'missing-id') return send(201, { spaceKey: 'INLINE1', principalType, principalId, roleId });
+        if (typeof mode === 'object') return send(201, mode.body);
+        send(201, { id: 41, spaceKey: 'INLINE1', principalType, principalId, roleId, createdAt: '2026-12-02T00:00:00Z' });
+      } else if (route === 'revoke') {
+        const id = Number(req.url!.split('/').at(-1));
         const status = options.revoke ?? 200;
         if (status === 200) {
           const index = rows.findIndex(row => row.id === id);
@@ -69,7 +128,7 @@ async function adminServer(options: { grant?: GrantMode; revoke?: number; delete
           rows.splice(index, 1);
         }
         send(status, { message: status === 200 ? 'Role assignment removed' : 'revoke refused' });
-      } else if (req.method === 'DELETE' && req.url === '/api/admin/users/user-1') {
+      } else if (route === 'deleteUser') {
         if (options.deleteUser === 'hang') return;
         const status = options.deleteUser ?? 204;
         res.statusCode = status;
@@ -79,12 +138,24 @@ async function adminServer(options: { grant?: GrantMode; revoke?: number; delete
       }
     });
   });
-  await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
+  servers.push(server);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   return { calls, rows, baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
 const fixtureRole = (baseURL: string, role = 'viewer') =>
   temporarySpaceRole({ baseURL, spaceKey: 'INLINE1', userId: 'user-1', role });
+
+const settlementCalls = (calls: string[]) => calls.slice(calls.findIndex(call => call.startsWith('POST /api/spaces/')) + 1);
+
+/** Every message must be free of credentials, tokens, cookies and diagnostics. */
+function expectNoSecrets(...messages: Array<string | undefined>) {
+  for (const message of messages) {
+    for (const marker of [...SECRETS, 'admin-token', 'admin-refresh-cookie', 'TestPassword123!']) {
+      expect(message ?? '').not.toContain(marker);
+    }
+  }
+}
 
 describe('temporary space role fixture', () => {
   it('grants the requested role to the user and revokes exactly that assignment', async () => {
@@ -98,7 +169,7 @@ describe('temporary space role fixture', () => {
       'POST /api/spaces/INLINE1/roles {"principalType":"user","principalId":"user-1","roleId":5}',
     ]);
     await role.release();
-    expect(calls.at(-1)).toBe('DELETE /api/spaces/INLINE1/roles/41');
+    expect(settlementCalls(calls)).toEqual(['GET /api/spaces/INLINE1/roles', 'DELETE /api/spaces/INLINE1/roles/41']);
     expect(rows).toEqual([UNRELATED]);
   });
 
@@ -128,6 +199,19 @@ describe('temporary space role fixture', () => {
     expect(calls).toEqual([]);
   });
 
+  it('uses only the target and identity captured at creation, whatever the caller mutates later', async () => {
+    const { calls, rows, baseURL } = await adminServer({ rows: [UNRELATED] });
+    const elsewhere = await recordingServer();
+    const options = { baseURL, spaceKey: 'INLINE1', userId: 'user-1', role: 'viewer' };
+    const role = temporarySpaceRole(options);
+    Object.assign(options, { baseURL: elsewhere.baseURL, spaceKey: 'OTHER', userId: 'user-2', role: 'editor' });
+    await role.grant();
+    await role.release();
+    expect(elsewhere.calls).toEqual([]);
+    expect(calls).toContain('POST /api/spaces/INLINE1/roles {"principalType":"user","principalId":"user-1","roleId":5}');
+    expect(rows).toEqual([UNRELATED]);
+  });
+
   it('rejects an unknown role before granting anything, and release has nothing to settle', async () => {
     const { calls, baseURL } = await adminServer();
     const role = fixtureRole(baseURL, 'auditor');
@@ -147,22 +231,26 @@ describe('temporary space role fixture', () => {
   });
 
   it.each<[string, GrantMode, RegExp]>([
-    ['a committed grant whose response was lost', 'lost', /socket hang up|ECONNRESET|other side closed/i],
-    ['a committed grant answered with an unreadable 201', 'malformed', /JSON|Unexpected token/],
-    ['a committed grant answered with a 201 without id', 'missing-id', /no assignment id/],
+    ['a committed grant whose response was lost', 'lost', /The grant failed: connection failure$/],
+    ['a committed grant answered with an unreadable 201', 'malformed', /The grant failed: malformed response$/],
+    ['a committed grant answered with a 201 without id', 'missing-id', /does not confirm/],
+    ['a 201 naming another principal type', { body: { id: 41, spaceKey: 'INLINE1', principalType: 'group', principalId: 'user-1', roleId: 5 } }, /does not confirm/],
+    ['a 201 naming another principal', { body: { id: 41, spaceKey: 'INLINE1', principalType: 'user', principalId: 'other-user', roleId: 5 } }, /does not confirm/],
+    ['a 201 naming another space', { body: { id: 41, spaceKey: 'OTHER', principalType: 'user', principalId: 'user-1', roleId: 5 } }, /does not confirm/],
+    ['a 201 naming another role', { body: { id: 41, spaceKey: 'INLINE1', principalType: 'user', principalId: 'user-1', roleId: 3 } }, /does not confirm/],
+    ['a 201 with id 0', { body: { id: 0, spaceKey: 'INLINE1', principalType: 'user', principalId: 'user-1', roleId: 5 } }, /does not confirm/],
+    ['a 201 with a negative id', { body: { id: -41, spaceKey: 'INLINE1', principalType: 'user', principalId: 'user-1', roleId: 5 } }, /does not confirm/],
+    ['a 201 pointing at the unrelated assignment', { body: { id: 7, spaceKey: 'INLINE1', principalType: 'user', principalId: 'other-user', roleId: 5 } }, /does not confirm/],
   ])('settles %s by deleting only the fixture row, and keeps the grant error', async (_label, grant, cause) => {
     const { calls, rows, baseURL } = await adminServer({ grant, rows: [UNRELATED] });
     const role = fixtureRole(baseURL);
     const failure = await role.grant().then(() => null, (error: Error) => error);
     expect(failure?.message).toMatch(/unknown outcome .*\(space INLINE1, user user-1, role viewer #5, assignment unknown\)/);
     expect(failure?.message).toMatch(cause);
-    // Playwright's call log carries the admin's Authorization header; it must not reach the report.
-    expect(failure?.message).not.toContain('admin-token');
-    expect(failure?.message).not.toContain('Call log');
+    expectNoSecrets(failure?.message);
     await role.release();
     expect(rows).toEqual([UNRELATED]);
-    const settlement = calls.slice(calls.findIndex(call => call.startsWith('POST /api/spaces/')) + 1);
-    expect(settlement).toEqual([
+    expect(settlementCalls(calls)).toEqual([
       'GET /api/spaces/INLINE1/roles',
       'DELETE /api/spaces/INLINE1/roles/41',
       'GET /api/spaces/INLINE1/roles',
@@ -172,11 +260,10 @@ describe('temporary space role fixture', () => {
   it('settles a grant that never committed by deleting the fixture principal, and keeps the grant error', async () => {
     const { calls, rows, baseURL } = await adminServer({ grant: 'refused', rows: [UNRELATED] });
     const role = fixtureRole(baseURL);
-    await expect(role.grant()).rejects.toThrow(/unknown outcome .*The grant failed: HTTP 500/);
+    await expect(role.grant()).rejects.toThrow(/unknown outcome .*The grant failed: unexpected status \(expected HTTP 201, got 500\)$/);
     await role.release();
     expect(rows).toEqual([UNRELATED]);
-    const settlement = calls.slice(calls.findIndex(call => call.startsWith('POST /api/spaces/')) + 1);
-    expect(settlement).toEqual(['GET /api/spaces/INLINE1/roles', 'DELETE /api/admin/users/user-1']);
+    expect(settlementCalls(calls)).toEqual(['GET /api/spaces/INLINE1/roles', 'DELETE /api/admin/users/user-1']);
   });
 
   it('reports an unresolved settlement with the assignment and every failure', async () => {
@@ -185,8 +272,8 @@ describe('temporary space role fixture', () => {
     await expect(role.grant()).rejects.toThrow(/unknown outcome/);
     const failure = await role.release().then(() => null, (error: Error) => error);
     expect(failure?.message).toMatch(/left work for a human \(space INLINE1, user user-1, role viewer #5, assignment #41\)/);
-    expect(failure?.message).toMatch(/Revoking reconciled assignment #41 failed: HTTP 500/);
-    expect(failure?.message).toMatch(/Deleting the fixture principal user-1 failed: HTTP 500/);
+    expect(failure?.message).toMatch(/Revoking reconciled assignment #41 failed: unexpected status \(expected HTTP 200, got 500\)/);
+    expect(failure?.message).toMatch(/Deleting the fixture principal user-1 failed: unexpected status \(expected HTTP 204, got 500\)/);
     expect(rows.map(row => row.id)).toEqual([41]);
   });
 
@@ -194,14 +281,52 @@ describe('temporary space role fixture', () => {
     const { calls, baseURL } = await adminServer({ revoke: 500 });
     const role = fixtureRole(baseURL);
     await role.grant();
-    await expect(role.release()).rejects.toThrow(/Revoking viewer failed \(space INLINE1, user user-1, role viewer #5, assignment #41\): The revoke failed: HTTP 500/);
+    await expect(role.release()).rejects.toThrow(/Revoking viewer failed \(space INLINE1, user user-1, role viewer #5, assignment #41\): The revoke failed: unexpected status \(expected HTTP 200, got 500\)/);
     expect(calls.at(-1)).toBe('DELETE /api/spaces/INLINE1/roles/41');
   });
 
-  // A broken per-call cap would leave release() waiting on Playwright's 30 s
-  // default request timeout; the explicit test timeout turns that into a
-  // failure instead of a hang. The relative deadlines themselves are proven by
-  // the runner-level control, not by wall-clock assertions here.
+  it('deletes a confirmed id only when the list shows it for this principal and role', async () => {
+    const { calls, rows, baseURL } = await adminServer({ rows: [UNRELATED], hideAfterGrant: true });
+    const role = fixtureRole(baseURL);
+    await role.grant();
+    await expect(role.release()).rejects.toThrow(/Revoking viewer failed \(space INLINE1, user user-1, role viewer #5, assignment #41\): assignment #41 is not listed for this principal and role; nothing deleted/);
+    expect(settlementCalls(calls)).toEqual(['GET /api/spaces/INLINE1/roles']);
+    expect(rows.map(row => row.id)).toEqual([7, 41]);
+  });
+
+  it.each<[string, Partial<Record<Route, number>>, GrantMode | undefined, RegExp]>([
+    ['a refused admin login', { login: 401 }, undefined, /Admin login failed: unexpected status \(expected HTTP 200, got 401\)/],
+    ['a refused role list', { roles: 500 }, undefined, /Listing roles failed: unexpected status \(expected HTTP 200, got 500\)/],
+    ['a refused grant', { grant: 500 }, undefined, /The grant failed: unexpected status \(expected HTTP 201, got 500\)/],
+    ['a refused settlement list', { list: 500 }, 'lost', /Listing assignments of INLINE1 failed: unexpected status \(expected HTTP 200, got 500\)/],
+    ['a refused principal deletion', { deleteUser: 500 }, 'refused', /Deleting the fixture principal user-1 failed: unexpected status \(expected HTTP 204, got 500\)/],
+    ['a refused confirmed revoke', { revoke: 500 }, undefined, /The revoke failed: unexpected status \(expected HTTP 200, got 500\)/],
+  ])('never copies a failure body, cookie or diagnostic into an error: %s', async (_label, fail, grant, expected) => {
+    const { baseURL } = await adminServer({ fail, grant, rows: [UNRELATED] });
+    const role = fixtureRole(baseURL);
+    const grantFailure = await role.grant().then(() => null, (error: Error) => error);
+    const releaseFailure = await role.release().then(() => null, (error: Error) => error);
+    expect([grantFailure?.message, releaseFailure?.message].join('\n')).toMatch(expected);
+    expectNoSecrets(grantFailure?.message, releaseFailure?.message);
+  });
+
+  it.each<[string, Route]>([
+    ['the admin login', 'login'],
+    ['the grant', 'grant'],
+  ])('treats a redirect of %s as a failure and does not follow it', async (_label, route) => {
+    const elsewhere = await recordingServer();
+    const { baseURL } = await adminServer({ redirect: route, redirectTo: elsewhere.baseURL });
+    const role = fixtureRole(baseURL);
+    const failure = await role.grant().then(() => null, (error: Error) => error);
+    expect(failure?.message).toMatch(/unexpected status \(expected HTTP 20[01], got 302\)/);
+    await role.release().catch(() => undefined);
+    expect(elsewhere.calls).toEqual([]);
+  });
+
+  // A broken per-call cap would leave release() waiting on a 30 s deadline;
+  // the explicit test timeout turns that into a failure instead of a hang.
+  // The relative deadlines themselves are proven by the runner-level control,
+  // not by wall-clock assertions here.
   const HUNG_TEST_GUARD_MS = 5_000;
 
   it('cuts a stalled settlement read at the per-call cap and still deletes the principal', async () => {
@@ -210,7 +335,7 @@ describe('temporary space role fixture', () => {
     await expect(role.grant()).rejects.toThrow(/unknown outcome/);
     const failure = await role.release().then(() => null, (error: Error) => error);
     expect(failure?.message).toMatch(/left work for a human \(space INLINE1, user user-1, role viewer #5, assignment unknown\)/);
-    expect(failure?.message).toMatch(/Listing assignments of INLINE1 failed: apiRequestContext\.get: Timeout 200ms exceeded/);
+    expect(failure?.message).toMatch(/Listing assignments of INLINE1 failed: timeout/);
     expect(calls.at(-1)).toBe('DELETE /api/admin/users/user-1');
   }, HUNG_TEST_GUARD_MS);
 
@@ -220,9 +345,9 @@ describe('temporary space role fixture', () => {
     await expect(role.grant()).rejects.toThrow(/unknown outcome/);
     const failure = await role.release().then(() => null, (error: Error) => error);
     expect(failure?.message).toMatch(/left work for a human \(space INLINE1, user user-1, role viewer #5, assignment unknown\)/);
-    expect(failure?.message).toMatch(/Listing assignments of INLINE1 failed: apiRequestContext\.get: Timeout 200ms exceeded/);
-    expect(failure?.message).toMatch(/Deleting the fixture principal user-1 failed: apiRequestContext\.delete: Timeout 200ms exceeded/);
-    expect(failure?.message).not.toContain('admin-token');
+    expect(failure?.message).toMatch(/Listing assignments of INLINE1 failed: timeout/);
+    expect(failure?.message).toMatch(/Deleting the fixture principal user-1 failed: timeout/);
+    expectNoSecrets(failure?.message);
     expect(calls.at(-1)).toBe('DELETE /api/admin/users/user-1');
   }, HUNG_TEST_GUARD_MS);
 });

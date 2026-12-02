@@ -1,12 +1,12 @@
-import { request, test as base, type APIRequestContext, type APIResponse } from '@playwright/test';
-import { bearerHeaders, loginUser } from './auth';
+import { test as base } from '@playwright/test';
 import { ciEnvironment, isLoopbackHttpOrigin } from './ci-setup';
 
 export interface TemporarySpaceRole {
   /**
    * Assign the role once. Rejects on any failed or ambiguous outcome (no
-   * response, non-201, unreadable body, missing id); the assignment may still
-   * exist then, and `release()` settles it.
+   * response, non-201, unreadable body, an id or identity that does not match
+   * the request); the assignment may still exist then, and `release()`
+   * settles it.
    */
   grant(): Promise<void>;
   /**
@@ -18,28 +18,80 @@ export interface TemporarySpaceRole {
 
 type AssignmentRow = { id: number; principalType: string; principalId: string; roleId: number };
 
-async function requireStatus(response: APIResponse, status: number, action: string): Promise<void> {
-  if (response.status() !== status) {
-    throw new Error(`${action} failed: HTTP ${response.status()} ${await response.text()}`);
-  }
-}
+type FailureKind = 'timeout' | 'connection failure' | 'unexpected status' | 'malformed response';
 
 /**
- * First line of an error, with bearer tokens redacted: Playwright appends a
- * call log with request headers, including the admin's `Authorization`.
+ * A privileged failure. Its message is built only from allowlisted parts: the
+ * action, the failure kind, the expected and actual status and the fixture's
+ * non-secret identity. Response bodies, parser messages and transport errors
+ * are never copied, and no raw error is attached as `cause`.
  */
-function messageOf(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.split('\nCall log:')[0]!.replace(/Bearer\s+\S+/g, 'Bearer <redacted>');
+class PrivilegedRequestError extends Error {
+  constructor(action: string, kind: FailureKind, status?: { expected: number; actual: number }) {
+    super(`${action} failed: ${kind}${status ? ` (expected HTTP ${status.expected}, got ${status.actual})` : ''}`);
+  }
 }
 
-/** Run one request; a transport failure or timeout names the action it interrupted. */
-async function labelled<T>(action: string, run: () => Promise<T>): Promise<T> {
-  try {
-    return await run();
-  } catch (error) {
-    throw new Error(`${action} failed: ${messageOf(error)}`);
-  }
+function messageOf(error: unknown): string {
+  // Every error this module raises is built from allowlisted parts; anything
+  // else is reduced to a fixed text rather than copied.
+  return error instanceof PrivilegedRequestError || error instanceof FixtureError
+    ? error.message
+    : 'unexpected internal failure';
+}
+
+/** A non-transport failure of the fixture, built from allowlisted parts only. */
+class FixtureError extends Error {}
+
+/**
+ * Privileged HTTP for this fixture only, kept off Playwright's recorder: the
+ * global `fetch`, not an `APIRequestContext`, the `request` fixture or the
+ * page, whose requests, bodies, headers and cookies Playwright traces record.
+ * Bound to one validated origin; a redirect is a failure and is not followed;
+ * every operation has a deadline; nothing is logged; no cookie jar.
+ */
+function privilegedClient(origin: string) {
+  return async function call(action: string, init: {
+    method: 'GET' | 'POST' | 'DELETE';
+    path: string;
+    bearer?: string;
+    body?: unknown;
+    expected: number;
+    timeoutMs: number;
+    readJson?: boolean;
+  }): Promise<unknown> {
+    const url = new URL(init.path, origin);
+    if (url.origin !== new URL(origin).origin) throw new PrivilegedRequestError(action, 'connection failure');
+    let response: Response;
+    const signal = AbortSignal.timeout(init.timeoutMs);
+    try {
+      response = await fetch(url, {
+        method: init.method,
+        redirect: 'manual',
+        signal,
+        headers: {
+          ...(init.body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...(init.bearer ? { authorization: `Bearer ${init.bearer}` } : {}),
+        },
+        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      });
+    } catch (error) {
+      throw new PrivilegedRequestError(action, signal.aborted ? 'timeout' : 'connection failure');
+    }
+    if (response.status !== init.expected) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new PrivilegedRequestError(action, 'unexpected status', { expected: init.expected, actual: response.status });
+    }
+    if (!init.readJson) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    try {
+      return await response.json();
+    } catch {
+      throw new PrivilegedRequestError(action, signal.aborted ? 'timeout' : 'malformed response');
+    }
+  };
 }
 
 /**
@@ -78,17 +130,24 @@ export function privilegedFixtureCredentials(baseURL: string | undefined): { use
  */
 export const SETTLEMENT_BUDGET = { operationMs: 5_000, fixtureMs: 30_000 } as const;
 
+/** Deadline of each grant-phase call (login, roles, snapshot, POST), which runs under the test's own budget. */
+const GRANT_OPERATION_MS = 30_000;
+
 /**
  * A built-in role for one fixture-owned user in one fixture-owned space, held
- * for the duration of a test. Validates the target immediately, without I/O,
- * so the caller holds this cleanup handle before any write is issued.
+ * for the duration of a test. Captures and validates the target immediately,
+ * without I/O, so the caller holds this cleanup handle before any write is
+ * issued; later changes to `options` have no effect.
  *
- * Settlement after an ambiguous grant goes through the real list/delete API:
- * only an assignment of this principal in this space with this role that did
- * not exist before the grant is deleted, and the grant is never repeated. If
- * no such row is seen, the write may never have committed or may still be in
- * flight; the helper then deletes the fixture principal (a throwaway account
- * it was given), so any assignment that lands later belongs to no account.
+ * A grant counts as confirmed only when the 201 names a positive id and the
+ * requested principal, space and role. Settlement after an ambiguous grant goes
+ * through the real list/delete API: only an assignment of this principal in
+ * this space with this role that did not exist before the grant is deleted,
+ * and the grant is never repeated. If no such row is seen, the write may never
+ * have committed or may still be in flight; the helper then deletes the
+ * fixture principal (a throwaway account it was given), so any assignment that
+ * lands later belongs to no account. A confirmed id is deleted only after the
+ * list shows it for this principal and role.
  */
 export function temporarySpaceRole(options: {
   baseURL: string | undefined;
@@ -98,98 +157,118 @@ export function temporarySpaceRole(options: {
   /** Cap for each settlement call in `release()`. */
   operationTimeoutMs?: number;
 }): TemporarySpaceRole {
-  const { username, password } = privilegedFixtureCredentials(options.baseURL);
-  const { spaceKey, userId, role } = options;
+  const { baseURL, spaceKey, userId, role } = options;
   const timeout = options.operationTimeoutMs ?? SETTLEMENT_BUDGET.operationMs;
+  let credentials: { username: string; password: string } | undefined = privilegedFixtureCredentials(baseURL);
+  // `privilegedFixtureCredentials` accepted exactly this captured value.
+  const call = privilegedClient(baseURL!);
   const assignmentsPath = `/api/spaces/${encodeURIComponent(spaceKey)}/roles`;
-  let api: APIRequestContext | undefined;
-  let headers: { Authorization: string } | undefined;
+  let started = false;
+  let bearer: string | undefined;
   let roleId: number | undefined;
   let posted = false;
   let assignmentId: number | undefined;
   const identity = () =>
     `space ${spaceKey}, user ${userId}, role ${role}${roleId === undefined ? '' : ` #${roleId}`}, assignment ${assignmentId === undefined ? 'unknown' : `#${assignmentId}`}`;
 
-  async function principalRows(context: APIRequestContext, callTimeout?: number): Promise<AssignmentRow[]> {
-    const listed = await labelled(`Listing assignments of ${spaceKey}`,
-      () => context.get(assignmentsPath, { headers, timeout: callTimeout }));
-    await requireStatus(listed, 200, `Listing assignments of ${spaceKey}`);
-    const rows: unknown = await listed.json();
-    if (!Array.isArray(rows)) throw new Error(`The assignment list of ${spaceKey} is not an array.`);
+  async function principalRows(callTimeout: number): Promise<AssignmentRow[]> {
+    const rows = await call(`Listing assignments of ${spaceKey}`, {
+      method: 'GET', path: assignmentsPath, bearer, expected: 200, timeoutMs: callTimeout, readJson: true,
+    });
+    if (!Array.isArray(rows)) throw new PrivilegedRequestError(`Listing assignments of ${spaceKey}`, 'malformed response');
     return rows.filter((row): row is AssignmentRow =>
-      row?.principalType === 'user' && row?.principalId === userId && Number.isSafeInteger(row?.id));
+      row?.principalType === 'user' && row?.principalId === userId
+      && Number.isSafeInteger(row?.id) && Number.isSafeInteger(row?.roleId));
+  }
+
+  async function deleteAssignment(id: number, action: string): Promise<void> {
+    await call(action, { method: 'DELETE', path: `${assignmentsPath}/${id}`, bearer, expected: 200, timeoutMs: timeout });
   }
 
   return {
     async grant() {
-      if (api) throw new Error(`grant() runs once per fixture (${identity()}).`);
-      // Own cookie jar: an admin login through the page's context would replace
-      // the browser's refresh cookie with the admin's.
-      const context = await request.newContext({ baseURL: options.baseURL, maxRedirects: 0 });
-      api = context;
+      if (started) throw new FixtureError(`grant() runs once per fixture (${identity()}).`);
+      started = true;
       try {
-        headers = bearerHeaders(await loginUser(context, username, password));
-        const rolesResponse = await context.get('/api/roles', { headers });
-        await requireStatus(rolesResponse, 200, 'Listing roles');
-        const roles: unknown = await rolesResponse.json();
+        const login = await call('Admin login', {
+          method: 'POST', path: '/api/auth/login', body: credentials, expected: 200, timeoutMs: GRANT_OPERATION_MS, readJson: true,
+        });
+        credentials = undefined;
+        const token = typeof login === 'object' && login !== null && 'accessToken' in login ? login.accessToken : undefined;
+        if (typeof token !== 'string' || token === '') throw new PrivilegedRequestError('Admin login', 'malformed response');
+        bearer = token;
+        const roles = await call('Listing roles', {
+          method: 'GET', path: '/api/roles', bearer, expected: 200, timeoutMs: GRANT_OPERATION_MS, readJson: true,
+        });
         const found = Array.isArray(roles)
           ? roles.find((candidate: { name?: unknown }) => candidate?.name === role)
           : undefined;
-        if (!Number.isSafeInteger(found?.id)) throw new Error(`Built-in role ${role} was not found.`);
+        if (!Number.isSafeInteger(found?.id)) throw new FixtureError(`Built-in role ${role} was not found.`);
         roleId = found.id;
         // The space allows one assignment per principal, so a fixture-owned
         // principal holds none here yet; anything else is not this fixture's to manage.
-        if ((await principalRows(context)).length > 0) {
-          throw new Error('Refusing to grant: the fixture principal already holds an assignment.');
+        if ((await principalRows(GRANT_OPERATION_MS)).length > 0) {
+          throw new FixtureError('Refusing to grant: the fixture principal already holds an assignment.');
         }
       } catch (error) {
-        throw new Error(`Preparing to grant ${role} failed before any write (${identity()}): ${messageOf(error)}`);
+        credentials = undefined;
+        throw new FixtureError(`Preparing to grant ${role} failed before any write (${identity()}): ${messageOf(error)}`);
       }
       posted = true;
       try {
-        const granted = await context.post(assignmentsPath, {
-          headers,
-          data: { principalType: 'user', principalId: userId, roleId },
+        const assignment = await call('The grant', {
+          method: 'POST',
+          path: assignmentsPath,
+          bearer,
+          body: { principalType: 'user', principalId: userId, roleId },
+          expected: 201,
+          timeoutMs: GRANT_OPERATION_MS,
+          readJson: true,
         });
-        await requireStatus(granted, 201, 'The grant');
-        const assignment: unknown = await granted.json();
-        const id = typeof assignment === 'object' && assignment !== null && 'id' in assignment ? assignment.id : undefined;
-        if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('The grant response has no assignment id.');
+        const confirmed = typeof assignment === 'object' && assignment !== null ? assignment as Record<string, unknown> : {};
+        const id = confirmed.id;
+        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0
+          || confirmed.principalType !== 'user' || confirmed.principalId !== userId
+          || confirmed.spaceKey !== spaceKey || confirmed.roleId !== roleId) {
+          throw new FixtureError('The grant response does not confirm this principal, space, role and a positive id.');
+        }
         assignmentId = id;
       } catch (error) {
-        throw new Error(`Granting ${role} has an unknown outcome until release() settles it (${identity()}): ${messageOf(error)}`);
+        throw new FixtureError(`Granting ${role} has an unknown outcome until release() settles it (${identity()}): ${messageOf(error)}`);
       }
     },
 
     async release() {
-      const context = api;
-      if (!context) return;
       try {
+        if (!posted) return;
         if (assignmentId !== undefined) {
+          // Confirmed by the grant response; still delete only what the list
+          // shows for exactly this principal and role.
+          const confirmedId = assignmentId;
           try {
-            const removed = await context.delete(`${assignmentsPath}/${assignmentId}`, { headers, timeout });
-            await requireStatus(removed, 200, 'The revoke');
+            const rows = await principalRows(timeout);
+            if (!rows.some((row) => row.id === confirmedId && row.roleId === roleId)) {
+              throw new FixtureError(`assignment #${confirmedId} is not listed for this principal and role; nothing deleted`);
+            }
+            await deleteAssignment(confirmedId, 'The revoke');
           } catch (error) {
-            throw new Error(`Revoking ${role} failed (${identity()}): ${messageOf(error)}`);
+            throw new FixtureError(`Revoking ${role} failed (${identity()}): ${messageOf(error)}`);
           }
           return;
         }
-        if (!posted) return;
         const failures: unknown[] = [];
         let settled = false;
         try {
-          const rows = await principalRows(context, timeout);
+          const rows = await principalRows(timeout);
           for (const row of rows) {
             if (row.roleId !== roleId) {
-              failures.push(new Error(`Assignment #${row.id} of the fixture principal has role #${row.roleId}, not ${role}; left in place.`));
+              failures.push(new FixtureError(`Assignment #${row.id} of the fixture principal has role #${row.roleId}, not ${role}; left in place.`));
               continue;
             }
             assignmentId = row.id;
-            const removed = await labelled(`Revoking reconciled assignment #${row.id}`,
-              () => context.delete(`${assignmentsPath}/${row.id}`, { headers, timeout }));
-            await requireStatus(removed, 200, `Revoking reconciled assignment #${row.id}`);
+            await deleteAssignment(row.id, `Revoking reconciled assignment #${row.id}`);
           }
-          settled = rows.length > 0 && failures.length === 0 && (await principalRows(context, timeout)).length === 0;
+          settled = rows.length > 0 && failures.length === 0 && (await principalRows(timeout)).length === 0;
         } catch (error) {
           failures.push(error);
         }
@@ -197,21 +276,22 @@ export function temporarySpaceRole(options: {
           // No committed row was seen and removed: the write may still land.
           // Remove the principal so any such assignment belongs to no account.
           try {
-            const deleted = await labelled(`Deleting the fixture principal ${userId}`,
-              () => context.delete(`/api/admin/users/${encodeURIComponent(userId)}`, { headers, timeout }));
-            await requireStatus(deleted, 204, `Deleting the fixture principal ${userId}`);
+            await call(`Deleting the fixture principal ${userId}`, {
+              method: 'DELETE', path: `/api/admin/users/${encodeURIComponent(userId)}`, bearer, expected: 204, timeoutMs: timeout,
+            });
           } catch (error) {
             failures.push(error);
           }
         }
         if (failures.length > 0) {
-          // Name every failure in the message itself (sanitised; no raw causes).
-          throw new Error(
+          // Name every failure in the message itself (allowlisted parts only).
+          throw new FixtureError(
             `Settling an ambiguous grant left work for a human (${identity()}):\n${failures.map((failure) => `- ${messageOf(failure)}`).join('\n')}`,
           );
         }
       } finally {
-        await context.dispose();
+        bearer = undefined;
+        credentials = undefined;
       }
     },
   };
