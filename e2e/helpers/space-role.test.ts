@@ -1,7 +1,30 @@
+import type * as Dns from 'node:dns';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loopbackOnlyLookup, temporarySpaceRole } from './space-role';
+
+// The helper resolves names through `node:dns` `lookup`. A case may make
+// `localhost` resolve to chosen addresses; every other name, and every case
+// that sets nothing, uses the real resolver. Node's own default lookup (used
+// by a request without the helper's `lookup:` option) is not affected.
+const resolution = vi.hoisted(() => ({
+  localhost: undefined as Array<{ address: string; family: number }> | undefined,
+  stubbed: 0,
+}));
+vi.mock('node:dns', async (importOriginal) => {
+  const actual = await importOriginal<typeof Dns>();
+  const lookup = (hostname: string, options: unknown, callback?: unknown) => {
+    const addresses = resolution.localhost;
+    if (hostname !== 'localhost' || !addresses || typeof callback !== 'function') {
+      return (actual.lookup as (...args: unknown[]) => void)(hostname, options, ...(callback === undefined ? [] : [callback]));
+    }
+    resolution.stubbed += 1;
+    const all = typeof options === 'object' && options !== null && (options as { all?: boolean }).all;
+    queueMicrotask(() => all ? callback(null, addresses) : callback(null, addresses[0]!.address, addresses[0]!.family));
+  };
+  return { ...actual, lookup, default: { ...actual, lookup } };
+});
 
 const servers: Server[] = [];
 
@@ -13,6 +36,8 @@ beforeEach(() => {
 
 afterEach(async () => {
   vi.unstubAllEnvs();
+  resolution.localhost = undefined;
+  resolution.stubbed = 0;
   for (const server of servers.splice(0)) {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
@@ -449,5 +474,37 @@ describe('privileged name resolution', () => {
     const { error, result } = await resolveWith('127.0.0.1', all);
     expect(error).toBeNull();
     expect(all ? result : [result]).toEqual([all ? { address: '127.0.0.1', family: 4 } : '127.0.0.1']);
+  });
+
+  // Through the real privileged client: these fail if the request stops using
+  // the helper's resolver, because Node's own lookup would ignore the stub.
+  const viaLocalhost = (baseURL: string) => baseURL.replace('//127.0.0.1:', '//localhost:');
+
+  it('sends nothing when localhost resolves outside loopback', async () => {
+    resolution.localhost = [{ address: '192.0.2.10', family: 4 }];
+    const { calls, baseURL } = await adminServer();
+    const role = fixtureRole(viaLocalhost(baseURL));
+    const failure = await role.grant().then(() => null, (error: Error) => error);
+    expect(failure?.message).toBe(
+      'Preparing to grant viewer failed before any write (space INLINE1, user user-1, role viewer, assignment unknown): Admin login failed: connection failure',
+    );
+    expect(resolution.stubbed).toBeGreaterThan(0);
+    expect(calls).toEqual([]);
+    await role.release();
+    expect(calls).toEqual([]);
+  });
+
+  it('connects when localhost resolves to loopback', async () => {
+    resolution.localhost = [{ address: '127.0.0.1', family: 4 }];
+    const { calls, rows, baseURL } = await adminServer({ rows: [UNRELATED] });
+    const role = fixtureRole(viaLocalhost(baseURL));
+    await role.grant();
+    await role.release();
+    expect(resolution.stubbed).toBeGreaterThan(0);
+    expect(calls.map(call => call.split(' ').slice(0, 2).join(' '))).toEqual([
+      'POST /api/auth/login', 'GET /api/roles', 'GET /api/spaces/INLINE1/roles', 'POST /api/spaces/INLINE1/roles',
+      'GET /api/spaces/INLINE1/roles', 'DELETE /api/spaces/INLINE1/roles/41',
+    ]);
+    expect(rows).toEqual([UNRELATED]);
   });
 });
