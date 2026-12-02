@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -17,6 +17,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 const servers: Server[] = [];
 let moduleDir: string;
 let clientModule: string;
+/** Every child started, with a promise of its exit. */
+const children = new Map<ChildProcess, Promise<void>>();
 
 beforeAll(async () => {
   // The client imports only Node built-ins, so its type-stripped form (Node's
@@ -32,6 +34,12 @@ afterAll(async () => {
 });
 
 afterEach(async () => {
+  // Reap every child before its servers (and, after the last case, its module directory) go.
+  for (const [child, exited] of children) {
+    child.kill('SIGKILL');
+    await exited;
+  }
+  children.clear();
   for (const server of servers.splice(0)) {
     server.closeAllConnections();
     await new Promise<void>(done => server.close(() => done()));
@@ -99,13 +107,35 @@ async function probe() {
   return { direct, authority };
 }
 
-async function runChild(env: Record<string, string>) {
-  const child = spawn(process.execPath, [resolve('e2e/helpers/routing-fixture/child.mjs')], { env });
+/** Below the cases' own 60 s timeout, so a stuck child fails its case instead of outliving it. */
+const CHILD_DEADLINE_MS = 30_000;
+
+async function runChild(env: Record<string, string>, testSignal: AbortSignal) {
+  const lifetime = AbortSignal.any([testSignal, AbortSignal.timeout(CHILD_DEADLINE_MS)]);
+  const child = spawn(process.execPath, [resolve('e2e/helpers/routing-fixture/child.mjs')], {
+    env, signal: lifetime, killSignal: 'SIGKILL',
+  });
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', chunk => { stdout += chunk; });
   child.stderr.on('data', chunk => { stderr += chunk; });
-  const exitCode = await new Promise<number | null>(done => child.on('close', done));
+  let startFailure: NodeJS.ErrnoException | undefined;
+  const exited = new Promise<number | null>((done) => {
+    // Without a pid the process never started; otherwise the error is the abort, followed by 'close'.
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      if (child.pid === undefined) {
+        startFailure = error;
+        done(null);
+      }
+    });
+    child.on('close', code => done(code));
+  });
+  children.set(child, exited.then(() => undefined));
+  const exitCode = await exited;
+  if (startFailure) throw new Error(`The routing child did not start: ${startFailure.code ?? startFailure.message}`);
+  if (lifetime.aborted) {
+    throw new Error(`The routing child was killed (its ${CHILD_DEADLINE_MS} ms deadline passed or the test was aborted); stderr:\n${stderr}`);
+  }
   return { exitCode, stdout, stderr, result: JSON.parse(stdout.trim().split('\n').at(-1) ?? '{}') };
 }
 
@@ -130,7 +160,7 @@ const [major, minor] = process.versions.node.split('.').map(Number) as [number, 
 const envProxyMode = major >= 24 || (major === 22 && minor >= 21);
 
 describe('privileged client routing', () => {
-  it('ignores a redirected global agent and global dispatcher, and keeps credentials out of HTTP diagnostics', async () => {
+  it('ignores a redirected global agent and global dispatcher, and keeps credentials out of HTTP diagnostics', async ({ signal }) => {
     const { password, accessToken, admin, proxy, control, env } = await scenario();
     const { exitCode, stderr, result } = await runChild({
       ...env,
@@ -138,7 +168,7 @@ describe('privileged client routing', () => {
       // The routing control's undici is backend's declared dependency.
       UNDICI_MODULE: createRequire(resolve('backend/package.json')).resolve('undici'),
       NODE_DEBUG: 'http',
-    });
+    }, signal);
     expect(exitCode, stderr).toBe(0);
     // Positive controls: an ordinary request through each global route reached the observer.
     expect(proxy.seen).toEqual([
@@ -157,7 +187,7 @@ describe('privileged client routing', () => {
 
   // Runs wherever the runtime has the mode; on CI it must run, so a CI runtime
   // without it fails here instead of skipping.
-  it.skipIf(!envProxyMode && !process.env.CI)('ignores the environment-proxy mode (skipped below Node 22.21 / 24 outside CI)', async () => {
+  it.skipIf(!envProxyMode && !process.env.CI)('ignores the environment-proxy mode (skipped below Node 22.21 / 24 outside CI)', async ({ signal }) => {
     expect(envProxyMode, `Node ${process.version} has no NODE_USE_ENV_PROXY; CI must run a runtime that does`).toBe(true);
     const { admin, proxy, control, env } = await scenario();
     const proxyURL = `http://${proxy.authority}`;
@@ -171,7 +201,7 @@ describe('privileged client routing', () => {
       https_proxy: proxyURL,
       NO_PROXY: '',
       no_proxy: '',
-    });
+    }, signal);
     expect(exitCode, stderr).toBe(0);
     // Positive control: the ordinary fetch was proxied, forwarded or tunnelled.
     expect(proxy.seen).toHaveLength(1);

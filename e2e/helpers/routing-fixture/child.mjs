@@ -20,8 +20,12 @@ if (MODE === 'global') {
   }
   http.globalAgent = new Redirecting({ keepAlive: false });
   controls.globalAgent = await new Promise((done) => {
-    http.get(`${PROBE_URL}/global-agent`, (res) => { res.resume(); res.on('end', () => done('answered')); })
-      .on('error', () => done('failed'));
+    http.get(`${PROBE_URL}/global-agent`, { signal: AbortSignal.timeout(5_000) }, (res) => {
+      res.resume();
+      res.on('end', () => done('answered'));
+      res.on('error', () => done('failed'));
+      res.on('close', () => done('failed'));
+    }).on('error', () => done('failed'));
   });
   // Global dispatcher: npm undici fills the global-dispatcher slot the built-in fetch reads.
   const { ProxyAgent, setGlobalDispatcher } = await import(pathToFileURL(UNDICI_MODULE).href);
