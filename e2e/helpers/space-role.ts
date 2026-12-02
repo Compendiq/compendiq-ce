@@ -1,8 +1,6 @@
-import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
-import { Agent, request as httpRequest, type ClientRequestArgs } from 'node:http';
-import { isIP } from 'node:net';
 import { test as base } from '@playwright/test';
 import { ciEnvironment, isLoopbackHttpOrigin } from './ci-setup';
+import { PrivilegedRequestError, privilegedClient } from './privileged-client';
 
 export interface TemporarySpaceRole {
   /**
@@ -15,25 +13,13 @@ export interface TemporarySpaceRole {
   /**
    * Settle this fixture's assignment whatever `grant()` did. Rejects, naming
    * the space, user, role and assignment, when authority may remain.
+   * Single-flight: every later call returns the first call's outcome,
+   * including its error, and sends nothing.
    */
   release(): Promise<void>;
 }
 
 type AssignmentRow = { id: number; principalType: string; principalId: string; roleId: number };
-
-type FailureKind = 'timeout' | 'connection failure' | 'unexpected status' | 'malformed response' | 'cancelled by release';
-
-/**
- * A privileged failure. Its message is built only from allowlisted parts: the
- * action, the failure kind, the expected and actual status and the fixture's
- * non-secret identity. Response bodies, parser messages and transport errors
- * are never copied, and no raw error is attached as `cause`.
- */
-class PrivilegedRequestError extends Error {
-  constructor(action: string, kind: FailureKind, status?: { expected: number; actual: number }) {
-    super(`${action} failed: ${kind}${status ? ` (expected HTTP ${status.expected}, got ${status.actual})` : ''}`);
-  }
-}
 
 function messageOf(error: unknown): string {
   // Every error this module raises is built from allowlisted parts; anything
@@ -45,116 +31,6 @@ function messageOf(error: unknown): string {
 
 /** A non-transport failure of the fixture, built from allowlisted parts only. */
 class FixtureError extends Error {}
-
-/** Largest privileged response body read; anything larger is a malformed response. */
-const MAX_RESPONSE_BYTES = 1024 * 1024;
-
-function isLoopbackAddress(address: string): boolean {
-  const v4 = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address;
-  return (isIP(v4) === 4 && v4.startsWith('127.')) || address === '::1';
-}
-
-/**
- * Name resolution for privileged requests: every address a hostname resolves
- * to must be loopback, so a `localhost` entry pointing elsewhere is refused
- * instead of followed. (Node connects to IP literals without calling it.)
- */
-export const loopbackOnlyLookup: NonNullable<ClientRequestArgs['lookup']> = (hostname, options, callback) => {
-  dnsLookup(hostname, { ...options, all: true }, (error, addresses: LookupAddress[]) => {
-    if (error) return callback(error, '', 0);
-    if (addresses.length === 0 || !addresses.every(({ address }) => isLoopbackAddress(address))) {
-      return callback(Object.assign(new Error('non-loopback resolution'), { code: 'ENOTLOOPBACK' }), '', 0);
-    }
-    if (options.all) return (callback as unknown as (e: null, a: LookupAddress[]) => void)(null, addresses);
-    callback(null, addresses[0]!.address, addresses[0]!.family);
-  });
-};
-
-class DeadlineExceeded extends Error {}
-
-/**
- * Privileged HTTP for this fixture only. Kept off Playwright's recorder (no
- * `APIRequestContext`, `request` fixture or page, whose requests, bodies,
- * headers and cookies traces record) and off every process-wide route: a
- * dedicated `http.Agent` without proxy configuration, not the global `fetch`
- * dispatcher or `http.globalAgent`, which Node's environment-proxy mode
- * (`NODE_USE_ENV_PROXY`, `HTTP_PROXY`) can send through another host even for
- * a loopback URL. Bound to one validated origin, resolved to loopback only; a
- * redirect is a failure and is not followed; one deadline covers the request
- * and the whole body; nothing is logged; no cookie jar. Calls marked
- * `cancellable` are aborted when `lifecycle` aborts.
- */
-function privilegedClient(origin: string, lifecycle: AbortSignal) {
-  const base = new URL(origin);
-  // Own agent: never `http.globalAgent`, and created without `proxyEnv`.
-  const agent = new Agent({ keepAlive: false });
-  return async function call(action: string, init: {
-    method: 'GET' | 'POST' | 'DELETE';
-    path: string;
-    bearer?: string;
-    body?: unknown;
-    expected: number;
-    timeoutMs: number;
-    readJson?: boolean;
-    cancellable?: boolean;
-  }): Promise<unknown> {
-    const url = new URL(init.path, base);
-    if (url.origin !== base.origin) throw new PrivilegedRequestError(action, 'connection failure');
-    if (init.cancellable && lifecycle.aborted) throw new PrivilegedRequestError(action, 'cancelled by release');
-    const payload = init.body === undefined ? undefined : Buffer.from(JSON.stringify(init.body));
-    let deadlineHit = false;
-    let timer: NodeJS.Timeout | undefined;
-    let response: { status: number; body: Buffer };
-    try {
-      response = await new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
-        // Dispatched synchronously within this call: no `await` precedes it.
-        const req = httpRequest(url, {
-          method: init.method,
-          agent,
-          lookup: loopbackOnlyLookup,
-          signal: init.cancellable ? lifecycle : undefined,
-          headers: {
-            ...(payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {}),
-            ...(init.bearer ? { authorization: `Bearer ${init.bearer}` } : {}),
-          },
-        }, (res) => {
-          const chunks: Buffer[] = [];
-          let size = 0;
-          res.on('data', (chunk: Buffer) => {
-            size += chunk.length;
-            if (size > MAX_RESPONSE_BYTES) req.destroy(new RangeError('response too large'));
-            else chunks.push(chunk);
-          });
-          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
-          res.on('error', reject);
-        });
-        timer = setTimeout(() => {
-          deadlineHit = true;
-          req.destroy(new DeadlineExceeded());
-        }, init.timeoutMs);
-        req.on('error', reject);
-        req.end(payload);
-      });
-    } catch (error) {
-      throw new PrivilegedRequestError(action,
-        deadlineHit ? 'timeout'
-        : init.cancellable && lifecycle.aborted ? 'cancelled by release'
-        : error instanceof RangeError ? 'malformed response'
-        : 'connection failure');
-    } finally {
-      clearTimeout(timer);
-    }
-    if (response.status !== init.expected) {
-      throw new PrivilegedRequestError(action, 'unexpected status', { expected: init.expected, actual: response.status });
-    }
-    if (!init.readJson) return undefined;
-    try {
-      return JSON.parse(response.body.toString('utf8'));
-    } catch {
-      throw new PrivilegedRequestError(action, 'malformed response');
-    }
-  };
-}
 
 /**
  * Admin credentials for privileged fixture setup, released only for a
@@ -220,6 +96,7 @@ const GRANT_OPERATION_MS = 30_000;
  * accepts a token, keeps a credential or dispatches a privileged write; the
  * closed check sits immediately before the grant POST with no `await` between
  * them. A POST already dispatched when `release()` starts is settled as above.
+ * Settlement runs once; later `release()` calls return its outcome.
  */
 export function temporarySpaceRole(options: {
   baseURL: string | undefined;
@@ -242,6 +119,7 @@ export function temporarySpaceRole(options: {
   let roleId: number | undefined;
   let posted = false;
   let assignmentId: number | undefined;
+  let settlement: Promise<void> | undefined;
   const cancelled = (action: string) => new PrivilegedRequestError(action, 'cancelled by release');
   const identity = () =>
     `space ${spaceKey}, user ${userId}, role ${role}${roleId === undefined ? '' : ` #${roleId}`}, assignment ${assignmentId === undefined ? 'unknown' : `#${assignmentId}`}`;
@@ -328,65 +206,69 @@ export function temporarySpaceRole(options: {
       }
     },
 
-    async release() {
+    release() {
+      if (settlement) return settlement;
       // First and synchronous: close, cancel every pre-write request, drop the password.
       closed = true;
       lifecycle.abort();
       credentials = undefined;
-      try {
-        if (!posted) return;
-        if (assignmentId !== undefined) {
-          // Confirmed by the grant response; still delete only what the list
-          // shows for exactly this principal and role.
-          const confirmedId = assignmentId;
+      settlement = (async () => {
+        try {
+          if (!posted) return;
+          if (assignmentId !== undefined) {
+            // Confirmed by the grant response; still delete only what the list
+            // shows for exactly this principal and role.
+            const confirmedId = assignmentId;
+            try {
+              const rows = await principalRows(timeout);
+              if (!rows.some((row) => row.id === confirmedId && row.roleId === roleId)) {
+                throw new FixtureError(`assignment #${confirmedId} is not listed for this principal and role; nothing deleted`);
+              }
+              await deleteAssignment(confirmedId, 'The revoke');
+            } catch (error) {
+              throw new FixtureError(`Revoking ${role} failed (${identity()}): ${messageOf(error)}`);
+            }
+            return;
+          }
+          const failures: unknown[] = [];
+          let settled = false;
           try {
             const rows = await principalRows(timeout);
-            if (!rows.some((row) => row.id === confirmedId && row.roleId === roleId)) {
-              throw new FixtureError(`assignment #${confirmedId} is not listed for this principal and role; nothing deleted`);
+            for (const row of rows) {
+              if (row.roleId !== roleId) {
+                failures.push(new FixtureError(`Assignment #${row.id} of the fixture principal has role #${row.roleId}, not ${role}; left in place.`));
+                continue;
+              }
+              assignmentId = row.id;
+              await deleteAssignment(row.id, `Revoking reconciled assignment #${row.id}`);
             }
-            await deleteAssignment(confirmedId, 'The revoke');
-          } catch (error) {
-            throw new FixtureError(`Revoking ${role} failed (${identity()}): ${messageOf(error)}`);
-          }
-          return;
-        }
-        const failures: unknown[] = [];
-        let settled = false;
-        try {
-          const rows = await principalRows(timeout);
-          for (const row of rows) {
-            if (row.roleId !== roleId) {
-              failures.push(new FixtureError(`Assignment #${row.id} of the fixture principal has role #${row.roleId}, not ${role}; left in place.`));
-              continue;
-            }
-            assignmentId = row.id;
-            await deleteAssignment(row.id, `Revoking reconciled assignment #${row.id}`);
-          }
-          settled = rows.length > 0 && failures.length === 0 && (await principalRows(timeout)).length === 0;
-        } catch (error) {
-          failures.push(error);
-        }
-        if (!settled) {
-          // No committed row was seen and removed: the write may still land.
-          // Remove the principal so any such assignment belongs to no account.
-          try {
-            await call(`Deleting the fixture principal ${userId}`, {
-              method: 'DELETE', path: `/api/admin/users/${encodeURIComponent(userId)}`, bearer, expected: 204, timeoutMs: timeout,
-            });
+            settled = rows.length > 0 && failures.length === 0 && (await principalRows(timeout)).length === 0;
           } catch (error) {
             failures.push(error);
           }
+          if (!settled) {
+            // No committed row was seen and removed: the write may still land.
+            // Remove the principal so any such assignment belongs to no account.
+            try {
+              await call(`Deleting the fixture principal ${userId}`, {
+                method: 'DELETE', path: `/api/admin/users/${encodeURIComponent(userId)}`, bearer, expected: 204, timeoutMs: timeout,
+              });
+            } catch (error) {
+              failures.push(error);
+            }
+          }
+          if (failures.length > 0) {
+            // Name every failure in the message itself (allowlisted parts only).
+            throw new FixtureError(
+              `Settling an ambiguous grant left work for a human (${identity()}):\n${failures.map((failure) => `- ${messageOf(failure)}`).join('\n')}`,
+            );
+          }
+        } finally {
+          bearer = undefined;
+          credentials = undefined;
         }
-        if (failures.length > 0) {
-          // Name every failure in the message itself (allowlisted parts only).
-          throw new FixtureError(
-            `Settling an ambiguous grant left work for a human (${identity()}):\n${failures.map((failure) => `- ${messageOf(failure)}`).join('\n')}`,
-          );
-        }
-      } finally {
-        bearer = undefined;
-        credentials = undefined;
-      }
+      })();
+      return settlement;
     },
   };
 }

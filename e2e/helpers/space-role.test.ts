@@ -2,7 +2,8 @@ import type * as Dns from 'node:dns';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { loopbackOnlyLookup, temporarySpaceRole } from './space-role';
+import { loopbackOnlyLookup } from './privileged-client';
+import { temporarySpaceRole } from './space-role';
 
 // The helper resolves names through `node:dns` `lookup`. A case may make
 // `localhost` resolve to chosen addresses; every other name, and every case
@@ -437,6 +438,33 @@ describe('temporary space role fixture', () => {
     await role.release();
     await expect(role.grant()).rejects.toThrow(/^grant\(\) after release\(\) is refused \(space INLINE1, user user-1, role viewer, assignment unknown\)\.$/);
     expect(calls).toEqual([]);
+  });
+
+  // A test may release early; the fixture's own teardown then calls release() again.
+  it('replays a successful settlement to every later release() without a request', async () => {
+    const { calls, rows, baseURL } = await adminServer({ rows: [UNRELATED] });
+    const role = fixtureRole(baseURL);
+    await role.grant();
+    const first = role.release();
+    expect(role.release()).toBe(first);
+    await first;
+    const settled = [...calls];
+    await role.release();
+    expect(calls).toEqual(settled);
+    expect(settlementCalls(calls)).toEqual(['GET /api/spaces/INLINE1/roles', 'DELETE /api/spaces/INLINE1/roles/41']);
+    expect(rows).toEqual([UNRELATED]);
+  });
+
+  it('replays a failed settlement, error included, to every later release() without a request', async () => {
+    const { calls, baseURL } = await adminServer({ revoke: 500 });
+    const role = fixtureRole(baseURL);
+    await role.grant();
+    const failure = await role.release().then(() => null, (error: Error) => error);
+    expect(failure?.message).toMatch(/^Revoking viewer failed \(space INLINE1, user user-1, role viewer #5, assignment #41\): The revoke failed: unexpected status \(expected HTTP 200, got 500\)$/);
+    const settled = [...calls];
+    const again = await role.release().then(() => null, (error: Error) => error);
+    expect(again).toBe(failure);
+    expect(calls).toEqual(settled);
   });
 
   it('still settles a grant POST that was in flight when release() started', async () => {
