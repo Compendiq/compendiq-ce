@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
 // Privileged HTTP for the E2E space-role fixture (`space-role.ts`). Imports
 // only Node built-ins, so a bare Node process can load it on its own.
 
-type FailureKind = 'timeout' | 'connection failure' | 'unexpected status' | 'malformed response' | 'cancelled by release';
+type FailureKind = 'timeout' | 'connection failure' | 'unexpected status' | 'malformed response' | 'response too large' | 'cancelled by release';
 
 /**
  * A privileged failure. Its message is built only from allowlisted parts: the
@@ -50,6 +50,9 @@ export interface PrivilegedCall {
   cancellable?: boolean;
 }
 
+/** Largest privileged response body accepted, retained or not; more is a `response too large` failure. */
+export const MAX_RESPONSE_BYTES = 1024 * 1024;
+
 /**
  * Privileged HTTP bound to one validated origin. Kept off Playwright's
  * recorder (no `APIRequestContext`, `request` fixture or page, whose requests,
@@ -65,9 +68,12 @@ export interface PrivilegedCall {
  * Every call settles by its deadline whatever the transport does: the
  * deadline rejects the call and destroys the request. A protocol upgrade, a
  * close before a complete response, and a status other than the expected one
- * are failures; a non-expected response's body is never read.
+ * are failures; a non-expected response's body is never read. An expected
+ * body counts against `maxResponseBytes`; only a `readJson` call keeps its
+ * chunks, a status-only call drains them. Everything that can fail runs
+ * before the call is settled, so every failure is a sanitized rejection.
  */
-export function privilegedClient(origin: string, lifecycle: AbortSignal) {
+export function privilegedClient(origin: string, lifecycle: AbortSignal, maxResponseBytes = MAX_RESPONSE_BYTES) {
   const base = new URL(origin);
   // Own agent: never `http.globalAgent`, and created without `proxyEnv`.
   const agent = new Agent({ keepAlive: false });
@@ -76,19 +82,22 @@ export function privilegedClient(origin: string, lifecycle: AbortSignal) {
     if (url.origin !== base.origin) throw new PrivilegedRequestError(action, 'connection failure');
     if (init.cancellable && lifecycle.aborted) throw new PrivilegedRequestError(action, 'cancelled by release');
     const payload = init.body === undefined ? undefined : Buffer.from(JSON.stringify(init.body));
-    const body = await new Promise<Buffer>((resolve, reject) => {
+    return new Promise<unknown>((resolve, reject) => {
       let settled = false;
       let responded = false;
+      // After `settled` is set only non-throwing steps run: clear the timer, deliver, destroy.
       const finish = (outcome: () => void) => {
         if (settled) return;
         settled = true;
         clearTimeout(deadline);
-        req.destroy();
         outcome();
+        req.destroy();
       };
-      const fail = (kind: FailureKind, actual?: number) => finish(() => reject(new PrivilegedRequestError(
-        action, kind, actual === undefined ? undefined : { expected: init.expected, actual },
-      )));
+      const fail = (kind: FailureKind, actual?: number) => {
+        if (settled) return;
+        const error = new PrivilegedRequestError(action, kind, actual === undefined ? undefined : { expected: init.expected, actual });
+        finish(() => reject(error));
+      };
       // Created synchronously within this call (no `await` precedes it), with no headers in the options.
       const req = httpRequest(url, {
         method: init.method,
@@ -98,9 +107,26 @@ export function privilegedClient(origin: string, lifecycle: AbortSignal) {
       }, (res) => {
         responded = true;
         if (res.statusCode !== init.expected) return fail('unexpected status', res.statusCode ?? 0);
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => finish(() => resolve(Buffer.concat(chunks))));
+        // Kept only when the body is parsed; a status-only call drains without retaining.
+        const chunks: Buffer[] | undefined = init.readJson ? [] : undefined;
+        let size = 0;
+        res.on('data', (chunk: Buffer) => {
+          if (settled) return;
+          size += chunk.length;
+          if (size > maxResponseBytes) return fail('response too large');
+          chunks?.push(chunk);
+        });
+        res.on('end', () => {
+          if (settled) return;
+          if (!chunks) return finish(() => resolve(undefined));
+          let value: unknown;
+          try {
+            value = JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
+          } catch {
+            return fail('malformed response');
+          }
+          finish(() => resolve(value));
+        });
         res.on('error', () => fail('connection failure'));
         res.on('close', () => fail('connection failure'));
       });
@@ -123,11 +149,5 @@ export function privilegedClient(origin: string, lifecycle: AbortSignal) {
         fail('connection failure');
       }
     });
-    if (!init.readJson) return undefined;
-    try {
-      return JSON.parse(body.toString('utf8'));
-    } catch {
-      throw new PrivilegedRequestError(action, 'malformed response');
-    }
   };
 }
