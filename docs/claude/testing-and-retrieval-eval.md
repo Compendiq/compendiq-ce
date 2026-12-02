@@ -511,19 +511,11 @@ alt and no caption, and no query may restate a manifest caption — a page that
 captions its own figures is answerable from text alone, so a leg measured on it
 scores a win it did not earn. Each page pins a `textSha256` and each image the
 upstream Commons `sha1`, because a revision id renders through the CURRENT
-templates and never pinned the pictures at all. Pinned rebuilds compare images
-by decoded pixels (format, size, RGB values), never encoded bytes: Pillow's
-bundled zlib differs per platform, and source hashes do not pin thumbnail
-renderers or Pillow. The vendored corpus is canonical (#2057): reviewed upstream
-drift is accepted only as exact before/after pairs in
-`tools/eval-corpus-images/accepted-drift.json`, so a further changed number
-still fails. A pinned run refuses an uncommitted or inconsistent corpus before
-fetching and never writes it: a failed run leaves its output in
-`corpus-de-images.staging/`, and re-running cannot accept drift. PR Check runs
-the builder's offline `test_build` (job `eval-corpus-tools`). Encoder upgrades
-that change pixels go through the controlled refresh in
-`tools/eval-corpus-images/README.md` (image inspection, label revalidation,
-then the fixture's manifest digest).
+templates and never pinned the pictures at all. Pinned rebuilds compare decoded
+pixels, never encoded bytes. The vendored corpus is canonical: reviewed upstream
+drift is accepted only as exact pairs in
+`tools/eval-corpus-images/accepted-drift.json`, and pinned runs never write it.
+Detail and controlled encoder refresh: `tools/eval-corpus-images/README.md`.
 `corpus-de-images.test.ts` pins the wiring, captions, licence allow-list, named
 and uncut authors, credits and body shas.
 `fixture-de-images.json` has its own schema and loader (never a
