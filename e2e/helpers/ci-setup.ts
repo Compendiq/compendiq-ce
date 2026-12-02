@@ -10,6 +10,14 @@ const CI_SETTINGS = {
 
 const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
 
+/** The only application origin privileged E2E setup may target: plain HTTP on loopback, no path or credentials. */
+export function isLoopbackHttpOrigin(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const app = new URL(value);
+  return app.protocol === 'http:' && LOOPBACK_HOSTS.includes(app.hostname) && app.pathname === '/'
+    && !app.username && !app.password && !app.search && !app.hash;
+}
+
 async function requireSuccess(response: APIResponse, action: string): Promise<void> {
   if (!response.ok()) {
     throw new Error(`${action} failed: HTTP ${response.status()} ${await response.text()}`);
@@ -28,10 +36,8 @@ export function ciEnvironment() {
   if (!baseURL || !postgresURL || !username || !password) {
     throw new Error('CI provisioning requires E2E_BASE_URL, POSTGRES_URL, COLLAB_E2E_ADMIN and COLLAB_E2E_PASSWORD.');
   }
-  const app = new URL(baseURL);
   const database = new URL(postgresURL);
-  if (app.protocol !== 'http:' || !LOOPBACK_HOSTS.includes(app.hostname) || app.pathname !== '/'
-    || app.username || app.password || app.search || app.hash
+  if (!isLoopbackHttpOrigin(baseURL)
     || !['postgres:', 'postgresql:'].includes(database.protocol)
     || !LOOPBACK_HOSTS.includes(database.hostname) || database.pathname !== '/kb_e2e') {
     throw new Error('Refusing CI provisioning: require a loopback HTTP origin and the disposable loopback kb_e2e database.');
