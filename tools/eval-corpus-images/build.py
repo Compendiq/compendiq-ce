@@ -36,8 +36,8 @@ Three rules do the real work.
    carries script/XXE risk.
 
 Determinism uses five checks: the page text against `textSha256`, the upstream
-Commons image `sha1`, the decoded pixels of every image against the committed
-file, the inventory against the manifest, and the total image budget. The
+Commons image `sha1`, the decoded pixels of every image whose bytes differ from
+the committed file, the inventory against the manifest, and the total image budget. The
 revision id selects a wikitext revision; it is not a check itself. Before any
 request, a pinned run verifies the corpus it compares against: every page
 hashes to its `textSha256`, every image matches its manifest entry, and git
@@ -59,7 +59,8 @@ in the manifest to notice it. So each image records the upstream `sha1`, and a
 pinned run reports every file whose sha1 has moved and exits non-zero.
 
 The upstream sha1 does not pin Commons' thumbnail renderer or Pillow's output.
-A pinned run therefore also decodes every regenerated image and compares its
+A pinned run therefore also decodes every regenerated image whose bytes differ
+from the committed file (a byte-identical one needs no decoding) and compares its
 pixels (format, size and RGB values, `pixel_digest`) with the committed file.
 Encoded BYTES are not compared: Pillow's PNG writer deflates through the zlib
 its wheel bundles (zlib-ng on macOS, zlib 1.2.13 on manylinux), so identical
@@ -1918,8 +1919,9 @@ bytes names the page and exits non-zero.
 Commons serves current source files: each image records the upstream `sha1`,
 and a changed sha1 makes the build exit non-zero. The source hash does not pin
 the thumbnail renderer or the local encoder, so a plain build also decodes every
-regenerated image and compares its format, size and pixels with the committed
-file. Encoded bytes are not compared — PNG deflate output depends on the zlib
+regenerated image whose bytes differ from the committed file and compares its
+format, size and pixels with it; a byte-identical image needs no decoding. A
+byte difference alone does not fail — PNG deflate output depends on the zlib
 Pillow bundles per platform — and an image whose pixels reproduce keeps its
 committed bytes. Upstream drift reviewed and deliberately not absorbed is
 listed as exact digest pairs in `tools/eval-corpus-images/accepted-drift.json`;

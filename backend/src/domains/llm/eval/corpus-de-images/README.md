@@ -64,8 +64,9 @@ bytes names the page and exits non-zero.
 Commons serves current source files: each image records the upstream `sha1`,
 and a changed sha1 makes the build exit non-zero. The source hash does not pin
 the thumbnail renderer or the local encoder, so a plain build also decodes every
-regenerated image and compares its format, size and pixels with the committed
-file. Encoded bytes are not compared — PNG deflate output depends on the zlib
+regenerated image whose bytes differ from the committed file and compares its
+format, size and pixels with it; a byte-identical image needs no decoding. A
+byte difference alone does not fail — PNG deflate output depends on the zlib
 Pillow bundles per platform — and an image whose pixels reproduce keeps its
 committed bytes. Upstream drift reviewed and deliberately not absorbed is
 listed as exact digest pairs in `tools/eval-corpus-images/accepted-drift.json`;
