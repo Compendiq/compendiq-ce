@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { PoolClient } from 'pg';
 import {
-  setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable, laterFunctionRedefinitions,
+  setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable, laterFunctionRedefinitions, holdLease,
 } from '../../../../test-db-helper.js';
 import { getPool, query } from '../../postgres.js';
 
@@ -49,6 +49,9 @@ describe.skipIf(!dbAvailable)('Migration 136 — frozen AI policy label table (#
       // The migrated definitions, whatever state this file received: 136 and
       // its rewriters applied in order inside a transaction that is rolled back.
       const client = await getPool().connect();
+      // A lost connection rejects the pending statement AND emits 'error' on
+      // the client; the lease handles the event for as long as it is held.
+      const lease = holdLease(client);
       let migrated: string[] = [];
       let failed: unknown;
       try {
@@ -66,9 +69,10 @@ describe.skipIf(!dbAvailable)('Migration 136 — frozen AI policy label table (#
       } catch (err) {
         rollbackFailed = err;
       } finally {
-        // Always released, so teardownTestDb()'s pool.end() never waits on it;
-        // a client whose ROLLBACK failed is retired, never reused.
-        client.release(rollbackFailed !== undefined);
+        // Always released, exactly once, so teardownTestDb()'s pool.end()
+        // never waits on it; a client whose ROLLBACK failed, or that saw a
+        // transport error, is retired, never reused.
+        lease.release(rollbackFailed !== undefined);
       }
       if (failed !== undefined && rollbackFailed !== undefined) {
         throw new AggregateError([failed, rollbackFailed],

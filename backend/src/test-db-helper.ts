@@ -180,6 +180,27 @@ export class AbandonedResetError extends Error {
 }
 
 /**
+ * Lease-lifetime error handling for an explicitly checked-out client. pg-pool
+ * removes its idle 'error' listener at checkout, and only pool.query()
+ * installs one for its own call; a connection lost while the client is leased
+ * both rejects the pending statement and emits 'error' on the client, which
+ * without a listener is an uncaught exception. Call right after connect().
+ * `release()` removes the listener and returns the client exactly once —
+ * retired if it saw a transport error, or if the caller asks for that.
+ */
+export function holdLease(client: PoolClient): { release(retire?: Error | boolean): void } {
+  let lost: Error | undefined;
+  const onError = (err: Error) => { lost ??= err; };
+  client.on('error', onError);
+  return {
+    release(retire) {
+      client.off('error', onError);
+      client.release(lost ?? retire);
+    },
+  };
+}
+
+/**
  * Empty every public table except `_migrations` in ONE `TRUNCATE` statement.
  * Sequences are deliberately NOT restarted: ids climb across the files that
  * share a worker database, and tests rely on that.
@@ -248,14 +269,9 @@ export async function truncateAllTables(): Promise<void> {
     } catch (err) {
       throw fence?.aborted ? new AbandonedResetError({ cause: err }) : err;
     }
-    // A leased client has no 'error' listener: pg-pool removes its idle one
-    // at checkout, and only pool.query() installs one for its own call. A
-    // connection lost during the lease both rejects the statement and emits
-    // 'error' on the client, which would otherwise be an uncaught exception.
-    // Held for the whole lease; a transport error retires the client.
-    let lost: Error | undefined;
-    const onLeaseError = (err: Error) => { lost ??= err; };
-    client.on('error', onLeaseError);
+    // Held for the whole lease: a lost connection must not surface as an
+    // uncaught 'error' on top of the rejected statement (see holdLease).
+    const lease = holdLease(client);
     let abandonedBeforeDispatch = false;
     let failed: unknown;
     try {
@@ -268,9 +284,8 @@ export async function truncateAllTables(): Promise<void> {
     } catch (err) {
       failed = err;
     } finally {
-      client.off('error', onLeaseError);
       // A server error leaves the connection usable; anything else retires it.
-      client.release(lost ?? (failed instanceof Error && !(failed instanceof pg.DatabaseError) ? failed : undefined));
+      lease.release(failed instanceof Error && !(failed instanceof pg.DatabaseError) ? failed : undefined);
     }
     if (abandonedBeforeDispatch) throw new AbandonedResetError({ cause: lastErr });
     // Post-completion check. The statement may already have emptied the
