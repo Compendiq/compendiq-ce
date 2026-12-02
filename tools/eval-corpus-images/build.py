@@ -105,7 +105,8 @@ first build, refuses, and prints how to restore or promote — it never promotes
 an unreviewed staging tree itself. Any refusal before promotion leaves the
 corpus untouched and, once built, the refresh in staging. The image budget is
 checked after promotion: an over-budget `--update` exits 1 with the refresh in
-place and the old tree in `.previous` (restore it from there to undo). Every
+place and, when it replaced a corpus, the old tree in `.previous` (restore it
+from there to undo); an over-budget first build has no old tree to restore. Every
 writing run first refuses a corpus, staging or `.previous` root that is a
 symbolic link or overlaps another, before anything is deleted or created.
 A real first build (no corpus, no staging,
@@ -1142,11 +1143,11 @@ def lost_since(manifest: dict[str, Any], pages: list[dict[str, Any]]) -> list[st
     return lost
 
 
-#: The encodings this builder writes (`encode`: an opaque palette PNG or an RGB
-#: JPEG, flattened onto white) and the only ones `pixel_digest` represents
-#: exactly. Anything else — an alpha channel, a `tRNS` chunk, 16-bit samples,
-#: greyscale — would be normalised away by the RGB conversion, so it is
-#: refused rather than digested.
+#: The encodings this builder writes (`encode`: an opaque, single-frame palette
+#: PNG or an RGB JPEG, flattened onto white) and the only ones `pixel_digest`
+#: represents exactly. Anything else — an alpha channel, a `tRNS` chunk, 16-bit
+#: samples, greyscale, a second frame — would be normalised away by the RGB
+#: conversion of frame one, so it is refused rather than digested.
 SUPPORTED_IMAGE_MODES = {("PNG", "P"), ("JPEG", "RGB")}
 
 
@@ -1155,17 +1156,24 @@ def unsupported_image(data: bytes) -> str | None:
     with Image.open(io.BytesIO(data)) as img:
         shape = (img.format, img.mode)
         transparent = "transparency" in img.info
-    if shape in SUPPORTED_IMAGE_MODES and not transparent:
+        frames = getattr(img, "n_frames", 1)
+    if shape in SUPPORTED_IMAGE_MODES and not transparent and frames == 1:
         return None
-    return f"{shape[0]} mode {shape[1]}" + (" with transparency" if transparent else "")
+    return (
+        f"{shape[0]} mode {shape[1]}"
+        + (" with transparency" if transparent else "")
+        + (f" with {frames} frames" if frames != 1 else "")
+    )
 
 
 def pixel_digest(data: bytes) -> str:
     """SHA-256 over what a viewer sees: container format, size and decoded pixels.
 
-    Defined only for `SUPPORTED_IMAGE_MODES` and refuses anything else, because
-    the RGB expansion below would hide an alpha channel, a `tRNS` chunk or the
-    low byte of a 16-bit sample. Within that set it is exact: two PNGs that
+    Defined only for single-frame `SUPPORTED_IMAGE_MODES` and refuses anything
+    else, because the RGB expansion of frame one below would hide an alpha
+    channel, a `tRNS` chunk, the low byte of a 16-bit sample or a later frame.
+    `reconcile` calls it only for byte-different images: a byte-identical file
+    is accepted without decoding. Within that set it is exact: two PNGs that
     differ only in deflate output or palette order digest alike, while one
     changed pixel, a resize or a PNG -> JPEG switch does not. PNG decoding is
     lossless; JPEG decoding goes through the libjpeg-turbo the pinned Pillow
@@ -1280,14 +1288,27 @@ def tree_digest(base: Path) -> str:
     return digest.hexdigest()
 
 
+def same_directory(a: Path, b: Path) -> bool:
+    """Whether `a` and `b` are one directory by device and inode; False if either is missing."""
+    try:
+        first, second = a.stat(), b.stat()
+    except FileNotFoundError:
+        return False
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
 def root_overlaps(roots: dict[str, Path]) -> list[str]:
     """Why the corpus, staging and `.previous` roots are unsafe to clean up or rename.
 
     The builder deletes staging at the start of every writing run and renames
     the corpus to `.previous` on promotion. If one root is a symbolic link
-    (dangling or not), or two resolve to the same directory or one inside the
-    other, that deletion or rename can hit the corpus itself. Empty when all
-    three are distinct, non-nested and not links.
+    (dangling or not), two resolve to the same name or one inside the other, or
+    two existing roots are one directory by device and inode (a second mount of
+    it, a case-insensitive spelling), that deletion or rename can hit the corpus
+    itself. Empty when all three are distinct, non-nested and not links.
+
+    Limit: a parent or child directory mounted a second time elsewhere nests
+    one root inside another without either name or root identity showing it.
     """
     problems = [f"{label} {path} is a symbolic link" for label, path in roots.items() if path.is_symlink()]
     resolved: dict[str, Path] = {}
@@ -1302,6 +1323,11 @@ def root_overlaps(roots: dict[str, Path]) -> list[str]:
             a, b = resolved[first], resolved[second]
             if a == b or a.is_relative_to(b) or b.is_relative_to(a):
                 problems.append(f"{first} {roots[first]} and {second} {roots[second]} overlap ({a}, {b})")
+            elif same_directory(roots[first], roots[second]):
+                problems.append(
+                    f"{first} {roots[first]} and {second} {roots[second]} overlap: "
+                    "one directory under two names (same device and inode)"
+                )
     return problems
 
 

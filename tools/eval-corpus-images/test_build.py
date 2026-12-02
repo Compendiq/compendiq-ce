@@ -36,6 +36,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -171,9 +172,30 @@ class PixelDigest(unittest.TestCase):
         # Each of these digested equal to a different image, or differently from
         # the same one, before the refusal (review A-7).
         for label, data in unsupported_pngs().items():
-            with self.subTest(label), self.assertRaises(ValueError) as refused:
+            with self.subTest(label):
+                with self.assertRaises(ValueError) as refused:
+                    pixel_digest(data)
+                self.assertIn(label, str(refused.exception))
+
+    def test_a_later_frame_cannot_hide_behind_frame_one(self):
+        # Review R2-7: these differ only in frame two and digested equal.
+        one, two = animated(png(PIXELS), 1), animated(png(PIXELS), 2)
+        self.assertNotEqual(one, two)
+        for data in (one, two):
+            with self.assertRaises(ValueError) as refused:
                 pixel_digest(data)
-            self.assertIn(label, str(refused.exception))
+            self.assertIn("PNG mode P with 2 frames", str(refused.exception))
+
+
+def animated(still: bytes, step: int) -> bytes:
+    """`still` as frame one of a two-frame APNG whose frame two recolours one pixel."""
+    with Image.open(io.BytesIO(still)) as img:
+        first = img.copy()
+    second = first.copy()
+    second.putpixel((0, 0), (first.getpixel((0, 0)) + step) % 16)
+    buf = io.BytesIO()
+    first.save(buf, format="PNG", save_all=True, append_images=[second], duration=100, loop=0)
+    return buf.getvalue()
 
 
 def unsupported_pngs() -> dict[str, bytes]:
@@ -190,7 +212,26 @@ def unsupported_pngs() -> dict[str, bytes]:
         "PNG mode P with transparency": save(rgb.quantize(colors=1), transparency=0),  # tRNS on a palette
         "PNG mode I;16": save(Image.new("I;16", (4, 4), 500)),
         "PNG mode RGBA": save(rgb.convert("RGBA")),
+        "PNG mode P with 2 frames": animated(png(PIXELS), 1),
     }
+
+
+def isolated_git_env() -> dict[str, str]:
+    """An allowlisted environment for git in these tests.
+
+    Git hooks export GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE; inherited, they
+    would send a test's `git add`/`commit` (and the builder's `git status`) to
+    another repository. Only PATH and the platform's temp/system variables pass.
+    """
+    keep = {name: os.environ[name] for name in ("PATH", "SYSTEMROOT", "TMPDIR") if name in os.environ}
+    return {**keep, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def case_insensitive_tmp() -> bool:
+    """Whether the temporary filesystem treats `probe` and `PROBE` as one name (macOS default)."""
+    with tempfile.TemporaryDirectory() as base:
+        (Path(base) / "probe").mkdir()
+        return (Path(base) / "PROBE").exists()
 
 
 def sha256(data: bytes) -> str:
@@ -335,6 +376,16 @@ class Reconcile(unittest.TestCase):
                 self.assertIn(f"rebuilt {label}", verdict.unsupported[0])
                 self.assertEqual(self.staged(self.IMG), data)
 
+    def test_an_animation_over_the_committed_still_is_not_an_encoder_difference(self):
+        # Frame one decodes to the committed pixels; before R2-7 this was "re-encoded".
+        rebuilt = animated(self.old_image, 1)
+        _, verdict = self.run_build(self.TEXT, rebuilt)
+        self.assertEqual(verdict.reencoded, [])
+        self.assertEqual(len(verdict.unsupported), 1)
+        self.assertTrue(verdict.unsupported[0].startswith(f"{self.IMG} ("))
+        self.assertTrue(verdict.unsupported[0].endswith("): rebuilt PNG mode P with 2 frames"))
+        self.assertEqual(self.staged(self.IMG), rebuilt)
+
 
 class PinnedRun(unittest.TestCase):
     """`main()` end to end, with canned article builds in place of the network.
@@ -409,8 +460,9 @@ class PinnedRun(unittest.TestCase):
 
     def run_build(self, *args: str) -> tuple[int, str]:
         err = io.StringIO()
+        # The builder's own `git status` runs with the same allowlisted environment.
         with mock.patch.object(sys, "argv", ["build.py", *args]), contextlib.redirect_stdout(io.StringIO()), \
-                contextlib.redirect_stderr(err):
+                contextlib.redirect_stderr(err), mock.patch.dict(os.environ, isolated_git_env(), clear=True):
             code = build.main()
         return code, err.getvalue().replace(str(self.root), "<tmp>")
 
@@ -497,7 +549,7 @@ class PinnedRun(unittest.TestCase):
     def git(self, *args: str) -> None:
         subprocess.run(
             ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
-            cwd=self.root, check=True, capture_output=True,
+            cwd=self.root, check=True, capture_output=True, env=isolated_git_env(),
         )
 
     def commit_corpus(self) -> None:
@@ -742,6 +794,86 @@ class PinnedRun(unittest.TestCase):
             for args in ((), ("--update",)):
                 with self.subTest(layout=label, args=args):
                     self.assert_aliased_layout_is_refused(label, make, args, with_git=True)
+
+    @unittest.skipUnless(case_insensitive_tmp(), "needs a case-insensitive temporary filesystem")
+    def test_one_directory_under_two_spellings_is_refused(self):
+        # Review R2-1 without a symlink or a mount: distinct names, one inode.
+        def staging_is_the_corpus_in_capitals():
+            patcher = mock.patch.object(build, "STAGING_DIR", self.corpus.with_name(self.corpus.name.upper()))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            return self.corpus
+
+        for with_git in (False, True) if shutil.which("git") else (False,):
+            for args in ((), ("--update",)):
+                with self.subTest(args=args, with_git=with_git):
+                    self.assert_aliased_layout_is_refused(
+                        "corpus in capitals", staging_is_the_corpus_in_capitals, args, with_git=with_git
+                    )
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_git_ignores_a_hook_s_repository_variables(self):
+        # Review R2-3: a hook's GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE must not
+        # receive the test's commits or the builder's status refresh.
+        sentinel = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, sentinel, True)
+        (sentinel / "kept.txt").write_text("sentinel")
+        for args in (("init", "-q"), ("add", "kept.txt")):
+            subprocess.run(["git", *args], cwd=sentinel, env=isolated_git_env(), check=True, capture_output=True)
+        shutil.copyfile(sentinel / ".git" / "index", sentinel / "external-index")
+        before = {str(p.relative_to(sentinel)): p.read_bytes() for p in sentinel.rglob("*") if p.is_file()}
+        hook = {
+            "GIT_DIR": str(sentinel / ".git"),
+            "GIT_WORK_TREE": str(sentinel),
+            "GIT_INDEX_FILE": str(sentinel / "external-index"),
+        }
+        with mock.patch.dict(os.environ, hook):
+            self.commit_corpus()
+            code, err = self.run_build()
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("cannot attest", err)
+        after = {str(p.relative_to(sentinel)): p.read_bytes() for p in sentinel.rglob("*") if p.is_file()}
+        self.assertEqual(after, before, "a hook's repository received the test's git writes")
+
+
+class RootOverlaps(unittest.TestCase):
+    """`root_overlaps` itself, for layouts no unprivileged test can build everywhere."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.roots = {name: self.base / name for name in ("corpus", "staging", "previous")}
+
+    def test_same_directory_compares_device_and_inode(self):
+        for path in self.roots.values():
+            path.mkdir()
+        corpus = self.roots["corpus"]
+        self.assertTrue(build.same_directory(corpus, self.base / "staging" / ".." / "corpus"))
+        self.assertFalse(build.same_directory(corpus, self.roots["staging"]))
+        self.assertFalse(build.same_directory(corpus, self.base / "missing"))
+
+    def test_one_directory_by_identity_is_an_overlap(self):
+        for path in self.roots.values():
+            path.mkdir()
+        self.assertEqual(build.root_overlaps(self.roots), [])
+        # A second mount of the corpus at the staging path: distinct, non-nested
+        # names that stat to one device and inode (review R2-1's Docker control).
+        mounted = {self.roots["corpus"], self.roots["staging"]}
+        with mock.patch.object(build, "same_directory", side_effect=lambda a, b: {a, b} == mounted):
+            problems = build.root_overlaps(self.roots)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("corpus", problems[0])
+        self.assertIn("staging", problems[0])
+        self.assertIn("same device and inode", problems[0])
+
+    def test_distinct_roots_below_a_symlinked_ancestor_are_accepted(self):
+        (self.base / "real" / "project").mkdir(parents=True)
+        (self.base / "linked").symlink_to(self.base / "real", target_is_directory=True)
+        via = self.base / "linked" / "project"
+        roots = {name: via / name for name in ("corpus", "staging", "previous")}
+        roots["corpus"].mkdir()
+        roots["staging"].mkdir()
+        self.assertEqual(build.root_overlaps(roots), [])
 
 
 class AcceptedDriftRecord(unittest.TestCase):

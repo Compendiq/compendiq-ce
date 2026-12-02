@@ -74,9 +74,12 @@ deletes either tree itself. A real first build — no corpus, no staging, no
 
 Before cleaning up or creating anything, every run except `--probe` refuses
 when `corpus-de-images/` or its `.staging`/`.previous` sibling is a symbolic
-link (dangling or not), or two of the three resolve to the same directory or
-one inside the other: deleting staging or renaming the corpus would then reach
-the corpus.
+link (dangling or not), two of the three resolve to the same directory or one
+inside the other, or two existing ones are one directory by device and inode (a
+second mount of it, a case-insensitive spelling): deleting staging or renaming
+the corpus would then reach the corpus. Overlap created by mounting a parent or
+child directory a second time elsewhere cannot be detected, so do not build
+inside such a layout.
 
 **A pinned run never writes the corpus.** Before its first request it refuses
 a corpus with modified, untracked or ignored files (`git status`) or one that
@@ -131,13 +134,15 @@ never the recovery from a failed pinned run.
    names the file and exits non-zero, with the rebuilt bytes in staging.
 
    The **pixels need their own check**: Commons can render an unchanged SVG
-   differently, and a Pillow upgrade can alter resampling or encoding. The run
-   decodes every regenerated image and compares format, size and RGB
-   values (`pixel_digest`) with the committed file; one changed pixel fails.
-   That comparison is defined only for the two encodings the builder writes, an
-   opaque palette (`P`) PNG and an RGB JPEG: any other mode or transparency
-   (an alpha channel, a `tRNS` chunk, 16-bit samples) fails the run, naming the
-   file and the mode, instead of being normalised.
+   differently, and a Pillow upgrade can alter resampling or encoding. A
+   regenerated image whose bytes equal the committed file is accepted without
+   decoding. Every other one is decoded and its format, size and RGB values
+   (`pixel_digest`) are compared with the committed file; one changed pixel
+   fails. That comparison is defined only for the two encodings the builder
+   writes, a single-frame opaque palette (`P`) PNG and an RGB JPEG: where
+   pixels are compared, any other mode, transparency or frame count (an alpha
+   channel, a `tRNS` chunk, 16-bit samples, an animated PNG) fails the run,
+   naming the file and the reason, instead of being normalised.
    Encoded *bytes* are not compared: Pillow's PNG writer deflates through the
    zlib its wheel bundles — zlib-ng on macOS, zlib 1.2.13 on manylinux — so 85
    unchanged PNGs encode to different bytes on Linux with identical pixels
@@ -157,10 +162,19 @@ never the recovery from a failed pinned run.
    budget, and a build over it exits non-zero. It is the only check
    `--update` does not skip — the four above are gated on a pinned run. It runs
    after promotion: an over-budget `--update` has already moved the refresh
-   into `corpus-de-images/` and the old tree to `corpus-de-images.previous/`,
-   then prints `! over the image budget` and exits 1. To undo it, move the
-   refresh aside and restore the old tree:
-   `mv corpus-de-images corpus-de-images.over-budget && mv corpus-de-images.previous corpus-de-images`.
+   into `corpus-de-images/`, then prints `! over the image budget` and exits 1.
+   - **Replacing an existing corpus**, the old tree is in
+     `corpus-de-images.previous/`. To undo, from the corpus parent
+     (`backend/src/domains/llm/eval/`), first check that the backup exists and
+     the aside name is unused, then move:
+
+     ```bash
+     test -d corpus-de-images.previous && test ! -e corpus-de-images.over-budget \
+       && mv corpus-de-images corpus-de-images.over-budget \
+       && mv corpus-de-images.previous corpus-de-images
+     ```
+   - **A first build** has no `.previous`: there is nothing to restore. The
+     new tree stays in `corpus-de-images/` for inspection; do not move it.
 
    Last, when all of the above passed, the whole staged tree is compared with
    the corpus byte for byte. That catches the live fields no check names —
