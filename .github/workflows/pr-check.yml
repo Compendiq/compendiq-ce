@@ -59,15 +59,19 @@ jobs:
           # have run (review r1). `--no-renames`: rename detection lists only
           # the new path, so a file moved OUT of a gated tree would schedule
           # nothing; without it the old path is listed as deleted (#2057).
-          if ! CHANGED=$(git diff --no-renames --name-only "$BASE"...HEAD); then
+          # `-z`: git prints a path with non-ASCII bytes quoted and escaped
+          # ("tools/…/pr\303\274fung.py"), which no anchored pattern below
+          # matches; NUL-delimited output carries the real names. It goes to a
+          # file because a command substitution would drop the NULs (#2057).
+          CHANGED_FILE=$(mktemp)
+          if ! git diff --no-renames --name-only -z "$BASE"...HEAD > "$CHANGED_FILE"; then
             echo "Could not diff against $BASE — running optional jobs rather than skipping them."
             fail_open
             exit 0
           fi
           flag() {
             local name="$1" pattern="$2"
-            # Avoid an early grep exit SIGPIPE-ing echo under pipefail.
-            if grep -qE "$pattern" <<< "$CHANGED"; then
+            if grep -qzE "$pattern" "$CHANGED_FILE"; then
               echo "$name=true" >> "$GITHUB_OUTPUT"
               echo "$name=true"
             else

@@ -1,6 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -899,12 +910,13 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
   let stubDir = '';
   beforeAll(() => {
     stubDir = mkdtempSync(join(tmpdir(), 'pr-check-classify-'));
-    // Stands in for `git diff --name-only "$BASE"...HEAD`: prints the changed
-    // paths, or dies the way a missing merge base does.
+    // Stands in for `git diff --no-renames --name-only -z "$BASE"...HEAD`:
+    // prints the changed paths NUL-terminated, or dies the way a missing merge
+    // base does.
     const git = join(stubDir, 'git');
     writeFileSync(
       git,
-      '#!/bin/sh\nif [ -n "$STUB_GIT_FAIL" ]; then echo "fatal: no merge base" >&2; exit 128; fi\nprintf \'%s\\n\' "$STUB_GIT_CHANGED"\n',
+      '#!/bin/sh\nif [ -n "$STUB_GIT_FAIL" ]; then echo "fatal: no merge base" >&2; exit 128; fi\nif [ -n "$STUB_GIT_CHANGED" ]; then printf \'%s\\n\' "$STUB_GIT_CHANGED" | tr \'\\n\' \'\\000\'; fi\n',
     );
     chmodSync(git, 0o755);
   });
@@ -920,6 +932,19 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
     GIT_AUTHOR_EMAIL: 'pr-check@example.invalid',
     GIT_COMMITTER_NAME: 'pr-check test',
     GIT_COMMITTER_EMAIL: 'pr-check@example.invalid',
+  };
+
+  /**
+   * The whole environment of every real-git call: PATH, the fixed identity and
+   * config isolation, and the platform variables git needs. Nothing else, so a
+   * git hook's GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE cannot redirect the
+   * test's writes into another repository (review R2-3).
+   */
+  const isolatedGitEnv: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH ?? '',
+    ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+    ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+    ...realGitEnv,
   };
 
   /**
@@ -939,7 +964,7 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
     execFileSync('bash', ['-c', script], {
       cwd: opts.repo,
       env: opts.repo
-        ? { PATH: process.env.PATH ?? '', GITHUB_OUTPUT: outFile, ...realGitEnv }
+        ? { ...isolatedGitEnv, GITHUB_OUTPUT: outFile }
         : {
             PATH: `${stubDir}:${process.env.PATH ?? ''}`,
             GITHUB_OUTPUT: outFile,
@@ -1018,27 +1043,82 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
     },
   );
 
-  // #2057 review A-6: git's default rename detection lists only the new path,
-  // so a builder file moved out of the tree used to schedule nothing.
-  it('a file renamed out of the eval corpus tree schedules its job (real git)', () => {
-    const repo = mkdtempSync(join(tmpdir(), 'pr-check-rename-'));
+  const filesUnder = (dir: string): Record<string, string> =>
+    Object.fromEntries(
+      (readdirSync(dir, { recursive: true }) as string[])
+        .filter((rel) => statSync(join(dir, rel)).isFile())
+        .map((rel) => [rel, readFileSync(join(dir, rel)).toString('base64')]),
+    );
+
+  /**
+   * Classify one commit made by `change` on top of an `origin/dev` that holds
+   * the builder, in a temporary repository with the real git. It runs under the
+   * variables a git hook exports, pointed at an external sentinel repository
+   * and index; those must stay byte-for-byte unchanged.
+   */
+  function classifyFixtureChange(change: (git: (...args: string[]) => string, repo: string) => void): Record<string, string> {
+    const repo = mkdtempSync(join(tmpdir(), 'pr-check-fixture-'));
+    const sentinel = mkdtempSync(join(tmpdir(), 'pr-check-sentinel-'));
+    const hookVars = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'] as const;
+    const saved = Object.fromEntries(hookVars.map((name) => [name, process.env[name]]));
+    const gitIn =
+      (cwd: string) =>
+      (...args: string[]): string =>
+        execFileSync('git', args, { cwd, env: isolatedGitEnv, encoding: 'utf8' });
     try {
-      const git = (...args: string[]): string =>
-        execFileSync('git', args, { cwd: repo, env: { ...process.env, ...realGitEnv }, encoding: 'utf8' });
+      gitIn(sentinel)('init', '-q');
+      writeFileSync(join(sentinel, 'kept.txt'), 'sentinel');
+      gitIn(sentinel)('add', 'kept.txt');
+      copyFileSync(join(sentinel, '.git', 'index'), join(sentinel, 'external-index'));
+      const before = filesUnder(sentinel);
+      process.env.GIT_DIR = join(sentinel, '.git');
+      process.env.GIT_WORK_TREE = sentinel;
+      process.env.GIT_INDEX_FILE = join(sentinel, 'external-index');
+
+      const git = gitIn(repo);
       git('init', '-q', '-b', 'dev');
       mkdirSync(join(repo, 'tools/eval-corpus-images'), { recursive: true });
       writeFileSync(join(repo, 'tools/eval-corpus-images/build.py'), 'print("the builder")\n'.repeat(20));
       git('add', '.');
       git('commit', '-q', '-m', 'base');
       git('update-ref', 'refs/remotes/origin/dev', 'HEAD');
+      change(git, repo);
+      const flags = classify({ repo });
+      expect(filesUnder(sentinel), "a git hook's repository received the test's git writes").toEqual(before);
+      return flags;
+    } finally {
+      for (const name of hookVars) {
+        if (saved[name] === undefined) delete process.env[name];
+        else process.env[name] = saved[name];
+      }
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(sentinel, { recursive: true, force: true });
+    }
+  }
+
+  // #2057 review A-6: git's default rename detection lists only the new path,
+  // so a builder file moved out of the tree used to schedule nothing.
+  it('a file renamed out of the eval corpus tree schedules its job (real git)', () => {
+    const flags = classifyFixtureChange((git) => {
       git('mv', 'tools/eval-corpus-images/build.py', 'elsewhere.py');
       git('commit', '-q', '-m', 'move the builder out');
       // Precondition: with rename detection, the diff names only the new path.
       expect(git('diff', '--name-only', 'origin/dev...HEAD').trim()).toBe('elsewhere.py');
-      expect(classify({ repo }).evalcorpus).toBe('true');
-    } finally {
-      rmSync(repo, { recursive: true, force: true });
-    }
+    });
+    expect(flags.evalcorpus).toBe('true');
+  });
+
+  // #2057 review R2-5: git prints a non-ASCII path quoted and escaped, and the
+  // anchored patterns never matched the quoted name.
+  it('a changed file with a non-ASCII name schedules its job (real git)', () => {
+    const flags = classifyFixtureChange((git, repo) => {
+      writeFileSync(join(repo, 'tools/eval-corpus-images/prüfung.py'), 'print("prüfung")\n');
+      git('add', '.');
+      git('commit', '-q', '-m', 'add a non-ASCII name');
+      // Precondition: the human-readable listing quotes the name.
+      expect(git('diff', '--name-only', 'origin/dev...HEAD').trim()).toBe('"tools/eval-corpus-images/pr\\303\\274fung.py"');
+    });
+    expect(flags).toEqual({ frontend: 'false', mcp: 'false', retrieval: 'false', e2e: 'false', evalcorpus: 'true' });
   });
 
   it('gates the eval corpus tools job on its classifier output, failing open, read-only', () => {
