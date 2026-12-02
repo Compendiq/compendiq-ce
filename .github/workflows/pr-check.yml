@@ -63,7 +63,10 @@ jobs:
           # ("tools/…/pr\303\274fung.py"), which no anchored pattern below
           # matches; NUL-delimited output carries the real names. It goes to a
           # file because a command substitution would drop the NULs (#2057).
-          CHANGED_FILE=$(mktemp)
+          # An explicit template so TMPDIR is honoured on macOS replays too; the
+          # EXIT trap removes the file on every path out, fail-open included.
+          CHANGED_FILE=$(mktemp "${TMPDIR:-/tmp}/pr-check-changed.XXXXXX")
+          trap 'rm -f "$CHANGED_FILE"' EXIT
           if ! git diff --no-renames --name-only -z "$BASE"...HEAD > "$CHANGED_FILE"; then
             echo "Could not diff against $BASE — running optional jobs rather than skipping them."
             fail_open

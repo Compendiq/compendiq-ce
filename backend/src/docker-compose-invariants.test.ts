@@ -954,7 +954,13 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
    * With `repo`, the step runs inside that repository with the real `git`;
    * otherwise against the stub.
    */
-  function classify(opts: { changed?: string[]; event?: string; diffFails?: boolean; repo?: string }): Record<string, string> {
+  function classify(opts: {
+    changed?: string[];
+    event?: string;
+    diffFails?: boolean;
+    repo?: string;
+    tmpDir?: string;
+  }): Record<string, string> {
     const script = classifyScript
       .replaceAll('${{ github.event_name }}', opts.event ?? 'pull_request')
       .replaceAll("${{ github.base_ref || 'dev' }}", 'dev');
@@ -970,6 +976,7 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
             GITHUB_OUTPUT: outFile,
             STUB_GIT_CHANGED: (opts.changed ?? []).join('\n'),
             ...(opts.diffFails ? { STUB_GIT_FAIL: '1' } : {}),
+            ...(opts.tmpDir ? { TMPDIR: opts.tmpDir } : {}),
           },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
@@ -1042,6 +1049,18 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
       expect(classify({ changed: [path] }).evalcorpus).toBe('false');
     },
   );
+
+  // #2057 review R3-4: the step's temporary file of changed names must not
+  // outlive it, whether the diff succeeds or fails open.
+  it.each([false, true])('leaves its private TMPDIR empty (diff fails: %s)', (diffFails) => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'pr-check-tmpdir-'));
+    try {
+      expect(classify({ changed: ['tools/eval-corpus-images/build.py'], diffFails, tmpDir }).evalcorpus).toBe('true');
+      expect(readdirSync(tmpDir)).toEqual([]);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 
   const filesUnder = (dir: string): Record<string, string> =>
     Object.fromEntries(
