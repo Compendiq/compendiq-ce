@@ -325,4 +325,50 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
     expect(await observe(runAsResetOwner(owner.signal, () => truncateAllTables()))).toEqual({ ok: true });
     expect(await usernames()).toEqual([]);
   });
+
+  it('(e) a leased connection lost during the reset rejects the reset, escapes nothing, and the pool recovers', async () => {
+    const pool = await poolUnderTest({ PG_POOL_MAX: '1' });
+    const holder = await session();
+    await holder.query('BEGIN');
+    await holder.query('LOCK TABLE users IN ACCESS SHARE MODE');
+    const query = vi.spyOn(pg.Client.prototype, 'query');
+    release(() => query.mockRestore());
+    // Anything the lost connection raises outside the reset's own promise.
+    const escaped: unknown[] = [];
+    const onEscape = (error: unknown) => { escaped.push(error); };
+    process.on('uncaughtException', onEscape);
+    process.on('unhandledRejection', onEscape);
+    release(() => {
+      process.off('uncaughtException', onEscape);
+      process.off('unhandledRejection', onEscape);
+    });
+
+    const reset = observe(runAsResetOwner(new AbortController().signal, () => truncateAllTables()));
+    let resetPid = 0;
+    expect(await waitForDatabaseCondition(async () => {
+      [resetPid = 0] = await poolBackendsBlockedBy([holder.processID!]);
+      return resetPid !== 0;
+    }), 'the reset is waiting on the holder').toBe(true);
+    // Without client_connection_check_interval the orphaned server backend
+    // keeps waiting on the lock; end it with the case, before the holder.
+    release(() => other.query('SELECT pg_terminate_backend($1)', [resetPid]));
+
+    // Lose the leased connection mid-statement: its socket goes away, as on a
+    // network failure (no server error message precedes it).
+    const leased = query.mock.contexts[query.mock.calls.findIndex(([text]) =>
+      typeof text === 'string' && text.includes("EXECUTE 'TRUNCATE TABLE '"))] as unknown as
+      { connection: { stream: { destroy(): void } } };
+    leased.connection.stream.destroy();
+
+    const outcome = await reset;
+    // A listener-less 'error' is thrown from the socket's close handler; let
+    // any such event, or an unhandled rejection, surface before looking.
+    for (let turn = 0; turn < 5; turn++) await new Promise((r) => setImmediate(r));
+    expect(outcome).toMatchObject({ ok: false, error: { message: 'Connection terminated unexpectedly' } });
+    expect(escaped).toEqual([]);
+    // The dead client was retired, not returned to the pool; the slot serves again.
+    expect({ total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount })
+      .toEqual({ total: 0, idle: 0, waiting: 0 });
+    await expect(pool.query('SELECT 1 AS ok')).resolves.toMatchObject({ rows: [{ ok: 1 }] });
+  });
 });

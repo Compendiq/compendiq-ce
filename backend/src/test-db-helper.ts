@@ -248,23 +248,31 @@ export async function truncateAllTables(): Promise<void> {
     } catch (err) {
       throw fence?.aborted ? new AbandonedResetError({ cause: err }) : err;
     }
-    // Dispatch-time check: nothing is awaited between it and client.query(),
-    // which hands the statement to an idle client's socket synchronously. A
-    // reset abandoned while it waited for this lease, or during the backoff
-    // above, therefore never sends its TRUNCATE.
-    if (fence?.aborted) {
-      client.release();
-      throw new AbandonedResetError({ cause: lastErr });
-    }
+    // A leased client has no 'error' listener: pg-pool removes its idle one
+    // at checkout, and only pool.query() installs one for its own call. A
+    // connection lost during the lease both rejects the statement and emits
+    // 'error' on the client, which would otherwise be an uncaught exception.
+    // Held for the whole lease; a transport error retires the client.
+    let lost: Error | undefined;
+    const onLeaseError = (err: Error) => { lost ??= err; };
+    client.on('error', onLeaseError);
+    let abandonedBeforeDispatch = false;
     let failed: unknown;
     try {
-      await client.query(sql);
+      // Dispatch-time check: nothing is awaited between it and client.query(),
+      // which hands the statement to an idle client's socket synchronously. A
+      // reset abandoned while it waited for this lease, or during the backoff
+      // above, therefore never sends its TRUNCATE.
+      if (fence?.aborted) abandonedBeforeDispatch = true;
+      else await client.query(sql);
     } catch (err) {
       failed = err;
     } finally {
+      client.off('error', onLeaseError);
       // A server error leaves the connection usable; anything else retires it.
-      client.release(failed instanceof Error && !(failed instanceof pg.DatabaseError) ? failed : undefined);
+      client.release(lost ?? (failed instanceof Error && !(failed instanceof pg.DatabaseError) ? failed : undefined));
     }
+    if (abandonedBeforeDispatch) throw new AbandonedResetError({ cause: lastErr });
     // Post-completion check. The statement may already have emptied the
     // tables; whether that happened before or after another session's work
     // depends on PostgreSQL's lock queue, not on this check. What the check
