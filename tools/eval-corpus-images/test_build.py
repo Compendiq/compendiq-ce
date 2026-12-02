@@ -15,32 +15,62 @@ the WHOLE rendered page, its subject is "a marker whose subject was stripped",
 and its failure mode is silent: a deleted line inside a code sample moves the
 page under a `textSha256` that only ever reports *that* the text moved.
 
-`committed_image_digests` / `image_drift` are the other: the only check that
-sees an image re-encoded to different bytes while every recorded field stays
-put. They run against real files in a temp directory, swap included.
+`reconcile` is the other: the pinned-run verdict on text, Commons sha1 and
+decoded pixels, including the accepted-drift record (#2057). It runs against
+real files in a temp directory. `PinnedRun` drives `main()` itself with canned
+article builds, because the guarantees that matter are about the whole run:
+a failed pinned run never touches the corpus, a re-run cannot accept what the
+first one rejected, and a dirty or incomplete corpus is refused before any
+request. `AcceptedDriftRecord` checks the committed record against the
+committed corpus, and `EncoderCanary` pins the pixels the pinned encoder
+produces from synthetic inputs, so a Pillow bump that moves pixels fails here,
+offline, before anybody rebuilds the corpus.
+
+No test here may reach the network: `setUpModule` replaces the HTTP session's
+`request` with one that fails the test.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
-import os
+import io
+import json
+import random
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bs4 import BeautifulSoup
+from PIL import Image, ImageDraw
 
+import build
 from build import (
+    AcceptedDrift,
+    CommittedCorpus,
     collect_figures,
-    committed_image_digests,
+    downscale_and_encode,
     drop_orphan_markers,
     hoist_boxed_figures,
-    image_drift,
+    load_accepted_drift,
     lost_since,
+    pixel_digest,
+    read_committed,
+    reconcile,
     strip_noise,
     to_markdown,
 )
+
+
+def setUpModule():
+    def refuse(*args, **kwargs):
+        raise AssertionError(f"test_build is offline; a test tried to fetch {args[1:2]}")
+
+    build.session.request = refuse
 
 
 class DropOrphanMarkers(unittest.TestCase):
@@ -96,31 +126,74 @@ class DropOrphanMarkers(unittest.TestCase):
         )
 
 
-def image_entry(file: str, data: bytes) -> dict:
-    # Every field the manifest records about an image, held identical between
-    # the committed and rebuilt sides so only the bytes on disk can differ.
+def png(pixels: list[tuple[int, int, int]], width: int = 4, **save) -> bytes:
+    img = Image.new("RGB", (width, len(pixels) // width))
+    img.putdata(pixels)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", **save)
+    return buf.getvalue()
+
+
+PIXELS = [(i * 13 % 256, i * 29 % 256, i * 47 % 256) for i in range(16)]
+
+
+class PixelDigest(unittest.TestCase):
+    def test_deflate_level_moves_bytes_not_pixels(self):
+        # The zlib-ng (macOS wheel) vs zlib 1.2.13 (manylinux wheel) case:
+        # identical pixels, different deflate output.
+        fast, small = png(PIXELS, compress_level=0), png(PIXELS, optimize=True)
+        self.assertNotEqual(fast, small)
+        self.assertEqual(pixel_digest(fast), pixel_digest(small))
+
+    def test_palette_order_is_not_a_pixel_change(self):
+        a = Image.new("RGB", (4, 4)); a.putdata(PIXELS)
+        b = a.quantize(colors=16, method=Image.MEDIANCUT, dither=Image.NONE)
+        reordered = b.remap_palette(list(reversed(range(16))))
+        out = []
+        for img in (b, reordered):
+            buf = io.BytesIO(); img.save(buf, format="PNG"); out.append(buf.getvalue())
+        self.assertNotEqual(out[0], out[1])
+        self.assertEqual(pixel_digest(out[0]), pixel_digest(out[1]))
+
+    def test_one_changed_channel_value_is_a_pixel_change(self):
+        moved = list(PIXELS); moved[5] = (moved[5][0], moved[5][1], (moved[5][2] + 1) % 256)
+        self.assertNotEqual(pixel_digest(png(PIXELS)), pixel_digest(png(moved)))
+
+    def test_size_and_format_are_part_of_the_digest(self):
+        self.assertNotEqual(pixel_digest(png(PIXELS, width=4)), pixel_digest(png(PIXELS, width=8)))
+        img = Image.new("RGB", (4, 4), (10, 20, 30))
+        as_png, as_jpeg = io.BytesIO(), io.BytesIO()
+        img.save(as_png, format="PNG"); img.save(as_jpeg, format="JPEG", quality=100)
+        self.assertNotEqual(pixel_digest(as_png.getvalue()), pixel_digest(as_jpeg.getvalue()))
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def image_entry(file: str, data: bytes, sha1: str = "0" * 40) -> dict:
     return {
-        "file": file,
-        "width": 512,
-        "height": 384,
-        "bytes": len(data),
-        "format": "png",
-        "sourceTitle": "File:Beispiel.png",
-        "sha1": "0123456789abcdef0123456789abcdef01234567",
+        "file": file, "width": 4, "height": 4, "bytes": len(data), "format": "png",
+        "sourceTitle": f"File:{file}.svg", "sha1": sha1,
     }
 
 
-def page(file: str, images: list[dict]) -> dict:
-    return {"file": file, "images": images}
+class Reconcile(unittest.TestCase):
+    """A pinned run's verdict over a committed corpus and a staged rebuild."""
 
+    TEXT = b"# Seite\n\nKosten 4,3 Euro-Cent/kWh.\n"
+    MOVED = b"# Seite\n\nKosten 4,6 Euro-Cent/kWh.\n"
+    MOVED_AGAIN = b"# Seite\n\nKosten 4,7 Euro-Cent/kWh.\n"
+    IMG = "images/seite__1.png"
 
-class ImageDrift(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.corpus = self.root / "corpus"
-        self.staging = self.root / "corpus.staging"
+        self.corpus = Path(tmp.name) / "corpus"
+        self.staging = Path(tmp.name) / "corpus.staging"
+        self.old_image = png(PIXELS, optimize=True)
+        self.write(self.corpus, {"seite.md": self.TEXT, self.IMG: self.old_image})
+        self.manifest = {"pages": [self.page(self.TEXT, self.old_image)]}
 
     def write(self, base: Path, files: dict[str, bytes]) -> None:
         for name, data in files.items():
@@ -128,107 +201,550 @@ class ImageDrift(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
 
-    def swap(self) -> None:
-        # What `main` does: the committed directory goes, staging takes its name.
-        shutil.rmtree(self.corpus)
-        os.replace(self.staging, self.corpus)
+    def page(self, text: bytes, image: bytes, sha1: str = "0" * 40) -> dict:
+        return {"file": "seite.md", "textSha256": sha256(text), "images": [image_entry(self.IMG, image, sha1)]}
 
-    def test_same_sized_bytes_with_unchanged_metadata_are_drift(self):
-        old, new = b"\x89PNG\r\n\x1a\nAAAA", b"\x89PNG\r\n\x1a\nAAAB"
-        self.assertEqual(len(old), len(new))
-        name = "images/seite__1.png"
-        self.write(self.corpus, {name: old})
-        self.write(self.staging, {name: new})
-        manifest = {"pages": [page("seite.md", [image_entry(name, old)])]}
-        built = [page("seite.md", [image_entry(name, new)])]
-        self.assertEqual(manifest["pages"], built)  # nothing recorded differs
+    def run_build(self, text: bytes, image: bytes, sha1: str = "0" * 40, accepted: AcceptedDrift | None = None):
+        """Stage what a rebuild produced, then reconcile it as `main` does."""
+        self.write(self.staging, {"seite.md": text, self.IMG: image})
+        pages = [self.page(text, image, sha1)]
+        committed = read_committed(self.manifest, self.corpus)
+        return pages, reconcile(committed, pages, accepted or AcceptedDrift(), self.staging)
 
-        drift = image_drift(committed_image_digests(manifest, self.corpus), built, self.staging)
+    def staged(self, name: str) -> bytes:
+        return (self.staging / name).read_bytes()
 
-        self.assertEqual(len(drift), 1)
-        self.assertIn(name, drift[0])
-        self.assertIn(hashlib.sha256(old).hexdigest()[:12], drift[0])
-        self.assertIn(hashlib.sha256(new).hexdigest()[:12], drift[0])
-        self.assertEqual(lost_since(manifest, built), [])
+    def test_encoder_only_difference_keeps_the_committed_bytes(self):
+        rebuilt = png(PIXELS, compress_level=0)
+        pages, verdict = self.run_build(self.TEXT, rebuilt)
+        self.assertFalse(verdict.new_drift)
+        self.assertEqual(verdict.reencoded, [self.IMG])
+        self.assertEqual(self.staged(self.IMG), self.old_image)
+        self.assertEqual(pages[0]["images"][0]["bytes"], len(self.old_image))
 
-    def test_identical_bytes_are_not_drift(self):
-        data = b"\xff\xd8\xff\xe0jpeg"
-        name = "images/seite__1.jpg"
-        self.write(self.corpus, {name: data})
-        self.write(self.staging, {name: data})
-        manifest = {"pages": [page("seite.md", [image_entry(name, data)])]}
+    def test_a_changed_pixel_fails_and_stays_as_built(self):
+        moved = list(PIXELS); moved[0] = (255, 255, 255)
+        rebuilt = png(moved, optimize=True)
+        _, verdict = self.run_build(self.TEXT, rebuilt)
+        self.assertEqual(len(verdict.images), 1)
+        self.assertIn(self.IMG, verdict.images[0])
+        self.assertEqual(self.staged(self.IMG), rebuilt)
 
-        snapshot = committed_image_digests(manifest, self.corpus)
+    def test_a_changed_text_value_fails(self):
+        _, verdict = self.run_build(self.MOVED, self.old_image)
+        self.assertEqual(len(verdict.text), 1)
+        self.assertEqual(self.staged("seite.md"), self.MOVED)
 
-        self.assertEqual(snapshot, {name: hashlib.sha256(data).hexdigest()})
-        self.assertEqual(image_drift(snapshot, manifest["pages"], self.staging), [])
+    def test_the_exact_accepted_text_pair_keeps_the_committed_page(self):
+        accepted = AcceptedDrift(pages={"seite.md": (sha256(self.TEXT), sha256(self.MOVED))})
+        pages, verdict = self.run_build(self.MOVED, self.old_image, accepted=accepted)
+        self.assertFalse(verdict.new_drift)
+        self.assertEqual(self.staged("seite.md"), self.TEXT)
+        self.assertEqual(pages[0]["textSha256"], sha256(self.TEXT))
 
-    def test_snapshot_survives_the_swap(self):
-        name_a, name_b = "images/seite__1.png", "images/seite__2.png"
-        self.write(self.corpus, {name_a: b"committed-a", name_b: b"committed-b"})
-        self.write(self.staging, {name_a: b"committed-a", name_b: b"rebuilt-bb"})
-        manifest = {"pages": [page("seite.md", [image_entry(name_a, b""), image_entry(name_b, b"")])]}
+    def test_a_further_moved_number_on_an_accepted_page_still_fails(self):
+        # The record accepts one exact rendering, never "this page may drift".
+        accepted = AcceptedDrift(pages={"seite.md": (sha256(self.TEXT), sha256(self.MOVED))})
+        _, verdict = self.run_build(self.MOVED_AGAIN, self.old_image, accepted=accepted)
+        self.assertEqual(len(verdict.text), 1)
+        self.assertEqual(self.staged("seite.md"), self.MOVED_AGAIN)
+        self.assertEqual(verdict.unused, ["pages: seite.md"])
 
-        snapshot = committed_image_digests(manifest, self.corpus)
-        self.swap()
+    def test_a_moved_sha1_fails_unless_it_is_the_recorded_pair(self):
+        _, verdict = self.run_build(self.TEXT, self.old_image, sha1="1" * 40)
+        self.assertEqual(len(verdict.sources), 1)
 
-        self.assertFalse(self.staging.exists())
-        self.assertEqual((self.corpus / name_b).read_bytes(), b"rebuilt-bb")
-        drift = image_drift(snapshot, manifest["pages"], self.corpus)
-        self.assertEqual(len(drift), 1)
-        self.assertTrue(drift[0].startswith(f"{name_b} "))
+        title = f"File:{self.IMG}.svg"
+        accepted = AcceptedDrift(sources={title: ("0" * 40, "1" * 40)})
+        pages, verdict = self.run_build(self.TEXT, self.old_image, sha1="1" * 40, accepted=accepted)
+        self.assertFalse(verdict.new_drift)
+        self.assertEqual(pages[0]["images"][0]["sha1"], "0" * 40)
 
-    def test_first_build_has_nothing_to_compare(self):
-        # No committed corpus at all: `read_manifest` answers an empty manifest.
-        self.assertFalse(self.corpus.exists())
-        snapshot = committed_image_digests({"pages": []}, self.corpus)
-        self.assertEqual(snapshot, {})
+        _, verdict = self.run_build(self.TEXT, self.old_image, sha1="2" * 40, accepted=accepted)
+        self.assertEqual(len(verdict.sources), 1)
 
-        name = "images/neu__1.png"
-        self.write(self.staging, {name: b"brand new"})
-        self.assertEqual(image_drift(snapshot, [page("neu.md", [image_entry(name, b"")])], self.staging), [])
+    def test_an_accepted_pixel_pair_keeps_the_committed_image_and_no_other(self):
+        moved = list(PIXELS); moved[0] = (255, 255, 255)
+        upstream = png(moved, optimize=True)
+        accepted = AcceptedDrift(images={self.IMG: (pixel_digest(self.old_image), pixel_digest(upstream))})
+        _, verdict = self.run_build(self.TEXT, upstream, accepted=accepted)
+        self.assertFalse(verdict.new_drift)
+        self.assertEqual(self.staged(self.IMG), self.old_image)
 
-    def test_new_images_beside_committed_ones_are_not_drift(self):
-        kept, added, other = "images/seite__1.png", "images/seite__2.png", "images/andere__1.png"
-        self.write(self.corpus, {kept: b"kept"})
-        self.write(self.staging, {kept: b"kept", added: b"added", other: b"other"})
-        manifest = {"pages": [page("seite.md", [image_entry(kept, b"")])]}
-        built = [
-            page("seite.md", [image_entry(kept, b""), image_entry(added, b"")]),
-            page("andere.md", [image_entry(other, b"")]),
-        ]
-
-        self.assertEqual(image_drift(committed_image_digests(manifest, self.corpus), built, self.staging), [])
+        moved[1] = (0, 0, 0)
+        _, verdict = self.run_build(self.TEXT, png(moved, optimize=True), accepted=accepted)
+        self.assertEqual(len(verdict.images), 1)
 
     def test_images_no_longer_built_are_lost_not_drift(self):
-        kept, gone = "images/seite__1.png", "images/seite__2.png"
-        self.write(self.corpus, {kept: b"kept", gone: b"gone"})
-        self.write(self.staging, {kept: b"kept"})
-        manifest = {"pages": [page("seite.md", [image_entry(kept, b""), image_entry(gone, b"")])]}
-        built = [page("seite.md", [image_entry(kept, b"")])]
+        pages = [{"file": "seite.md", "textSha256": sha256(self.TEXT), "images": []}]
+        self.write(self.staging, {"seite.md": self.TEXT})
+        verdict = reconcile(read_committed(self.manifest, self.corpus), pages, AcceptedDrift(), self.staging)
+        self.assertFalse(verdict.new_drift)
+        self.assertEqual(len(lost_since(self.manifest, pages)), 1)
 
-        snapshot = committed_image_digests(manifest, self.corpus)
+    def test_a_first_build_has_nothing_to_compare(self):
+        empty = CommittedCorpus({"pages": []})
+        self.write(self.staging, {"seite.md": self.MOVED, self.IMG: png(PIXELS)})
+        pages = [self.page(self.MOVED, png(PIXELS), "1" * 40)]
+        self.assertFalse(reconcile(empty, pages, AcceptedDrift(), self.staging).new_drift)
 
-        self.assertIn(gone, snapshot)
-        self.assertEqual(image_drift(snapshot, built, self.staging), [])
-        lost = lost_since(manifest, built)
-        self.assertEqual(len(lost), 1)
-        self.assertIn(gone, lost[0])
+    def test_tree_drift_compares_every_file_byte_for_byte(self):
+        shutil.copytree(self.corpus, self.staging)
+        self.assertEqual(build.tree_drift(self.corpus, self.staging), [])
+        self.write(self.staging, {"LICENSE-ATTRIBUTION.md": b"author moved"})
+        (self.staging / "seite.md").unlink()
+        self.assertEqual(
+            build.tree_drift(self.corpus, self.staging),
+            ["seite.md: not in the rebuild", "LICENSE-ATTRIBUTION.md: new in the rebuild"],
+        )
 
-    def test_listed_image_missing_from_disk_is_skipped(self):
-        present, missing = "images/seite__1.png", "images/seite__2.png"
-        self.write(self.corpus, {present: b"present"})
-        manifest = {"pages": [page("seite.md", [image_entry(present, b""), image_entry(missing, b"")])]}
 
-        self.assertEqual(set(committed_image_digests(manifest, self.corpus)), {present})
+class PinnedRun(unittest.TestCase):
+    """`main()` end to end, with canned article builds in place of the network.
+
+    `--update` builds the corpus once from `self.upstream`; each test then
+    changes what "upstream" renders and runs the pinned build or a deliberate
+    `--update`. Every refused case asserts the corpus (with any local edit) is
+    byte-for-byte what it was and that the rebuilt output sits in staging.
+    """
+
+    TEXT = "# Seite\n\nKosten 4,3 Euro-Cent/kWh. " + "Prosa. " * 120 + "\n\n![](images/seite__1.png)\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.corpus = self.root / "corpus-de-images"
+        self.staging = self.root / "corpus-de-images.staging"
+        self.previous = self.root / "corpus-de-images.previous"
+        self.record = self.root / "accepted-drift.json"
+        self.calls = 0
+        self.fail_title: str | None = None
+        self.during_build = None  # called once, from inside the first canned article build
+        self.upstream = {
+            # Stored deflate: a same-size pixel edit stays possible (git test).
+            "Seite": (self.TEXT, png(PIXELS, compress_level=0), "a" * 40),
+            "Andere": (self.TEXT.replace("Seite", "Andere"), png(list(reversed(PIXELS)), optimize=True), "b" * 40),
+        }
+        for name, value in (
+            ("CORPUS_DIR", self.corpus),
+            ("STAGING_DIR", self.staging),
+            ("PREVIOUS_DIR", self.previous),
+            ("ACCEPTED_DRIFT_PATH", self.record),
+            ("load_articles", lambda _path: [(title, "technical") for title in self.upstream]),
+            ("resolve_revision", lambda title: (title, 1000)),
+            ("build_page", self.canned_build_page),
+        ):
+            patcher = mock.patch.object(build, name, value, create=name == "PREVIOUS_DIR")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.assertEqual(self.run_build("--update")[0], 0)
+        self.calls = 0
+
+    def canned_build_page(self, title, category, revid, stats, probe, out_dir):
+        self.calls += 1
+        if self.during_build is not None:
+            hook, self.during_build = self.during_build, None
+            hook()
+        if title == self.fail_title:
+            raise RuntimeError(f"gave up on {title} after 6 attempts")
+        text, image, sha1 = self.upstream[title]
+        slug = build.slugify(title)
+        stats.candidates += 1
+        stats.examined += 1
+        (out_dir / f"{slug}.md").write_text(text.replace("seite", slug), encoding="utf8", newline="\n")
+        (out_dir / "images" / f"{slug}__1.png").write_bytes(image)
+        with Image.open(io.BytesIO(image)) as img:
+            width, height = img.size
+        source = f"File:{title}.svg"
+        return {
+            "file": f"{slug}.md", "title": title, "titleSource": "wikipedia", "source": "wikipedia-de",
+            "url": f"https://de.wikipedia.org/wiki/{title}", "revid": revid,
+            "textSha256": sha256(text.replace("seite", slug).encode("utf8")),
+            "license": build.PAGE_LICENSE, "category": category,
+            "images": [{
+                "file": f"images/{slug}__1.png", "width": width, "height": height, "bytes": len(image),
+                "format": "png", "sourceTitle": source, "sourceUrl": build.COMMONS_FILE_URL + source,
+                "sha1": sha1, "author": "Max Mustermann", "requiredCredit": "", "license": "CC BY-SA 4.0",
+                "licenseUrl": build.license_url("CC BY-SA 4.0"), "caption": f"Bild von {title}",
+            }],
+        }
+
+    def run_build(self, *args: str) -> tuple[int, str]:
+        err = io.StringIO()
+        with mock.patch.object(sys, "argv", ["build.py", *args]), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = build.main()
+        return code, err.getvalue().replace(str(self.root), "<tmp>")
+
+    def snapshot(self, base: Path | None = None) -> dict[str, bytes]:
+        base = base or self.corpus
+        return {str(p.relative_to(base)): p.read_bytes() for p in base.rglob("*") if p.is_file()}
+
+    def assert_rejected(self, code: int, before: dict[str, bytes]) -> None:
+        self.assertEqual(code, 1)
+        self.assertEqual(self.snapshot(), before, "a failed pinned run rewrote the corpus")
+
+    def rendering(self, number: str) -> str:
+        return self.TEXT.replace("4,3", number)
+
+    def accept_text(self, rendering: str) -> None:
+        page = json.loads((self.corpus / "MANIFEST.json").read_text(encoding="utf8"))["pages"][1]
+        self.assertEqual(page["file"], "seite.md")
+        self.record.write_text(json.dumps({"pages": [{
+            "file": "seite.md", "committedTextSha256": page["textSha256"],
+            "upstreamTextSha256": sha256(rendering.encode("utf8")), "cause": "Wechselkurs update",
+        }]}), encoding="utf8")
+
+    def test_a_reproduction_passes_and_leaves_the_corpus_alone(self):
+        before = self.snapshot()
+        title = "Seite"
+        text, _, sha1 = self.upstream[title]
+        self.upstream[title] = (text, png(PIXELS, optimize=True), sha1)  # encoder-only difference
+        self.assertEqual(self.run_build()[0], 0)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.staging.exists())
+
+    def test_two_rejected_rebuilds_in_a_row_fail_alike(self):
+        # The r1 defect: the first failure swapped its drift in, so the second
+        # run compared the drift with itself and passed without a review.
+        before = self.snapshot()
+        moved = list(PIXELS); moved[0] = (255, 255, 255)
+        self.upstream["Seite"] = (self.rendering("4,7"), png(moved, optimize=True), "a" * 40)
+        first = self.run_build()
+        second = self.run_build()
+        self.assert_rejected(first[0], before)
+        self.assert_rejected(second[0], before)
+        self.assertEqual(first[1], second[1])
+        self.assertIn("<tmp>/corpus-de-images.staging", first[1])
+        self.assertIn("4,7", (self.staging / "seite.md").read_text(encoding="utf8"))
+
+    def test_only_the_recorded_rendering_is_accepted_and_only_from_verified_bytes(self):
+        before = self.snapshot()
+        self.accept_text(self.rendering("4,6"))
+        self.upstream["Seite"] = (self.rendering("4,6"), *self.upstream["Seite"][1:])
+        self.assertEqual(self.run_build()[0], 0)
+        self.assertEqual(self.snapshot(), before)
+
+        self.upstream["Seite"] = (self.rendering("4,7"), *self.upstream["Seite"][1:])
+        self.assert_rejected(self.run_build()[0], before)
+
+        # A local edit of the accepted page is refused before any build,
+        # never retained as "committed".
+        edited = self.TEXT.replace("4,3", "9,9")
+        (self.corpus / "seite.md").write_text(edited, encoding="utf8", newline="\n")
+        edited_state = self.snapshot()
+        self.upstream["Seite"] = (self.rendering("4,6"), *self.upstream["Seite"][1:])
+        self.calls = 0
+        code, err = self.run_build()
+        self.assert_rejected(code, edited_state)
+        self.assertEqual(self.calls, 0)
+        self.assertIn("seite.md does not hash to its manifest textSha256", err)
+
+    def test_a_missing_canonical_image_is_refused_before_any_build(self):
+        (self.corpus / "images" / "seite__1.png").unlink()
+        before = self.snapshot()
+        code, err = self.run_build()
+        self.assert_rejected(code, before)
+        self.assertEqual(self.calls, 0)
+        self.assertIn("images/seite__1.png is missing", err)
+
+    def test_a_failed_fetch_mid_build_leaves_the_corpus_alone(self):
+        before = self.snapshot()
+        self.fail_title = "Seite"
+        code, err = self.run_build()
+        self.assert_rejected(code, before)
+        self.assertIn("gave up on Seite", err)
+        self.assertTrue(self.staging.is_dir())
+
+    def git(self, *args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
+            cwd=self.root, check=True, capture_output=True,
+        )
+
+    def commit_corpus(self) -> None:
+        """Make `self.root` a checkout with the corpus committed; `*.local` is ignored."""
+        (self.root / ".gitignore").write_text("*.local\n*.staging/\n*.previous/\naccepted-drift.json\n")
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "corpus")
+
+    def assert_refused_update(self, code: int, err: str, expected: dict[str, bytes], reason: str) -> None:
+        self.assertEqual(code, 1)
+        self.assertEqual(self.snapshot(), expected, "a refused --update lost or changed a local file")
+        self.assertIn(reason, err)
+        self.assertFalse(self.previous.exists())
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_an_uncommitted_corpus_edit_is_refused_by_both_modes(self):
+        self.commit_corpus()
+        # Same size, same format, same dimensions, still decodes: the manifest
+        # cannot see this edit, only git can.
+        moved = list(PIXELS); moved[0] = (255, 255, 255)
+        edit = png(moved, compress_level=0)
+        entry = json.loads((self.corpus / "MANIFEST.json").read_text(encoding="utf8"))["pages"][1]["images"][0]
+        self.assertEqual((entry["file"], entry["bytes"]), ("images/seite__1.png", len(edit)))
+        (self.corpus / entry["file"]).write_bytes(edit)
+        before = self.snapshot()
+        for args in ((), ("--update",)):
+            with self.subTest(args=args):
+                code, err = self.run_build(*args)
+                self.assert_rejected(code, before)
+                self.assertEqual(self.calls, 0)
+                self.assertIn("uncommitted, untracked or ignored", err)
+
+    def test_a_first_build_needs_no_git(self):
+        # setUp's `--update` ran in a directory git knows nothing about.
+        self.assertTrue((self.corpus / "MANIFEST.json").is_file())
+        self.assertFalse(self.previous.exists())
+        self.assertFalse(self.staging.exists())
+
+    def test_update_refuses_an_existing_corpus_without_usable_git(self):
+        # Fail closed: `self.root` is not a checkout, so cleanliness is unknown.
+        before = self.snapshot()
+        self.upstream["Seite"] = (self.rendering("4,7"), *self.upstream["Seite"][1:])
+        code, err = self.run_build("--update")
+        self.assert_refused_update(code, err, before, "git cannot establish")
+        self.assertEqual(self.calls, 0)
+
+    def test_a_pinned_run_without_git_says_what_it_cannot_attest(self):
+        code, err = self.run_build()
+        self.assertEqual(code, 0)
+        self.assertIn("git cannot attest", err)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_a_clean_deliberate_update_promotes_and_keeps_the_old_corpus(self):
+        self.commit_corpus()
+        before = self.snapshot()
+        self.upstream["Seite"] = (self.rendering("4,7"), *self.upstream["Seite"][1:])
+        code, _ = self.run_build("--update")
+        self.assertEqual(code, 0)
+        self.assertIn("4,7", (self.corpus / "seite.md").read_text(encoding="utf8"))
+        old = {str(p.relative_to(self.previous)): p.read_bytes() for p in self.previous.rglob("*") if p.is_file()}
+        self.assertEqual(old, before)
+        self.assertFalse(self.staging.exists())
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_an_ignored_file_below_the_corpus_is_refused_before_fetching(self):
+        self.commit_corpus()
+        (self.corpus / "images" / "notizen.local").write_text("maintainer notes")
+        before = self.snapshot()
+        code, err = self.run_build("--update")
+        self.assert_refused_update(code, err, before, "notizen.local")
+        self.assertEqual(self.calls, 0)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_a_change_made_during_the_build_survives_and_the_refresh_waits_in_staging(self):
+        def edit_page():
+            (self.corpus / "seite.md").write_text("lokale Änderung\n", encoding="utf8")
+
+        def add_ignored():
+            (self.corpus / "notizen.local").write_text("maintainer notes")
+
+        def edit_and_commit():  # git is clean again; only the tree digest sees it
+            edit_page()
+            self.git("commit", "-q", "-am", "edit during the run")
+
+        def leave_previous():
+            self.previous.mkdir()
+            (self.previous / "keep.txt").write_text("an earlier refresh")
+
+        cases = (
+            ("tracked edit", edit_page, "uncommitted, untracked or ignored"),
+            ("ignored file", add_ignored, "notizen.local"),
+            ("committed edit", edit_and_commit, "changed during the run"),
+            ("leftover .previous", leave_previous, "still there from an earlier refresh"),
+        )
+        self.commit_corpus()
+        for label, inject, reason in cases:
+            with self.subTest(label):
+                self.git("reset", "-q", "--hard")
+                self.git("clean", "-qfdx", "--", "corpus-de-images")
+                shutil.rmtree(self.previous, ignore_errors=True)
+                self.upstream["Seite"] = (self.rendering("4,7"), *self.upstream["Seite"][1:])
+                self.during_build = inject
+                code, err = self.run_build("--update")
+                self.assertEqual(code, 1)
+                after = self.snapshot()
+                self.assertIn(reason, err)
+                if label != "leftover .previous":
+                    self.assertFalse(self.previous.exists())
+                else:
+                    self.assertEqual((self.previous / "keep.txt").read_text(), "an earlier refresh")
+                if label == "ignored file":
+                    self.assertEqual(after["notizen.local"], b"maintainer notes")
+                if label in ("tracked edit", "committed edit"):
+                    self.assertEqual(after["seite.md"], "lokale Änderung\n".encode("utf8"))
+                self.assertNotIn("4,7", after.get("seite.md", b"").decode("utf8"))
+                self.assertIn("4,7", (self.staging / "seite.md").read_text(encoding="utf8"))
+
+    def test_an_interrupted_refresh_is_not_a_first_build(self):
+        # The state between promotion's two renames: corpus -> .previous done,
+        # staging -> corpus not. Neither mode may treat it as a first build,
+        # promote the unreviewed staging tree, or delete either tree.
+        shutil.copytree(self.corpus, self.staging)
+        (self.staging / "seite.md").write_text(self.rendering("4,7"), encoding="utf8")
+        self.corpus.rename(self.previous)
+        previous, staged = self.snapshot(self.previous), self.snapshot(self.staging)
+        for args in ((), ("--update",)):
+            with self.subTest(args=args):
+                code, err = self.run_build(*args)
+                self.assertEqual(code, 1)
+                self.assertEqual(self.calls, 0)
+                self.assertFalse(self.corpus.exists())
+                self.assertEqual(self.snapshot(self.previous), previous)
+                self.assertEqual(self.snapshot(self.staging), staged)
+                self.assertIn("mv <tmp>/corpus-de-images.previous <tmp>/corpus-de-images", err)
+                self.assertIn("mv <tmp>/corpus-de-images.staging <tmp>/corpus-de-images", err)
+
+    def test_a_staging_tree_without_a_corpus_is_not_a_first_build(self):
+        # A first build that never finished: staging only. Not promoted, not deleted.
+        self.corpus.rename(self.staging)
+        staged = self.snapshot(self.staging)
+        code, err = self.run_build("--update")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls, 0)
+        self.assertFalse(self.corpus.exists())
+        self.assertEqual(self.snapshot(self.staging), staged)
+        self.assertIn("possibly incomplete and not reviewed", err)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_a_leftover_previous_refuses_update_before_fetching(self):
+        self.commit_corpus()
+        self.previous.mkdir()
+        (self.previous / "keep.txt").write_text("an earlier refresh")
+        before = self.snapshot()
+        code, err = self.run_build("--update")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((self.previous / "keep.txt").read_text(), "an earlier refresh")
+        self.assertIn("still there from an earlier refresh", err)
+
+    def test_only_update_hashes_the_whole_tree(self):
+        with mock.patch.object(build, "tree_digest", wraps=build.tree_digest) as digest:
+            self.assertEqual(self.run_build()[0], 0)
+        digest.assert_not_called()
+
+
+class AcceptedDriftRecord(unittest.TestCase):
+    """The committed `accepted-drift.json` against the committed corpus."""
+
+    def test_every_record_describes_the_committed_corpus(self):
+        # A refresh that replaces a recorded file leaves a record that can no
+        # longer match anything; it must go in the same change.
+        accepted = load_accepted_drift(build.ACCEPTED_DRIFT_PATH)
+        manifest = json.loads((build.CORPUS_DIR / "MANIFEST.json").read_text(encoding="utf8"))
+        pages = {page["file"]: page for page in manifest["pages"]}
+        sha1s = build.read_image_sha1s(manifest)
+        images = {image["file"] for page in manifest["pages"] for image in page["images"]}
+        for file, (before, _) in accepted.pages.items():
+            with self.subTest(page=file):
+                self.assertEqual(pages[file]["textSha256"], before)
+                self.assertEqual(sha256((build.CORPUS_DIR / file).read_bytes()), before)
+        for title, (before, _) in accepted.sources.items():
+            with self.subTest(source=title):
+                self.assertEqual(sha1s[title], before)
+        for file, (before, _) in accepted.images.items():
+            with self.subTest(image=file):
+                self.assertIn(file, images)
+                self.assertEqual(pixel_digest((build.CORPUS_DIR / file).read_bytes()), before)
+
+    def test_the_loader_refuses_records_that_would_widen_acceptance(self):
+        good = {"file": "a.md", "committedTextSha256": "a" * 64, "upstreamTextSha256": "b" * 64, "cause": "x"}
+        cases = {
+            "same digest twice": dict(good, upstreamTextSha256="a" * 64),
+            "a wildcard": dict(good, upstreamTextSha256="*"),
+            "blank cause": dict(good, cause=" "),
+            "null cause": dict(good, cause=None),
+            "non-string cause": dict(good, cause=42),
+        }
+        for label, entry in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "accepted-drift.json"
+                path.write_text(json.dumps({"pages": [entry]}), encoding="utf8")
+                with self.assertRaises(ValueError):
+                    load_accepted_drift(path)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "accepted-drift.json"
+            path.write_text(json.dumps({"pages": [good, good]}), encoding="utf8")
+            with self.assertRaises(ValueError):
+                load_accepted_drift(path)
+
+
+def _encoded(raw: bytes, mime: str) -> tuple:
+    out = downscale_and_encode(raw, mime)
+    return (out.fmt, out.width, out.height, pixel_digest(out.data))
+
+
+def _save(img: Image.Image, fmt: str, **kw) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format=fmt, **kw)
+    return buf.getvalue()
+
+
+def _diagram() -> Image.Image:
+    rng = random.Random(2057)
+    img = Image.new("RGBA", (1024, 700), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    for _ in range(60):
+        x, y = rng.randrange(0, 960), rng.randrange(0, 640)
+        colour = (rng.randrange(256), rng.randrange(256), rng.randrange(256), 255)
+        draw.rectangle((x, y, x + rng.randrange(20, 160), y + rng.randrange(10, 60)), outline=colour, width=3)
+        draw.line((x, y, rng.randrange(0, 1024), rng.randrange(0, 700)), fill=colour, width=2)
+        draw.text((x + 4, y + 4), f"Knoten {rng.randrange(100)}", fill=(0, 0, 0, 255))
+    return img
+
+
+def _photo() -> Image.Image:
+    rng = random.Random(1115)
+    r = Image.linear_gradient("L").resize((1280, 860), Image.BICUBIC)
+    g = Image.radial_gradient("L").resize((1280, 860), Image.BICUBIC)
+    img = Image.merge("RGB", (r, g, r.transpose(Image.Transpose.ROTATE_180)))
+    draw = ImageDraw.Draw(img)
+    for _ in range(400):
+        x, y, s = rng.randrange(1280), rng.randrange(860), rng.randrange(4, 60)
+        draw.ellipse((x, y, x + s, y + s), fill=(rng.randrange(256), rng.randrange(256), rng.randrange(256)))
+    return img
+
+
+class EncoderCanary(unittest.TestCase):
+    """Pixels the pinned encoder makes from synthetic, licence-free inputs.
+
+    Measured identical on macOS arm64, Linux arm64 and Linux amd64 with
+    Pillow 13.0.0; the two tall inputs reproduce the resize that moved three
+    corpus images in the Pillow 12.3 -> 13.0 bump (#1707) and digest
+    differently under 12.3.0. A failure here means a dependency changed
+    pixels: run the controlled encoder refresh (README), then update these.
+    It cannot prove the corpus unchanged — only a pinned rebuild can.
+    """
+
+    def test_encoder_output_pixels(self):
+        diagram, photo = _diagram(), _photo()
+        cases = {
+            "diagram": (_save(diagram, "PNG"), "image/svg+xml"),
+            "photo": (_save(photo, "JPEG", quality=95), "image/jpeg"),
+            "tall_png": (_save(diagram.convert("RGB").resize((250, 750), Image.NEAREST), "PNG"), "image/png"),
+            "tall_jpeg": (_save(Image.open(io.BytesIO(_save(photo, "JPEG", quality=95))).resize((250, 692), Image.BICUBIC), "JPEG", quality=95), "image/jpeg"),
+        }
+        expected = {
+            "diagram": ("png", 512, 350, "3a5b10c982ee8249c26662a5ef6403c1ffa966308ca88f56114b72142712497c"),
+            "photo": ("jpeg", 512, 344, "904e51dc24144cd3ae105b1c0bbe489b5a67cc5b7c199db7e0d091ffa2c19803"),
+            "tall_png": ("png", 171, 512, "926323f890ebf122f9721c5ea07988e8ae1443d79d8d53ecc23567ddd36e24bd"),
+            "tall_jpeg": ("jpeg", 185, 512, "58573c0d22f46e441ad4f6b6bfd11213f673268aa887343b2d8f29ff8a78f3e1"),
+        }
+        for name, (raw, mime) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_encoded(raw, mime), expected[name])
 
 
 # Rendered-article shapes that soupsieve's selector semantics decide. soupsieve
 # is the engine behind `DROP_SELECTORS`, the boxed-figure hoist and the figure
 # collection, and it is pinned because a semantics change moves page bytes.
 # 4.0 changed what `<template>` contents match, so these run on a small inline
-# sample rather than on a network fetch. NO workflow runs this file: it is local
-# evidence for the pin, not CI coverage.
+# sample rather than on a network fetch. PR Check runs this file (job
+# `eval-corpus-tools`), offline.
 SELECTOR_SAMPLE = """<div class="mw-parser-output">
 <p>Intro.</p>
 <div class="thumb tright"><div class="thumbinner">

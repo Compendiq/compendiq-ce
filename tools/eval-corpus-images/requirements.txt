@@ -1,8 +1,8 @@
 # Python >=3.11.5. `soupsieve` 4.0 requires it: older 3.11 patch releases have
 # broken possessive quantifiers in `re` (soupsieve 3.0 and 3.0.1 were yanked for
-# the same interpreter bug). Encoder upgrades require a controlled corpus
-# refresh; see README. Pillow can change resampling and output bytes even with
-# identical source input.
+# the same interpreter bug). An encoder upgrade that changes pixels (it fails
+# test_build's EncoderCanary) requires a controlled corpus refresh; see README.
+# One that only changes deflate bytes does not: pinned rebuilds compare pixels.
 requests==2.34.2
 Pillow==13.0.0
 markdownify==1.2.3
