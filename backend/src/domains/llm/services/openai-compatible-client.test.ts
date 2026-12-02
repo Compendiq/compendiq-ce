@@ -563,6 +563,25 @@ describe('openai-compatible-client — streamChat surfaces HTTP error as LlmHttp
   });
 });
 
+/**
+ * Wait for `milestone` while `operation` is still running. If the operation
+ * settles first — an ordinary early provider error, say — fail at once with
+ * its own result instead of waiting out the test timeout and leaving its
+ * rejection unobserved (#2056 review). `operation` is observed from here on.
+ */
+async function untilMilestone(milestone: Promise<void>, operation: Promise<unknown>, what: string): Promise<void> {
+  let reached = false;
+  let ended: { value: unknown } | { error: unknown } | undefined;
+  await Promise.race([
+    milestone.then(() => { reached = true; }),
+    operation.then((value) => { ended = { value }; }, (error: unknown) => { ended = { error }; }),
+  ]);
+  if (reached) return;
+  const result = ended && ('error' in ended ? ended.error : ended.value);
+  throw new Error(`streamChat ended before ${what}: ${result instanceof Error ? `${result.name}: ${result.message}` : String(result)}`,
+    { cause: result });
+}
+
 // ─── PR #1214 review: a stalled error body must not wedge the breaker ───────
 // Unlike chat/listModels/generateEmbedding, streamChat deliberately bypasses
 // enqueue() (see the doc comment on the function), so it gets no
@@ -645,7 +664,7 @@ describe('openai-compatible-client — streamChat bounds a stalled error-body re
     ).finally(() => { settled = true; });
 
     // Headers arrived and the bounded body read is running: the bound is armed.
-    await armed.promise;
+    await untilMilestone(armed.promise, outcome, 'the bounded read was armed');
     // One millisecond short of the bound the read is still pending and the
     // connection is still open — nothing but the bound can end it (the
     // response never ends; undici's own ~300 s bodyTimeout is fake and far away).
@@ -801,7 +820,7 @@ describe('openai-compatible-client — streamChat bounds an oversized error-body
     // From the read that crossed the cap, the cap path settles within a few
     // turns (measured: 1, also with the worker repeatedly SIGSTOPped for 3 s);
     // 20 is generous.
-    await capHit.promise;
+    await untilMilestone(capHit.promise, outcome, 'the byte cap was hit');
     for (let turn = 0; turn < 20 && !settled; turn++) {
       await new Promise((r) => setImmediate(r));
     }
@@ -891,7 +910,7 @@ describe('openai-compatible-client — streamChat cancels upstream on early term
     // few turns of the break (measured: 1, also under 3 s SIGSTOP freezes);
     // 20 is generous. Cancellation must already have been requested by then,
     // not deferred past the loop's return.
-    await brokeOut.promise;
+    await untilMilestone(brokeOut.promise, consumer, 'its first frame');
     for (let turn = 0; turn < 20 && !returned; turn++) {
       await new Promise((r) => setImmediate(r));
     }
