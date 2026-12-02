@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, onTestFinished, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { checkHealth, listModels, chat as transportChat, streamChat as transportStreamChat, generateEmbedding as transportEmbedding, invalidateBreaker, providerRequestInfra, __test_only__, LlmHttpError, ProviderStreamError, StreamIncompleteError, type ProviderConfig, type ChatMessage, type StreamChatOptions } from './openai-compatible-client.js';
@@ -563,6 +563,25 @@ describe('openai-compatible-client — streamChat surfaces HTTP error as LlmHttp
   });
 });
 
+/**
+ * Wait for `milestone` while `operation` is still running. If the operation
+ * settles first — an ordinary early provider error, say — fail at once with
+ * its own result instead of waiting out the test timeout and leaving its
+ * rejection unobserved (#2056 review). `operation` is observed from here on.
+ */
+async function untilMilestone(milestone: Promise<void>, operation: Promise<unknown>, what: string): Promise<void> {
+  let reached = false;
+  let ended: { value: unknown } | { error: unknown } | undefined;
+  await Promise.race([
+    milestone.then(() => { reached = true; }),
+    operation.then((value) => { ended = { value }; }, (error: unknown) => { ended = { error }; }),
+  ]);
+  if (reached) return;
+  const result = ended && ('error' in ended ? ended.error : ended.value);
+  throw new Error(`streamChat ended before ${what}: ${result instanceof Error ? `${result.name}: ${result.message}` : String(result)}`,
+    { cause: result });
+}
+
 // ─── PR #1214 review: a stalled error body must not wedge the breaker ───────
 // Unlike chat/listModels/generateEmbedding, streamChat deliberately bypasses
 // enqueue() (see the doc comment on the function), so it gets no
@@ -614,36 +633,68 @@ describe('openai-compatible-client — streamChat bounds a stalled error-body re
     __test_only__.resetStreamErrorDetailTimeoutMs();
   });
 
-  it('throws within the bounded timeout instead of hanging on a stalled error body, and tears down the socket', async () => {
+  it('ends a stalled error-body read at exactly its configured bound, with empty detail, and tears down the socket', async () => {
     serverSawClose = false;
     const closePromise = new Promise<void>((r) => { resolveClose = r; });
 
-    // Short test-only override — production defaults to a few seconds, which
-    // would make this test slow without proving anything more.
-    __test_only__.setStreamErrorDetailTimeoutMs(50);
+    // The bound is driven by the test, never by how fast this runner happens
+    // to be (#2056): only the application's setTimeout/clearTimeout are fake,
+    // sockets stay real, and the test advances exactly the configured bound.
+    const BOUND_MS = 50;
+    __test_only__.setStreamErrorDetailTimeoutMs(BOUND_MS);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const armed = Promise.withResolvers<void>();
+    const fakeSetTimeout = globalThis.setTimeout;
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]
+    ) => {
+      if (ms === BOUND_MS) armed.resolve();
+      return fakeSetTimeout(fn, ms, ...rest);
+    }) as typeof setTimeout);
+    onTestFinished(() => { setTimeoutSpy.mockRestore(); });
+
     const gen = streamChat(
       { ...cfg, providerId: 'streamchat-stall-1214', baseUrl: stallBase }, 'm1', [{ role: 'user', content: 'hi' }],
     );
-    const start = Date.now();
-    const err = await gen.next().then(
+    let settled = false;
+    const outcome = gen.next().then(
       () => { throw new Error('expected streamChat to reject'); },
       (e: unknown) => e,
-    );
-    const elapsed = Date.now() - start;
+    ).finally(() => { settled = true; });
 
+    // Headers arrived and the bounded body read is running: the bound is armed.
+    await untilMilestone(armed.promise, outcome, 'the bounded read was armed');
+    // One millisecond short of the bound the read is still pending and the
+    // connection is still open — nothing but the bound can end it (the
+    // response never ends; undici's own ~300 s bodyTimeout is fake and far away).
+    await vi.advanceTimersByTimeAsync(BOUND_MS - 1);
+    expect(settled).toBe(false);
+    expect(serverSawClose).toBe(false);
+
+    // Exactly the configured bound. No later application delay is ever
+    // advanced, so an outcome deferred behind a second (fake) timer never
+    // arrives. An outcome deferred behind anything else — a real timer, a
+    // polling loop — is caught by counting event-loop turns, not milliseconds:
+    // the timeout path settles within the advance itself (measured: 0 turns,
+    // also with the worker repeatedly SIGSTOPped for 3 s), so 20 turns is
+    // generous and no amount of runner slowness adds turns.
+    await vi.advanceTimersByTimeAsync(1);
+    for (let turn = 0; turn < 20 && !settled; turn++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    expect(settled, 'the read must end at its bound, not later').toBe(true);
+    const err = await outcome;
     expect(err).toBeInstanceOf(LlmHttpError);
     expect((err as LlmHttpError).status).toBe(500);
-    // The body never arrived within the bound — detail falls back to ''
-    // rather than the read hanging until the connection is torn down.
+    // The body never arrived within the bound: the timeout path's '' detail.
     expect((err as LlmHttpError).detail).toBe('');
-    // Comfortably under undici's ~300s default bodyTimeout — proves the read
-    // was actually bounded rather than happening to finish fast.
-    expect(elapsed).toBeLessThan(1000);
 
     // The fix is only real if the socket actually closes: reader.cancel()
     // must tear down the connection, not just make our promise resolve while
-    // the read keeps running server-side (PR #1214 review, nit B).
-    await Promise.race([closePromise, new Promise<void>((r) => setTimeout(r, 1000))]);
+    // the read keeps running server-side (PR #1214 review, nit B). The response
+    // is never ended server-side, so 'close' can only be the client's teardown.
+    await closePromise;
     expect(serverSawClose).toBe(true);
   });
 
@@ -692,21 +743,49 @@ describe('openai-compatible-client — streamChat bounds a stalled error-body re
 // buffering everything sent (hundreds of MB from a loopback provider) for a
 // value that is then sliced to ERROR_BODY_MAX_CHARS.
 describe('openai-compatible-client — streamChat bounds an oversized error-body read (#1214 review)', () => {
-  it('returns the truncated detail promptly and tears down the socket instead of buffering the whole body', async () => {
+  it('returns the truncated detail as soon as the byte cap is hit, cancelling the read, and tears down the socket', async () => {
     // The server streams far more than the byte cap and deliberately never
-    // ends the response, which makes the three outcomes distinguishable
-    // without timing luck:
-    //  - an unbounded read would sit on the never-ending body until the 5s
-    //    timer (deliberately NOT shrunk here) fires, and the timeout path
-    //    returns detail '' — so a truncated-body detail can only come from
-    //    the byte cap stopping the read;
+    // ends the response. Time is controlled, as in the stalled-read case
+    // (#2056): only the application's setTimeout/clearTimeout are fake and fake
+    // time never advances, so
+    //  - the bounded-read timer can never fire: an unbounded read would never
+    //    return, and a truncated-body detail can only come from the byte cap
+    //    (the timer path's detail is '');
+    //  - nothing deferred behind an application timer can ever run: once the
+    //    reader has delivered more than the cap, the outcome must follow within
+    //    a few event-loop turns, with the cancellation already requested. That
+    //    counts turns, not milliseconds, so runner load adds nothing;
     //  - 'close' on a response that is never ended server-side can only mean
     //    the client (our reader.cancel()) tore the connection down.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    // The product's cap: ERROR_BODY_MAX_CHARS characters × 4, UTF-8's maximum
+    // bytes per code point. Observed on the reader, per reader.
+    const byteCap = ERROR_BODY_MAX_CHARS * 4;
+    const capHit = Promise.withResolvers<void>();
+    const delivered = new WeakMap<object, number>();
+    const realRead = ReadableStreamDefaultReader.prototype.read;
+    const readSpy = vi.spyOn(ReadableStreamDefaultReader.prototype, 'read').mockImplementation(
+      function (this: ReadableStreamDefaultReader<Uint8Array>) {
+        return realRead.call(this).then((result) => {
+          if (!result.done && result.value) {
+            const total = (delivered.get(this) ?? 0) + result.value.byteLength;
+            delivered.set(this, total);
+            if (total > byteCap) capHit.resolve();
+          }
+          return result;
+        });
+      } as typeof realRead,
+    );
+    onTestFinished(() => { readSpy.mockRestore(); });
+    const cancelSpy = vi.spyOn(ReadableStreamDefaultReader.prototype, 'cancel');
+    onTestFinished(() => { cancelSpy.mockRestore(); });
+
     let serverSawClose = false;
     let resolveClose!: () => void;
     const closePromise = new Promise<void>((r) => { resolveClose = r; });
     const chunk = 'x'.repeat(1024);
-    const chunkCount = 256; // 256 KiB ≫ the ERROR_BODY_MAX_CHARS * 4 byte cap
+    const chunkCount = 256; // 256 KiB ≫ the byte cap
     const bigSrv = createServer((req, res) => {
       if (req.url === '/v1/chat/completions') {
         let body = '';
@@ -722,33 +801,41 @@ describe('openai-compatible-client — streamChat bounds an oversized error-body
       res.writeHead(404); res.end();
     });
     await new Promise<void>((r) => bigSrv.listen(0, r));
+    // onTestFinished, not an inline finally: if a regression leaves the read
+    // or the close wait pending, the test times out without ever reaching a
+    // finally block, and the never-ended response must still be torn down.
+    onTestFinished(() => new Promise<void>((r) => { bigSrv.closeAllConnections(); bigSrv.close(() => r()); }));
     const { port } = bigSrv.address() as AddressInfo;
-    try {
-      const start = Date.now();
-      const gen = streamChat(
-        { ...cfg, providerId: 'streamchat-big-error-1214', baseUrl: `http://127.0.0.1:${port}/v1` },
-        'm1', [{ role: 'user', content: 'hi' }],
-      );
-      const err = await gen.next().then(
-        () => { throw new Error('expected streamChat to reject'); },
-        (e: unknown) => e,
-      );
-      const elapsed = Date.now() - start;
+    const gen = streamChat(
+      { ...cfg, providerId: 'streamchat-big-error-1214', baseUrl: `http://127.0.0.1:${port}/v1` },
+      'm1', [{ role: 'user', content: 'hi' }],
+    );
+    let settled = false;
+    let cancelledBeforeSettling = false;
+    const outcome = gen.next().then(
+      () => { throw new Error('expected streamChat to reject'); },
+      (e: unknown) => e,
+    ).finally(() => { settled = true; cancelledBeforeSettling = cancelSpy.mock.calls.length > 0; });
 
-      expect(err).toBeInstanceOf(LlmHttpError);
-      expect((err as LlmHttpError).status).toBe(500);
-      // Truncated body text, not the timeout path's '' — the cap ended the read.
-      expect((err as LlmHttpError).detail).toBe('x'.repeat(ERROR_BODY_MAX_CHARS));
-      // Comfortably under the 5s default bounded-read timer: the byte cap,
-      // not the timer, is what returned.
-      expect(elapsed).toBeLessThan(2500);
-
-      // reader.cancel() must reach the server as a real socket teardown.
-      await Promise.race([closePromise, new Promise<void>((r) => setTimeout(r, 1000))]);
-      expect(serverSawClose).toBe(true);
-    } finally {
-      await new Promise<void>((r) => { bigSrv.closeAllConnections(); bigSrv.close(() => r()); });
+    // From the read that crossed the cap, the cap path settles within a few
+    // turns (measured: 1, also with the worker repeatedly SIGSTOPped for 3 s);
+    // 20 is generous.
+    await untilMilestone(capHit.promise, outcome, 'the byte cap was hit');
+    for (let turn = 0; turn < 20 && !settled; turn++) {
+      await new Promise((r) => setImmediate(r));
     }
+    expect(settled, 'the read must end when the byte cap is hit, not later').toBe(true);
+    expect(cancelledBeforeSettling, 'the cap path cancels the read before returning').toBe(true);
+    const err = await outcome;
+    expect(err).toBeInstanceOf(LlmHttpError);
+    expect((err as LlmHttpError).status).toBe(500);
+    // Truncated body text, not the timeout path's '' — the cap ended the read.
+    expect((err as LlmHttpError).detail).toBe('x'.repeat(ERROR_BODY_MAX_CHARS));
+
+    // reader.cancel() must reach the server as a real socket teardown;
+    // await the event itself rather than racing a fixed delay.
+    await closePromise;
+    expect(serverSawClose).toBe(true);
   });
 });
 
@@ -787,31 +874,56 @@ describe('openai-compatible-client — streamChat cancels upstream on early term
     const { port } = leakSrv.address() as AddressInfo;
     leakBase = `http://127.0.0.1:${port}/v1`;
   });
-  afterAll(() => new Promise<void>((r) => leakSrv.close(() => r())));
+  // closeAllConnections: when a regression leaves the upstream socket open
+  // (the case this suite exists to catch), plain close() would wait forever.
+  afterAll(() => new Promise<void>((r) => { leakSrv.closeAllConnections(); leakSrv.close(() => r()); }));
 
-  it('breaking out of the for-await loop tears down the upstream connection', async () => {
+  it('breaking out of the for-await loop cancels the upstream read before the loop returns, and tears down the connection', async () => {
     serverSawClose = false;
     const closePromise = new Promise<void>((r) => { resolveClose = r; });
+    // Controlled time (#2056): only the application's setTimeout/clearTimeout
+    // are fake and fake time never advances, so a cancellation deferred behind
+    // an application timer never happens, and one deferred behind anything
+    // else is caught by counting event-loop turns, not milliseconds.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const cancelSpy = vi.spyOn(ReadableStreamDefaultReader.prototype, 'cancel');
+    onTestFinished(() => { cancelSpy.mockRestore(); });
 
     let received = '';
-    for await (const c of streamChat(
-      { ...cfg, baseUrl: leakBase, providerId: 'leak-test' },
-      'm',
-      [{ role: 'user', content: 'hi' }],
-    )) {
-      received += c.content;
-      break; // early termination → generator.return() → finally → reader.cancel()
+    const brokeOut = Promise.withResolvers<void>();
+    let returned = false;
+    let cancelledBeforeReturn = false;
+    const consumer = (async () => {
+      for await (const c of streamChat(
+        { ...cfg, baseUrl: leakBase, providerId: 'leak-test' },
+        'm',
+        [{ role: 'user', content: 'hi' }],
+      )) {
+        received += c.content;
+        brokeOut.resolve();
+        break; // early termination → generator.return() → finally → reader.cancel()
+      }
+    })().finally(() => { returned = true; cancelledBeforeReturn = cancelSpy.mock.calls.length > 0; });
+
+    // The loop returns once the generator's cleanup has finished: within a
+    // few turns of the break (measured: 1, also under 3 s SIGSTOP freezes);
+    // 20 is generous. Cancellation must already have been requested by then,
+    // not deferred past the loop's return.
+    await untilMilestone(brokeOut.promise, consumer, 'its first frame');
+    for (let turn = 0; turn < 20 && !returned; turn++) {
+      await new Promise((r) => setImmediate(r));
     }
+    expect(returned, 'the loop returns without waiting on a timer').toBe(true);
+    expect(cancelledBeforeReturn, 'early termination cancels the read before the loop returns').toBe(true);
+    await consumer;
     // Confirm we actually consumed a chunk before bailing (the leak scenario).
     expect(received).toBe('hi');
 
-    // Give the socket teardown up to 1s to reach the server. Pre-fix the reader
-    // is never cancelled, the connection stays open, and this race times out
-    // (serverSawClose stays false). Post-fix reader.cancel() closes the socket.
-    await Promise.race([
-      closePromise,
-      new Promise<void>((r) => setTimeout(r, 1000)),
-    ]);
+    // The server never ends this response, so 'close' can only be the client's
+    // teardown. Await the event itself: a fixed 1 s race measured runner load,
+    // not the teardown (#2056).
+    await closePromise;
     expect(serverSawClose).toBe(true);
   });
 });

@@ -79,6 +79,13 @@ malformed names use the legacy title fallback. See `docs/API.md`.
   exact rollback retains its original value in operation-owned preparation.
 - `docs/claude/enterprise-and-baselines.md`: REQUIRED before changing EE hooks, baselines or page writers.
 
+The vendored image eval corpus (`eval/corpus-de-images/`, #2057) is canonical:
+pinned rebuilds compare page text and Commons `sha1` exactly and byte-different
+images by decoded pixels, accept upstream drift only as exact reviewed pairs in
+`tools/eval-corpus-images/accepted-drift.json`, and never rewrite the corpus —
+a failed run leaves its output in staging, and re-running cannot accept drift.
+See `docs/claude/testing-and-retrieval-eval.md` and the tool README.
+
 Article PDF exports share one printed-code-row budget across authorized batch
 members. Reserve source rows before font selection and wrapped continuations
 before storing them; never return a partial download (#1962).

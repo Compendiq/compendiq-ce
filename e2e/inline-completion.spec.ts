@@ -1,22 +1,43 @@
-import { expect, test } from '@playwright/test';
+import { expect, type Page, type Request } from '@playwright/test';
 import { authenticateContext, bearerHeaders, registerUser, uniqueUsername, type E2eUser } from './helpers/auth';
+import { spaceRoleTest } from './helpers/space-role';
+
+// Temporary authority is settled by the `temporarySpaceRoles` fixture in a
+// teardown slot of its own, after `afterEach` and independent of its deadline.
+const test = spaceRoleTest();
+
+const REVALIDATION_PATH = '/api/llm/inline-completion/browser-authorization';
+
+/** The editor's real per-second permission/policy revalidation for one article. */
+function isRevalidationOf(pageId: number) {
+  return (request: Request) => new URL(request.url()).pathname === REVALIDATION_PATH
+    && request.method() === 'POST' && request.postDataJSON()?.pageId === pageId;
+}
 
 test.describe('AI inline completion (#1417)', () => {
   let auth: E2eUser;
   let fixturePageId: string | null = null;
 
   test.afterEach(async ({ page }) => {
-    if (fixturePageId === null) return;
-    // Leave the editor before trashing only this test's article. Cleanup also
-    // runs when a policy/identity or keyboard assertion fails.
-    try {
-      await page.goto('about:blank');
-    } finally {
-      const removed = await page.request.delete(`/api/pages/${fixturePageId}`, {
-        headers: bearerHeaders(auth),
+    // Leave the editor and trash only this test's article. Every step runs
+    // even after a failed assertion or request, and each failure is reported
+    // next to (never instead of) the test's own. Role settlement follows in the
+    // `temporarySpaceRoles` fixture teardown: it may delete the fixture
+    // account whose token trashes the article.
+    const failures: unknown[] = [];
+    const attempt = async (step: () => Promise<void>) => {
+      try { await step(); } catch (error) { failures.push(error); }
+    };
+    await attempt(async () => { await page.goto('about:blank'); });
+    const pageId = fixturePageId;
+    if (pageId !== null) {
+      await attempt(async () => {
+        const removed = await page.request.delete(`/api/pages/${pageId}`, { headers: bearerHeaders(auth) });
+        expect(removed.ok(), await removed.text()).toBeTruthy();
       });
-      expect(removed.ok(), await removed.text()).toBeTruthy();
     }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, 'Inline completion cleanup failed');
   });
 
   test.beforeEach(async ({ page }) => {
@@ -60,7 +81,13 @@ test.describe('AI inline completion (#1417)', () => {
       }));
   });
 
-  test('shows ghost text, accepts full/word continuations, and dismisses with Escape', async ({ page }) => {
+  /**
+   * A private standalone article owned by the fixture user, with its identity,
+   * ownership and policy read back from the real API. Only the generated text
+   * is synthetic: the completion POST answers per exact cursor context, so a
+   * request sent mid-typing gets no suggestion instead of a later step's text.
+   */
+  async function openFixtureArticle(page: Page, completions: Record<string, string>) {
     const spaceKey = `INLINE${Date.now()}${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
     const space = await page.request.post('/api/spaces/local', {
       headers: bearerHeaders(auth), data: { key: spaceKey, name: spaceKey },
@@ -85,22 +112,43 @@ test.describe('AI inline completion (#1417)', () => {
       spaceKey, source: 'standalone', visibility: 'private',
       aiPolicy: 'all', aiPolicyRevision: expect.any(Number),
     });
-
-    // Only the generated text is synthetic. Page identity, ownership and fresh
-    // policy/permission reads use the actual API, not mocked authorization.
-    let completion = ' continuation';
     await page.route('**/api/llm/inline-completion', (route) => {
-      expect(route.request().postDataJSON().pageId).toBe(Number(id));
+      const body = route.request().postDataJSON();
+      expect(body.pageId).toBe(Number(id));
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ completion, provider: 'E2E provider', model: 'e2e-inline' }),
+        body: JSON.stringify({ completion: Object.hasOwn(completions, body.prefix) ? completions[body.prefix] : '', provider: 'E2E provider', model: 'e2e-inline' }),
       });
     });
+    return { pageId: Number(id), spaceKey, aiPolicyRevision: article.aiPolicyRevision as number };
+  }
 
-    await page.goto(`/pages/${id}`);
+  async function revalidationAsUser(page: Page, pageId: number) {
+    return page.request.post(REVALIDATION_PATH, { headers: bearerHeaders(auth), data: { pageId } });
+  }
+
+  test('shows ghost text, accepts full/word continuations, and dismisses with Escape', async ({ page, baseURL, temporarySpaceRoles }) => {
+    const fixture = await openFixtureArticle(page, {
+      Start: ' continuation',
+      'Start continuation with': ' next words remain',
+    });
+    // The editor revalidates a pending or visible suggestion every second
+    // against the real browser-authorization route, which requires the global
+    // llm:query permission; a freshly registered account holds none (#2120).
+    // `viewer` is the least built-in role carrying it. The cleanup handle is
+    // held before the write, so the fixture's teardown settles the assignment
+    // whatever the grant's outcome.
+    const spaceRole = temporarySpaceRoles.create({ baseURL, spaceKey: fixture.spaceKey, userId: auth.user.id, role: 'viewer' });
+    await spaceRole.grant();
+    const authorization = await revalidationAsUser(page, fixture.pageId);
+    expect(authorization.status(), await authorization.text()).toBe(200);
+    expect(await authorization.json()).toEqual({
+      pageId: fixture.pageId, authorized: true, aiPolicy: 'all', aiPolicyRevision: fixture.aiPolicyRevision,
+    });
+
+    await page.goto(`/pages/${fixture.pageId}`);
     await page.getByTestId('edit-page-btn').click();
-
     const editor = page.locator('.tiptap');
     await expect(editor).toBeVisible({ timeout: 15_000 });
     await editor.click();
@@ -109,11 +157,21 @@ test.describe('AI inline completion (#1417)', () => {
     await expect(ghost).toHaveText(' continuation');
     await expect(page.getByTestId('inline-completion-hint')).toBeVisible();
 
+    // The next real revalidation is issued while this ghost is visible; it must
+    // answer the article's current policy and leave the ghost in place.
+    const revalidation = await page.waitForRequest(isRevalidationOf(fixture.pageId), { timeout: 5_000 });
+    const revalidated = await revalidation.response();
+    expect(revalidated, `revalidation request failed: ${revalidation.failure()?.errorText}`).not.toBeNull();
+    expect(revalidated!.status(), await revalidated!.text()).toBe(200);
+    expect(await revalidated!.json()).toEqual({
+      pageId: fixture.pageId, authorized: true, aiPolicy: 'all', aiPolicyRevision: fixture.aiPolicyRevision,
+    });
+    await expect(ghost).toHaveText(' continuation');
+
     await page.keyboard.press('Tab');
     await expect(editor).toContainText('Start continuation');
     await expect(ghost).toHaveCount(0);
 
-    completion = ' next words remain';
     await page.keyboard.type(' with');
     await expect(ghost).toHaveText(' next words remain');
     await page.keyboard.press(process.platform === 'darwin' ? 'Alt+]' : 'Control+]');
@@ -123,6 +181,53 @@ test.describe('AI inline completion (#1417)', () => {
     await page.keyboard.press('Escape');
     await expect(ghost).toHaveCount(0);
     await expect(page.getByTestId('inline-completion-hint')).toHaveCount(0);
+  });
+
+  test('a real llm:query denial on revalidation clears the ghost without touching the draft', async ({ page }) => {
+    const fixture = await openFixtureArticle(page, { Start: ' continuation' });
+    const denied = await revalidationAsUser(page, fixture.pageId);
+    expect(denied.status(), await denied.text()).toBe(403);
+    expect(await denied.json()).toMatchObject({ message: 'Permission "llm:query" required' });
+
+    // Order, not content: hold the editor's real revalidation answer until the
+    // ghost has been observed, so the denial deterministically meets a visible
+    // ghost. The backend's own response is passed through unchanged.
+    const gate = Promise.withResolvers<void>();
+    const fetchFailures: string[] = [];
+    await page.route(`**${REVALIDATION_PATH}`, async (route) => {
+      try {
+        const response = await route.fetch();
+        await gate.promise;
+        await route.fulfill({ response });
+      } catch (error) {
+        fetchFailures.push(String(error));
+        throw error;
+      }
+    });
+    try {
+      await page.goto(`/pages/${fixture.pageId}`);
+      await page.getByTestId('edit-page-btn').click();
+      const editor = page.locator('.tiptap');
+      await expect(editor).toBeVisible({ timeout: 15_000 });
+      await editor.click();
+      await page.keyboard.type('Start');
+      const ghost = page.getByTestId('inline-completion-ghost');
+      await expect(ghost).toHaveText(' continuation');
+      await expect(page.getByTestId('inline-completion-hint')).toBeVisible();
+
+      const [revalidated] = await Promise.all([
+        page.waitForResponse((response) => isRevalidationOf(fixture.pageId)(response.request()), { timeout: 5_000 }),
+        gate.resolve(),
+      ]);
+      expect(fetchFailures).toEqual([]);
+      expect(revalidated.status(), await revalidated.text()).toBe(403);
+      await expect(ghost).toHaveCount(0);
+      await expect(page.getByTestId('inline-completion-hint')).toHaveCount(0);
+      await expect(editor).toHaveText('Start');
+    } finally {
+      gate.resolve();
+      await page.unrouteAll({ behavior: 'ignoreErrors' });
+    }
   });
 
   test('unsaved drafts issue no inline completion request', async ({ page }) => {

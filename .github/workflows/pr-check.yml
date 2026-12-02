@@ -30,6 +30,7 @@ jobs:
       mcp: ${{ steps.filter.outputs.mcp }}
       retrieval: ${{ steps.filter.outputs.retrieval }}
       e2e: ${{ steps.filter.outputs.e2e }}
+      evalcorpus: ${{ steps.filter.outputs.evalcorpus }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -44,6 +45,7 @@ jobs:
             echo "mcp=true" >> "$GITHUB_OUTPUT"
             echo "retrieval=true" >> "$GITHUB_OUTPUT"
             echo "e2e=true" >> "$GITHUB_OUTPUT"
+            echo "evalcorpus=true" >> "$GITHUB_OUTPUT"
           }
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             fail_open
@@ -54,16 +56,25 @@ jobs:
           # history, and a shallow fetch would CUT the base's ancestry, making
           # the three-dot diff die with "no merge base". That error used to be
           # swallowed, leaving CHANGED empty and skipping a gate that should
-          # have run (review r1).
-          if ! CHANGED=$(git diff --name-only "$BASE"...HEAD); then
+          # have run (review r1). `--no-renames`: rename detection lists only
+          # the new path, so a file moved OUT of a gated tree would schedule
+          # nothing; without it the old path is listed as deleted (#2057).
+          # `-z`: git prints a path with non-ASCII bytes quoted and escaped
+          # ("tools/…/pr\303\274fung.py"), which no anchored pattern below
+          # matches; NUL-delimited output carries the real names. It goes to a
+          # file because a command substitution would drop the NULs (#2057).
+          # An explicit template so TMPDIR is honoured on macOS replays too; the
+          # EXIT trap removes the file on every path out, fail-open included.
+          CHANGED_FILE=$(mktemp "${TMPDIR:-/tmp}/pr-check-changed.XXXXXX")
+          trap 'rm -f "$CHANGED_FILE"' EXIT
+          if ! git diff --no-renames --name-only -z "$BASE"...HEAD > "$CHANGED_FILE"; then
             echo "Could not diff against $BASE — running optional jobs rather than skipping them."
             fail_open
             exit 0
           fi
           flag() {
             local name="$1" pattern="$2"
-            # Avoid an early grep exit SIGPIPE-ing echo under pipefail.
-            if grep -qE "$pattern" <<< "$CHANGED"; then
+            if grep -qzE "$pattern" "$CHANGED_FILE"; then
               echo "$name=true" >> "$GITHUB_OUTPUT"
               echo "$name=true"
             else
@@ -78,6 +89,9 @@ jobs:
           # turndown-rule change moves retrieval as surely as a rag-service one.
           flag retrieval '^backend/src/domains/llm/(services/(rag-service|embedding-service|llm-provider-resolver|sibling-assembly|identifier-shortcircuit|lexical-chunk-resolution|derived-provenance|ai-policy-retrieval|openai-compatible-client|query-instruction|query-article-transport|hnsw-ef-search|retrieval-confidence|mmr)|eval/)|^backend/src/core/services/(content-converter|fts-language|page-visibility|admin-settings-service)|^backend/src/core/utils/lexical-query|^backend/src/core/db/vector-column-tier|^backend/scripts/run-retrieval-eval|^\.github/workflows/pr-check'
           flag e2e '^(frontend/|backend/|packages/contracts/|e2e/|docker/|scripts/|configs?/|package(-lock)?\.json$|playwright\.config\.|[^/]*config[^/]*$|tsconfig[^/]*\.json$|\.env[^/]*$|\.npmrc$|build-info\.json$|\.github/workflows/)'
+          # #2057: the image-corpus builder and the committed corpus its
+          # accepted-drift record is checked against.
+          flag evalcorpus '^(tools/eval-corpus-images/|backend/src/domains/llm/eval/corpus-de-images/|\.github/workflows/pr-check\.yml)'
 
   typecheck-lint:
     name: Typecheck & Lint
@@ -177,6 +191,35 @@ jobs:
 
       - name: Build contracts
         run: npm run build -w @compendiq/contracts
+
+      # The service database is thrown away with this job, so crash durability
+      # buys nothing here. Turning it off removes WAL/data-file fsync waits
+      # that every committing backend shares on a busy runner disk (#2056: the
+      # likely cause of a ~15 s server-wide stall). This is I/O mitigation, not
+      # proof of that cause. Each check opens a FRESH session: reload is
+      # asynchronous, and the step fails unless all three settings are in effect.
+      - name: Make the disposable test Postgres non-durable
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          psql_in() { docker exec "$PG_CONTAINER" psql -U kb_user -d kb_creator_test -v ON_ERROR_STOP=1 -Atq "$@"; }
+          psql_in -c "ALTER SYSTEM SET fsync = off" \
+                  -c "ALTER SYSTEM SET synchronous_commit = off" \
+                  -c "ALTER SYSTEM SET full_page_writes = off" \
+                  -c "SELECT pg_reload_conf()"
+          want='fsync=off,full_page_writes=off,synchronous_commit=off'
+          effective=''
+          for _ in $(seq 1 40); do
+            effective=$(psql_in -c "SELECT string_agg(name || '=' || setting, ',' ORDER BY name) FROM pg_settings WHERE name IN ('fsync', 'full_page_writes', 'synchronous_commit')")
+            if [ "$effective" = "$want" ]; then
+              echo "Test Postgres non-durable (fresh session): $effective"
+              exit 0
+            fi
+            sleep 0.25
+          done
+          echo "::error::Test Postgres settings not in effect in a fresh session: got '$effective', want '$want'"
+          exit 1
 
       # No coverage instrumentation — the aggregate floors in
       # backend/vitest.config.ts are for local `npm run test:coverage`.
@@ -447,3 +490,43 @@ jobs:
 
       - name: Test MCP docs
         run: npm test
+
+  # #2057 — the image-corpus builder's offline tests: text transforms, the
+  # pinned-run verdict (pixels, accepted drift), main() end to end with canned
+  # article builds, the record against the committed corpus and the encoder
+  # canary. No services. The unit tests make no network request (test_build
+  # fails any HTTP call through the builder's session); setup-python and pip
+  # do fetch the interpreter and the pinned packages. The pinned rebuild itself
+  # needs Wikipedia and stays a local, manual step.
+  eval-corpus-tools:
+    name: Eval corpus tools
+    needs: changes
+    # Fail open like the E2E job: a classifier that failed or was skipped
+    # runs these tests rather than skipping them.
+    if: ${{ always() && !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.evalcorpus != 'false') }}
+    # 3.11.5 is the builder's documented floor (soupsieve 4.0). actions/
+    # python-versions publishes it for ubuntu-22.04 and 24.04, not 26.04, so
+    # this job pins its runner instead of following ubuntu-latest.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: tools/eval-corpus-images
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11.5'
+          cache: pip
+          cache-dependency-path: tools/eval-corpus-images/requirements.txt
+
+      - name: Install the pinned builder dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Builder tests (offline)
+        run: python -m unittest -v test_build

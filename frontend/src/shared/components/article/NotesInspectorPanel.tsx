@@ -6,6 +6,7 @@ import { apiFetch } from '../../lib/api';
 import { CommentForm } from './CommentForm';
 import { CommentThread, type Comment } from './CommentThread';
 import { cn } from '../../lib/cn';
+import { useOwnedTimeouts } from '../../hooks/use-owned-timeouts';
 import { isMac } from '../../lib/platform';
 
 export interface NotesInspectorPanelProps {
@@ -91,6 +92,7 @@ export function NotesInspectorPanel({
   const [filter, setFilter] = useState<'open' | 'resolved'>('open');
   const [selectedCommentId, setSelectedCommentId] = useState<string | null>(null);
   const [showNewNoteForm, setShowNewNoteForm] = useState(false);
+  const scheduleTimeout = useOwnedTimeouts();
 
   const { data: comments, isLoading, isError, error, refetch } = usePageNotes(pageId);
   const addNote = useAddNote(pageId);
@@ -114,9 +116,9 @@ export function NotesInspectorPanel({
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       el.classList.add('comment-flash');
-      setTimeout(() => el.classList.remove('comment-flash'), 1500);
+      scheduleTimeout(() => el.classList.remove('comment-flash'), 1500, 'run');
     }
-  }, []);
+  }, [scheduleTimeout]);
 
   const jump = onJumpToAnchor ?? defaultJumpToAnchor;
 
@@ -136,7 +138,7 @@ export function NotesInspectorPanel({
         setFilter('open');
       }
 
-      setTimeout(() => {
+      scheduleTimeout(() => {
         const card = document.querySelector(`[data-testid="comment-thread-${targetId}"]`);
         card?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }, 100);
@@ -148,7 +150,7 @@ export function NotesInspectorPanel({
       window.removeEventListener('compendiq:comment-select', handleSelect);
       window.removeEventListener('compendiq:comment-open-sidebar', handleSelect);
     };
-  }, [resolvedThreads]);
+  }, [resolvedThreads, scheduleTimeout]);
 
   const handleNewNoteSubmit = useCallback(
     async (body: string) => {

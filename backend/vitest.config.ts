@@ -8,6 +8,15 @@ export default defineConfig({
     include: ['src/**/*.test.ts'],
     setupFiles: ['src/test-setup.ts'],
     testTimeout: 30_000,
+    // #2056: hooks get the budget test bodies already have. A setup hook that
+    // only waits on a stalled server must not be abandoned at Vitest's 10 s
+    // default while the body it prepares could have waited 30 s. No assertion
+    // was removed: the hooks that contain `expect` (30 of the ~1,600 on this
+    // default budget) still assert. The cost: every hook on the default
+    // budget, not only database setup, may now take up to 30 s and still pass,
+    // and a genuinely blocked hook fails after 30 s instead of 10 s. Hooks with
+    // an explicit timeout keep it.
+    hookTimeout: 30_000,
     // Per-worker Postgres (kb_creator_test_wN) + Redis logical DB (/N) +
     // prefixed pub/sub channels. Redis pub/sub is not scoped to logical DBs,
     // which is why the prefix exists. Cap workers at MAX_TEST_WORKERS so a

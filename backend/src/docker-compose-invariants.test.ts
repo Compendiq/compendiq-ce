@@ -1,6 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -625,6 +636,102 @@ describe('.github/workflows/pr-check.yml keeps the Tests job off the frontend an
   });
 });
 
+describe('pr-check.yml makes the disposable Tests Postgres non-durable and proves it (#2056)', () => {
+  const testsJob = extractWorkflowJob(prCheckWorkflow, 'test');
+  const STEP = 'Make the disposable test Postgres non-durable';
+
+  /** The step's own bash, cut out of the Tests job (same approach as the classify step below). */
+  const stepScript = (() => {
+    const lines = testsJob.split('\n');
+    const nameAt = lines.findIndex((l) => l.trim() === `- name: ${STEP}`);
+    if (nameAt < 0) throw new Error(`the Tests job has no "${STEP}" step`);
+    const runAt = lines.findIndex((l, i) => i > nameAt && /^\s*run: \|\s*$/.test(l));
+    const indent = /^\s*/.exec(lines[runAt + 1] ?? '')![0];
+    const body: string[] = [];
+    for (const line of lines.slice(runAt + 1)) {
+      if (line.trim() !== '' && !line.startsWith(indent)) break;
+      body.push(line.slice(indent.length));
+    }
+    return body.join('\n');
+  })();
+
+  let stubDir = '';
+  beforeAll(() => {
+    stubDir = mkdtempSync(join(tmpdir(), 'pr-check-nondurable-'));
+    // `docker exec <container> psql …`: logs every call; the settings query
+    // answers "on" until STUB_SETTLED_AFTER earlier settings queries ran
+    // (pg_reload_conf is asynchronous), "off" from then on.
+    writeFileSync(join(stubDir, 'docker'), [
+      '#!/bin/sh',
+      'printf "%s\\n" "$*" >> "$STUB_LOG"',
+      'case "$*" in',
+      '  *pg_settings*)',
+      '    n=$(grep -c pg_settings "$STUB_LOG")',
+      '    if [ "$n" -gt "${STUB_SETTLED_AFTER:-1000}" ]; then echo "fsync=off,full_page_writes=off,synchronous_commit=off";',
+      '    else echo "fsync=on,full_page_writes=on,synchronous_commit=on"; fi ;;',
+      '  *) echo t ;;',
+      'esac',
+      '',
+    ].join('\n'));
+    writeFileSync(join(stubDir, 'sleep'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(stubDir, 'docker'), 0o755);
+    chmodSync(join(stubDir, 'sleep'), 0o755);
+  });
+  afterAll(() => {
+    if (stubDir) rmSync(stubDir, { recursive: true, force: true });
+  });
+
+  function runStep(settledAfter?: number): { status: number; stdout: string; calls: string[] } {
+    const log = join(stubDir, `calls-${settledAfter ?? 'never'}.log`);
+    writeFileSync(log, '');
+    let status = 0;
+    let stdout = '';
+    try {
+      stdout = execFileSync('bash', ['-c', stepScript], {
+        env: {
+          PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+          PG_CONTAINER: 'pg-service',
+          STUB_LOG: log,
+          ...(settledAfter === undefined ? {} : { STUB_SETTLED_AFTER: String(settledAfter) }),
+        },
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      const failed = err as { status: number; stdout: string };
+      status = failed.status;
+      stdout = failed.stdout;
+    }
+    return { status, stdout, calls: readFileSync(log, 'utf8').split('\n').filter(Boolean) };
+  }
+
+  it('runs before the backend tests, against the Tests job\'s service container', () => {
+    expect(testsJob.indexOf(`- name: ${STEP}`)).toBeGreaterThan(0);
+    expect(testsJob.indexOf(`- name: ${STEP}`)).toBeLessThan(testsJob.indexOf('npm test -w backend'));
+    expect(testsJob).toMatch(/PG_CONTAINER: \$\{\{ job\.services\.postgres\.id \}\}/);
+  });
+
+  it('turns off all three settings, then waits until a fresh session sees every one of them off', () => {
+    const { status, stdout, calls } = runStep(2);
+    expect(status).toBe(0);
+    expect(stdout).toContain('fsync=off,full_page_writes=off,synchronous_commit=off');
+    const [apply, ...checks] = calls;
+    for (const setting of ['fsync', 'synchronous_commit', 'full_page_writes']) {
+      expect(apply).toContain(`ALTER SYSTEM SET ${setting} = off`);
+    }
+    expect(apply).toContain('SELECT pg_reload_conf()');
+    // Every check is its own `docker exec … psql`, i.e. a new session.
+    expect(checks).toHaveLength(3);
+    for (const check of checks) expect(check).toMatch(/^exec pg-service psql .*pg_settings/);
+  });
+
+  it('fails the job when the settings never take effect', () => {
+    const { status, stdout } = runStep();
+    expect(status).toBe(1);
+    expect(stdout).toContain('::error::Test Postgres settings not in effect in a fresh session');
+  });
+});
+
 describe('.github/workflows keeps hosted CI off backend coverage instrumentation', () => {
   const workflowsDir = join(repoRoot, '.github', 'workflows');
   const workflowFiles = readdirSync(workflowsDir).filter(
@@ -803,12 +910,13 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
   let stubDir = '';
   beforeAll(() => {
     stubDir = mkdtempSync(join(tmpdir(), 'pr-check-classify-'));
-    // Stands in for `git diff --name-only "$BASE"...HEAD`: prints the changed
-    // paths, or dies the way a missing merge base does.
+    // Stands in for `git diff --no-renames --name-only -z "$BASE"...HEAD`:
+    // prints the changed paths NUL-terminated, or dies the way a missing merge
+    // base does.
     const git = join(stubDir, 'git');
     writeFileSync(
       git,
-      '#!/bin/sh\nif [ -n "$STUB_GIT_FAIL" ]; then echo "fatal: no merge base" >&2; exit 128; fi\nprintf \'%s\\n\' "$STUB_GIT_CHANGED"\n',
+      '#!/bin/sh\nif [ -n "$STUB_GIT_FAIL" ]; then echo "fatal: no merge base" >&2; exit 128; fi\nif [ -n "$STUB_GIT_CHANGED" ]; then printf \'%s\\n\' "$STUB_GIT_CHANGED" | tr \'\\n\' \'\\000\'; fi\n',
     );
     chmodSync(git, 0o755);
   });
@@ -816,12 +924,43 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
     if (stubDir) rmSync(stubDir, { recursive: true, force: true });
   });
 
+  /** Real git, isolated from the developer's config (no user `diff.renames`). */
+  const realGitEnv = {
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'pr-check test',
+    GIT_AUTHOR_EMAIL: 'pr-check@example.invalid',
+    GIT_COMMITTER_NAME: 'pr-check test',
+    GIT_COMMITTER_EMAIL: 'pr-check@example.invalid',
+  };
+
+  /**
+   * The whole environment of every real-git call: PATH, the fixed identity and
+   * config isolation, and the platform variables git needs. Nothing else, so a
+   * git hook's GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE cannot redirect the
+   * test's writes into another repository (review R2-3).
+   */
+  const isolatedGitEnv: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH ?? '',
+    ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+    ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+    ...realGitEnv,
+  };
+
   /**
    * Run the step the way Actions does: the `${{ }}` expressions are
    * substituted before bash starts, then bash runs the script with
    * $GITHUB_OUTPUT pointing at a file. Returns what the step wrote there.
+   * With `repo`, the step runs inside that repository with the real `git`;
+   * otherwise against the stub.
    */
-  function classify(opts: { changed?: string[]; event?: string; diffFails?: boolean }): Record<string, string> {
+  function classify(opts: {
+    changed?: string[];
+    event?: string;
+    diffFails?: boolean;
+    repo?: string;
+    tmpDir?: string;
+  }): Record<string, string> {
     const script = classifyScript
       .replaceAll('${{ github.event_name }}', opts.event ?? 'pull_request')
       .replaceAll("${{ github.base_ref || 'dev' }}", 'dev');
@@ -829,12 +968,16 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
     const outFile = join(stubDir, 'github-output');
     writeFileSync(outFile, '');
     execFileSync('bash', ['-c', script], {
-      env: {
-        PATH: `${stubDir}:${process.env.PATH ?? ''}`,
-        GITHUB_OUTPUT: outFile,
-        STUB_GIT_CHANGED: (opts.changed ?? []).join('\n'),
-        ...(opts.diffFails ? { STUB_GIT_FAIL: '1' } : {}),
-      },
+      cwd: opts.repo,
+      env: opts.repo
+        ? { ...isolatedGitEnv, GITHUB_OUTPUT: outFile }
+        : {
+            PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+            GITHUB_OUTPUT: outFile,
+            STUB_GIT_CHANGED: (opts.changed ?? []).join('\n'),
+            ...(opts.diffFails ? { STUB_GIT_FAIL: '1' } : {}),
+            ...(opts.tmpDir ? { TMPDIR: opts.tmpDir } : {}),
+          },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     return Object.fromEntries(
@@ -874,6 +1017,7 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
       mcp: 'true',
       retrieval: 'true',
       e2e: 'true',
+      evalcorpus: 'true',
     });
   });
 
@@ -883,6 +1027,128 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
       mcp: 'true',
       retrieval: 'true',
       e2e: 'true',
+      evalcorpus: 'true',
     });
+  });
+
+  // #2057: the builder's offline Python tests run when the builder, its pins,
+  // its accepted-drift record or the committed corpus they check change.
+  it.each([
+    'tools/eval-corpus-images/build.py',
+    'tools/eval-corpus-images/requirements.txt',
+    'tools/eval-corpus-images/accepted-drift.json',
+    'backend/src/domains/llm/eval/corpus-de-images/MANIFEST.json',
+    'backend/src/domains/llm/eval/corpus-de-images/images/vulkan__2.png',
+  ])('%s schedules the eval corpus tools job', (path) => {
+    expect(classify({ changed: [path] }).evalcorpus).toBe('true');
+  });
+
+  it.each(['README.md', 'backend/src/domains/llm/eval/fixture-de-images.json', 'tools/pdf-fonts/build.py'])(
+    '%s does not schedule the eval corpus tools job',
+    (path) => {
+      expect(classify({ changed: [path] }).evalcorpus).toBe('false');
+    },
+  );
+
+  // #2057 review R3-4: the step's temporary file of changed names must not
+  // outlive it, whether the diff succeeds or fails open.
+  it.each([false, true])('leaves its private TMPDIR empty (diff fails: %s)', (diffFails) => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'pr-check-tmpdir-'));
+    try {
+      expect(classify({ changed: ['tools/eval-corpus-images/build.py'], diffFails, tmpDir }).evalcorpus).toBe('true');
+      expect(readdirSync(tmpDir)).toEqual([]);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  const filesUnder = (dir: string): Record<string, string> =>
+    Object.fromEntries(
+      (readdirSync(dir, { recursive: true }) as string[])
+        .filter((rel) => statSync(join(dir, rel)).isFile())
+        .map((rel) => [rel, readFileSync(join(dir, rel)).toString('base64')]),
+    );
+
+  /**
+   * Classify one commit made by `change` on top of an `origin/dev` that holds
+   * the builder, in a temporary repository with the real git. It runs under the
+   * variables a git hook exports, pointed at an external sentinel repository
+   * and index; those must stay byte-for-byte unchanged.
+   */
+  function classifyFixtureChange(change: (git: (...args: string[]) => string, repo: string) => void): Record<string, string> {
+    const repo = mkdtempSync(join(tmpdir(), 'pr-check-fixture-'));
+    const sentinel = mkdtempSync(join(tmpdir(), 'pr-check-sentinel-'));
+    const hookVars = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'] as const;
+    const saved = Object.fromEntries(hookVars.map((name) => [name, process.env[name]]));
+    const gitIn =
+      (cwd: string) =>
+      (...args: string[]): string =>
+        execFileSync('git', args, { cwd, env: isolatedGitEnv, encoding: 'utf8' });
+    try {
+      gitIn(sentinel)('init', '-q');
+      writeFileSync(join(sentinel, 'kept.txt'), 'sentinel');
+      gitIn(sentinel)('add', 'kept.txt');
+      copyFileSync(join(sentinel, '.git', 'index'), join(sentinel, 'external-index'));
+      const before = filesUnder(sentinel);
+      process.env.GIT_DIR = join(sentinel, '.git');
+      process.env.GIT_WORK_TREE = sentinel;
+      process.env.GIT_INDEX_FILE = join(sentinel, 'external-index');
+
+      const git = gitIn(repo);
+      git('init', '-q', '-b', 'dev');
+      mkdirSync(join(repo, 'tools/eval-corpus-images'), { recursive: true });
+      writeFileSync(join(repo, 'tools/eval-corpus-images/build.py'), 'print("the builder")\n'.repeat(20));
+      git('add', '.');
+      git('commit', '-q', '-m', 'base');
+      git('update-ref', 'refs/remotes/origin/dev', 'HEAD');
+      change(git, repo);
+      const flags = classify({ repo });
+      expect(filesUnder(sentinel), "a git hook's repository received the test's git writes").toEqual(before);
+      return flags;
+    } finally {
+      for (const name of hookVars) {
+        if (saved[name] === undefined) delete process.env[name];
+        else process.env[name] = saved[name];
+      }
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(sentinel, { recursive: true, force: true });
+    }
+  }
+
+  // #2057 review A-6: git's default rename detection lists only the new path,
+  // so a builder file moved out of the tree used to schedule nothing.
+  it('a file renamed out of the eval corpus tree schedules its job (real git)', () => {
+    const flags = classifyFixtureChange((git) => {
+      git('mv', 'tools/eval-corpus-images/build.py', 'elsewhere.py');
+      git('commit', '-q', '-m', 'move the builder out');
+      // Precondition: with rename detection, the diff names only the new path.
+      expect(git('diff', '--name-only', 'origin/dev...HEAD').trim()).toBe('elsewhere.py');
+    });
+    expect(flags.evalcorpus).toBe('true');
+  });
+
+  // #2057 review R2-5: git prints a non-ASCII path quoted and escaped, and the
+  // anchored patterns never matched the quoted name.
+  it('a changed file with a non-ASCII name schedules its job (real git)', () => {
+    const flags = classifyFixtureChange((git, repo) => {
+      writeFileSync(join(repo, 'tools/eval-corpus-images/prüfung.py'), 'print("prüfung")\n');
+      git('add', '.');
+      git('commit', '-q', '-m', 'add a non-ASCII name');
+      // Precondition: the human-readable listing quotes the name.
+      expect(git('diff', '--name-only', 'origin/dev...HEAD').trim()).toBe('"tools/eval-corpus-images/pr\\303\\274fung.py"');
+    });
+    expect(flags).toEqual({ frontend: 'false', mcp: 'false', retrieval: 'false', e2e: 'false', evalcorpus: 'true' });
+  });
+
+  it('gates the eval corpus tools job on its classifier output, failing open, read-only', () => {
+    const job = extractWorkflowJob(prCheckWorkflow, 'eval-corpus-tools');
+    expect(job).toMatch(/needs: changes/);
+    // The E2E job's predicate: a failed or skipped classifier runs the job.
+    expect(job).toContain(
+      "if: ${{ always() && !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.evalcorpus != 'false') }}",
+    );
+    expect(job).toMatch(/permissions:\n\s+contents: read\n/);
+    expect(job).toMatch(/persist-credentials: false/);
+    expect(job).toMatch(/python -m unittest -v test_build/);
   });
 });

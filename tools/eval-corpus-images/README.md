@@ -21,13 +21,17 @@ python3 -m venv .venv
 .venv/bin/python build.py            # rebuild at the PINNED revisions
 .venv/bin/python build.py --update   # move to current revisions (obliges a re-label)
 
-.venv/bin/python -m unittest test_build   # text transforms and image drift, offline
+.venv/bin/python -m unittest test_build   # offline tests; PR Check runs them (job `eval-corpus-tools`)
 ```
 
 `test_build.py` is stdlib `unittest` rather than pytest on purpose:
 `requirements.txt` is the record of what the committed bytes were built with,
 and a test runner nobody builds with does not belong in it. It runs from the
-same venv because `build.py` imports Pillow and friends at module scope.
+same venv because `build.py` imports Pillow and friends at module scope. It
+makes no network request — it fails any HTTP call through the builder's
+session — and drives `main()` itself with canned article builds. The builder
+itself is not offline: every build, pinned or `--update`, fetches from
+Wikipedia and Wikimedia Commons.
 
 `--probe --articles some.yaml` runs the same selection over a candidate list
 without touching `articles.yaml`; that is how the shipped list was pruned. Its
@@ -40,9 +44,62 @@ a full build can still drop.
 without it: both subset the article list, and a subset written over the corpus
 is a corpus of one page whose every other revision pin is gone — after which the
 next plain run re-pins them at current revisions and every label written
-against them is stale. The build also stages into
-`corpus-de-images.staging/` and swaps it in only once every article has
-succeeded, so a flaky network cannot leave a thinner corpus behind.
+against them is stale. `--update` stages into `corpus-de-images.staging/` and
+promotes it only once every article has succeeded, so a flaky network cannot
+leave a thinner corpus behind.
+
+**`--update` preserves local files instead of replacing them.** Replacing an
+*existing* corpus needs proof that nothing is lost, so it fails closed: before
+fetching and again immediately before promotion it requires a usable git
+checkout with no modified, untracked or **ignored** file under the corpus, and
+at promotion the tree must still hash to what it was before the fetch (a full
+run takes about ten minutes). Without git — a tarball, or a worktree mounted
+into a container whose `.git` points outside the mount — it refuses. A leftover
+`corpus-de-images.previous/` refuses it too. Promotion is two renames, not an
+atomic swap: the old corpus to `corpus-de-images.previous/`, then the staged
+tree into place. Nothing is deleted, so the old bytes survive whatever happens
+between the re-check and the renames; delete `.previous` once the refresh is
+reviewed. Every refusal **before promotion** leaves the corpus untouched and,
+once built, the refresh in staging. The one failure after promotion is the
+image budget (below).
+
+A run interrupted between the two renames leaves no corpus beside `.previous`
+and staging; a first build that never finished leaves staging alone. The next
+run, pinned or `--update`, treats either as an **interrupted refresh**, not a
+first build: it refuses before touching staging and prints how to restore the
+old corpus (`mv corpus-de-images.previous corpus-de-images`) or, after
+reviewing the staged tree in full, promote it. The builder never promotes or
+deletes either tree itself. A real first build — no corpus, no staging, no
+`.previous` — has nothing to lose and needs no git.
+
+Before cleaning up or creating anything, every run except `--probe` refuses
+when `corpus-de-images/` or its `.staging`/`.previous` sibling is a symbolic
+link (dangling or not), two of the three resolve to the same directory or one
+inside the other, or two existing ones are one directory by device and inode (a
+second mount of it, a case-insensitive spelling): deleting staging or renaming
+the corpus would then reach the corpus. Overlap created by mounting a parent or
+child directory a second time elsewhere cannot be detected, so do not build
+inside such a layout.
+
+**A pinned run never writes the corpus.** Before its first request it refuses
+a corpus with modified, untracked or ignored files (`git status`) or one that
+is not what its manifest describes: a page that does not hash to its
+`textSha256`, a missing or mismatched image, a missing generated file. Without
+usable git it says that it cannot attest clean provenance and checks only
+against the manifest; it stays read-only either way. It then builds into
+staging. If every check passes, the staged tree is byte-identical to the
+corpus and is deleted. If any check fails, the corpus is left exactly as it was
+and the rejected rebuild stays in staging until the next run:
+
+```bash
+git diff --no-index --stat -- backend/src/domains/llm/eval/corpus-de-images \
+  backend/src/domains/llm/eval/corpus-de-images.staging
+```
+
+Re-running therefore fails the same way every time; a rebuild is never how
+drift gets accepted. Accepting it is either an exact record in
+`accepted-drift.json` (below) or a refresh with its re-label, and `--update` is
+never the recovery from a failed pinned run.
 
 ## What it does, and why each step is there
 
@@ -58,7 +115,7 @@ succeeded, so a flaky network cannot leave a thinner corpus behind.
 
    **A revid does not pin the text**, and it is the easiest pin to over-claim —
    it is the thing the five checks sit on, not one of them: `textSha256`,
-   the Commons `sha1`, encoded image SHA-256, the inventory diff and the
+   the Commons `sha1`, decoded image pixels, the inventory diff and the
    image budget.
    `oldid` selects a *wikitext* revision, which MediaWiki then renders through
    the **current** template set and the current parser — so an upstream template
@@ -74,14 +131,23 @@ succeeded, so a flaky network cannot leave a thinner corpus behind.
    Commons serves the current version of a file, so an SVG re-drawn or a
    photograph re-cropped upstream changes a "pinned" rebuild with nothing to
    notice it. Each image records the upstream `sha1`; a run that finds one moved
-   names the file and exits non-zero, having written the bytes anyway so the
-   diff is inspectable.
+   names the file and exits non-zero, with the rebuilt bytes in staging.
 
-   The **encoded bytes need their own check**: Commons can render an unchanged
-   SVG differently, and a Pillow upgrade can alter resampling or encoding.
-   Before building, snapshot the committed image files' SHA-256 digests; compare
-   the regenerated files against them after the swap. Changed bytes fail the
-   run even when source sha1, dimensions, format and file size stay unchanged.
+   The **pixels need their own check**: Commons can render an unchanged SVG
+   differently, and a Pillow upgrade can alter resampling or encoding. A
+   regenerated image whose bytes equal the committed file is accepted without
+   decoding. Every other one is decoded and its format, size and RGB values
+   (`pixel_digest`) are compared with the committed file; one changed pixel
+   fails. That comparison is defined only for the two encodings the builder
+   writes, a single-frame opaque palette (`P`) PNG and an RGB JPEG: where
+   pixels are compared, any other mode, transparency or frame count (an alpha
+   channel, a `tRNS` chunk, 16-bit samples, an animated PNG) fails the run,
+   naming the file and the reason, instead of being normalised.
+   A byte difference alone is not a mismatch: Pillow's PNG writer deflates
+   through the zlib its wheel bundles — zlib-ng on macOS, zlib 1.2.13 on
+   manylinux — so 85 unchanged PNGs encode to different bytes on Linux with
+   identical pixels (#2057). Such an image is staged with its committed bytes,
+   so a passing run reproduces the corpus byte for byte on either platform.
 
    And an **inventory check covers what digests cannot**: whether a figure is
    still *usable*. Commons metadata is live, so a licence retagged, an author
@@ -94,7 +160,26 @@ succeeded, so a flaky network cannot leave a thinner corpus behind.
 
    The **fifth** is not about reproduction: the corpus has a total image
    budget, and a build over it exits non-zero. It is the only check
-   `--update` does not skip — the four above are gated on a pinned run.
+   `--update` does not skip — the four above are gated on a pinned run. It runs
+   after promotion: an over-budget `--update` has already moved the refresh
+   into `corpus-de-images/`, then prints `! over the image budget` and exits 1.
+   - **Replacing an existing corpus**, the old tree is in
+     `corpus-de-images.previous/`. To undo, from the corpus parent
+     (`backend/src/domains/llm/eval/`), first check that the backup exists and
+     the aside name is unused, then move:
+
+     ```bash
+     test -d corpus-de-images.previous && test ! -e corpus-de-images.over-budget \
+       && mv corpus-de-images corpus-de-images.over-budget \
+       && mv corpus-de-images.previous corpus-de-images
+     ```
+   - **A first build** has no `.previous`: there is nothing to restore. The
+     new tree stays in `corpus-de-images/` for inspection; do not move it.
+
+   Last, when all of the above passed, the whole staged tree is compared with
+   the corpus byte for byte. That catches the live fields no check names —
+   author, required credit, licence, caption, the rejection statistics — and a
+   page or image the corpus does not have.
 
 2. **Strips captions and alt text from the page body.** The corpus mimics a
    Confluence page where the visual content is *not* restated in prose — that is
@@ -183,21 +268,48 @@ succeeded, so a flaky network cannot leave a thinner corpus behind.
    applies (`sniff_image_format` mirrors `core/services/image-validator.ts`).
 
 5. **Writes the manifest, the attribution file and the corpus README**, all
-   generated. Nothing in the output directory may be hand-edited: the builder
-   rewrites it whole, and `corpus-de-images.test.ts` fails on a manifest that
-   has drifted from the files beside it.
+   generated. Nothing in the output directory may be hand-edited: `--update`
+   rewrites it whole, a pinned run never writes it, and
+   `corpus-de-images.test.ts` fails on a manifest that has drifted from the
+   files beside it.
+
+## Accepted upstream drift (#2057)
+
+The vendored corpus is canonical: it is what the blind labellers saw, and for
+one page and 34 images upstream no longer serves it. `accepted-drift.json`
+lists upstream drift that was reviewed and deliberately **not** absorbed, as
+exact pairs: a page's committed and upstream `textSha256`, a source's
+committed and upstream Commons `sha1`, an image's committed and upstream
+`pixel_digest`, each with a `cause`. A pinned run that observes exactly such a
+pair keeps the committed file; any other digest fails — another moved number on
+the same page, a thumbnail re-rendered again. `--update` ignores the file.
+
+To record drift: run the pinned build, read the staged page diff and open the
+old and new images, decide that the committed version stays, and take the pair
+the run printed (full digests from the staged `MANIFEST.json` or
+`pixel_digest`). A file or source has at most one entry — the loader refuses a
+key listed twice — so when it already has one, **replace** that pair with the
+committed side unchanged and the new upstream side, and update its cause; add
+an entry only for a key that has none. `photovoltaik.md` moves on every
+`Vorlage:Wechselkursdaten` update, so its entry is replaced each time. Either
+way, in a reviewed change. A refresh that replaces a recorded file removes its
+entry in the same change; `test_build`'s consistency test fails on an entry
+whose committed side no longer matches the corpus.
 
 ## Controlled encoder refresh
 
 Do not use a full `--update` to repair an encoder-only dependency bump: it
 also accepts live Wikipedia text, Commons metadata and thumbnail-renderer
 changes. Work in an isolated checkout and keep the old corpus as evidence.
+A failing `EncoderCanary` in `test_build` (PR Check runs it on Dependabot's
+`requirements.txt` bumps) means the bump changes pixels and needs this
+procedure; a bump that only changes deflate bytes does not.
 
 1. Compare old and new encoders on identical fetched thumbnail inputs, using
    `fetch_thumbnail` with `build_page`'s aspect-ratio-aware request width and
    `downscale_and_encode(raw, mime)`.
    Verify each upstream `sha1` still matches the manifest. Before replacing an
-   affected image, require the old encoder to reproduce its committed bytes;
+   affected image, require the old encoder to reproduce its committed pixels;
    otherwise the input has drifted too and needs a separate corpus review.
 2. Regenerate only dependency-affected images with the new pinned encoder.
    Serialize their generated size/format/dimension metadata into the manifest,
@@ -209,7 +321,8 @@ changes. Work in an isolated checkout and keep the old corpus as evidence.
    `computeCorpusManifestSha([IMAGE_CORPUS_DIR])` only after that review.
    Preserve valid query IDs, wording and labeller attribution.
 4. Run `test_build`, `corpus-de-images.test.ts` and `fixture-de-images.test.ts`,
-   and reproduce the refreshed images again with the new encoder. Record the
+   update `EncoderCanary`'s expected digests, commit, and run a pinned rebuild
+   with the new encoder (it refuses an uncommitted corpus). Record the
    scope and provenance in this README. Do not rewrite historical eval reports;
    new image-axis runs require fresh, same-corpus baselines.
 
@@ -273,8 +386,9 @@ builder smoke verified pinned drift exits 1, the refreshed subset exits 0,
   imageinfo lookup finds nothing and every umlaut-titled photograph silently
   leaves the corpus as "no imageinfo".
 - **`requirements.txt` is pinned**, Pillow included: a different encoder major
-  can change output bytes for identical input. An upgrade therefore requires
-  the controlled refresh above, not just a version edit. Two transitive packages
+  can change output pixels for identical input (12.3 -> 13.0 moved three
+  images). A bump that fails `EncoderCanary` therefore requires the controlled
+  refresh above, not just a version edit. Two transitive packages
   are pinned for the
   same reason — `soupsieve`, the selector engine behind every `select()` here
   (the drop sweep, the figure hoist, the figure collection), and `six`, which

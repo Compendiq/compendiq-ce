@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { NotesInspectorPanel } from './NotesInspectorPanel';
 import { CommentForm } from './CommentForm';
@@ -292,5 +292,59 @@ describe('CommentForm & CommentThread Keyboard & Resilience', () => {
     // Space key
     fireEvent.keyDown(quoteBtn, { key: ' ' });
     expect(onJumpToAnchor).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('NotesInspectorPanel timers do not outlive the component (#2055)', () => {
+  beforeEach(() => {
+    mockApiFetch = vi.fn().mockResolvedValue(mockComments);
+  });
+
+  afterEach(() => {
+    // test-setup.ts skips its macrotask flush while fake timers are active.
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
+  it('does not look up the document after unmount when a comment-select timer is pending', async () => {
+    const view = renderNotesPanel();
+    await screen.findByTestId('comment-thread-c-1');
+
+    vi.useFakeTimers();
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('compendiq:comment-select', { detail: { commentId: 'c-1' } }),
+      );
+    });
+    view.unmount();
+
+    const querySelector = vi.spyOn(document, 'querySelector');
+    expect(() => vi.advanceTimersByTime(2000)).not.toThrow();
+    expect(
+      querySelector.mock.calls.filter(([selector]) => String(selector).includes('comment-thread-')),
+    ).toEqual([]);
+  });
+
+  it('removes the flash class at unmount and runs no timer callback afterwards', async () => {
+    const anchor = document.createElement('span');
+    anchor.setAttribute('data-comment-id', 'c-1');
+    anchor.scrollIntoView = vi.fn();
+    document.body.appendChild(anchor);
+
+    const view = renderNotesPanel();
+    const quoteBtn = await screen.findByTestId('comment-quote-c-1');
+
+    vi.useFakeTimers();
+    fireEvent.click(quoteBtn);
+    expect(anchor).toHaveClass('comment-flash');
+
+    view.unmount();
+    expect(anchor).not.toHaveClass('comment-flash');
+
+    // A later jump must be able to replay the highlight: nothing stale may strip it.
+    anchor.classList.add('comment-flash');
+    vi.advanceTimersByTime(2000);
+    expect(anchor).toHaveClass('comment-flash');
   });
 });

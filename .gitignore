@@ -109,10 +109,12 @@ backend/query-latency.json
 # `backend/src/domains/llm/eval/artifacts/` and are COMMITTED.
 backend/retrieval-eval-arm-*.json
 
-# #1115: tools/eval-corpus-images/build.py stages the whole image corpus here
-# and swaps it over the real directory only when the run succeeds. A failed run
-# leaves it standing on purpose, for inspection — never to be committed.
+# #1115: tools/eval-corpus-images/build.py stages the whole image corpus here.
+# A pinned run never writes the corpus and leaves a failed rebuild here for
+# inspection; `--update` promotes it and moves the replaced corpus to
+# `.previous` for review (#2057). Neither is ever committed.
 backend/src/domains/llm/eval/corpus-*.staging/
+backend/src/domains/llm/eval/corpus-*.previous/
 
 # #1619: the O15 labelling packet. `build-label-packet.ts` regenerates it from
 # the fixture in a second, and the owner's filled copy is an INPUT to

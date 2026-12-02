@@ -6,7 +6,7 @@
  * to the real CE sink so the emission path itself is exercised).
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { afterEach, afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PoolClient } from 'pg';
 import { isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '../../test-db-helper.js';
 import { getPool, query } from '../db/postgres.js';
@@ -266,7 +266,11 @@ describe.skipIf(!dbAvailable)('label writers → applyPageLabelsOnClient (#281)'
       await teardownTestDb();
     }
   });
-  afterEach(async () => {
+  // Reset where each test STARTS, not in afterEach (#2056): when a nested
+  // afterEach (the COMMIT-boundary trigger teardown) fails or times out,
+  // Vitest skips every outer afterEach of that test, and a cleanup living
+  // there would leak this test's evidence into the next one.
+  beforeEach(async () => {
     await query('DELETE FROM lw_typed_evidence');
     seams.events.length = 0;
     seams.remoteLabels = [];

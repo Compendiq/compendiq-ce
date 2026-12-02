@@ -26,6 +26,19 @@ release it in `onTestFinished`; any other raw `embedding:lock:*` key is released
 the same way. Such files declare `expectNoEmbeddingLeaseLeak()` as their first
 `afterAll` (hooks run last-declared first) so a leaked lease fails its own file.
 
+Hooks and tests share a 30 s budget (`hookTimeout`, #2056). When Vitest
+abandons a timed-out test, its code keeps running. `truncateAllTables()` is
+therefore owned by the test that called it (`runAsResetOwner`, wired in
+`test-setup.ts`). A reset abandoned while in progress throws
+`AbandonedResetError` and never sends its TRUNCATE after the abandonment.
+A reset that starts after the abort (`afterEach` cleanup, retries) runs as
+before. Vitest skips the outer `afterEach` hooks once an inner one fails, so
+reset per-test state at the start of a test. Never only in an `afterEach`.
+Await a socket's `close` or a promise; drive a bounded timer with fake
+`setTimeout`. Never race a fixed real delay. The CI `Tests` job turns off
+durability (`fsync`, `synchronous_commit`, `full_page_writes`) on its
+disposable Postgres and checks this from a fresh session.
+
 The notification bell uses the global `/notifications/count` for its badge
 and mark-all action, not the current list page. Its paginated list and count
 queries must both be invalidated after read mutations.
@@ -498,11 +511,11 @@ alt and no caption, and no query may restate a manifest caption — a page that
 captions its own figures is answerable from text alone, so a leg measured on it
 scores a win it did not earn. Each page pins a `textSha256` and each image the
 upstream Commons `sha1`, because a revision id renders through the CURRENT
-templates and never pinned the pictures at all. Pinned rebuilds also compare
-encoded image SHA-256 digests against the committed files: source hashes do not
-pin thumbnail renderers or Pillow. Encoder upgrades go through the controlled
-refresh in `tools/eval-corpus-images/README.md` (image inspection, label
-revalidation, then the fixture's manifest digest).
+templates and never pinned the pictures at all. Pinned rebuilds compare
+byte-different images by decoded pixels. The vendored corpus is canonical:
+reviewed upstream drift is accepted only as exact pairs in
+`tools/eval-corpus-images/accepted-drift.json`, and pinned runs never write it.
+Detail and controlled encoder refresh: `tools/eval-corpus-images/README.md`.
 `corpus-de-images.test.ts` pins the wiring, captions, licence allow-list, named
 and uncut authors, credits and body shas.
 `fixture-de-images.json` has its own schema and loader (never a
@@ -637,3 +650,13 @@ Only three external specs are excluded from this CI selection:
 the local reproduction recipe are in
 [`docs/architecture/05-deployment.md`](docs/architecture/05-deployment.md#pull-request-browser-stack-1543).
 Do not turn a missing core prerequisite into `test.skip()`.
+
+A freshly registered E2E user holds no RBAC role and therefore no global
+`llm:query`, so real LLM permission reads (for example the editor's
+inline-completion revalidation) answer 403 for it (#2120). A spec that needs
+the permission grants the least built-in role (`viewer`) through
+`e2e/helpers/space-role.ts`: only on a validated target (the `E2E_CI=1`
+instance, or a loopback origin with explicit `COLLAB_E2E_ADMIN` /
+`COLLAB_E2E_PASSWORD`), refused before any admin request otherwise, and
+revoked in cleanup by the `temporarySpaceRoles` fixture teardown, which has its
+own budget after `afterEach`. Never mock the authorization read instead.
