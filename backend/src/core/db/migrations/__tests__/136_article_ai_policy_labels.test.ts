@@ -49,17 +49,33 @@ describe.skipIf(!dbAvailable)('Migration 136 — frozen AI policy label table (#
       // The migrated definitions, whatever state this file received: 136 and
       // its rewriters applied in order inside a transaction that is rolled back.
       const client = await getPool().connect();
-      let migrated: string[];
+      let migrated: string[] = [];
+      let failed: unknown;
       try {
         await client.query('BEGIN');
         for (const file of [MIGRATION, ...rewriters]) {
           await client.query(fs.readFileSync(path.join(migrationsDir, file), 'utf8'));
         }
         migrated = await functionDefinitions(client);
-      } finally {
-        await client.query('ROLLBACK');
-        client.release();
+      } catch (err) {
+        failed = err;
       }
+      let rollbackFailed: unknown;
+      try {
+        await client.query('ROLLBACK');
+      } catch (err) {
+        rollbackFailed = err;
+      } finally {
+        // Always released, so teardownTestDb()'s pool.end() never waits on it;
+        // a client whose ROLLBACK failed is retired, never reused.
+        client.release(rollbackFailed !== undefined);
+      }
+      if (failed !== undefined && rollbackFailed !== undefined) {
+        throw new AggregateError([failed, rollbackFailed],
+          'computing the migrated definitions failed, and so did its ROLLBACK');
+      }
+      if (failed !== undefined) throw failed;
+      if (rollbackFailed !== undefined) throw rollbackFailed;
       expect(await functionDefinitions()).toEqual(migrated);
     } finally {
       await teardownTestDb();
