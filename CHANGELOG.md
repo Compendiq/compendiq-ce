@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The backend container's default memory limit is 2048m instead of 1024m (`BACKEND_MEM_LIMIT`). 1024m is documented as the minimum. An existing `BACKEND_MEM_LIMIT` in `.env` keeps its value. The documented minimum host RAM is 6 GB instead of 4 GB.
 
+- Developer tooling, eval image-corpus builder (#2057): pinned rebuilds compare decoded image pixels instead of encoded bytes (Pillow's bundled zlib differs between macOS and Linux), accept reviewed upstream drift only as exact pairs in `tools/eval-corpus-images/accepted-drift.json`, refuse an uncommitted or inconsistent corpus, and never write the corpus: a failed run leaves its output in `corpus-de-images.staging/`. `--update` replaces an existing corpus only when git shows no modified, untracked or ignored file under it both before fetching and at promotion, refuses without usable git, and moves the replaced corpus to `corpus-de-images.previous/` instead of deleting it. PR Check now runs the builder's offline Python tests (job `Eval corpus tools`), which the 0.9.x soupsieve entry said no workflow did. The vendored corpus, its labels and the fixture digest are unchanged.
+
 ### Fixed
 
 - A vision check that receives completed inline `<think>` reasoning without a visible answer now leaves image support unconfirmed. Use Re-check to test again. An empty `stop` completion with only a separate `reasoning_content` field still counts as text-only (#2021).

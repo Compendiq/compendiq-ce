@@ -622,12 +622,16 @@ template set and parser, so a template edit or a MediaWiki release moves the
 prose of a page nobody edited — the builder already carries a branch for one such
 change. A plain re-run checks five things and exits non-zero on any failure:
 the page text against `textSha256`, each source image against its Commons
-`sha1`, encoded images against SHA-256 snapshots of the committed files, the
-inventory against the manifest, and the total image budget. Encoded-byte checks
-catch thumbnail-renderer and Pillow changes even when the source hash and file
-size do not move. Drifted output is still written for inspection; the run stops
-claiming to have reproduced the corpus. `--update` skips all four drift checks,
-not the budget.
+`sha1`, each regenerated image's decoded pixels against the committed file, the
+inventory against the manifest, and the total image budget. Pixel checks catch
+thumbnail-renderer and Pillow changes even when the source hash and file size
+do not move; encoded bytes are not compared, because Pillow's bundled zlib
+differs between macOS and Linux. A pinned run refuses an uncommitted or
+inconsistent corpus before fetching and never writes the corpus: a failed run
+leaves its output in `corpus-de-images.staging/` for `git diff --no-index`, and
+re-running fails the same way. Reviewed upstream drift the corpus deliberately
+keeps is listed as exact pairs in `tools/eval-corpus-images/accepted-drift.json`
+(#2057). `--update` skips all four drift checks, not the budget.
 
 An encoder-only dependency upgrade must use the controlled refresh procedure in
 `tools/eval-corpus-images/README.md`, not silently absorb unrelated live upstream
