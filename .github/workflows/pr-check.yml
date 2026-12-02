@@ -30,6 +30,7 @@ jobs:
       mcp: ${{ steps.filter.outputs.mcp }}
       retrieval: ${{ steps.filter.outputs.retrieval }}
       e2e: ${{ steps.filter.outputs.e2e }}
+      evalcorpus: ${{ steps.filter.outputs.evalcorpus }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -44,6 +45,7 @@ jobs:
             echo "mcp=true" >> "$GITHUB_OUTPUT"
             echo "retrieval=true" >> "$GITHUB_OUTPUT"
             echo "e2e=true" >> "$GITHUB_OUTPUT"
+            echo "evalcorpus=true" >> "$GITHUB_OUTPUT"
           }
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             fail_open
@@ -78,6 +80,9 @@ jobs:
           # turndown-rule change moves retrieval as surely as a rag-service one.
           flag retrieval '^backend/src/domains/llm/(services/(rag-service|embedding-service|llm-provider-resolver|sibling-assembly|identifier-shortcircuit|lexical-chunk-resolution|derived-provenance|ai-policy-retrieval|openai-compatible-client|query-instruction|query-article-transport|hnsw-ef-search|retrieval-confidence|mmr)|eval/)|^backend/src/core/services/(content-converter|fts-language|page-visibility|admin-settings-service)|^backend/src/core/utils/lexical-query|^backend/src/core/db/vector-column-tier|^backend/scripts/run-retrieval-eval|^\.github/workflows/pr-check'
           flag e2e '^(frontend/|backend/|packages/contracts/|e2e/|docker/|scripts/|configs?/|package(-lock)?\.json$|playwright\.config\.|[^/]*config[^/]*$|tsconfig[^/]*\.json$|\.env[^/]*$|\.npmrc$|build-info\.json$|\.github/workflows/)'
+          # #2057: the image-corpus builder and the committed corpus its
+          # accepted-drift record is checked against.
+          flag evalcorpus '^(tools/eval-corpus-images/|backend/src/domains/llm/eval/corpus-de-images/|\.github/workflows/pr-check\.yml)'
 
   typecheck-lint:
     name: Typecheck & Lint
@@ -476,3 +481,41 @@ jobs:
 
       - name: Test MCP docs
         run: npm test
+
+  # #2057 — the image-corpus builder's offline tests: text transforms, the
+  # pinned-run verdict (pixels, accepted drift), main() end to end with canned
+  # article builds, the record against the committed corpus and the encoder
+  # canary. No services. The unit tests make no network request (test_build
+  # fails any HTTP call through the builder's session); setup-python and pip
+  # do fetch the interpreter and the pinned packages. The pinned rebuild itself
+  # needs Wikipedia and stays a local, manual step.
+  eval-corpus-tools:
+    name: Eval corpus tools
+    needs: changes
+    if: needs.changes.outputs.evalcorpus == 'true'
+    # 3.11.5 is the builder's documented floor (soupsieve 4.0). actions/
+    # python-versions publishes it for ubuntu-22.04 and 24.04, not 26.04, so
+    # this job pins its runner instead of following ubuntu-latest.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: tools/eval-corpus-images
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11.5'
+          cache: pip
+          cache-dependency-path: tools/eval-corpus-images/requirements.txt
+
+      - name: Install the pinned builder dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Builder tests (offline)
+        run: python -m unittest -v test_build

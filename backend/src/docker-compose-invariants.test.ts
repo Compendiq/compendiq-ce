@@ -970,6 +970,7 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
       mcp: 'true',
       retrieval: 'true',
       e2e: 'true',
+      evalcorpus: 'true',
     });
   });
 
@@ -979,6 +980,35 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
       mcp: 'true',
       retrieval: 'true',
       e2e: 'true',
+      evalcorpus: 'true',
     });
+  });
+
+  // #2057: the builder's offline Python tests run when the builder, its pins,
+  // its accepted-drift record or the committed corpus they check change.
+  it.each([
+    'tools/eval-corpus-images/build.py',
+    'tools/eval-corpus-images/requirements.txt',
+    'tools/eval-corpus-images/accepted-drift.json',
+    'backend/src/domains/llm/eval/corpus-de-images/MANIFEST.json',
+    'backend/src/domains/llm/eval/corpus-de-images/images/vulkan__2.png',
+  ])('%s schedules the eval corpus tools job', (path) => {
+    expect(classify({ changed: [path] }).evalcorpus).toBe('true');
+  });
+
+  it.each(['README.md', 'backend/src/domains/llm/eval/fixture-de-images.json', 'tools/pdf-fonts/build.py'])(
+    '%s does not schedule the eval corpus tools job',
+    (path) => {
+      expect(classify({ changed: [path] }).evalcorpus).toBe('false');
+    },
+  );
+
+  it('gates the eval corpus tools job on its classifier output, read-only', () => {
+    const job = extractWorkflowJob(prCheckWorkflow, 'eval-corpus-tools');
+    expect(job).toMatch(/needs: changes/);
+    expect(job).toMatch(/if: needs\.changes\.outputs\.evalcorpus == 'true'/);
+    expect(job).toMatch(/permissions:\n\s+contents: read\n/);
+    expect(job).toMatch(/persist-credentials: false/);
+    expect(job).toMatch(/python -m unittest -v test_build/);
   });
 });
