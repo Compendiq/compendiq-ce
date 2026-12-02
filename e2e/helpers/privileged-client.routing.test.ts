@@ -1,12 +1,35 @@
+import type * as ChildProcesses from 'node:child_process';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { createRequire, stripTypeScriptTypes } from 'node:module';
 import type { AddressInfo, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+
+// A case can make the next `spawn` fail the way Node does on EMFILE/ENFILE:
+// a child without pid or stdio whose `error` is emitted on the next tick.
+const failNextSpawn = vi.hoisted(() => ({ code: undefined as string | undefined, errorListeners: -1 }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof ChildProcesses>();
+  const fakeFailedChild = (code: string) => {
+    const child = Object.assign(new EventEmitter(), { pid: undefined, stdout: null, stderr: null, kill: () => false });
+    process.nextTick(() => {
+      failNextSpawn.errorListeners = child.listenerCount('error');
+      child.emit('error', Object.assign(new Error(`spawn ${code}`), { code }));
+    });
+    return child;
+  };
+  const stubbedSpawn = ((...args: Parameters<typeof actual.spawn>) => {
+    const code = failNextSpawn.code;
+    failNextSpawn.code = undefined;
+    return code ? fakeFailedChild(code) : actual.spawn(...args);
+  }) as typeof actual.spawn;
+  return { ...actual, spawn: stubbedSpawn, default: { ...actual, spawn: stubbedSpawn } };
+});
 
 // Routing regression for the privileged client: in a minimal child process
 // (`routing-fixture/child.mjs`, loading only the client and a positive
@@ -111,32 +134,57 @@ async function probe() {
 const CHILD_DEADLINE_MS = 30_000;
 
 async function runChild(env: Record<string, string>, testSignal: AbortSignal) {
-  const lifetime = AbortSignal.any([testSignal, AbortSignal.timeout(CHILD_DEADLINE_MS)]);
-  const child = spawn(process.execPath, [resolve('e2e/helpers/routing-fixture/child.mjs')], {
-    env, signal: lifetime, killSignal: 'SIGKILL',
+  let startFailure: string | undefined;
+  let killedBy: string | undefined;
+  let deadline: NodeJS.Timeout | undefined;
+  let done: (code: number | null) => void = () => {};
+  const exited = new Promise<number | null>((resolve) => { done = resolve; });
+  const onTestAbort = () => stop('the test was aborted');
+  // Every exit path ends here: no timer and no abort listener outlive the child.
+  const settle = (code: number | null) => {
+    clearTimeout(deadline);
+    testSignal.removeEventListener('abort', onTestAbort);
+    done(code);
+  };
+  const child = spawn(process.execPath, [resolve('e2e/helpers/routing-fixture/child.mjs')], { env });
+  // First, before anything touches the child: on EMFILE/ENFILE Node returns a
+  // child without pid or stdio and emits its `error` on the next tick.
+  child.on('error', (error: NodeJS.ErrnoException) => {
+    if (child.pid === undefined) {
+      startFailure = error.code ?? error.message;
+      settle(null);
+    }
   });
+  child.on('close', code => settle(code));
+  children.set(child, exited.then(() => undefined));
+  function stop(reason: string) {
+    killedBy ??= reason;
+    // A child that never started has nothing to kill and may never emit `close`.
+    if (child.pid === undefined) settle(null);
+    else child.kill('SIGKILL');
+  }
+  deadline = setTimeout(() => stop(`its ${CHILD_DEADLINE_MS} ms deadline passed`), CHILD_DEADLINE_MS);
+  if (testSignal.aborted) stop('the test was aborted');
+  else testSignal.addEventListener('abort', onTestAbort, { once: true });
   let stdout = '';
   let stderr = '';
-  child.stdout.on('data', chunk => { stdout += chunk; });
-  child.stderr.on('data', chunk => { stderr += chunk; });
-  let startFailure: NodeJS.ErrnoException | undefined;
-  const exited = new Promise<number | null>((done) => {
-    // Without a pid the process never started; otherwise the error is the abort, followed by 'close'.
-    child.on('error', (error: NodeJS.ErrnoException) => {
-      if (child.pid === undefined) {
-        startFailure = error;
-        done(null);
-      }
-    });
-    child.on('close', code => done(code));
-  });
-  children.set(child, exited.then(() => undefined));
-  const exitCode = await exited;
-  if (startFailure) throw new Error(`The routing child did not start: ${startFailure.code ?? startFailure.message}`);
-  if (lifetime.aborted) {
-    throw new Error(`The routing child was killed (its ${CHILD_DEADLINE_MS} ms deadline passed or the test was aborted); stderr:\n${stderr}`);
+  if (child.stdout && child.stderr) {
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+  } else if (child.pid !== undefined) {
+    stop('it started without stdio');
   }
-  return { exitCode, stdout, stderr, result: JSON.parse(stdout.trim().split('\n').at(-1) ?? '{}') };
+  const exitCode = await exited;
+  if (startFailure) throw new Error(`The routing child did not start: ${startFailure}`);
+  if (!child.stdout || !child.stderr) throw new Error('The routing child did not start: no stdio');
+  if (killedBy) throw new Error(`The routing child was killed (${killedBy}); stderr:\n${stderr}`);
+  let result: { controls?: Record<string, string>; privileged?: string };
+  try {
+    result = JSON.parse(stdout.trim().split('\n').at(-1) ?? '');
+  } catch {
+    throw new Error(`The routing child printed no result (exit ${exitCode}); stderr:\n${stderr}`);
+  }
+  return { exitCode, stdout, stderr, result };
 }
 
 async function scenario() {
@@ -210,4 +258,13 @@ describe('privileged client routing', () => {
     expect(result.privileged).toBe('answered');
     expect(admin.calls).toEqual(['POST /api/auth/login', 'GET /api/roles']);
   }, 60_000);
+});
+
+describe('routing child start failure', () => {
+  it('reports a spawn that fails without stdio (EMFILE) as a start failure of the case', async ({ signal }) => {
+    failNextSpawn.code = 'EMFILE';
+    await expect(runChild({}, signal)).rejects.toThrow(/^The routing child did not start: EMFILE$/);
+    // The queued error found the case's own listener, so nothing was emitted unhandled.
+    expect(failNextSpawn.errorListeners).toBeGreaterThan(0);
+  });
 });
