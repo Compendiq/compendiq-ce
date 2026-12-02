@@ -1,9 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import type { PoolClient } from 'pg';
+import pg, { type PoolClient } from 'pg';
 import { runMigrations, getPool, closePool, checkConnection } from './core/db/postgres.js';
 
 const migrationsDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'core', 'db', 'migrations');
@@ -150,6 +151,34 @@ export async function setupTestDb(): Promise<void> {
 const DEADLOCK = '40P01';
 const LOCK_NOT_AVAILABLE = '55P03';
 
+/** The test (hooks included) that owns each reset; see `runAsResetOwner`. */
+const resetOwners = new AsyncLocalStorage<AbortSignal>();
+
+/**
+ * Run `fn` — one test with its hooks; `test-setup.ts` wires this once through
+ * `aroundEach` — as the owner of every `truncateAllTables()` it starts. The
+ * signal is Vitest's per-test `context.signal`, which Vitest aborts when that
+ * test's hook or body times out (or the run is cancelled) and then moves on
+ * while the abandoned code keeps running (#2056).
+ */
+export function runAsResetOwner<T>(signal: AbortSignal, fn: () => T): T {
+  return resetOwners.run(signal, fn);
+}
+
+/**
+ * A reset whose owning test Vitest abandoned while the reset was in progress.
+ * Thrown instead of returning, so the abandoned caller does not take its next
+ * step (typically seeding fixtures). `cause` is the statement's error when
+ * there was one, or the retryable error (40P01/55P03) whose backoff the
+ * abandonment interrupted.
+ */
+export class AbandonedResetError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    super('truncateAllTables(): its test was abandoned while this reset ran; the caller must not continue', options);
+    this.name = 'AbandonedResetError';
+  }
+}
+
 /**
  * Empty every public table except `_migrations` in ONE `TRUNCATE` statement.
  * Sequences are deliberately NOT restarted: ids climb across the files that
@@ -159,8 +188,8 @@ const LOCK_NOT_AVAILABLE = '55P03';
  * CASCADE re-walked the FK graph and re-truncated every referencing table
  * (`users` and `pages` fan out to most of the schema), which made this helper
  * 2–4× slower than the single statement. It runs in every DB-backed
- * `beforeEach`, under Vitest's 10-second hook budget, so that extra work is
- * what a slow runner pays first.
+ * `beforeEach`, under the 30-second hook budget (`vitest.config.ts`), so that
+ * extra work is what a slow runner pays first.
  */
 export async function truncateAllTables(): Promise<void> {
   const pool = getPool();
@@ -193,17 +222,58 @@ export async function truncateAllTables(): Promise<void> {
   `;
   // Parallel files on one worker DB are gone, but a leftover collab persist
   // (or another pooled client in THIS file) can still deadlock TRUNCATE.
+  //
+  // #2056 — what the fence is, and is not. The owning test is captured
+  // before the first await. The fence is a dispatch-time check (below, after
+  // each lease and before each retry's statement) plus a post-completion
+  // check, on THIS reset only:
+  //  - it never sends or re-sends the TRUNCATE after the owner was aborted,
+  //    and never returns normally once the owner was aborted mid-reset;
+  //  - it does not cancel a statement already submitted (that one runs to
+  //    completion in PostgreSQL), does not order transactions across
+  //    sockets, and does not contain abandoned work anywhere else in a hook;
+  //  - a reset that BEGINS after the abort — runner-owned afterEach cleanup,
+  //    a late continuation that cannot be told apart from it, every reset of
+  //    a retried attempt (Vitest reuses the aborted signal) — is not fenced
+  //    and runs exactly as it always did: the fence does not block
+  //    runner-owned cleanup.
+  const owner = resetOwners.getStore();
+  const fence = owner && !owner.aborted ? owner : undefined;
   let lastErr: unknown;
   for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 25 * attempt));
+    let client: PoolClient;
     try {
-      await pool.query(sql);
-      return;
+      client = await pool.connect();
     } catch (err) {
-      lastErr = err;
-      const code = (err as { code?: string }).code;
-      if (code !== DEADLOCK && code !== LOCK_NOT_AVAILABLE) throw err;
-      await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+      throw fence?.aborted ? new AbandonedResetError({ cause: err }) : err;
     }
+    // Dispatch-time check: nothing is awaited between it and client.query(),
+    // which hands the statement to an idle client's socket synchronously. A
+    // reset abandoned while it waited for this lease, or during the backoff
+    // above, therefore never sends its TRUNCATE.
+    if (fence?.aborted) {
+      client.release();
+      throw new AbandonedResetError({ cause: lastErr });
+    }
+    let failed: unknown;
+    try {
+      await client.query(sql);
+    } catch (err) {
+      failed = err;
+    } finally {
+      // A server error leaves the connection usable; anything else retires it.
+      client.release(failed instanceof Error && !(failed instanceof pg.DatabaseError) ? failed : undefined);
+    }
+    // Post-completion check. The statement may already have emptied the
+    // tables; whether that happened before or after another session's work
+    // depends on PostgreSQL's lock queue, not on this check. What the check
+    // guarantees is only that the abandoned caller does not take its next step.
+    if (fence?.aborted) throw new AbandonedResetError({ cause: failed });
+    if (failed === undefined) return;
+    lastErr = failed;
+    const code = failed instanceof pg.DatabaseError ? failed.code : undefined;
+    if (code !== DEADLOCK && code !== LOCK_NOT_AVAILABLE) throw failed;
   }
   throw lastErr;
 }
