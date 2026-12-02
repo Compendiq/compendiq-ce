@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { closePool, getPool } from './core/db/postgres.js';
 import {
   AbandonedResetError,
+  holdLease,
   isDbAvailable,
   runAsResetOwner,
   setupTestDb,
@@ -25,6 +26,29 @@ type Outcome = { ok: true } | { ok: false; error: unknown };
 /** Observe a promise from the moment it exists: no rejection is ever left unhandled. */
 function observe(promise: Promise<unknown>): Promise<Outcome> {
   return promise.then(() => ({ ok: true }), (error: unknown) => ({ ok: false, error }));
+}
+
+/**
+ * Wait for a server-side `condition` while `operation` is still pending. If
+ * the operation settles first, fail at once with its own outcome instead of
+ * polling out the bound: an early failure must surface as itself.
+ */
+async function waitWhilePending(
+  operation: Promise<Outcome>, what: string, condition: () => Promise<boolean>,
+): Promise<void> {
+  let ended: Outcome | undefined;
+  void operation.then((outcome) => { ended = outcome; });
+  let endedFirst: Outcome | undefined;
+  const reached = await waitForDatabaseCondition(async () => {
+    endedFirst = ended;
+    return endedFirst !== undefined || condition();
+  });
+  if (endedFirst !== undefined) {
+    const outcome: Outcome = endedFirst;
+    throw new Error(`expected ${what}, but the operation ended first (${outcome.ok ? 'returned normally' : 'rejected'})`,
+      { cause: outcome.ok ? undefined : outcome.error });
+  }
+  if (!reached) throw new Error(`expected ${what}: not observed within the polling bound`);
 }
 
 /**
@@ -64,6 +88,17 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
   /** Observer session for the whole file; never part of the pool under test. */
   let other: pg.Client;
   /**
+   * 'error' events of this file's own sessions (observer, holders). A lost
+   * session is reported as a cleanup error, never as an uncaught exception.
+   */
+  let sessionErrors: unknown[] = [];
+  const onSessionError = (error: unknown) => { sessionErrors.push(error); };
+  const reportSessionErrors = () => {
+    const errors = sessionErrors;
+    sessionErrors = [];
+    if (errors.length > 0) throw new AggregateError(errors, 'a session of this file reported an error');
+  };
+  /**
    * Per-test releases (sessions, leases, spies), run newest first by afterEach
    * on EVERY path — pass, failed assertion, timeout — and BEFORE the pool is
    * drained, so a pool shutdown never waits on a lock or lease a case still holds.
@@ -73,6 +108,7 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
 
   async function session(): Promise<pg.Client> {
     const client = new pg.Client({ connectionString: process.env.POSTGRES_URL, application_name: 'reset-fence-holder' });
+    client.on('error', onSessionError);
     await client.connect();
     // Ending the session rolls back its transaction and frees its locks.
     release(() => client.end());
@@ -148,6 +184,7 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
   beforeAll(async () => {
     await setupTestDb();
     other = new pg.Client({ connectionString: process.env.POSTGRES_URL, application_name: 'reset-fence-observer' });
+    other.on('error', onSessionError);
     await other.connect();
     // A failure injector the helper reaches through its real TRUNCATE: the
     // reset truncates every public table, which fires this table's BEFORE
@@ -178,6 +215,7 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
       () => other.query(`DROP SEQUENCE IF EXISTS ${ATTEMPTS_SEQ}`),
       () => other.end(),
       () => teardownTestDb(),
+      reportSessionErrors,
     ]));
   });
 
@@ -206,6 +244,7 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
         });
         if (!drained) throw new Error('a session of this case survived its teardown');
       },
+      reportSessionErrors,
     ]));
   });
 
@@ -223,10 +262,10 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
       await insertUser(pool, 'cascade_a');
     }));
     let stalePid = 0;
-    expect(await waitForDatabaseCondition(async () => {
+    await waitWhilePending(abandoned, 'the stale reset waiting on the holder', async () => {
       [stalePid = 0] = await poolBackendsBlockedBy([holder.processID!]);
       return stalePid !== 0;
-    }), 'the stale reset is waiting on the holder').toBe(true);
+    });
     stale.abort(new Error('Hook timed out'));
 
     // The next test seeds the same fixture after its own reset. In THIS lock
@@ -236,9 +275,8 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
       await truncateAllTables();
       await insertUser(pool, 'cascade_a');
     }));
-    expect(await waitForDatabaseCondition(async () =>
-      (await poolBackendsBlockedBy([holder.processID!, stalePid])).some((pid) => pid !== stalePid)),
-    'the next reset is queued behind the stale reset or the holder').toBe(true);
+    await waitWhilePending(next, 'the next reset queued behind the stale reset or the holder', async () =>
+      (await poolBackendsBlockedBy([holder.processID!, stalePid])).some((pid) => pid !== stalePid));
     await holder.query('COMMIT');
 
     const [staleOutcome, nextOutcome] = await Promise.all([abandoned, next]);
@@ -249,7 +287,7 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
 
   it('(b) a reset still waiting for the only pool lease at the abort never truncates, and the lease returns', async () => {
     const pool = await poolUnderTest({ PG_POOL_MAX: '1' });
-    const lease = await pool.connect();
+    const lease = holdLease(await pool.connect());
     let leased = true;
     const returnLease = () => { if (leased) { leased = false; lease.release(); } };
     release(returnLease);
@@ -257,7 +295,7 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
 
     const owner = new AbortController();
     const reset = observe(runAsResetOwner(owner.signal, () => truncateAllTables()));
-    await vi.waitFor(() => expect(pool.waitingCount).toBe(1));
+    await waitWhilePending(reset, 'the reset waiting for the only lease', async () => pool.waitingCount === 1);
     owner.abort(new Error('Hook timed out'));
     await insertUser(other, 'next_test_fixture'); // the next test, through another connection
     returnLease();
@@ -345,10 +383,10 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
 
     const reset = observe(runAsResetOwner(new AbortController().signal, () => truncateAllTables()));
     let resetPid = 0;
-    expect(await waitForDatabaseCondition(async () => {
+    await waitWhilePending(reset, 'the reset waiting on the holder', async () => {
       [resetPid = 0] = await poolBackendsBlockedBy([holder.processID!]);
       return resetPid !== 0;
-    }), 'the reset is waiting on the holder').toBe(true);
+    });
     // Without client_connection_check_interval the orphaned server backend
     // keeps waiting on the lock; end it with the case, before the holder.
     release(() => other.query('SELECT pg_terminate_backend($1)', [resetPid]));
