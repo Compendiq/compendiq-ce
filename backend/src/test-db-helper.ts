@@ -46,7 +46,8 @@ export async function waitForDatabaseCondition(condition: () => Promise<boolean>
  * probe — and the pause between probes — that is pending at that moment:
  *  - once the operation settles, the wait fails at once with the operation's
  *    own outcome as `cause`, even while a probe is still in flight, and no
- *    further probe starts;
+ *    further probe starts — also not the first one, for an operation that
+ *    had already settled when the wait began;
  *  - a probe already started stays observed, so its later answer or
  *    rejection neither counts nor goes unhandled;
  *  - one deadline bounds the whole wait, including a probe that never answers.
@@ -60,9 +61,10 @@ export async function waitWhilePending(
   { boundMs = 10_000, intervalMs = 25 }: { boundMs?: number; intervalMs?: number } = {},
 ): Promise<void> {
   type Ended = { ended: { value: unknown } | { error: unknown } };
+  let settled: Ended | undefined;
   const ended: Promise<Ended> = operation.then(
-    (value) => ({ ended: { value } }),
-    (error: unknown) => ({ ended: { error } }),
+    (value) => (settled = { ended: { value } }),
+    (error: unknown) => (settled = { ended: { error } }),
   );
   const timers: NodeJS.Timeout[] = [];
   const after = <T>(ms: number, value: T) => new Promise<T>((resolve) => { timers.push(setTimeout(() => resolve(value), ms)); });
@@ -75,6 +77,11 @@ export async function waitWhilePending(
   };
   try {
     for (;;) {
+      // Let an operation that has already settled be observed — its reaction
+      // runs before the next macrotask — and check it with no await between
+      // the check and the probe: no probe starts after the operation settled.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (settled !== undefined) throw failure(settled);
       const probe = (async () => condition())().then(
         (met) => ({ met }),
         (probeError: unknown) => ({ probeError }),

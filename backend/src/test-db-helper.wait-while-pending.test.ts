@@ -126,6 +126,7 @@ describe('waitWhilePending', () => {
     await drain();
     expect(probe.calls).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(25);
+    await drain();
     expect(probe.calls).toHaveLength(2);
     probe.calls[1]!.resolve(true);
     await drain();
@@ -142,5 +143,40 @@ describe('waitWhilePending', () => {
     await drain();
     expect(state.error).toMatchObject({ message: 'observer error' });
     operation.resolve();
+  });
+
+  it.each([
+    ['rejected', () => Promise.reject(new Error('done')), 'rejected', { message: 'done' }],
+    ['fulfilled', () => Promise.resolve('already finished'), 'returned normally', 'already finished'],
+  ] as const)('starts no probe for an operation that had already %s when the wait began', async (_label, settle, how, cause) => {
+    const operation = settle();
+    const probe = probes();
+    const state = track(waitWhilePending(operation, 'the DB condition', probe.condition));
+    await drain();
+    expect(state.error).toMatchObject({
+      message: `expected the DB condition, but the operation ended first (${how})`,
+      cause,
+    });
+    expect(probe.calls).toHaveLength(0);
+  });
+
+  it('starts no further probe when the operation settles in the hand-off after a pause', async () => {
+    const operation = Promise.withResolvers<string>();
+    const probe = probes();
+    const state = track(waitWhilePending(operation.promise, 'the DB condition', probe.condition, { intervalMs: 25 }));
+    await probe.started;
+    probe.calls[0]!.resolve(false);
+    await drain(); // now pausing: the helper's 25 ms timer is armed
+    // Due at the same instant and armed after the pause timer, so it runs
+    // right after it, inside the same synchronous tick: the pause has already
+    // been won by 'next' when the operation settles, before the loop resumes.
+    setTimeout(() => operation.resolve('complete'), 25);
+    vi.advanceTimersByTime(25);
+    await drain();
+    expect(state.error).toMatchObject({
+      message: 'expected the DB condition, but the operation ended first (returned normally)',
+      cause: 'complete',
+    });
+    expect(probe.calls).toHaveLength(1);
   });
 });
