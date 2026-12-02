@@ -650,3 +650,13 @@ Only three external specs are excluded from this CI selection:
 the local reproduction recipe are in
 [`docs/architecture/05-deployment.md`](docs/architecture/05-deployment.md#pull-request-browser-stack-1543).
 Do not turn a missing core prerequisite into `test.skip()`.
+
+A freshly registered E2E user holds no RBAC role and therefore no global
+`llm:query`, so real LLM permission reads (for example the editor's
+inline-completion revalidation) answer 403 for it (#2120). A spec that needs
+the permission grants the least built-in role (`viewer`) through
+`e2e/helpers/space-role.ts`: only on a validated target (the `E2E_CI=1`
+instance, or a loopback origin with explicit `COLLAB_E2E_ADMIN` /
+`COLLAB_E2E_PASSWORD`), refused before any admin request otherwise, and
+revoked in cleanup by the `temporarySpaceRoles` fixture teardown, which has its
+own budget after `afterEach`. Never mock the authorization read instead.
