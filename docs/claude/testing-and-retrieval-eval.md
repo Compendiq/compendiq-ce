@@ -26,6 +26,19 @@ release it in `onTestFinished`; any other raw `embedding:lock:*` key is released
 the same way. Such files declare `expectNoEmbeddingLeaseLeak()` as their first
 `afterAll` (hooks run last-declared first) so a leaked lease fails its own file.
 
+Hooks and tests share a 30 s budget (`hookTimeout`, #2056). When Vitest
+abandons a timed-out test, its code keeps running. `truncateAllTables()` is
+therefore owned by the test that called it (`runAsResetOwner`, wired in
+`test-setup.ts`). A reset abandoned while in progress throws
+`AbandonedResetError` and never sends its TRUNCATE after the abandonment.
+A reset that starts after the abort (`afterEach` cleanup, retries) runs as
+before. Vitest skips the outer `afterEach` hooks once an inner one fails, so
+reset per-test state at the start of a test. Never only in an `afterEach`.
+Await a socket's `close` or a promise; drive a bounded timer with fake
+`setTimeout`. Never race a fixed real delay. The CI `Tests` job turns off
+durability (`fsync`, `synchronous_commit`, `full_page_writes`) on its
+disposable Postgres and checks this from a fresh session.
+
 The notification bell uses the global `/notifications/count` for its badge
 and mark-all action, not the current list page. Its paginated list and count
 queries must both be invalidated after read mutations.
