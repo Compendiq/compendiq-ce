@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -912,12 +912,24 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
     if (stubDir) rmSync(stubDir, { recursive: true, force: true });
   });
 
+  /** Real git, isolated from the developer's config (no user `diff.renames`). */
+  const realGitEnv = {
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'pr-check test',
+    GIT_AUTHOR_EMAIL: 'pr-check@example.invalid',
+    GIT_COMMITTER_NAME: 'pr-check test',
+    GIT_COMMITTER_EMAIL: 'pr-check@example.invalid',
+  };
+
   /**
    * Run the step the way Actions does: the `${{ }}` expressions are
    * substituted before bash starts, then bash runs the script with
    * $GITHUB_OUTPUT pointing at a file. Returns what the step wrote there.
+   * With `repo`, the step runs inside that repository with the real `git`;
+   * otherwise against the stub.
    */
-  function classify(opts: { changed?: string[]; event?: string; diffFails?: boolean }): Record<string, string> {
+  function classify(opts: { changed?: string[]; event?: string; diffFails?: boolean; repo?: string }): Record<string, string> {
     const script = classifyScript
       .replaceAll('${{ github.event_name }}', opts.event ?? 'pull_request')
       .replaceAll("${{ github.base_ref || 'dev' }}", 'dev');
@@ -925,12 +937,15 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
     const outFile = join(stubDir, 'github-output');
     writeFileSync(outFile, '');
     execFileSync('bash', ['-c', script], {
-      env: {
-        PATH: `${stubDir}:${process.env.PATH ?? ''}`,
-        GITHUB_OUTPUT: outFile,
-        STUB_GIT_CHANGED: (opts.changed ?? []).join('\n'),
-        ...(opts.diffFails ? { STUB_GIT_FAIL: '1' } : {}),
-      },
+      cwd: opts.repo,
+      env: opts.repo
+        ? { PATH: process.env.PATH ?? '', GITHUB_OUTPUT: outFile, ...realGitEnv }
+        : {
+            PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+            GITHUB_OUTPUT: outFile,
+            STUB_GIT_CHANGED: (opts.changed ?? []).join('\n'),
+            ...(opts.diffFails ? { STUB_GIT_FAIL: '1' } : {}),
+          },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     return Object.fromEntries(
@@ -1003,10 +1018,36 @@ describe('pr-check.yml retrieval classifier (#1820)', () => {
     },
   );
 
-  it('gates the eval corpus tools job on its classifier output, read-only', () => {
+  // #2057 review A-6: git's default rename detection lists only the new path,
+  // so a builder file moved out of the tree used to schedule nothing.
+  it('a file renamed out of the eval corpus tree schedules its job (real git)', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'pr-check-rename-'));
+    try {
+      const git = (...args: string[]): string =>
+        execFileSync('git', args, { cwd: repo, env: { ...process.env, ...realGitEnv }, encoding: 'utf8' });
+      git('init', '-q', '-b', 'dev');
+      mkdirSync(join(repo, 'tools/eval-corpus-images'), { recursive: true });
+      writeFileSync(join(repo, 'tools/eval-corpus-images/build.py'), 'print("the builder")\n'.repeat(20));
+      git('add', '.');
+      git('commit', '-q', '-m', 'base');
+      git('update-ref', 'refs/remotes/origin/dev', 'HEAD');
+      git('mv', 'tools/eval-corpus-images/build.py', 'elsewhere.py');
+      git('commit', '-q', '-m', 'move the builder out');
+      // Precondition: with rename detection, the diff names only the new path.
+      expect(git('diff', '--name-only', 'origin/dev...HEAD').trim()).toBe('elsewhere.py');
+      expect(classify({ repo }).evalcorpus).toBe('true');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('gates the eval corpus tools job on its classifier output, failing open, read-only', () => {
     const job = extractWorkflowJob(prCheckWorkflow, 'eval-corpus-tools');
     expect(job).toMatch(/needs: changes/);
-    expect(job).toMatch(/if: needs\.changes\.outputs\.evalcorpus == 'true'/);
+    // The E2E job's predicate: a failed or skipped classifier runs the job.
+    expect(job).toContain(
+      "if: ${{ always() && !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.evalcorpus != 'false') }}",
+    );
     expect(job).toMatch(/permissions:\n\s+contents: read\n/);
     expect(job).toMatch(/persist-credentials: false/);
     expect(job).toMatch(/python -m unittest -v test_build/);

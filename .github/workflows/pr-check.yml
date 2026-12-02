@@ -56,8 +56,10 @@ jobs:
           # history, and a shallow fetch would CUT the base's ancestry, making
           # the three-dot diff die with "no merge base". That error used to be
           # swallowed, leaving CHANGED empty and skipping a gate that should
-          # have run (review r1).
-          if ! CHANGED=$(git diff --name-only "$BASE"...HEAD); then
+          # have run (review r1). `--no-renames`: rename detection lists only
+          # the new path, so a file moved OUT of a gated tree would schedule
+          # nothing; without it the old path is listed as deleted (#2057).
+          if ! CHANGED=$(git diff --no-renames --name-only "$BASE"...HEAD); then
             echo "Could not diff against $BASE — running optional jobs rather than skipping them."
             fail_open
             exit 0
@@ -492,7 +494,9 @@ jobs:
   eval-corpus-tools:
     name: Eval corpus tools
     needs: changes
-    if: needs.changes.outputs.evalcorpus == 'true'
+    # Fail open like the E2E job: a classifier that failed or was skipped
+    # runs these tests rather than skipping them.
+    if: ${{ always() && !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.evalcorpus != 'false') }}
     # 3.11.5 is the builder's documented floor (soupsieve 4.0). actions/
     # python-versions publishes it for ubuntu-22.04 and 24.04, not 26.04, so
     # this job pins its runner instead of following ubuntu-latest.
