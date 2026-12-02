@@ -724,26 +724,49 @@ describe('openai-compatible-client — streamChat bounds a stalled error-body re
 // buffering everything sent (hundreds of MB from a loopback provider) for a
 // value that is then sliced to ERROR_BODY_MAX_CHARS.
 describe('openai-compatible-client — streamChat bounds an oversized error-body read (#1214 review)', () => {
-  it('returns the truncated detail promptly and tears down the socket instead of buffering the whole body', async () => {
+  it('returns the truncated detail as soon as the byte cap is hit, cancelling the read, and tears down the socket', async () => {
     // The server streams far more than the byte cap and deliberately never
-    // ends the response, which makes the outcomes distinguishable without
-    // timing luck:
-    //  - the bounded-read timer is pushed past this test's own 30 s budget,
-    //    so it cannot fire while the test runs, however slow the runner. An
-    //    unbounded read would therefore never return, and a truncated-body
-    //    detail can only come from the byte cap stopping the read (the timer
-    //    path's detail is '');
+    // ends the response. Time is controlled, as in the stalled-read case
+    // (#2056): only the application's setTimeout/clearTimeout are fake and fake
+    // time never advances, so
+    //  - the bounded-read timer can never fire: an unbounded read would never
+    //    return, and a truncated-body detail can only come from the byte cap
+    //    (the timer path's detail is '');
+    //  - nothing deferred behind an application timer can ever run: once the
+    //    reader has delivered more than the cap, the outcome must follow within
+    //    a few event-loop turns, with the cancellation already requested. That
+    //    counts turns, not milliseconds, so runner load adds nothing;
     //  - 'close' on a response that is never ended server-side can only mean
     //    the client (our reader.cancel()) tore the connection down.
-    // No elapsed-time bound: a loaded runner can deschedule this process for
-    // seconds, and a 2.5 s bound measured that, not the read (#2056).
-    __test_only__.setStreamErrorDetailTimeoutMs(60_000);
-    onTestFinished(() => { __test_only__.resetStreamErrorDetailTimeoutMs(); });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    // The product's cap: ERROR_BODY_MAX_CHARS characters × 4, UTF-8's maximum
+    // bytes per code point. Observed on the reader, per reader.
+    const byteCap = ERROR_BODY_MAX_CHARS * 4;
+    const capHit = Promise.withResolvers<void>();
+    const delivered = new WeakMap<object, number>();
+    const realRead = ReadableStreamDefaultReader.prototype.read;
+    const readSpy = vi.spyOn(ReadableStreamDefaultReader.prototype, 'read').mockImplementation(
+      function (this: ReadableStreamDefaultReader<Uint8Array>) {
+        return realRead.call(this).then((result) => {
+          if (!result.done && result.value) {
+            const total = (delivered.get(this) ?? 0) + result.value.byteLength;
+            delivered.set(this, total);
+            if (total > byteCap) capHit.resolve();
+          }
+          return result;
+        });
+      } as typeof realRead,
+    );
+    onTestFinished(() => { readSpy.mockRestore(); });
+    const cancelSpy = vi.spyOn(ReadableStreamDefaultReader.prototype, 'cancel');
+    onTestFinished(() => { cancelSpy.mockRestore(); });
+
     let serverSawClose = false;
     let resolveClose!: () => void;
     const closePromise = new Promise<void>((r) => { resolveClose = r; });
     const chunk = 'x'.repeat(1024);
-    const chunkCount = 256; // 256 KiB ≫ the ERROR_BODY_MAX_CHARS * 4 byte cap
+    const chunkCount = 256; // 256 KiB ≫ the byte cap
     const bigSrv = createServer((req, res) => {
       if (req.url === '/v1/chat/completions') {
         let body = '';
@@ -768,11 +791,23 @@ describe('openai-compatible-client — streamChat bounds an oversized error-body
       { ...cfg, providerId: 'streamchat-big-error-1214', baseUrl: `http://127.0.0.1:${port}/v1` },
       'm1', [{ role: 'user', content: 'hi' }],
     );
-    const err = await gen.next().then(
+    let settled = false;
+    let cancelledBeforeSettling = false;
+    const outcome = gen.next().then(
       () => { throw new Error('expected streamChat to reject'); },
       (e: unknown) => e,
-    );
+    ).finally(() => { settled = true; cancelledBeforeSettling = cancelSpy.mock.calls.length > 0; });
 
+    // From the read that crossed the cap, the cap path settles within a few
+    // turns (measured: 1, also with the worker repeatedly SIGSTOPped for 3 s);
+    // 20 is generous.
+    await capHit.promise;
+    for (let turn = 0; turn < 20 && !settled; turn++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    expect(settled, 'the read must end when the byte cap is hit, not later').toBe(true);
+    expect(cancelledBeforeSettling, 'the cap path cancels the read before returning').toBe(true);
+    const err = await outcome;
     expect(err).toBeInstanceOf(LlmHttpError);
     expect((err as LlmHttpError).status).toBe(500);
     // Truncated body text, not the timeout path's '' — the cap ended the read.
@@ -824,27 +859,51 @@ describe('openai-compatible-client — streamChat cancels upstream on early term
   // (the case this suite exists to catch), plain close() would wait forever.
   afterAll(() => new Promise<void>((r) => { leakSrv.closeAllConnections(); leakSrv.close(() => r()); }));
 
-  it('breaking out of the for-await loop tears down the upstream connection', async () => {
+  it('breaking out of the for-await loop cancels the upstream read before the loop returns, and tears down the connection', async () => {
     serverSawClose = false;
     const closePromise = new Promise<void>((r) => { resolveClose = r; });
+    // Controlled time (#2056): only the application's setTimeout/clearTimeout
+    // are fake and fake time never advances, so a cancellation deferred behind
+    // an application timer never happens, and one deferred behind anything
+    // else is caught by counting event-loop turns, not milliseconds.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const cancelSpy = vi.spyOn(ReadableStreamDefaultReader.prototype, 'cancel');
+    onTestFinished(() => { cancelSpy.mockRestore(); });
 
     let received = '';
-    for await (const c of streamChat(
-      { ...cfg, baseUrl: leakBase, providerId: 'leak-test' },
-      'm',
-      [{ role: 'user', content: 'hi' }],
-    )) {
-      received += c.content;
-      break; // early termination → generator.return() → finally → reader.cancel()
+    const brokeOut = Promise.withResolvers<void>();
+    let returned = false;
+    let cancelledBeforeReturn = false;
+    const consumer = (async () => {
+      for await (const c of streamChat(
+        { ...cfg, baseUrl: leakBase, providerId: 'leak-test' },
+        'm',
+        [{ role: 'user', content: 'hi' }],
+      )) {
+        received += c.content;
+        brokeOut.resolve();
+        break; // early termination → generator.return() → finally → reader.cancel()
+      }
+    })().finally(() => { returned = true; cancelledBeforeReturn = cancelSpy.mock.calls.length > 0; });
+
+    // The loop returns once the generator's cleanup has finished: within a
+    // few turns of the break (measured: 1, also under 3 s SIGSTOP freezes);
+    // 20 is generous. Cancellation must already have been requested by then,
+    // not deferred past the loop's return.
+    await brokeOut.promise;
+    for (let turn = 0; turn < 20 && !returned; turn++) {
+      await new Promise((r) => setImmediate(r));
     }
+    expect(returned, 'the loop returns without waiting on a timer').toBe(true);
+    expect(cancelledBeforeReturn, 'early termination cancels the read before the loop returns').toBe(true);
+    await consumer;
     // Confirm we actually consumed a chunk before bailing (the leak scenario).
     expect(received).toBe('hi');
 
     // The server never ends this response, so 'close' can only be the client's
-    // teardown. Pre-fix the reader is never cancelled, the connection stays
-    // open, and this wait runs into the test's own timeout. Post-fix
-    // reader.cancel() closes the socket. Await the event itself: a fixed 1 s
-    // race measured runner load, not the teardown (#2056).
+    // teardown. Await the event itself: a fixed 1 s race measured runner load,
+    // not the teardown (#2056).
     await closePromise;
     expect(serverSawClose).toBe(true);
   });
