@@ -41,6 +41,58 @@ export async function waitForDatabaseCondition(condition: () => Promise<boolean>
 }
 
 /**
+ * Wait for `condition` while `operation` is still running (#2056 fence tests).
+ * The operation is observed from the call on, and it is raced against the
+ * probe — and the pause between probes — that is pending at that moment:
+ *  - once the operation settles, the wait fails at once with the operation's
+ *    own outcome as `cause`, even while a probe is still in flight, and no
+ *    further probe starts;
+ *  - a probe already started stays observed, so its later answer or
+ *    rejection neither counts nor goes unhandled;
+ *  - one deadline bounds the whole wait, including a probe that never answers.
+ * A probe that rejects while the operation is still running fails the wait
+ * with the probe's error.
+ */
+export async function waitWhilePending(
+  operation: Promise<unknown>,
+  what: string,
+  condition: () => Promise<boolean>,
+  { boundMs = 10_000, intervalMs = 25 }: { boundMs?: number; intervalMs?: number } = {},
+): Promise<void> {
+  type Ended = { ended: { value: unknown } | { error: unknown } };
+  const ended: Promise<Ended> = operation.then(
+    (value) => ({ ended: { value } }),
+    (error: unknown) => ({ ended: { error } }),
+  );
+  const timers: NodeJS.Timeout[] = [];
+  const after = <T>(ms: number, value: T) => new Promise<T>((resolve) => { timers.push(setTimeout(() => resolve(value), ms)); });
+  const deadline = after(boundMs, 'deadline' as const);
+  const failure = (first: Ended | 'deadline'): Error => {
+    if (first === 'deadline') return new Error(`expected ${what}: not observed within ${boundMs} ms`);
+    const outcome = first.ended;
+    return new Error(`expected ${what}, but the operation ended first (${'error' in outcome ? 'rejected' : 'returned normally'})`,
+      { cause: 'error' in outcome ? outcome.error : outcome.value });
+  };
+  try {
+    for (;;) {
+      const probe = (async () => condition())().then(
+        (met) => ({ met }),
+        (probeError: unknown) => ({ probeError }),
+      );
+      // `ended` first: if both have settled, the operation's outcome wins.
+      const answered = await Promise.race([ended, deadline, probe]);
+      if (answered === 'deadline' || 'ended' in answered) throw failure(answered);
+      if ('probeError' in answered) throw answered.probeError;
+      if (answered.met) return;
+      const paused = await Promise.race([ended, deadline, after(intervalMs, 'next' as const)]);
+      if (paused !== 'next') throw failure(paused);
+    }
+  } finally {
+    for (const timer of timers) clearTimeout(timer);
+  }
+}
+
+/**
  * Every migration that (re)writes `llm_usecase_assignments_usecase_check`,
  * oldest first. DISCOVERED, never listed: the CHECK is 054's inline column
  * constraint, so changing the admitted set means dropping and re-adding the

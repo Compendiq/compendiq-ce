@@ -10,6 +10,7 @@ import {
   teardownTestDb,
   truncateAllTables,
   waitForDatabaseCondition,
+  waitWhilePending,
 } from './test-db-helper.js';
 
 const dbAvailable = await isDbAvailable();
@@ -26,29 +27,6 @@ type Outcome = { ok: true } | { ok: false; error: unknown };
 /** Observe a promise from the moment it exists: no rejection is ever left unhandled. */
 function observe(promise: Promise<unknown>): Promise<Outcome> {
   return promise.then(() => ({ ok: true }), (error: unknown) => ({ ok: false, error }));
-}
-
-/**
- * Wait for a server-side `condition` while `operation` is still pending. If
- * the operation settles first, fail at once with its own outcome instead of
- * polling out the bound: an early failure must surface as itself.
- */
-async function waitWhilePending(
-  operation: Promise<Outcome>, what: string, condition: () => Promise<boolean>,
-): Promise<void> {
-  let ended: Outcome | undefined;
-  void operation.then((outcome) => { ended = outcome; });
-  let endedFirst: Outcome | undefined;
-  const reached = await waitForDatabaseCondition(async () => {
-    endedFirst = ended;
-    return endedFirst !== undefined || condition();
-  });
-  if (endedFirst !== undefined) {
-    const outcome: Outcome = endedFirst;
-    throw new Error(`expected ${what}, but the operation ended first (${outcome.ok ? 'returned normally' : 'rejected'})`,
-      { cause: outcome.ok ? undefined : outcome.error });
-  }
-  if (!reached) throw new Error(`expected ${what}: not observed within the polling bound`);
 }
 
 /**
@@ -257,12 +235,13 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
     const stale = new AbortController();
     const fresh = new AbortController();
     // The abandoned hook: its reset is in flight, its next step would seed a fixture.
-    const abandoned = observe(runAsResetOwner(stale.signal, async () => {
+    const staleRun = runAsResetOwner(stale.signal, async () => {
       await truncateAllTables();
       await insertUser(pool, 'cascade_a');
-    }));
+    });
+    const abandoned = observe(staleRun);
     let stalePid = 0;
-    await waitWhilePending(abandoned, 'the stale reset waiting on the holder', async () => {
+    await waitWhilePending(staleRun, 'the stale reset waiting on the holder', async () => {
       [stalePid = 0] = await poolBackendsBlockedBy([holder.processID!]);
       return stalePid !== 0;
     });
@@ -271,11 +250,12 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
     // The next test seeds the same fixture after its own reset. In THIS lock
     // setup its reset queues behind the stale one (it waits on a table the
     // stale reset already holds, or on the holder); established, not assumed:
-    const next = observe(runAsResetOwner(fresh.signal, async () => {
+    const nextRun = runAsResetOwner(fresh.signal, async () => {
       await truncateAllTables();
       await insertUser(pool, 'cascade_a');
-    }));
-    await waitWhilePending(next, 'the next reset queued behind the stale reset or the holder', async () =>
+    });
+    const next = observe(nextRun);
+    await waitWhilePending(nextRun, 'the next reset queued behind the stale reset or the holder', async () =>
       (await poolBackendsBlockedBy([holder.processID!, stalePid])).some((pid) => pid !== stalePid));
     await holder.query('COMMIT');
 
@@ -294,8 +274,9 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
     const dispatches = countTruncateDispatches();
 
     const owner = new AbortController();
-    const reset = observe(runAsResetOwner(owner.signal, () => truncateAllTables()));
-    await waitWhilePending(reset, 'the reset waiting for the only lease', async () => pool.waitingCount === 1);
+    const resetRun = runAsResetOwner(owner.signal, () => truncateAllTables());
+    const reset = observe(resetRun);
+    await waitWhilePending(resetRun, 'the reset waiting for the only lease', async () => pool.waitingCount === 1);
     owner.abort(new Error('Hook timed out'));
     await insertUser(other, 'next_test_fixture'); // the next test, through another connection
     returnLease();
@@ -381,9 +362,10 @@ describe.skipIf(!dbAvailable)('truncateAllTables fences a reset its test abandon
       process.off('unhandledRejection', onEscape);
     });
 
-    const reset = observe(runAsResetOwner(new AbortController().signal, () => truncateAllTables()));
+    const resetRun = runAsResetOwner(new AbortController().signal, () => truncateAllTables());
+    const reset = observe(resetRun);
     let resetPid = 0;
-    await waitWhilePending(reset, 'the reset waiting on the holder', async () => {
+    await waitWhilePending(resetRun, 'the reset waiting on the holder', async () => {
       [resetPid = 0] = await poolBackendsBlockedBy([holder.processID!]);
       return resetPid !== 0;
     });
