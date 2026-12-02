@@ -178,6 +178,35 @@ jobs:
       - name: Build contracts
         run: npm run build -w @compendiq/contracts
 
+      # The service database is thrown away with this job, so crash durability
+      # buys nothing here. Turning it off removes WAL/data-file fsync waits
+      # that every committing backend shares on a busy runner disk (#2056: the
+      # likely cause of a ~15 s server-wide stall). This is I/O mitigation, not
+      # proof of that cause. Each check opens a FRESH session: reload is
+      # asynchronous, and the step fails unless all three settings are in effect.
+      - name: Make the disposable test Postgres non-durable
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          psql_in() { docker exec "$PG_CONTAINER" psql -U kb_user -d kb_creator_test -v ON_ERROR_STOP=1 -Atq "$@"; }
+          psql_in -c "ALTER SYSTEM SET fsync = off" \
+                  -c "ALTER SYSTEM SET synchronous_commit = off" \
+                  -c "ALTER SYSTEM SET full_page_writes = off" \
+                  -c "SELECT pg_reload_conf()"
+          want='fsync=off,full_page_writes=off,synchronous_commit=off'
+          effective=''
+          for _ in $(seq 1 40); do
+            effective=$(psql_in -c "SELECT string_agg(name || '=' || setting, ',' ORDER BY name) FROM pg_settings WHERE name IN ('fsync', 'full_page_writes', 'synchronous_commit')")
+            if [ "$effective" = "$want" ]; then
+              echo "Test Postgres non-durable (fresh session): $effective"
+              exit 0
+            fi
+            sleep 0.25
+          done
+          echo "::error::Test Postgres settings not in effect in a fresh session: got '$effective', want '$want'"
+          exit 1
+
       # No coverage instrumentation — the aggregate floors in
       # backend/vitest.config.ts are for local `npm run test:coverage`.
       - name: Backend tests

@@ -625,6 +625,102 @@ describe('.github/workflows/pr-check.yml keeps the Tests job off the frontend an
   });
 });
 
+describe('pr-check.yml makes the disposable Tests Postgres non-durable and proves it (#2056)', () => {
+  const testsJob = extractWorkflowJob(prCheckWorkflow, 'test');
+  const STEP = 'Make the disposable test Postgres non-durable';
+
+  /** The step's own bash, cut out of the Tests job (same approach as the classify step below). */
+  const stepScript = (() => {
+    const lines = testsJob.split('\n');
+    const nameAt = lines.findIndex((l) => l.trim() === `- name: ${STEP}`);
+    if (nameAt < 0) throw new Error(`the Tests job has no "${STEP}" step`);
+    const runAt = lines.findIndex((l, i) => i > nameAt && /^\s*run: \|\s*$/.test(l));
+    const indent = /^\s*/.exec(lines[runAt + 1] ?? '')![0];
+    const body: string[] = [];
+    for (const line of lines.slice(runAt + 1)) {
+      if (line.trim() !== '' && !line.startsWith(indent)) break;
+      body.push(line.slice(indent.length));
+    }
+    return body.join('\n');
+  })();
+
+  let stubDir = '';
+  beforeAll(() => {
+    stubDir = mkdtempSync(join(tmpdir(), 'pr-check-nondurable-'));
+    // `docker exec <container> psql …`: logs every call; the settings query
+    // answers "on" until STUB_SETTLED_AFTER earlier settings queries ran
+    // (pg_reload_conf is asynchronous), "off" from then on.
+    writeFileSync(join(stubDir, 'docker'), [
+      '#!/bin/sh',
+      'printf "%s\\n" "$*" >> "$STUB_LOG"',
+      'case "$*" in',
+      '  *pg_settings*)',
+      '    n=$(grep -c pg_settings "$STUB_LOG")',
+      '    if [ "$n" -gt "${STUB_SETTLED_AFTER:-1000}" ]; then echo "fsync=off,full_page_writes=off,synchronous_commit=off";',
+      '    else echo "fsync=on,full_page_writes=on,synchronous_commit=on"; fi ;;',
+      '  *) echo t ;;',
+      'esac',
+      '',
+    ].join('\n'));
+    writeFileSync(join(stubDir, 'sleep'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(stubDir, 'docker'), 0o755);
+    chmodSync(join(stubDir, 'sleep'), 0o755);
+  });
+  afterAll(() => {
+    if (stubDir) rmSync(stubDir, { recursive: true, force: true });
+  });
+
+  function runStep(settledAfter?: number): { status: number; stdout: string; calls: string[] } {
+    const log = join(stubDir, `calls-${settledAfter ?? 'never'}.log`);
+    writeFileSync(log, '');
+    let status = 0;
+    let stdout = '';
+    try {
+      stdout = execFileSync('bash', ['-c', stepScript], {
+        env: {
+          PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+          PG_CONTAINER: 'pg-service',
+          STUB_LOG: log,
+          ...(settledAfter === undefined ? {} : { STUB_SETTLED_AFTER: String(settledAfter) }),
+        },
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      const failed = err as { status: number; stdout: string };
+      status = failed.status;
+      stdout = failed.stdout;
+    }
+    return { status, stdout, calls: readFileSync(log, 'utf8').split('\n').filter(Boolean) };
+  }
+
+  it('runs before the backend tests, against the Tests job\'s service container', () => {
+    expect(testsJob.indexOf(`- name: ${STEP}`)).toBeGreaterThan(0);
+    expect(testsJob.indexOf(`- name: ${STEP}`)).toBeLessThan(testsJob.indexOf('npm test -w backend'));
+    expect(testsJob).toMatch(/PG_CONTAINER: \$\{\{ job\.services\.postgres\.id \}\}/);
+  });
+
+  it('turns off all three settings, then waits until a fresh session sees every one of them off', () => {
+    const { status, stdout, calls } = runStep(2);
+    expect(status).toBe(0);
+    expect(stdout).toContain('fsync=off,full_page_writes=off,synchronous_commit=off');
+    const [apply, ...checks] = calls;
+    for (const setting of ['fsync', 'synchronous_commit', 'full_page_writes']) {
+      expect(apply).toContain(`ALTER SYSTEM SET ${setting} = off`);
+    }
+    expect(apply).toContain('SELECT pg_reload_conf()');
+    // Every check is its own `docker exec … psql`, i.e. a new session.
+    expect(checks).toHaveLength(3);
+    for (const check of checks) expect(check).toMatch(/^exec pg-service psql .*pg_settings/);
+  });
+
+  it('fails the job when the settings never take effect', () => {
+    const { status, stdout } = runStep();
+    expect(status).toBe(1);
+    expect(stdout).toContain('::error::Test Postgres settings not in effect in a fresh session');
+  });
+});
+
 describe('.github/workflows keeps hosted CI off backend coverage instrumentation', () => {
   const workflowsDir = join(repoRoot, '.github', 'workflows');
   const workflowFiles = readdirSync(workflowsDir).filter(
