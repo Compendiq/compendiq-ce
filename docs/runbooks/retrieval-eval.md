@@ -613,7 +613,9 @@ photographs. It exists because #1115's image retrieval leg cannot be measured on
 a corpus with no pictures. Built by `tools/eval-corpus-images/build.py` from
 `articles.yaml`, at revisions pinned in the corpus's own `MANIFEST.json`; a
 plain re-run checks for drift against the committed bytes, while `--update`
-moves to current revisions and obliges a re-label. Read its `README.md` first.
+moves to current revisions and obliges a re-label. Every build, pinned or not,
+fetches from Wikipedia and Wikimedia Commons; only the builder's tests are
+offline. Read its `README.md` first.
 
 **A revision id is the pin the five checks sit on, not one of them, and not the
 whole of reproducibility.**
@@ -631,7 +633,10 @@ inconsistent corpus before fetching and never writes the corpus: a failed run
 leaves its output in `corpus-de-images.staging/` for `git diff --no-index`, and
 re-running fails the same way. Reviewed upstream drift the corpus deliberately
 keeps is listed as exact pairs in `tools/eval-corpus-images/accepted-drift.json`
-(#2057). `--update` skips all four drift checks, not the budget.
+(#2057). `--update` skips all four drift checks, not the budget, and checks the
+budget after promotion: an over-budget refresh is already in place, the old
+corpus is in `corpus-de-images.previous/`, and the run exits 1. Restore from
+`.previous` to undo it (tool README).
 
 An encoder-only dependency upgrade must use the controlled refresh procedure in
 `tools/eval-corpus-images/README.md`, not silently absorb unrelated live upstream
