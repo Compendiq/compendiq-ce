@@ -1,7 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { temporarySpaceRole } from './space-role';
+import { loopbackOnlyLookup, temporarySpaceRole } from './space-role';
 
 const servers: Server[] = [];
 
@@ -53,7 +53,9 @@ async function recordingServer() {
  * identity, committed then the connection dropped, committed with an
  * unreadable, id-less or custom 201, or refused without committing. `fail`
  * answers a route with that status and a secret-bearing body and cookie;
- * `redirect` answers a route with a 302 to `redirectTo`.
+ * `redirect` answers a route with a 302 to `redirectTo`. `hold` withholds the
+ * first answer of a route (a held grant is committed first) until `answerHeld()`;
+ * `held.aborted` resolves when the client gives up on the held request.
  */
 async function adminServer(options: {
   grant?: GrantMode;
@@ -65,9 +67,14 @@ async function adminServer(options: {
   fail?: Partial<Record<Route, number>>;
   redirect?: Route;
   redirectTo?: string;
+  hold?: Route;
 } = {}) {
   const calls: string[] = [];
   const rows: Row[] = [...(options.rows ?? [])];
+  let holdUsed = false;
+  let answerHeld = () => {};
+  const received = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
   const server = createServer((req, res) => {
     let body = '';
     req.on('data', chunk => { body += chunk; });
@@ -92,55 +99,76 @@ async function adminServer(options: {
         res.setHeader('Location', `${options.redirectTo}${req.url}`);
         return res.end();
       }
-      const failure = route ? options.fail?.[route] : undefined;
-      // A failing list fails only after the grant, so the ownership snapshot stays healthy.
-      if (failure && !(route === 'list' && !granted)) {
-        res.setHeader('Set-Cookie', `refreshToken=${SECRETS[2]}; HttpOnly`);
+      if (route && route === options.hold && !holdUsed) {
+        holdUsed = true;
         if (route === 'grant') rows.push({ id: 41, ...JSON.parse(body) });
-        return send(failure, SECRET_BODY);
+        let answered = false;
+        res.on('close', () => { if (!answered) aborted.resolve(); });
+        answerHeld = () => {
+          answered = true;
+          if (!res.destroyed) respond(true);
+        };
+        received.resolve();
+        return;
       }
-      if (route === 'login') {
-        res.setHeader('Set-Cookie', 'refreshToken=admin-refresh-cookie; HttpOnly');
-        send(200, { accessToken: 'admin-token', user: { id: 'admin-id', username: 'fixture_admin', role: 'admin' } });
-      } else if (route === 'roles') {
-        send(200, [{ id: 3, name: 'editor' }, { id: 5, name: 'viewer' }]);
-      } else if (route === 'list') {
-        // A stalled read: never answer once the grant was issued.
-        if (options.listHangsAfterGrant && granted) return;
-        const visible = options.hideAfterGrant && granted ? rows.filter(row => row.id !== 41) : rows;
-        send(200, visible.map(row => ({ ...row, spaceKey: 'INLINE1', principalName: null, roleName: 'viewer' })));
-      } else if (route === 'grant') {
-        const mode = options.grant ?? 'ok';
-        if (mode === 'refused') return send(500, { message: 'grant refused' });
-        const { principalType, principalId, roleId } = JSON.parse(body);
-        rows.push({ id: 41, principalType, principalId, roleId });
-        if (mode === 'lost') return req.socket.destroy();
-        if (mode === 'malformed') return send(201, 'not json');
-        if (mode === 'missing-id') return send(201, { spaceKey: 'INLINE1', principalType, principalId, roleId });
-        if (typeof mode === 'object') return send(201, mode.body);
-        send(201, { id: 41, spaceKey: 'INLINE1', principalType, principalId, roleId, createdAt: '2026-12-02T00:00:00Z' });
-      } else if (route === 'revoke') {
-        const id = Number(req.url!.split('/').at(-1));
-        const status = options.revoke ?? 200;
-        if (status === 200) {
-          const index = rows.findIndex(row => row.id === id);
-          if (index < 0) return send(404, { message: 'Role assignment not found' });
-          rows.splice(index, 1);
+      respond(false);
+
+      function respond(committedEarly: boolean) {
+        const failure = route ? options.fail?.[route] : undefined;
+        // A failing list fails only after the grant, so the ownership snapshot stays healthy.
+        if (failure && !(route === 'list' && !granted)) {
+          res.setHeader('Set-Cookie', `refreshToken=${SECRETS[2]}; HttpOnly`);
+          if (route === 'grant') rows.push({ id: 41, ...JSON.parse(body) });
+          return send(failure, SECRET_BODY);
         }
-        send(status, { message: status === 200 ? 'Role assignment removed' : 'revoke refused' });
-      } else if (route === 'deleteUser') {
-        if (options.deleteUser === 'hang') return;
-        const status = options.deleteUser ?? 204;
-        res.statusCode = status;
-        res.end(status === 204 ? undefined : JSON.stringify({ message: 'user delete refused' }));
-      } else {
-        send(404, {});
+        if (route === 'login') {
+          res.setHeader('Set-Cookie', 'refreshToken=admin-refresh-cookie; HttpOnly');
+          send(200, { accessToken: 'admin-token', user: { id: 'admin-id', username: 'fixture_admin', role: 'admin' } });
+        } else if (route === 'roles') {
+          send(200, [{ id: 3, name: 'editor' }, { id: 5, name: 'viewer' }]);
+        } else if (route === 'list') {
+          // A stalled read: never answer once the grant was issued.
+          if (options.listHangsAfterGrant && granted) return;
+          const visible = options.hideAfterGrant && granted ? rows.filter(row => row.id !== 41) : rows;
+          send(200, visible.map(row => ({ ...row, spaceKey: 'INLINE1', principalName: null, roleName: 'viewer' })));
+        } else if (route === 'grant') {
+          const mode = options.grant ?? 'ok';
+          if (mode === 'refused') return send(500, { message: 'grant refused' });
+          const { principalType, principalId, roleId } = JSON.parse(body);
+          if (!committedEarly) rows.push({ id: 41, principalType, principalId, roleId });
+          if (mode === 'lost') return req.socket.destroy();
+          if (mode === 'malformed') return send(201, 'not json');
+          if (mode === 'missing-id') return send(201, { spaceKey: 'INLINE1', principalType, principalId, roleId });
+          if (typeof mode === 'object') return send(201, mode.body);
+          send(201, { id: 41, spaceKey: 'INLINE1', principalType, principalId, roleId, createdAt: '2026-12-02T00:00:00Z' });
+        } else if (route === 'revoke') {
+          const id = Number(req.url!.split('/').at(-1));
+          const status = options.revoke ?? 200;
+          if (status === 200) {
+            const index = rows.findIndex(row => row.id === id);
+            if (index < 0) return send(404, { message: 'Role assignment not found' });
+            rows.splice(index, 1);
+          }
+          send(status, { message: status === 200 ? 'Role assignment removed' : 'revoke refused' });
+        } else if (route === 'deleteUser') {
+          if (options.deleteUser === 'hang') return;
+          const status = options.deleteUser ?? 204;
+          res.statusCode = status;
+          res.end(status === 204 ? undefined : JSON.stringify({ message: 'user delete refused' }));
+        } else {
+          send(404, {});
+        }
       }
     });
   });
   servers.push(server);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  return { calls, rows, baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+  return {
+    calls,
+    rows,
+    baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    held: { received: received.promise, aborted: aborted.promise, answer: () => answerHeld() },
+  };
 }
 
 const fixtureRole = (baseURL: string, role = 'viewer') =>
@@ -350,4 +378,76 @@ describe('temporary space role fixture', () => {
     expectNoSecrets(failure?.message);
     expect(calls.at(-1)).toBe('DELETE /api/admin/users/user-1');
   }, HUNG_TEST_GUARD_MS);
+
+  // release() is terminal: a pre-write request still pending when it starts is
+  // aborted, teardown does not wait for its 30 s deadline (the guard above
+  // fails the case if it did) and nothing happens on the handle's behalf later.
+  it.each<[string, Route, string[], string]>([
+    ['the login', 'login', ['POST /api/auth/login {"username":"fixture_admin","password":"TestPassword123!"}'], 'Admin login'],
+    ['the roles read', 'roles', ['POST /api/auth/login {"username":"fixture_admin","password":"TestPassword123!"}', 'GET /api/roles'], 'Listing roles'],
+    ['the ownership snapshot', 'list', [
+      'POST /api/auth/login {"username":"fixture_admin","password":"TestPassword123!"}', 'GET /api/roles', 'GET /api/spaces/INLINE1/roles',
+    ], 'Listing assignments of INLINE1'],
+  ])('aborts %s on release() and never grants afterwards', async (_label, held, before, action) => {
+    const { calls, rows, baseURL, held: request } = await adminServer({ hold: held, rows: [UNRELATED] });
+    const role = fixtureRole(baseURL);
+    const granting = role.grant().then(() => null, (error: Error) => error);
+    await request.received;
+    await role.release();
+    await request.aborted;
+    request.answer();
+    const failure = await granting;
+    expect(failure?.message).toMatch(new RegExp(`failed before any write \\(space INLINE1, user user-1, role viewer.*\\): ${action} failed: cancelled by release$`));
+    expectNoSecrets(failure?.message);
+    // Nothing after the held request: no read, no grant, no request carrying a late token.
+    expect(calls).toEqual(before);
+    expect(rows).toEqual([UNRELATED]);
+    await expect(role.grant()).rejects.toThrow('grant() after release() is refused (space INLINE1, user user-1, role viewer');
+    expect(calls).toEqual(before);
+  }, HUNG_TEST_GUARD_MS);
+
+  it('refuses grant() on a released handle without any request', async () => {
+    const { calls, baseURL } = await adminServer();
+    const role = fixtureRole(baseURL);
+    await role.release();
+    await expect(role.grant()).rejects.toThrow(/^grant\(\) after release\(\) is refused \(space INLINE1, user user-1, role viewer, assignment unknown\)\.$/);
+    expect(calls).toEqual([]);
+  });
+
+  it('still settles a grant POST that was in flight when release() started', async () => {
+    const { calls, rows, baseURL, held: request } = await adminServer({ hold: 'grant', rows: [UNRELATED] });
+    const role = fixtureRole(baseURL);
+    const granting = role.grant().then(() => null, (error: Error) => error);
+    await request.received;
+    let postAborted = false;
+    void request.aborted.then(() => { postAborted = true; });
+    await role.release();
+    expect(settlementCalls(calls)).toEqual([
+      'GET /api/spaces/INLINE1/roles', 'DELETE /api/spaces/INLINE1/roles/41', 'GET /api/spaces/INLINE1/roles',
+    ]);
+    expect(rows).toEqual([UNRELATED]);
+    request.answer();
+    const failure = await granting;
+    expect(postAborted).toBe(false);
+    expect(failure?.message).toMatch(/unknown outcome until release\(\) settles it .*: release\(\) settled this grant while its POST was in flight\.$/);
+    expect(settlementCalls(calls)).toHaveLength(3);
+    expect(rows).toEqual([UNRELATED]);
+  }, HUNG_TEST_GUARD_MS);
+});
+
+describe('privileged name resolution', () => {
+  const resolveWith = (hostname: string, all: boolean) => new Promise<{ error: NodeJS.ErrnoException | null; result: unknown }>(done =>
+    loopbackOnlyLookup(hostname, { all }, (error: NodeJS.ErrnoException | null, address: unknown) => done({ error, result: address })));
+
+  it.each([false, true])('refuses a name that resolves outside loopback (all: %s)', async (all) => {
+    // An IP literal resolves locally, standing in for a tampered `localhost` entry.
+    const { error } = await resolveWith('192.0.2.10', all);
+    expect(error?.code).toBe('ENOTLOOPBACK');
+  });
+
+  it.each([false, true])('accepts loopback addresses (all: %s)', async (all) => {
+    const { error, result } = await resolveWith('127.0.0.1', all);
+    expect(error).toBeNull();
+    expect(all ? result : [result]).toEqual([all ? { address: '127.0.0.1', family: 4 } : '127.0.0.1']);
+  });
 });

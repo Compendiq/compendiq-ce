@@ -1,3 +1,6 @@
+import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
+import { Agent, request as httpRequest, type ClientRequestArgs } from 'node:http';
+import { isIP } from 'node:net';
 import { test as base } from '@playwright/test';
 import { ciEnvironment, isLoopbackHttpOrigin } from './ci-setup';
 
@@ -18,7 +21,7 @@ export interface TemporarySpaceRole {
 
 type AssignmentRow = { id: number; principalType: string; principalId: string; roleId: number };
 
-type FailureKind = 'timeout' | 'connection failure' | 'unexpected status' | 'malformed response';
+type FailureKind = 'timeout' | 'connection failure' | 'unexpected status' | 'malformed response' | 'cancelled by release';
 
 /**
  * A privileged failure. Its message is built only from allowlisted parts: the
@@ -43,14 +46,48 @@ function messageOf(error: unknown): string {
 /** A non-transport failure of the fixture, built from allowlisted parts only. */
 class FixtureError extends Error {}
 
+/** Largest privileged response body read; anything larger is a malformed response. */
+const MAX_RESPONSE_BYTES = 1024 * 1024;
+
+function isLoopbackAddress(address: string): boolean {
+  const v4 = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address;
+  return (isIP(v4) === 4 && v4.startsWith('127.')) || address === '::1';
+}
+
 /**
- * Privileged HTTP for this fixture only, kept off Playwright's recorder: the
- * global `fetch`, not an `APIRequestContext`, the `request` fixture or the
- * page, whose requests, bodies, headers and cookies Playwright traces record.
- * Bound to one validated origin; a redirect is a failure and is not followed;
- * every operation has a deadline; nothing is logged; no cookie jar.
+ * Name resolution for privileged requests: every address a hostname resolves
+ * to must be loopback, so a `localhost` entry pointing elsewhere is refused
+ * instead of followed. (Node connects to IP literals without calling it.)
  */
-function privilegedClient(origin: string) {
+export const loopbackOnlyLookup: NonNullable<ClientRequestArgs['lookup']> = (hostname, options, callback) => {
+  dnsLookup(hostname, { ...options, all: true }, (error, addresses: LookupAddress[]) => {
+    if (error) return callback(error, '', 0);
+    if (addresses.length === 0 || !addresses.every(({ address }) => isLoopbackAddress(address))) {
+      return callback(Object.assign(new Error('non-loopback resolution'), { code: 'ENOTLOOPBACK' }), '', 0);
+    }
+    if (options.all) return (callback as unknown as (e: null, a: LookupAddress[]) => void)(null, addresses);
+    callback(null, addresses[0]!.address, addresses[0]!.family);
+  });
+};
+
+class DeadlineExceeded extends Error {}
+
+/**
+ * Privileged HTTP for this fixture only. Kept off Playwright's recorder (no
+ * `APIRequestContext`, `request` fixture or page, whose requests, bodies,
+ * headers and cookies traces record) and off every process-wide route: a
+ * dedicated `http.Agent` without proxy configuration, not the global `fetch`
+ * dispatcher or `http.globalAgent`, which Node's environment-proxy mode
+ * (`NODE_USE_ENV_PROXY`, `HTTP_PROXY`) can send through another host even for
+ * a loopback URL. Bound to one validated origin, resolved to loopback only; a
+ * redirect is a failure and is not followed; one deadline covers the request
+ * and the whole body; nothing is logged; no cookie jar. Calls marked
+ * `cancellable` are aborted when `lifecycle` aborts.
+ */
+function privilegedClient(origin: string, lifecycle: AbortSignal) {
+  const base = new URL(origin);
+  // Own agent: never `http.globalAgent`, and created without `proxyEnv`.
+  const agent = new Agent({ keepAlive: false });
   return async function call(action: string, init: {
     method: 'GET' | 'POST' | 'DELETE';
     path: string;
@@ -59,37 +96,62 @@ function privilegedClient(origin: string) {
     expected: number;
     timeoutMs: number;
     readJson?: boolean;
+    cancellable?: boolean;
   }): Promise<unknown> {
-    const url = new URL(init.path, origin);
-    if (url.origin !== new URL(origin).origin) throw new PrivilegedRequestError(action, 'connection failure');
-    let response: Response;
-    const signal = AbortSignal.timeout(init.timeoutMs);
+    const url = new URL(init.path, base);
+    if (url.origin !== base.origin) throw new PrivilegedRequestError(action, 'connection failure');
+    if (init.cancellable && lifecycle.aborted) throw new PrivilegedRequestError(action, 'cancelled by release');
+    const payload = init.body === undefined ? undefined : Buffer.from(JSON.stringify(init.body));
+    let deadlineHit = false;
+    let timer: NodeJS.Timeout | undefined;
+    let response: { status: number; body: Buffer };
     try {
-      response = await fetch(url, {
-        method: init.method,
-        redirect: 'manual',
-        signal,
-        headers: {
-          ...(init.body === undefined ? {} : { 'content-type': 'application/json' }),
-          ...(init.bearer ? { authorization: `Bearer ${init.bearer}` } : {}),
-        },
-        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      response = await new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+        // Dispatched synchronously within this call: no `await` precedes it.
+        const req = httpRequest(url, {
+          method: init.method,
+          agent,
+          lookup: loopbackOnlyLookup,
+          signal: init.cancellable ? lifecycle : undefined,
+          headers: {
+            ...(payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {}),
+            ...(init.bearer ? { authorization: `Bearer ${init.bearer}` } : {}),
+          },
+        }, (res) => {
+          const chunks: Buffer[] = [];
+          let size = 0;
+          res.on('data', (chunk: Buffer) => {
+            size += chunk.length;
+            if (size > MAX_RESPONSE_BYTES) req.destroy(new RangeError('response too large'));
+            else chunks.push(chunk);
+          });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
+          res.on('error', reject);
+        });
+        timer = setTimeout(() => {
+          deadlineHit = true;
+          req.destroy(new DeadlineExceeded());
+        }, init.timeoutMs);
+        req.on('error', reject);
+        req.end(payload);
       });
     } catch (error) {
-      throw new PrivilegedRequestError(action, signal.aborted ? 'timeout' : 'connection failure');
+      throw new PrivilegedRequestError(action,
+        deadlineHit ? 'timeout'
+        : init.cancellable && lifecycle.aborted ? 'cancelled by release'
+        : error instanceof RangeError ? 'malformed response'
+        : 'connection failure');
+    } finally {
+      clearTimeout(timer);
     }
     if (response.status !== init.expected) {
-      await response.body?.cancel().catch(() => undefined);
       throw new PrivilegedRequestError(action, 'unexpected status', { expected: init.expected, actual: response.status });
     }
-    if (!init.readJson) {
-      await response.body?.cancel().catch(() => undefined);
-      return undefined;
-    }
+    if (!init.readJson) return undefined;
     try {
-      return await response.json();
+      return JSON.parse(response.body.toString('utf8'));
     } catch {
-      throw new PrivilegedRequestError(action, signal.aborted ? 'timeout' : 'malformed response');
+      throw new PrivilegedRequestError(action, 'malformed response');
     }
   };
 }
@@ -130,7 +192,11 @@ export function privilegedFixtureCredentials(baseURL: string | undefined): { use
  */
 export const SETTLEMENT_BUDGET = { operationMs: 5_000, fixtureMs: 30_000 } as const;
 
-/** Deadline of each grant-phase call (login, roles, snapshot, POST), which runs under the test's own budget. */
+/**
+ * Deadline of each grant-phase call (login, roles, snapshot, POST), which runs
+ * under the test's own budget. The pre-write calls are also aborted at once
+ * when `release()` starts, so teardown never waits for these deadlines.
+ */
 const GRANT_OPERATION_MS = 30_000;
 
 /**
@@ -148,6 +214,12 @@ const GRANT_OPERATION_MS = 30_000;
  * fixture principal (a throwaway account it was given), so any assignment that
  * lands later belongs to no account. A confirmed id is deleted only after the
  * list shows it for this principal and role.
+ *
+ * `release()` is terminal: its first, synchronous step closes the handle and
+ * aborts every outstanding pre-write request. After that no continuation
+ * accepts a token, keeps a credential or dispatches a privileged write; the
+ * closed check sits immediately before the grant POST with no `await` between
+ * them. A POST already dispatched when `release()` starts is settled as above.
  */
 export function temporarySpaceRole(options: {
   baseURL: string | undefined;
@@ -160,20 +232,23 @@ export function temporarySpaceRole(options: {
   const { baseURL, spaceKey, userId, role } = options;
   const timeout = options.operationTimeoutMs ?? SETTLEMENT_BUDGET.operationMs;
   let credentials: { username: string; password: string } | undefined = privilegedFixtureCredentials(baseURL);
+  const lifecycle = new AbortController();
+  let closed = false;
   // `privilegedFixtureCredentials` accepted exactly this captured value.
-  const call = privilegedClient(baseURL!);
+  const call = privilegedClient(baseURL!, lifecycle.signal);
   const assignmentsPath = `/api/spaces/${encodeURIComponent(spaceKey)}/roles`;
   let started = false;
   let bearer: string | undefined;
   let roleId: number | undefined;
   let posted = false;
   let assignmentId: number | undefined;
+  const cancelled = (action: string) => new PrivilegedRequestError(action, 'cancelled by release');
   const identity = () =>
     `space ${spaceKey}, user ${userId}, role ${role}${roleId === undefined ? '' : ` #${roleId}`}, assignment ${assignmentId === undefined ? 'unknown' : `#${assignmentId}`}`;
 
-  async function principalRows(callTimeout: number): Promise<AssignmentRow[]> {
+  async function principalRows(callTimeout: number, cancellable = false): Promise<AssignmentRow[]> {
     const rows = await call(`Listing assignments of ${spaceKey}`, {
-      method: 'GET', path: assignmentsPath, bearer, expected: 200, timeoutMs: callTimeout, readJson: true,
+      method: 'GET', path: assignmentsPath, bearer, expected: 200, timeoutMs: callTimeout, readJson: true, cancellable,
     });
     if (!Array.isArray(rows)) throw new PrivilegedRequestError(`Listing assignments of ${spaceKey}`, 'malformed response');
     return rows.filter((row): row is AssignmentRow =>
@@ -187,19 +262,24 @@ export function temporarySpaceRole(options: {
 
   return {
     async grant() {
+      if (closed) throw new FixtureError(`grant() after release() is refused (${identity()}).`);
       if (started) throw new FixtureError(`grant() runs once per fixture (${identity()}).`);
       started = true;
       try {
-        const login = await call('Admin login', {
-          method: 'POST', path: '/api/auth/login', body: credentials, expected: 200, timeoutMs: GRANT_OPERATION_MS, readJson: true,
+        const loginPending = call('Admin login', {
+          method: 'POST', path: '/api/auth/login', body: credentials, expected: 200, timeoutMs: GRANT_OPERATION_MS, readJson: true, cancellable: true,
         });
+        // The body was serialised when the call was dispatched; drop the password now.
         credentials = undefined;
+        const login = await loginPending;
+        if (closed) throw cancelled('Admin login');
         const token = typeof login === 'object' && login !== null && 'accessToken' in login ? login.accessToken : undefined;
         if (typeof token !== 'string' || token === '') throw new PrivilegedRequestError('Admin login', 'malformed response');
         bearer = token;
         const roles = await call('Listing roles', {
-          method: 'GET', path: '/api/roles', bearer, expected: 200, timeoutMs: GRANT_OPERATION_MS, readJson: true,
+          method: 'GET', path: '/api/roles', bearer, expected: 200, timeoutMs: GRANT_OPERATION_MS, readJson: true, cancellable: true,
         });
+        if (closed) throw cancelled('Listing roles');
         const found = Array.isArray(roles)
           ? roles.find((candidate: { name?: unknown }) => candidate?.name === role)
           : undefined;
@@ -207,12 +287,20 @@ export function temporarySpaceRole(options: {
         roleId = found.id;
         // The space allows one assignment per principal, so a fixture-owned
         // principal holds none here yet; anything else is not this fixture's to manage.
-        if ((await principalRows(GRANT_OPERATION_MS)).length > 0) {
+        const existing = await principalRows(GRANT_OPERATION_MS, true);
+        if (closed) throw cancelled(`Listing assignments of ${spaceKey}`);
+        if (existing.length > 0) {
           throw new FixtureError('Refusing to grant: the fixture principal already holds an assignment.');
         }
       } catch (error) {
         credentials = undefined;
+        if (closed) bearer = undefined;
         throw new FixtureError(`Preparing to grant ${role} failed before any write (${identity()}): ${messageOf(error)}`);
+      }
+      // Terminal-release fence: no `await` between this check and the dispatch below.
+      if (closed) {
+        bearer = undefined;
+        throw new FixtureError(`Preparing to grant ${role} failed before any write (${identity()}): ${messageOf(cancelled('The grant'))}`);
       }
       posted = true;
       try {
@@ -225,6 +313,8 @@ export function temporarySpaceRole(options: {
           timeoutMs: GRANT_OPERATION_MS,
           readJson: true,
         });
+        // A late answer after release() never changes what release() settled.
+        if (closed) throw new FixtureError('release() settled this grant while its POST was in flight.');
         const confirmed = typeof assignment === 'object' && assignment !== null ? assignment as Record<string, unknown> : {};
         const id = confirmed.id;
         if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0
@@ -239,6 +329,10 @@ export function temporarySpaceRole(options: {
     },
 
     async release() {
+      // First and synchronous: close, cancel every pre-write request, drop the password.
+      closed = true;
+      lifecycle.abort();
+      credentials = undefined;
       try {
         if (!posted) return;
         if (assignmentId !== undefined) {

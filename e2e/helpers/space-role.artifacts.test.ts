@@ -7,21 +7,26 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-// Artifact regression for the privileged space-role fixture (#2120 review):
-// a real, trace-enabled Playwright run of `trace-fixture/space-role.trace.ts`
-// against a local fake admin API with disposable sentinel credentials. No
-// sentinel may appear in the terminal output or in any produced file,
-// including every entry of every trace archive. Needs no browser and no stack.
+// Artifact and routing regressions for the privileged space-role fixture
+// (#2120 review): real, trace-enabled Playwright runs of
+// `trace-fixture/space-role.trace.ts` against a local fake admin API with
+// disposable sentinel credentials. No sentinel may appear in the terminal
+// output or in any produced file, including every entry of every trace
+// archive; with Node's environment-proxy mode pointed at a local observer, no
+// privileged request may reach it. Needs no browser and no stack.
 
 let server: Server | undefined;
+let observer: Server | undefined;
 let outputDir: string | undefined;
 
 afterEach(async () => {
-  if (server) {
-    server.closeAllConnections();
-    await new Promise<void>(done => server!.close(() => done()));
-    server = undefined;
+  for (const open of [server, observer]) {
+    if (!open) continue;
+    open.closeAllConnections();
+    await new Promise<void>(done => open.close(() => done()));
   }
+  server = undefined;
+  observer = undefined;
   if (outputDir) await rm(outputDir, { recursive: true, force: true });
   outputDir = undefined;
 });
@@ -108,47 +113,50 @@ async function artifactText(dir: string): Promise<{ files: string[]; traces: num
   return { files, traces, text: parts.join('\n') };
 }
 
+/** Runs the trace fixture in a child Playwright process; the environment is fixed at its start. */
+async function runTraceFixture(env: Record<string, string>): Promise<{ exitCode: number | null; terminal: string }> {
+  const child = spawn(process.execPath, [
+    resolve('node_modules/@playwright/test/cli.js'), 'test', '--config', resolve('e2e/helpers/trace-fixture/playwright.config.ts'),
+  ], {
+    cwd: resolve('.'),
+    env: { ...process.env, E2E_CI: '', CI: '', FORCE_COLOR: '0', COLLAB_E2E_ADMIN: 'trace-admin', ...env },
+  });
+  let terminal = '';
+  child.stdout.on('data', chunk => { terminal += chunk; });
+  child.stderr.on('data', chunk => { terminal += chunk; });
+  const exitCode = await new Promise<number | null>(done => child.on('close', done));
+  return { exitCode, terminal };
+}
+
+/** The run did what the scenarios intend: one passing case, one failing on purpose with only allowlisted errors. */
+function expectScenarioOutcome(exitCode: number | null, terminal: string, calls: string[]) {
+  expect(exitCode, terminal).toBe(1);
+  expect(terminal).toMatch(/1 failed/);
+  expect(terminal).toMatch(/1 passed/);
+  expect(terminal).toMatch(/Granting viewer has an unknown outcome until release\(\) settles it \(space TRACEFAIL, user trace-user, role viewer #5, assignment unknown\): The grant failed: unexpected status \(expected HTTP 201, got 500\)/);
+  expect(terminal).toMatch(/Settling an ambiguous grant left work for a human \(space TRACEFAIL, user trace-user, role viewer #5, assignment unknown\)/);
+  expect(terminal).toMatch(/Deleting the fixture principal trace-user failed: unexpected status \(expected HTTP 204, got 500\)/);
+  // The sentinels were really exercised: login with the sentinel password and
+  // authenticated calls with the sentinel token reached the fake.
+  expect(calls).toEqual(expect.arrayContaining([
+    'POST /api/auth/login', 'GET /api/roles', 'POST /api/spaces/TRACEOK/roles', 'DELETE /api/spaces/TRACEOK/roles/41',
+    'POST /api/spaces/TRACEFAIL/roles', 'DELETE /api/admin/users/trace-user',
+  ]));
+}
+
 describe('privileged space-role traffic in Playwright artifacts', () => {
   it('keeps the admin password, token and cookie out of traces, reports and terminal output', async () => {
     const sentinel = { password: token('SENTINEL-PW'), accessToken: token('SENTINEL-TOKEN'), cookie: token('SENTINEL-COOKIE') };
     const visible = token('VISIBLE-MARKER');
     const { calls, baseURL } = await fakeAdminApi(sentinel);
     outputDir = await mkdtemp(join(tmpdir(), 'space-role-trace-'));
-    const child = spawn(process.execPath, [
-      resolve('node_modules/@playwright/test/cli.js'), 'test', '--config', resolve('e2e/helpers/trace-fixture/playwright.config.ts'),
-    ], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env,
-        E2E_CI: '',
-        CI: '',
-        FORCE_COLOR: '0',
-        COLLAB_E2E_ADMIN: 'trace-admin',
-        COLLAB_E2E_PASSWORD: sentinel.password,
-        TRACE_FIXTURE_BASE_URL: baseURL,
-        TRACE_FIXTURE_OUTPUT: outputDir,
-        TRACE_FIXTURE_VISIBLE: visible,
-      },
+    const { exitCode, terminal } = await runTraceFixture({
+      COLLAB_E2E_PASSWORD: sentinel.password,
+      TRACE_FIXTURE_BASE_URL: baseURL,
+      TRACE_FIXTURE_OUTPUT: outputDir,
+      TRACE_FIXTURE_VISIBLE: visible,
     });
-    let terminal = '';
-    child.stdout.on('data', chunk => { terminal += chunk; });
-    child.stderr.on('data', chunk => { terminal += chunk; });
-    const exitCode = await new Promise<number | null>(done => child.on('close', done));
-
-    // The run did what the scenarios intend: one passing case, one failing on
-    // purpose with only allowlisted, identity-bearing errors.
-    expect(exitCode, terminal).toBe(1);
-    expect(terminal).toMatch(/1 failed/);
-    expect(terminal).toMatch(/1 passed/);
-    expect(terminal).toMatch(/Granting viewer has an unknown outcome until release\(\) settles it \(space TRACEFAIL, user trace-user, role viewer #5, assignment unknown\): The grant failed: unexpected status \(expected HTTP 201, got 500\)/);
-    expect(terminal).toMatch(/Settling an ambiguous grant left work for a human \(space TRACEFAIL, user trace-user, role viewer #5, assignment unknown\)/);
-    expect(terminal).toMatch(/Deleting the fixture principal trace-user failed: unexpected status \(expected HTTP 204, got 500\)/);
-    // The sentinels were really exercised: login with the sentinel password and
-    // authenticated calls with the sentinel token reached the fake.
-    expect(calls).toEqual(expect.arrayContaining([
-      'POST /api/auth/login', 'GET /api/roles', 'POST /api/spaces/TRACEOK/roles', 'DELETE /api/spaces/TRACEOK/roles/41',
-      'POST /api/spaces/TRACEFAIL/roles', 'DELETE /api/admin/users/trace-user',
-    ]));
+    expectScenarioOutcome(exitCode, terminal, calls);
 
     const artifacts = await artifactText(outputDir);
     // Positive control: traces exist and record ordinary Playwright requests,
@@ -159,5 +167,43 @@ describe('privileged space-role traffic in Playwright artifacts', () => {
       expect(terminal.includes(secret), `terminal output contains ${secret.split('-').slice(0, 2).join('-')}`).toBe(false);
       expect(artifacts.text.includes(secret), `an artifact file contains ${secret.split('-').slice(0, 2).join('-')}`).toBe(false);
     }
+  }, 120_000);
+
+  // Node reads `NODE_USE_ENV_PROXY` only at process start, so this runs in the
+  // spawned Playwright processes. The probe through the global `fetch` proves
+  // the mode is live there and selects the observer even for this loopback URL.
+  it('connects privileged requests directly even when the environment proxies loopback HTTP', async () => {
+    const sentinel = { password: token('SENTINEL-PW'), accessToken: token('SENTINEL-TOKEN'), cookie: token('SENTINEL-COOKIE') };
+    const { calls, baseURL } = await fakeAdminApi(sentinel);
+    const seen: string[] = [];
+    observer = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      res.statusCode = 200;
+      res.end('{"proxied":true}');
+    });
+    observer.on('connect', (req: { url?: string }, socket: { destroy(): void }) => {
+      seen.push(`CONNECT ${req.url}`);
+      socket.destroy();
+    });
+    await new Promise<void>(done => observer!.listen(0, '127.0.0.1', done));
+    const proxy = `http://127.0.0.1:${(observer.address() as AddressInfo).port}`;
+    outputDir = await mkdtemp(join(tmpdir(), 'space-role-proxy-'));
+    const { exitCode, terminal } = await runTraceFixture({
+      COLLAB_E2E_PASSWORD: sentinel.password,
+      TRACE_FIXTURE_BASE_URL: baseURL,
+      TRACE_FIXTURE_OUTPUT: outputDir,
+      TRACE_FIXTURE_PROXY_PROBE: '1',
+      NODE_USE_ENV_PROXY: '1',
+      HTTP_PROXY: proxy,
+      http_proxy: proxy,
+      HTTPS_PROXY: proxy,
+      https_proxy: proxy,
+      NO_PROXY: '',
+      no_proxy: '',
+    });
+    // Positive control reached the observer; nothing privileged did.
+    expect(seen).toEqual([`GET ${baseURL}/api/proxy-probe`]);
+    expect(calls).not.toContain('GET /api/proxy-probe');
+    expectScenarioOutcome(exitCode, terminal, calls);
   }, 120_000);
 });
