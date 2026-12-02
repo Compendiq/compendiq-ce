@@ -2,21 +2,25 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { PoolClient } from 'pg';
 import {
   setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable, laterFunctionRedefinitions,
 } from '../../../../test-db-helper.js';
-import { query } from '../../postgres.js';
+import { getPool, query } from '../../postgres.js';
 
 const dbAvailable = await isDbAvailable();
 const migrationsDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const sql = fs.readFileSync(path.join(migrationsDir, '136_article_ai_policy_labels.sql'), 'utf8');
+const MIGRATION = '136_article_ai_policy_labels.sql';
+const sql = fs.readFileSync(path.join(migrationsDir, MIGRATION), 'utf8');
 
-/** Definitions of every function 136 defines, as installed now. */
-async function functionDefinitions(): Promise<string[]> {
+/** Definitions of every function 136 defines, as installed now (on `client`, if given). */
+async function functionDefinitions(client?: PoolClient): Promise<string[]> {
   const names = [...sql.matchAll(/FUNCTION\s+([a-z_][a-z0-9_]*)\s*\(/gi)].map((m) => m[1]!.toLowerCase());
-  const { rows } = await query<{ def: string }>(
-    `SELECT pg_get_functiondef(p.oid) AS def FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-      WHERE n.nspname = 'public' AND p.proname = ANY($1::text[]) ORDER BY p.proname, def`, [names]);
+  const text = `SELECT pg_get_functiondef(p.oid) AS def FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = ANY($1::text[]) ORDER BY p.proname, def`;
+  const { rows } = client
+    ? await client.query<{ def: string }>(text, [names])
+    : await query<{ def: string }>(text, [names]);
   return rows.map((r) => r.def);
 }
 
@@ -32,17 +36,31 @@ async function insertPage(title: string, labels: string[], aiPolicy = 'all'): Pr
 }
 
 describe.skipIf(!dbAvailable)('Migration 136 — frozen AI policy label table (#280)', () => {
-  let received: string[] = [];
-  beforeAll(async () => { await setupTestDb(); received = await functionDefinitions(); });
+  beforeAll(async () => { await setupTestDb(); });
   afterAll(async () => {
     try {
       // #2053: the cases replay 136, which reinstalls 136's body of every
       // function a later migration rewrote (138's `ai_policy_apply_label`).
-      // Hand the database on with the definitions it arrived with.
-      for (const file of laterFunctionRedefinitions('136_article_ai_policy_labels.sql')) {
+      // Hand the database on with the migrated definitions.
+      const rewriters = laterFunctionRedefinitions(MIGRATION);
+      for (const file of rewriters) {
         await query(fs.readFileSync(path.join(migrationsDir, file), 'utf8'));
       }
-      expect(await functionDefinitions()).toEqual(received);
+      // The migrated definitions, whatever state this file received: 136 and
+      // its rewriters applied in order inside a transaction that is rolled back.
+      const client = await getPool().connect();
+      let migrated: string[];
+      try {
+        await client.query('BEGIN');
+        for (const file of [MIGRATION, ...rewriters]) {
+          await client.query(fs.readFileSync(path.join(migrationsDir, file), 'utf8'));
+        }
+        migrated = await functionDefinitions(client);
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+      }
+      expect(await functionDefinitions()).toEqual(migrated);
     } finally {
       await teardownTestDb();
     }
