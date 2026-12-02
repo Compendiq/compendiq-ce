@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable } from '../../../test-db-helper.js';
+import { setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable, laterFunctionRedefinitions } from '../../../test-db-helper.js';
 import { query } from '../../../core/db/postgres.js';
 import { admitPageForProvider as admitProvider, admitPageForUsecase as admitUsecase } from './ai-policy-admission.js';
 import { newAiOperation } from '../../../core/enterprise/ai-policy-hooks.js';
@@ -60,7 +60,17 @@ const blockedEvents = () => seams.events.filter((e) => e.decision === 'blocked')
 
 describe.skipIf(!dbAvailable)('ai-policy admission fails closed (#280)', () => {
   beforeAll(async () => { await setupTestDb(); await query(migration135); await query(migration136); });
-  afterAll(async () => { await teardownTestDb(); });
+  afterAll(async () => {
+    try {
+      // #2053: replaying 135 then 136 above reinstalls 136's body of every
+      // function a later migration rewrote (138's `ai_policy_apply_label`).
+      for (const file of laterFunctionRedefinitions('136_article_ai_policy_labels.sql')) {
+        await query(fs.readFileSync(path.join(migrationsDir, file), 'utf8'));
+      }
+    } finally {
+      await teardownTestDb();
+    }
+  });
   beforeEach(async () => { await truncateAllTables(); seams.events.length = 0; });
 
   it('a provider id with no row is policy_unavailable (retryable) under local_only AND all — nothing is fabricated; `none` never consults the provider', async () => {

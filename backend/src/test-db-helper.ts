@@ -61,6 +61,32 @@ export function usecaseCheckMigrations(): string[] {
     .sort();
 }
 
+const DEFINES_FUNCTION = /CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-z_][a-z0-9_]*)\s*\(/gi;
+
+/**
+ * Migrations NEWER than `replayed` that redefine one of the SQL functions
+ * `replayed` defines, oldest first (#2053). Replaying a migration reinstalls
+ * its own body of every function it defines, and `_migrations` still lists
+ * the later rewriter as applied (138 rewrote 136's `ai_policy_apply_label`),
+ * so neither the runner nor `setupTestDb` brings the newer body back: product
+ * SQL in every later file of the worker then runs the older one. A file that
+ * replays a migration replays these after it before handing the database on.
+ * DISCOVERED like `usecaseCheckMigrations()`, so the next rewriter is covered
+ * without editing a test.
+ */
+export function laterFunctionRedefinitions(replayed: string): string[] {
+  const defined = new Set(
+    [...fs.readFileSync(path.join(migrationsDir, replayed), 'utf8').matchAll(DEFINES_FUNCTION)]
+      .map((m) => m[1]!.toLowerCase()),
+  );
+  return fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql') && f > replayed)
+    .filter((f) => [...fs.readFileSync(path.join(migrationsDir, f), 'utf8').matchAll(DEFINES_FUNCTION)]
+      .some((m) => defined.has(m[1]!.toLowerCase())))
+    .sort();
+}
+
 /**
  * Restore `llm_usecase_assignments`' use-case CHECK to the NEWEST writer's
  * list.
