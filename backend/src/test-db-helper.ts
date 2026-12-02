@@ -42,17 +42,21 @@ export async function waitForDatabaseCondition(condition: () => Promise<boolean>
 
 /**
  * Wait for `condition` while `operation` is still running (#2056 fence tests).
- * The operation is observed from the call on, and it is raced against the
- * probe — and the pause between probes — that is pending at that moment:
- *  - once the operation settles, the wait fails at once with the operation's
- *    own outcome as `cause`, even while a probe is still in flight, and no
- *    further probe starts — also not the first one, for an operation that
- *    had already settled when the wait began;
+ * The first of two events decides the wait: the operation settling, or the
+ * one deadline that bounds the whole wait. Each records itself at the moment
+ * it happens, only if the other has not; after every await the wait decides
+ * from that record, and it is checked again immediately before each probe
+ * starts, with no await in between:
+ *  - operation first: the wait fails with the operation's own outcome as
+ *    `cause`, even while a probe is still in flight, and no further probe
+ *    starts — also not the first one, for an operation that had already
+ *    settled when the wait began;
+ *  - deadline first: the wait fails as not observed in time, also while a
+ *    probe never answers, and no further probe starts;
  *  - a probe already started stays observed, so its later answer or
- *    rejection neither counts nor goes unhandled;
- *  - one deadline bounds the whole wait, including a probe that never answers.
- * A probe that rejects while the operation is still running fails the wait
- * with the probe's error.
+ *    rejection neither counts nor goes unhandled.
+ * While neither has happened, a probe that answers true ends the wait, and
+ * a probe that rejects fails it with the probe's error.
  */
 export async function waitWhilePending(
   operation: Promise<unknown>,
@@ -60,39 +64,52 @@ export async function waitWhilePending(
   condition: () => Promise<boolean>,
   { boundMs = 10_000, intervalMs = 25 }: { boundMs?: number; intervalMs?: number } = {},
 ): Promise<void> {
-  type Ended = { ended: { value: unknown } | { error: unknown } };
-  let settled: Ended | undefined;
-  const ended: Promise<Ended> = operation.then(
-    (value) => (settled = { ended: { value } }),
-    (error: unknown) => (settled = { ended: { error } }),
+  type First = { ended: { value: unknown } | { error: unknown } } | 'deadline';
+  let first: First | undefined;
+  let decide!: () => void;
+  const decided = new Promise<void>((resolve) => { decide = resolve; });
+  const record = (event: First) => {
+    first ??= event;
+    decide();
+  };
+  void operation.then(
+    (value) => record({ ended: { value } }),
+    (error: unknown) => record({ ended: { error } }),
   );
   const timers: NodeJS.Timeout[] = [];
-  const after = <T>(ms: number, value: T) => new Promise<T>((resolve) => { timers.push(setTimeout(() => resolve(value), ms)); });
-  const deadline = after(boundMs, 'deadline' as const);
-  const failure = (first: Ended | 'deadline'): Error => {
-    if (first === 'deadline') return new Error(`expected ${what}: not observed within ${boundMs} ms`);
-    const outcome = first.ended;
+  timers.push(setTimeout(() => record('deadline'), boundMs));
+  const failure = (event: First): Error => {
+    if (event === 'deadline') return new Error(`expected ${what}: not observed within ${boundMs} ms`);
+    const outcome = event.ended;
     return new Error(`expected ${what}, but the operation ended first (${'error' in outcome ? 'rejected' : 'returned normally'})`,
       { cause: 'error' in outcome ? outcome.error : outcome.value });
   };
+  // Read through a call: `first` is set by callbacks between awaits.
+  const recorded = (): First | undefined => first;
   try {
     for (;;) {
-      // Let an operation that has already settled be observed — its reaction
-      // runs before the next macrotask — and check it with no await between
-      // the check and the probe: no probe starts after the operation settled.
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      if (settled !== undefined) throw failure(settled);
+      // One macrotask turn, so an operation that has already settled is
+      // recorded; raced with the record, so a deadline or an operation
+      // during the turn ends the wait at once.
+      await Promise.race([decided, new Promise<void>((resolve) => setImmediate(resolve))]);
+      const beforeProbe = recorded();
+      if (beforeProbe !== undefined) throw failure(beforeProbe);
+      // No await between that check and the probe.
       const probe = (async () => condition())().then(
         (met) => ({ met }),
         (probeError: unknown) => ({ probeError }),
       );
-      // `ended` first: if both have settled, the operation's outcome wins.
-      const answered = await Promise.race([ended, deadline, probe]);
-      if (answered === 'deadline' || 'ended' in answered) throw failure(answered);
-      if ('probeError' in answered) throw answered.probeError;
-      if (answered.met) return;
-      const paused = await Promise.race([ended, deadline, after(intervalMs, 'next' as const)]);
-      if (paused !== 'next') throw failure(paused);
+      const answered = await Promise.race([decided, probe]);
+      const afterProbe = recorded();
+      if (afterProbe !== undefined) throw failure(afterProbe);
+      // `decided` resolves only through record(), which is handled above, so
+      // the probe answered.
+      const probed = answered as Awaited<typeof probe>;
+      if ('probeError' in probed) throw probed.probeError;
+      if (probed.met) return;
+      await Promise.race([decided, new Promise<void>((resolve) => { timers.push(setTimeout(resolve, intervalMs)); })]);
+      const afterPause = recorded();
+      if (afterPause !== undefined) throw failure(afterPause);
     }
   } finally {
     for (const timer of timers) clearTimeout(timer);

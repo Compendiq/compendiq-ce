@@ -179,4 +179,47 @@ describe('waitWhilePending', () => {
     });
     expect(probe.calls).toHaveLength(1);
   });
+
+  // The deadline against the turn the wait takes before each probe. The turn
+  // is a real setImmediate; the fake deadline is advanced synchronously right
+  // after the call, so it fires before that turn ends.
+  it('fails with the deadline and starts no probe when the deadline fires during the turn before a probe', async () => {
+    const operation = Promise.withResolvers<void>();
+    const probe = probes();
+    const state = track(waitWhilePending(operation.promise, 'the DB condition', probe.condition, { boundMs: 10 }));
+    vi.advanceTimersByTime(10);
+    await drain();
+    expect(state.error).toMatchObject({ message: 'expected the DB condition: not observed within 10 ms' });
+    expect(probe.calls).toHaveLength(0);
+    operation.resolve();
+  });
+
+  it('keeps the deadline when it fires first and the operation settles after it, in the same turn', async () => {
+    const operation = Promise.withResolvers<string>();
+    const probe = probes();
+    const state = track(waitWhilePending(operation.promise, 'the DB condition', probe.condition, { boundMs: 10 }));
+    // Due with the deadline and armed after it: runs right after it.
+    setTimeout(() => operation.resolve('later'), 10);
+    vi.advanceTimersByTime(10);
+    await drain();
+    expect(state.error).toMatchObject({ message: 'expected the DB condition: not observed within 10 ms' });
+    expect(probe.calls).toHaveLength(0);
+  });
+
+  it('keeps the operation\'s outcome when it settles first and the deadline fires after it, in the same turn', async () => {
+    const operation = Promise.withResolvers<string>();
+    const probe = probes();
+    const state = track(waitWhilePending(operation.promise, 'the DB condition', probe.condition, { boundMs: 10 }));
+    operation.resolve('first');
+    // Let its reaction run (microtasks only: the turn before the probe is
+    // still pending), then fire the deadline.
+    for (let tick = 0; tick < 3; tick++) await Promise.resolve();
+    vi.advanceTimersByTime(10);
+    await drain();
+    expect(state.error).toMatchObject({
+      message: 'expected the DB condition, but the operation ended first (returned normally)',
+      cause: 'first',
+    });
+    expect(probe.calls).toHaveLength(0);
+  });
 });
