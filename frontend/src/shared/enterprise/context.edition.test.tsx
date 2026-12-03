@@ -153,10 +153,53 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
     await settled();
     expect(h.licenseCalls()).toBe(1);
     expect(h.configCalls()).toBe(1);
-    login('admin');
+    login('user');
+    await waitFor(() => expect(h.configCalls()).toBe(2));
     await waitFor(() => expect(h.licenseCalls()).toBe(2));
-    expect(h.configCalls()).toBe(2);
   });
+
+  it('an administrator mount makes no edition lookup and one license request (CE and EE)', async () => {
+    for (const [edition, license] of [['community', COMMUNITY_LICENSE], ['enterprise', EE_LICENSE]] as const) {
+      _resetForTesting();
+      _setScriptLoaderForTesting(() => Promise.reject(new Error('not available')));
+      login('admin');
+      const h = installFetch({ kind: 'edition', edition }, license);
+      const view = mount();
+      await settled();
+      expect(h.configCalls()).toBe(0);
+      expect(h.licenseCalls()).toBe(1);
+      view.unmount();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('an admin demoted in the same session looks the edition up and, on CE, sends no license request', async () => {
+    login('admin');
+    const h = installFetch({ kind: 'edition', edition: 'community' }, COMMUNITY_LICENSE);
+    mount();
+    await settled();
+    expect(h.configCalls()).toBe(0);
+    expect(h.licenseCalls()).toBe(1);
+    login('user', 'admin-token');
+    await waitFor(() => expect(h.configCalls()).toBe(1));
+    await waitFor(() => expect(screen.getByTestId('license').textContent).toBe('null'));
+    expect(h.licenseCalls()).toBe(1);
+  });
+
+  it.each([['unknown', undefined], ['known', 'community' as const]])(
+    'a non-admin promoted to admin requests the license without a new lookup (edition %s)',
+    async (_n, edition) => {
+      login('user');
+      const h = installFetch({ kind: 'edition', edition }, COMMUNITY_LICENSE);
+      mount();
+      await settled();
+      expect(h.configCalls()).toBe(1);
+      login('admin', 'user-token');
+      await waitFor(() => expect(screen.getByTestId('license').textContent).toBe('community'));
+      expect(h.configCalls()).toBe(1);
+      expect(h.licenseCalls()).toBe(edition === undefined ? 2 : 1);
+    },
+  );
 
   it('reads the edition once per page load across token changes', async () => {
     const h = installFetch({ kind: 'edition', edition: 'community' }, COMMUNITY_LICENSE);
@@ -184,8 +227,8 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
     expect(h.configCalls()).toBe(1);
   });
 
-  it('logout during the lookup: the superseded admin run sends nothing and sets nothing', async () => {
-    login('admin');
+  it('logout during the lookup: the superseded run sends nothing and sets nothing', async () => {
+    login('user');
     const h = installFetch({ kind: 'deferred' }, COMMUNITY_LICENSE);
     mount();
     await waitFor(() => expect(h.configCalls()).toBe(1));
@@ -200,18 +243,19 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
     expect(screen.getByTestId('license').textContent).toBe('null');
   });
 
-  it('role change during the lookup: a demoted administrator does not request the license', async () => {
-    login('admin');
+  it('promotion during the lookup: the superseded run sends nothing, the admin run sends one request', async () => {
+    login('user');
     const h = installFetch({ kind: 'deferred' }, COMMUNITY_LICENSE);
     mount();
     await waitFor(() => expect(h.configCalls()).toBe(1));
-    login('user', 'admin-token');
+    login('admin', 'user-token');
+    await waitFor(() => expect(screen.getByTestId('license').textContent).toBe('community'));
+    expect(h.licenseCalls()).toBe(1);
     await act(async () => {
       h.resolveConfig('community');
     });
-    await settled();
-    expect(h.licenseCalls()).toBe(0);
-    expect(screen.getByTestId('license').textContent).toBe('null');
+    expect(h.licenseCalls()).toBe(1);
+    expect(h.configCalls()).toBe(1);
   });
 
   it('role change after load: a promoted user requests the license, a demoted admin drops it', async () => {

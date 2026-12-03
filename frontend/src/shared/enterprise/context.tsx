@@ -54,7 +54,10 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
     // keeps the current UI up while the license is re-checked, no flicker.
 
     async function init() {
-      if (editionRef.current === null) {
+      const isAdmin = accessToken !== null && role === 'admin';
+      // An administrator asks for the license whatever the edition is, so the
+      // lookup (a tightly rate-limited public route) is not needed for them.
+      if (editionRef.current === null && !isAdmin) {
         try {
           editionRef.current = (await loadLoginPageConfig()).edition ?? null;
         } catch {
@@ -64,7 +67,6 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
         // run; this one must neither send the license request nor set state.
         if (cancelled) return;
       }
-      const isAdmin = accessToken !== null && role === 'admin';
       if (editionRef.current === 'community' && !isAdmin) {
         // Same state a 401 / 403 from /admin/license sets, without the request.
         setLicense(null);
