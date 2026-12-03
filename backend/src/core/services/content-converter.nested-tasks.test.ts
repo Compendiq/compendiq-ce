@@ -9,7 +9,8 @@
  * commit.
  */
 import { createHash } from 'node:crypto';
-import { describe, it, expect } from 'vitest';
+import { setImmediate as nextMacrotask } from 'node:timers/promises';
+import { afterEach, describe, it, expect } from 'vitest';
 import { JSDOM } from 'jsdom';
 import * as Y from 'yjs';
 import {
@@ -79,6 +80,13 @@ const BASE_R4 = {
   wrappers33Forward: 'c8b402159953fe840e24b92d936a45b62348d07f940fbb3c11dcb6c497f4996c',
   previousMixedWrite: 'b556b9cadb417e2968c15213fd1b3810b84ad4cc33823cf83133b7f5bc9783cb',
 };
+
+// These tests are synchronous, and the JSDOM documents of earlier tests are
+// only reclaimed once a macrotask has passed. Without this the file's heap
+// grows with every test and passes 2 GB, the V8 limit on a 7 GB CI runner.
+afterEach(async () => {
+  await nextMacrotask();
+});
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');

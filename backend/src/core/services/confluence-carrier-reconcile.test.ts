@@ -4,6 +4,7 @@
  * today's converter appears only as the oracle side, and the written storage is read with #1955's independent oracle.
  */
 import { createRequire } from 'node:module';
+import { setImmediate as nextMacrotask } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import {
@@ -69,9 +70,13 @@ const EMOTICON = (name: string, label: string) =>
 const TICK = EMOTICON('tick', '✅');
 const CROSS = EMOTICON('cross', '❌');
 
-afterEach(() => {
+afterEach(async () => {
   _setForwardDerivationStepForTest(undefined);
   vi.restoreAllMocks();
+  // These tests are synchronous, and the JSDOM documents of earlier tests are
+  // only reclaimed once a macrotask has passed. Without this the file's heap
+  // grows with every test and passes 2 GB, the V8 limit on a 7 GB CI runner.
+  await nextMacrotask();
 });
 
 describe('reconcileConfluenceCarriers: general', () => {
