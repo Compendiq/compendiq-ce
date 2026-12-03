@@ -68,7 +68,7 @@ repaired by this new-creation fix.
 
 - `POST /api/embeddings/process` and `POST /api/embeddings/retry-failed` report on a shared backlog. Once the scan starts (or failed pages are reset), closing the stream stops progress delivery, not indexing.
 - `POST /api/embeddings/force-embed-tree` is request-scoped. Closing its stream lets the current Confluence request or admitted embedding finish, but does not fetch another child listing or continuation page.
-- `GET /api/pages/bulk/:jobId/progress` doubles as the bulk cancellation control. Closing a live stream requests cancellation at the next chunk boundary, even if its POST has not started yet. A server-ended stream (done, already cancelled, or stream error) does **not** request cancellation. If the observer loses its Redis subscription, the stream ends with `event: error`. Open a new GET with the same job ID to replay stored progress; do not restart the POST.
+- `GET /api/pages/bulk/:jobId/progress` doubles as the bulk cancellation control. Closing a live stream requests cancellation at the next chunk boundary, even if its POST has not started yet. A server-ended stream (done, already cancelled, a backend shutdown, or stream error) does **not** request cancellation. If the observer loses its Redis subscription, the stream ends with `event: error`. Open a new GET with the same job ID to replay stored progress; do not restart the POST.
 
 ### Standalone Trash and restore (#1742)
 

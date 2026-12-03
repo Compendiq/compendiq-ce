@@ -489,6 +489,9 @@ flowchart LR
    (`scripts/install.sh`), and `docker/docker-compose.ee.yml`, so both CE
    and EE deployments get it out of the box. See ADR-024 →
    Graceful-shutdown order.
+   Observer SSE streams with no lifetime of their own (page presence, bulk
+   progress) are ended by a `preClose` hook so an open browser tab cannot
+   hold the drain until the deadline (#2134).
 
 3. **Redis must be reachable from every replica** with low latency
    (single-digit ms LAN). Pub/sub is advisory at-most-once — the

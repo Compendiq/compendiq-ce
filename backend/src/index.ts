@@ -103,6 +103,17 @@ async function start() {
   process.on('SIGINT', () => {
     void shutdown('SIGINT');
   });
+
+  // Readiness signal for a supervising parent (the real-process shutdown
+  // test): only a child spawned with an IPC channel has `process.send`.
+  // Sent after both handlers exist, because worker startup above can take a
+  // while and a SIGTERM before this point does not run the graceful chain.
+  // Carries the bound port so a parent can start the server on port 0.
+  const address = app.server.address();
+  process.send?.({
+    type: 'shutdown-handlers-ready',
+    port: typeof address === 'object' && address ? address.port : PORT,
+  });
 }
 
 start().catch((err) => {

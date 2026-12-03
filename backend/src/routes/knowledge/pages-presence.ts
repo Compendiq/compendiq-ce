@@ -120,9 +120,13 @@ export async function pagesPresenceRoutes(fastify: FastifyInstance) {
     const unsubscribe = subscribeToPage(id, sendEvent);
     let resolveClosed!: () => void;
     const disconnected = new Promise<void>((resolve) => { resolveClosed = resolve; });
+    // Assigned after registration; a registry that is already closing runs
+    // `onClose` before `register` returns, while this is still the no-op.
+    let unregisterShutdown: () => void = () => {};
     const onClose = (): void => {
       if (closed) return;
       closed = true;
+      unregisterShutdown();
       unsubscribe();
       unsubscribeLifecycle();
       try {
@@ -133,12 +137,15 @@ export async function pagesPresenceRoutes(fastify: FastifyInstance) {
       resolveClosed();
     };
     // Install cleanup before the first post-hijack await: a disconnect during
-    // the Redis snapshot must not retain either subscription.
+    // the Redis snapshot must not retain either subscription, and a shutdown
+    // (#2134) must be able to end the stream, which has no lifetime of its own.
     request.raw.once('close', onClose);
     if (request.raw.destroyed || reply.raw.destroyed) {
       onClose();
       return;
     }
+    unregisterShutdown = fastify.shutdownStreams.register(onClose);
+    if (closed) return;
     try {
       const initial = await getActiveViewers(id);
       sendEvent(initial);

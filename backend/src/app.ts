@@ -98,6 +98,7 @@ import { registerCollabCommitIntentReconciler } from './domains/confluence/servi
 import { registerKnowledgeRelationshipProducers } from './domains/knowledge/services/relationship-producers.js';
 import { initSsrfAllowlistBus } from './core/services/ssrf-allowlist-bus.js';
 import { initPresenceBus } from './core/services/presence-service.js';
+import { createShutdownStreamRegistry } from './core/services/shutdown-streams.js';
 import { initCollabBus, initCollabLifecycleBus } from './core/services/collab-room-service.js';
 import { initCollabFlag } from './core/services/collab-flag.js';
 import { initCacheBus, close as closeCacheBus } from './core/services/redis-cache-bus.js';
@@ -243,6 +244,17 @@ export async function buildApp() {
     global: true,
     max: async () => (await getRateLimitsForGlobal()).global.max,
     timeWindow: '1 minute',
+  });
+
+  // ── Shutdown stream registry (#2134) ─────────────────────────────
+  // Observer streams (presence SSE, bulk-progress SSE) register an `end`
+  // here; `preClose` ends them before Fastify waits for open responses, so
+  // `app.close()` is not held by an open browser tab. Request-owned streams
+  // (LLM SSE, embedding runs, backup download) never register and drain as
+  // ADR-024 requires. Decorated before the route plugins so they inherit it.
+  app.decorate('shutdownStreams', createShutdownStreamRegistry());
+  app.addHook('preClose', async () => {
+    app.shutdownStreams.endAll();
   });
 
   // Only register Swagger/OpenAPI docs in non-production environments.
