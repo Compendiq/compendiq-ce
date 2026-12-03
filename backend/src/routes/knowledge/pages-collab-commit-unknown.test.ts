@@ -1,6 +1,8 @@
 /**
  * #2035 — the collaboration room fails closed after its own Confluence Save
- * failed after dispatch.
+ * failed after dispatch; #2127 — a Save recovered as applied ends the
+ * document lineage; #2132 — it also fails closed once the Save's owner stops
+ * renewing its dispatch lease.
  *
  * Real PostgreSQL, Redis, gateway and commit route. Confluence is a loopback
  * HTTP server (`confluence-http-fixture.test-helpers.ts`): the real
@@ -8,11 +10,17 @@
  * Confluence answers after the fixture has seen the request. A second
  * `createCollabRuntime` stands for another backend process: it gets its own
  * unknown-commit latches, so it does not see the process-local set of the
- * runtime that ran the Save.
+ * runtime that ran the Save. The #2132 owner-process cases run the Save's
+ * owner as a real child process, which the test kills or cuts off from
+ * PostgreSQL through `startPostgresWireProxy`.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import type { FastifyInstance } from 'fastify';
@@ -42,8 +50,9 @@ import {
   waitForDatabaseCondition,
 } from '../../test-db-helper.js';
 import { isRedisAvailable } from '../../test-redis-helper.js';
+import { startPostgresWireProxy } from '../../test-pg-wire-fault.js';
 import { closePool, getPool, query } from '../../core/db/postgres.js';
-import { PAGE_LIFECYCLE_LOCK_KEY } from '../../core/db/advisory-locks.js';
+import { PAGE_HIERARCHY_LOCK_ID, PAGE_LIFECYCLE_LOCK_KEY } from '../../core/db/advisory-locks.js';
 import { buildApp } from '../../app.js';
 import { generateAccessToken } from '../../core/plugins/auth.js';
 import { logger } from '../../core/utils/logger.js';
@@ -815,6 +824,33 @@ function pauseLifecycleLock(pageId: number, options: { afterClaimCommit?: boolea
   };
 }
 
+/** The storage a Save of `PUBLISHED_SENTINEL` publishes. */
+const PUBLISHED_STORAGE = `<p>${PUBLISHED_SENTINEL}</p>`;
+
+/** The durable effect of a collaborative Save of this page that publishes `PUBLISHED_STORAGE`. */
+function publishedCollabCommit(seed: Seed) {
+  return describeCollabCommit({
+    actorId: seed.saver.userId,
+    pageId: seed.pageId,
+    confluenceId: seed.confluenceId,
+    title: 'Saved title',
+    bodyStorage: PUBLISHED_STORAGE,
+    expectedRemoteVersion: 4,
+    expectedLocalVersion: 4,
+    expectedLifecycleRevision: seed.revision,
+  });
+}
+
+/** The receipt of a Confluence page update that accepted the Save as version 5. */
+function acceptedReceipt(seed: Seed): Record<string, unknown> {
+  return { accepted: true, confluenceId: seed.confluenceId, expectedVersion: 5 };
+}
+
+/** Confluence holds the version this Save published. */
+function confluenceAppliedTheSave(seed: Seed): void {
+  Object.assign(confluence.page(seed.confluenceId), { version: 5, title: 'Saved title', storage: PUBLISHED_STORAGE });
+}
+
 /**
  * J17's permitted case with no room (#2127): Confluence accepted this page's
  * collaborative Save and its receipt is recorded, while the local
@@ -822,35 +858,452 @@ function pauseLifecycleLock(pageId: number, options: { afterClaimCommit?: boolea
  * exists. The published body carries `PUBLISHED_SENTINEL`.
  */
 async function dispatchedSaveWithReceipt(seed: Seed): Promise<string> {
-  const storage = `<p>${PUBLISHED_SENTINEL}</p>`;
-  const publication = describeCollabCommit({
-    actorId: seed.saver.userId,
-    pageId: seed.pageId,
-    confluenceId: seed.confluenceId,
-    title: 'Saved title',
-    bodyStorage: storage,
-    expectedRemoteVersion: 4,
-    expectedLocalVersion: 4,
-    expectedLifecycleRevision: seed.revision,
-  });
   const intent = await reservePageWriteIntent({
     pageIds: [seed.pageId],
     kind: 'collab.commit.confluence',
     actorId: seed.saver.userId,
-    effect: publication.effect,
+    effect: publishedCollabCommit(seed).effect,
   });
   await runPageWriteIntentEffect(
     intent,
-    {
-      kind: 'remote',
-      completesRemoteWork: true,
-      terminalResult: () => ({ accepted: true, confluenceId: seed.confluenceId, expectedVersion: 5 }),
-    },
-    async () => {
-      Object.assign(confluence.page(seed.confluenceId), { version: 5, title: 'Saved title', storage });
-    },
+    { kind: 'remote', completesRemoteWork: true, terminalResult: () => acceptedReceipt(seed) },
+    async () => { confluenceAppliedTheSave(seed); },
   );
   return intent.id;
+}
+
+/*
+ * #2132 — the dispatch lease. B8's values for these tests: T = 5 s, R = 500
+ * ms, D = 250 ms, a margin of T − (R + D) for the event loop. Every wait is a
+ * database barrier or an observed event under a generous budget.
+ */
+const LEASE_TTL_MS = 5_000;
+const LEASE_RENEW_DEADLINE_MS = 250;
+const SHORT_LEASE_ENV = {
+  COLLAB_COMMIT_LEASE_TTL_MS: String(LEASE_TTL_MS),
+  COLLAB_COMMIT_LEASE_RENEW_MS: '500',
+  COLLAB_COMMIT_LEASE_RENEW_DEADLINE_MS: String(LEASE_RENEW_DEADLINE_MS),
+};
+
+function shortLease(): void {
+  for (const [name, value] of Object.entries(SHORT_LEASE_ENV)) vi.stubEnv(name, value);
+}
+
+/** The PostgreSQL clock, to the microsecond. */
+async function databaseNow(): Promise<string> {
+  return (await query<{ now: string }>('SELECT clock_timestamp()::text AS now')).rows[0]!.now;
+}
+
+/**
+ * `waitForDatabaseCondition` with its 25 ms probe, for barriers further out
+ * than its 10 s: the probe polls the database, whose clock the barrier is on.
+ */
+async function waitForDatabaseConditionWithin(budgetMs: number, condition: () => Promise<boolean>): Promise<boolean> {
+  const giveUpAt = performance.now() + budgetMs;
+  do {
+    if (await condition()) return true;
+    await delay(25);
+  } while (performance.now() < giveUpAt);
+  return false;
+}
+
+/** Database barrier: the PostgreSQL clock is past `at` + `afterMs`. Budget: that interval plus 30 s. */
+async function databaseClockPassed(at: string, afterMs: number): Promise<void> {
+  const passed = await waitForDatabaseConditionWithin(afterMs + 30_000, async () => (await query<{ passed: boolean }>(
+    `SELECT clock_timestamp() > $1::timestamptz + $2::integer * interval '1 millisecond' AS passed`,
+    [at, afterMs],
+  )).rows[0]!.passed);
+  expect(passed).toBe(true);
+}
+
+/** The intent row as the lease sees it; timestamps as PostgreSQL text. */
+async function leaseRow(intentId: string) {
+  const row = await query<{
+    status: string;
+    marked: boolean;
+    terminal: boolean;
+    lease: string | null;
+    lost: string | null;
+  }>(
+    `SELECT status, remote_effect_failed_at IS NOT NULL AS marked, remote_terminal_result IS NOT NULL AS terminal,
+            remote_effect_lease_expires_at::text AS lease, remote_effect_lease_lost_at::text AS lost
+       FROM page_write_intents WHERE id = $1`,
+    [intentId],
+  );
+  return row.rows[0]!;
+}
+
+/** The bound (B2.3): the loss came at or after the lease E it ended, and E ≤ `t` + T. */
+async function expectLossWithinBound(intentId: string, t: string): Promise<void> {
+  const bound = await query<{ lost_after_lease: boolean | null; lease_within_bound: boolean | null }>(
+    `SELECT remote_effect_lease_lost_at >= remote_effect_lease_expires_at AS lost_after_lease,
+            remote_effect_lease_expires_at <= $2::timestamptz + $3::integer * interval '1 millisecond'
+              AS lease_within_bound
+       FROM page_write_intents WHERE id = $1`,
+    [intentId, t, LEASE_TTL_MS],
+  );
+  expect(bound.rows[0]).toEqual({ lost_after_lease: true, lease_within_bound: true });
+}
+
+function logged(spy: { mock: { calls: unknown[][] } }, message: string): number {
+  return spy.mock.calls.filter((call) => call[1] === message).length;
+}
+
+/** Wait until `tab`'s frame was either refused (a close) or applied (its text in the room). */
+async function frameDecided(tab: Tab, runtime: CollabRuntime, pageId: number, text: string): Promise<void> {
+  await vi.waitFor(() => {
+    if (tab.closeInfo === null && !roomHtml(runtime, pageId).includes(text)) throw new Error('the frame is undecided');
+  }, { timeout: 10_000 });
+}
+
+/** The owner's marker statement. */
+const MARKER_STATEMENT = 'SET remote_effect_failed_at = NOW()';
+/** The owner's renewal statement (#2132). */
+const RENEWAL_STATEMENT = 'SET remote_effect_lease_expires_at = clock_timestamp()';
+
+/**
+ * Until `lift`, every statement of this process that contains `statement`
+ * fails before it reaches PostgreSQL. Unlike `blockMarker`, which holds the
+ * intent row, the row stays free for everybody else.
+ */
+function rejectStatements(statement: string): { rejected: () => number; lift: () => void } {
+  let rejected = 0;
+  let lifted = false;
+  const sendQuery = pg.Client.prototype.query as (...args: unknown[]) => unknown;
+  vi.spyOn(pg.Client.prototype, 'query').mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+    const [text] = args;
+    if (!lifted && typeof text === 'string' && text.includes(statement)) {
+      rejected += 1;
+      return Promise.reject(new Error('The test rejected this statement'));
+    }
+    return sendQuery.apply(this, args);
+  } as never);
+  return { rejected: () => rejected, lift: () => { lifted = true; } };
+}
+
+type LeaseSample = { leaseMs: number; clockMs: number };
+
+/**
+ * B8's continuity sampler: one statement reads the lease and
+ * `clock_timestamp()` every `everyMs`. The period is the sampling cadence of
+ * the design, not a wait for anything.
+ */
+function sampleLease(intentId: string, everyMs: number): { stop: () => Promise<LeaseSample[]> } {
+  const samples: LeaseSample[] = [];
+  let running = true;
+  const sampling = (async () => {
+    while (running) {
+      const row = (await query<{ lease_ms: number | null; clock_ms: number }>(
+        `SELECT (extract(epoch FROM remote_effect_lease_expires_at) * 1000)::float8 AS lease_ms,
+                (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS clock_ms
+           FROM page_write_intents WHERE id = $1`,
+        [intentId],
+      )).rows[0];
+      if (row?.lease_ms != null) samples.push({ leaseMs: row.lease_ms, clockMs: row.clock_ms });
+      await delay(everyMs);
+    }
+  })();
+  return {
+    stop: async () => {
+      running = false;
+      await sampling;
+      return samples;
+    },
+  };
+}
+
+/**
+ * Continuity on the database clock: every sample is live, and for
+ * consecutive distinct values vₖ < vₖ₊₁ the write behind vₖ₊₁ ran before vₖ
+ * expired (vₖ₊₁ − T < vₖ). Returns the number of distinct values.
+ */
+function expectLeaseContinuity(samples: LeaseSample[]): number {
+  expect(samples.length).toBeGreaterThan(0);
+  const values: number[] = [];
+  for (const sample of samples) {
+    expect(sample.leaseMs).toBeGreaterThan(sample.clockMs);
+    if (values.at(-1) !== sample.leaseMs) values.push(sample.leaseMs);
+  }
+  for (let index = 1; index < values.length; index += 1) {
+    expect(values[index]!).toBeGreaterThan(values[index - 1]!);
+    expect(values[index]! - LEASE_TTL_MS).toBeLessThan(values[index - 1]!);
+  }
+  return values.length;
+}
+
+/**
+ * Hold the COMMIT of the first transaction of this process that read the
+ * page's commit state and then commits (a round that ends with ROLLBACK does
+ * not count). `pid` is that transaction's backend.
+ */
+function pauseCommitAfterStateRead(): { reached: Promise<number>; release: () => void } {
+  const reached = Promise.withResolvers<number>();
+  const release = Promise.withResolvers<void>();
+  const readers = new Set<pg.Client>();
+  let paused = false;
+  const sendQuery = pg.Client.prototype.query as (...args: unknown[]) => unknown;
+  vi.spyOn(pg.Client.prototype, 'query').mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+    const [text] = args;
+    if (paused || typeof text !== 'string') return sendQuery.apply(this, args);
+    if (text.includes('JOIN page_writer_runtimes r ON r.runtime_id = i.runtime_id') && text.includes('AS unknown')) {
+      readers.add(this);
+    } else if (text === 'ROLLBACK') {
+      readers.delete(this);
+    } else if (text === 'COMMIT' && readers.has(this)) {
+      paused = true;
+      const backend = sendQuery.apply(this, ['SELECT pg_backend_pid() AS pid']) as Promise<pg.QueryResult<{
+        pid: number;
+      }>>;
+      return backend.then((result) => {
+        reached.resolve(result.rows[0]!.pid);
+        return release.promise;
+      }).then(() => sendQuery.apply(this, args));
+    }
+    return sendQuery.apply(this, args);
+  } as never);
+  onTestFinished(() => release.resolve());
+  return { reached: reached.promise, release: () => release.resolve() };
+}
+
+const OWNER_PROBE_APPLICATION = 'epic2135-probe';
+
+type OwnerEvent = 'reserved' | 'dispatched' | 'receipt' | 'settled' | 'probe' | 'error';
+type OwnerLine = { event: OwnerEvent; [key: string]: unknown };
+
+/**
+ * The Save's owner in a process of its own (B8): it registers its runtime
+ * with its own deployment identity, reserves a real `collab.commit.confluence`
+ * of the seeded page and runs its remote phase through
+ * `runPageWriteIntentEffect`, whose operation waits for `finish`. It shows
+ * durable intent state across processes only; its completion callback
+ * publishes nothing.
+ */
+interface OwnerProcess {
+  intentId: string;
+  runtimeId: string;
+  /** The first protocol line of this kind; at once for one already printed. */
+  next: (event: OwnerEvent) => Promise<OwnerLine>;
+  /** Resolves once the child logged `message`. */
+  logged: (message: string) => Promise<void>;
+  send: (command: 'finish' | 'complete' | 'probe') => void;
+  /** SIGKILL; resolves once the process exited. */
+  kill: () => Promise<void>;
+}
+
+const OWNER_SCRIPT = `
+  import { createInterface } from 'node:readline';
+  import pg from 'pg';
+  const admission = await import(process.env.EPIC2135_ADMISSION_URL);
+  const spec = JSON.parse(process.env.EPIC2135_OWNER_SPEC);
+  const say = (line) => process.stdout.write(JSON.stringify({ owner: line }) + '\\n');
+  const received = new Set();
+  const waiting = new Map();
+  const command = (name) => received.has(name)
+    ? Promise.resolve()
+    : new Promise((resolve) => waiting.set(name, resolve));
+  createInterface({ input: process.stdin }).on('line', (line) => {
+    if (line === 'probe') {
+      // A fresh connection with a bounded connect deadline, named for the proxy.
+      const probe = new pg.Client({
+        connectionString: process.env.POSTGRES_URL,
+        application_name: ${JSON.stringify(OWNER_PROBE_APPLICATION)},
+        connectionTimeoutMillis: 2000,
+      });
+      probe.on('error', () => undefined);
+      probe.connect().then(
+        async () => { say({ event: 'probe', outcome: 'connected' }); await probe.end(); },
+        (error) => { say({ event: 'probe', outcome: 'failed', message: String(error && error.message) }); },
+      );
+      return;
+    }
+    received.add(line);
+    waiting.get(line)?.();
+  });
+  try {
+    const runtimeId = await admission.getPageWriterRuntimeId();
+    const intent = await admission.reservePageWriteIntent({
+      pageIds: [spec.pageId], kind: 'collab.commit.confluence', actorId: spec.actorId, effect: spec.effect,
+    });
+    say({ event: 'reserved', intentId: intent.id, runtimeId });
+    const finish = command('finish');
+    await admission.runPageWriteIntentEffect(
+      intent,
+      { kind: 'remote', completesRemoteWork: true, terminalResult: () => spec.terminalResult },
+      async () => { say({ event: 'dispatched' }); await finish; return null; },
+    );
+    say({ event: 'receipt' });
+    await command('complete');
+    await admission.completePageWriteIntent(intent, async () => undefined);
+    say({ event: 'settled' });
+  } catch (error) {
+    say({ event: 'error', message: String((error && error.stack) || error) });
+  }
+`;
+
+function isOwnerLine(value: unknown): value is { owner: OwnerLine } {
+  return typeof value === 'object' && value !== null && 'owner' in value
+    && typeof value.owner === 'object' && value.owner !== null && 'event' in value.owner;
+}
+
+function isLogLine(value: unknown): value is { msg: string } {
+  return typeof value === 'object' && value !== null && 'msg' in value && typeof value.msg === 'string';
+}
+
+/**
+ * Spawn the owner as in `page-writer-process-identity.test.ts`: `VITEST=true`,
+ * no Redis, JSON logs, and `POSTGRES_URL` either this worker's database or a
+ * proxy in front of it. `defaultLease` keeps the production lease values.
+ */
+async function startOwnerProcess(
+  seed: Seed,
+  options: { postgresUrl?: string; defaultLease?: boolean } = {},
+): Promise<OwnerProcess> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(options.defaultLease ? {} : SHORT_LEASE_ENV),
+    VITEST: 'true',
+    NODE_ENV: 'production',
+    LOG_LEVEL: 'debug',
+    POSTGRES_URL: options.postgresUrl ?? process.env.POSTGRES_URL,
+    EPIC2135_ADMISSION_URL: new URL('../../core/services/page-write-admission.ts', import.meta.url).href,
+    EPIC2135_OWNER_SPEC: JSON.stringify({
+      pageId: seed.pageId,
+      actorId: seed.saver.userId,
+      effect: publishedCollabCommit(seed).effect,
+      terminalResult: acceptedReceipt(seed),
+    }),
+  };
+  delete env.REDIS_URL;
+  if (options.defaultLease) {
+    for (const name of Object.keys(SHORT_LEASE_ENV)) delete env[name];
+  }
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', OWNER_SCRIPT], {
+    cwd: fileURLToPath(new URL('../../..', import.meta.url)),
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const exited = once(child, 'exit');
+  onTestFinished(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  });
+  const lines: OwnerLine[] = [];
+  const messages: string[] = [];
+  let diagnostics = '';
+  const changed = new Set<() => void>();
+  let pending = '';
+  child.stdout.on('data', (chunk: Buffer) => {
+    pending += chunk.toString();
+    for (let newline = pending.indexOf('\n'); newline !== -1; newline = pending.indexOf('\n')) {
+      const text = pending.slice(0, newline);
+      pending = pending.slice(newline + 1);
+      diagnostics += `${text}\n`;
+      let parsed: unknown;
+      try { parsed = JSON.parse(text); } catch { continue; }
+      if (isOwnerLine(parsed)) lines.push(parsed.owner);
+      else if (isLogLine(parsed)) messages.push(parsed.msg);
+      for (const notify of [...changed]) notify();
+    }
+  });
+  child.stderr.on('data', (chunk: Buffer) => { diagnostics += chunk.toString(); });
+  const until = <T>(found: () => T | undefined): Promise<T> => {
+    const { promise, resolve, reject } = Promise.withResolvers<T>();
+    const check = (): void => {
+      const value = found();
+      if (value !== undefined) {
+        changed.delete(check);
+        resolve(value);
+        return;
+      }
+      const failure = lines.find((line) => line.event === 'error');
+      if (failure) {
+        changed.delete(check);
+        reject(new Error(`The owner process failed: ${String(failure.message)}`));
+      }
+    };
+    changed.add(check);
+    check();
+    void exited.then(() => {
+      if (!changed.has(check)) return;
+      changed.delete(check);
+      reject(new Error(`The owner process exited:\n${diagnostics}`));
+    });
+    return promise;
+  };
+  const next = (event: OwnerEvent) => until(() => lines.find((line) => line.event === event));
+  const reserved = await next('reserved');
+  return {
+    intentId: String(reserved.intentId),
+    runtimeId: String(reserved.runtimeId),
+    next,
+    logged: async (message) => { await until(() => (messages.includes(message) ? true : undefined)); },
+    send: (command) => { child.stdin.write(`${command}\n`); },
+    kill: async () => {
+      child.kill('SIGKILL');
+      await exited;
+    },
+  };
+}
+
+/** Pause the next join of `socketId` on `podId` at its Redis bookkeeping, the last step before the final one. */
+function pauseJoinAtBookkeeping(podId: string, socketId: string) {
+  const redis = getRedisClient()!;
+  const sAdd = redis.sAdd.bind(redis);
+  const reached = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  vi.spyOn(redis, 'sAdd').mockImplementation((async (key: string, member: string) => {
+    if (member === `${podId}:${socketId}`) {
+      reached.resolve();
+      await resume.promise;
+    }
+    return sAdd(key, member);
+  }) as typeof redis.sAdd);
+  onTestFinished(() => resume.resolve());
+  return { reached: reached.promise, resume: () => resume.resolve() };
+}
+
+/**
+ * The query gate of `pages-collab.test.ts`, bound to one decision: its
+ * hierarchy lock request, the statement right after its runtime-row read
+ * (so a stricter default isolation has already taken the transaction's
+ * snapshot), waits until `resume`. Before it waits, the gate reads that
+ * transaction's isolation level on the same client. `armed: false` lets the
+ * statements before `arm()` pass.
+ */
+function pauseHierarchyLock(options: { armed?: boolean } = {}) {
+  const context = new AsyncLocalStorage<true>();
+  const reached = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let armed = options.armed !== false;
+  let paused = false;
+  let isolation: string | null = null;
+  const sendQuery = pg.Client.prototype.query as (...args: unknown[]) => unknown;
+  vi.spyOn(pg.Client.prototype, 'query').mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+    const [text, values] = args;
+    if (
+      context.getStore() && armed && !paused && text === 'SELECT pg_advisory_xact_lock_shared($1)'
+      && Array.isArray(values) && values[0] === PAGE_HIERARCHY_LOCK_ID
+    ) {
+      paused = true;
+      const shown = sendQuery.apply(this, ['SHOW transaction_isolation']) as Promise<pg.QueryResult<{
+        transaction_isolation: string;
+      }>>;
+      return shown.then((result) => {
+        isolation = result.rows[0]?.transaction_isolation ?? null;
+        reached.resolve();
+        return resume.promise;
+      }).then(() => sendQuery.apply(this, args));
+    }
+    return sendQuery.apply(this, args);
+  } as never);
+  onTestFinished(() => resume.resolve());
+  return {
+    run: <T>(operation: () => Promise<T>): Promise<T> => context.run(true, operation),
+    arm: () => { armed = true; },
+    reached: reached.promise,
+    resume: () => resume.resolve(),
+    isolation: () => isolation,
+  };
 }
 
 beforeAll(async () => {
@@ -1398,41 +1851,37 @@ describe.skipIf(!canRun)('collaborative Save that fails after dispatch (#2035)',
       expect(readonlyDrops(info)).toBe(0);
     });
 
-    it('lets a pod with neither latch read and write until the marker commits, while the retry keeps failing', async () => {
+    it('a pod with neither latch nor cue refuses the first frame after the owner\'s last lease statement plus the TTL, by the durable loss', async () => {
+      shortLease();
       const seed = await seedPage();
       await joinWritable(seed.pageId, seed.saver.token);
-      // Cue missed and key unreadable: this pod has no way to know yet.
+      // Cue missed and key unreadable: this pod has no latch.
       const pod = await otherRuntime('unknown-no-latch', anotherProcess(async () => false));
       const writer = (await attachFake(pod, seed, 'blind-pod-writer')).socket;
+      watchCommitUnknownCues({ drop: true });
+      // Only the owner's marker is kept out; unlike `blockMarker`, the intent row stays free.
+      const marker = rejectStatements(MARKER_STATEMENT);
+      confluence.handlers.update = () => 'reset';
 
-      const { intentId, releaseMarker, cues } = await failSaveWithUnrecordedMarker(seed);
+      expect((await save(seed)).statusCode).toBe(500);
 
-      expect(await pod.handleInboundFrame(seed.pageId, writer.id, typedFrame(new Y.Doc(), 'BEFORE_MARKER')))
-        .toBe('ok');
-      expect(roomHtml(pod, seed.pageId)).toContain('BEFORE_MARKER');
-      const early = await attachFake(pod, seed, 'blind-pod-join');
-      expect(early.attached.writable).toBe(true);
-      expect(early.socket.controls()).toContain('writable_admission');
-      // The background retry repeats the cue and keeps failing; nothing is settled.
-      const cuesAfterSave = cues.published();
-      await vi.waitFor(() => expect(cues.published()).toBeGreaterThanOrEqual(cuesAfterSave + 3), { timeout: 10_000 });
+      const tAnswer = await databaseNow();
+      const intentId = await pendingIntentId(seed.pageId);
+      expect(marker.rejected()).toBeGreaterThan(0);
       expect(await commitIntents(seed.pageId)).toMatchObject([{ id: intentId, status: 'pending', marked: false }]);
-      expect(writer.closed()).toBeNull();
+      // A renewal attempt in flight when the owner declared the outcome unknown
+      // ran its statement within its deadline D of its start.
+      await databaseClockPassed(tAnswer, LEASE_TTL_MS + LEASE_RENEW_DEADLINE_MS);
 
-      await releaseMarker();
-      await vi.waitFor(async () => {
-        expect(await durableState(seed.pageId)).toEqual({ state: 'unknown', intentId });
-      }, { timeout: 10_000 });
+      const result = await pod.handleInboundFrame(seed.pageId, writer.id, typedFrame(new Y.Doc(), 'AFTER_THE_BOUND'));
 
-      // From the committed marker on, the same pod is fenced without any latch.
-      expect(await pod.handleInboundFrame(seed.pageId, writer.id, typedFrame(new Y.Doc(), 'AFTER_MARKER')))
-        .toBe('dropped');
-      expect(roomHtml(pod, seed.pageId)).not.toContain('AFTER_MARKER');
-      expect(writer.closed()).toEqual(UNKNOWN_CLOSE);
-      const joined = await attachFake(pod, seed, 'blind-pod-late-join');
-      expect(joined.attached.writable).toBe(false);
-      expectUnknownThenCompatibilityCue(joined.socket.controls());
-    }, 30_000);
+      expect({ result, close: writer.closed() }).toEqual({ result: 'dropped', close: UNKNOWN_CLOSE });
+      expect(roomHtml(pod, seed.pageId)).not.toContain('AFTER_THE_BOUND');
+      expectUnknownThenCompatibilityCue(writer.controls());
+      const row = await leaseRow(intentId);
+      expect(row).toMatchObject({ status: 'pending', marked: false });
+      expect(row.lost).not.toBeNull();
+    }, 60_000);
 
     it('publishes the cue although the release of the Save\'s request admission was deferred', async () => {
       const seed = await seedPage();
@@ -1547,22 +1996,6 @@ describe.skipIf(!canRun)('collaborative Save that fails after dispatch (#2035)',
   });
 
   describe('barrier', () => {
-    /** Pause the next join of `socketId` on `podId` at its Redis bookkeeping, the last step before the final one. */
-    function pauseJoinAtBookkeeping(podId: string, socketId: string) {
-      const redis = getRedisClient()!;
-      const sAdd = redis.sAdd.bind(redis);
-      const reached = Promise.withResolvers<void>();
-      const resume = Promise.withResolvers<void>();
-      vi.spyOn(redis, 'sAdd').mockImplementation((async (key: string, member: string) => {
-        if (member === `${podId}:${socketId}`) {
-          reached.resolve();
-          await resume.promise;
-        }
-        return sAdd(key, member);
-      }) as typeof redis.sAdd);
-      return { reached: reached.promise, resume: () => resume.resolve() };
-    }
-
     /**
      * A Save whose page update Confluence holds, and a join of `socketId` on
      * another pod paused before its final step. The bus loses the cue, so the
@@ -2363,6 +2796,626 @@ describe.skipIf(!canRun)('a Save recovered as applied ends the document lineage 
       });
       // The retirement removes the room once its admission is released.
       await vi.waitFor(() => expect(podB.getRoom(pageId)).toBeUndefined(), { timeout: 8_000 });
+    }, 30_000);
+  });
+});
+
+describe.skipIf(!canRun)('dispatch lease (#2132)', () => {
+  /** The registered fence of a runtime whose process this machine saw end. */
+  function fenceTerminatedRuntime(runtimeId: string, admin: Account) {
+    return app.inject({
+      method: 'POST',
+      url: `/api/admin/page-write-recovery/runtimes/${runtimeId}/fence`,
+      headers: { authorization: `Bearer ${admin.token}` },
+      payload: {
+        mode: 'verified_local_termination',
+        reason: 'The owner process of the Save was killed on this machine',
+      },
+    });
+  }
+
+  /** Nothing but the lease ended write authority: no marker, latch key, fence, quiescence or release. */
+  async function expectOnlyTheLeaseInPlay(pageId: number, owner: OwnerProcess): Promise<void> {
+    expect(await leaseRow(owner.intentId)).toMatchObject({ status: 'pending', marked: false, terminal: false });
+    expect(await getRedisClient()!.exists(collabCommitUnknownKey(pageId))).toBe(0);
+    const runtime = await query<{ fenced: boolean; quiesced: boolean }>(
+      `SELECT fenced_at IS NOT NULL AS fenced, quiesced_at IS NOT NULL AS quiesced
+         FROM page_writer_runtimes WHERE runtime_id = $1`,
+      [owner.runtimeId],
+    );
+    expect(runtime.rows).toEqual([{ fenced: false, quiesced: false }]);
+    const admissions = await admissionRows(pageId);
+    expect(admissions.length).toBeGreaterThan(0);
+    expect(admissions.filter((admission) => admission.released)).toEqual([]);
+  }
+
+  /** A writer's frame after the lease is refused, and its decision recorded the loss at or after the lease. */
+  async function lossRecordedByFrame(tab: Tab, pageId: number, intentId: string, text: string) {
+    tab.ws.send(typedFrame(tab.doc, text));
+    await frameDecided(tab, defaultRuntime(), pageId, text);
+    expect(tab.closeInfo).toEqual(UNKNOWN_CLOSE);
+    expectUnknownThenCompatibilityCue(controlTypes(tab));
+    expect(roomHtml(defaultRuntime(), pageId)).not.toContain(text);
+    const ordered = await query<{ lost_after_lease: boolean | null }>(
+      `SELECT remote_effect_lease_lost_at >= remote_effect_lease_expires_at AS lost_after_lease
+         FROM page_write_intents WHERE id = $1`,
+      [intentId],
+    );
+    expect(ordered.rows).toEqual([{ lost_after_lease: true }]);
+    return leaseRow(intentId);
+  }
+
+  /** The route's own publication of the Save it answered 200 for. */
+  async function expectPublishedByTheRoute(seed: Seed): Promise<void> {
+    const page = await query<{ title: string; version: number; remote_version: number; body_storage: string }>(
+      'SELECT title, version, remote_version, body_storage FROM pages WHERE id = $1',
+      [seed.pageId],
+    );
+    expect(page.rows).toEqual([{ title: 'Saved title', version: 5, remote_version: 5, body_storage: sentStorage() }]);
+  }
+
+  it('a healthy Save longer than three lease periods keeps joins and frames writable on both runtimes', async () => {
+    shortLease();
+    const seed = await seedPage();
+    const { pageId } = seed;
+    const a = await joinWritable(pageId, seed.saver.token);
+    const b = await joinWritable(pageId, seed.coEditor.token);
+    const podB = await otherRuntime('healthy-long-save');
+    const writer = await attachFake(podB, seed, 'healthy-long-save-writer');
+    const held = confluence.gate('update');
+    const saving = save(seed);
+    try {
+      await held.arrived;
+      const intentId = await pendingIntentId(pageId);
+      const atDispatch = (await leaseRow(intentId)).lease!;
+      const sampler = sampleLease(intentId, 250);
+      // Observed writable decisions on both runtimes across three lease periods.
+      for (let period = 1; period <= 3; period += 1) {
+        await databaseClockPassed(atDispatch, period * LEASE_TTL_MS);
+        a.ws.send(typedFrame(a.doc, `HEALTHY_TAB_${period}`));
+        expect(await tabSees(b, `HEALTHY_TAB_${period}`)).toBe(true);
+        expect(await podB.handleInboundFrame(pageId, writer.socket.id, typedFrame(new Y.Doc(), `HEALTHY_POD_${period}`)))
+          .toBe('ok');
+        expect(await tabSees(a, `HEALTHY_POD_${period}`)).toBe(true);
+        await joinWritable(pageId, seed.coEditor.token);
+      }
+      expect(expectLeaseContinuity(await sampler.stop())).toBeGreaterThanOrEqual(3);
+
+      held.respond();
+      expect((await saving).statusCode).toBe(200);
+      for (const tab of [a, b]) {
+        expect(tab.closeInfo).toBeNull();
+        expect(controlTypes(tab)).not.toContain('commit_unknown');
+      }
+      expect(writer.socket.controls()).not.toContain('commit_unknown');
+      expect(await leaseRow(intentId)).toMatchObject({ status: 'completed', lost: null });
+    } finally {
+      held.respond();
+      await saving;
+    }
+  }, 120_000);
+
+  it('an owner that cannot renew still finishes its Save: peers lose authority at the first decision after the lease, the update is answered 200 and published', async () => {
+    shortLease();
+    const seed = await seedPage();
+    const { pageId } = seed;
+    const a = await joinWritable(pageId, seed.saver.token);
+    const b = await joinWritable(pageId, seed.coEditor.token);
+    const renewals = rejectStatements(RENEWAL_STATEMENT);
+    const warn = vi.spyOn(logger, 'warn');
+    const held = confluence.gate('update');
+    const saving = save(seed);
+    try {
+      await held.arrived;
+      const intentId = await pendingIntentId(pageId);
+      const lease = (await leaseRow(intentId)).lease!;
+      await databaseClockPassed(lease, 0);
+
+      const lost = await lossRecordedByFrame(b, pageId, intentId, 'AFTER_THE_UNRENEWED_LEASE');
+      expect(renewals.rejected()).toBeGreaterThan(0);
+      expect((await joinTab(pageId, seed.coEditor.token)).outcome).toBe('commit_unknown');
+      // The owner renews again: the loss stays, and the lease does not move.
+      renewals.lift();
+      await vi.waitFor(() => expect(logged(warn, 'collab.commit_lease_renewal_refused')).toBe(1), { timeout: 10_000 });
+      expect((await leaseRow(intentId)).lease).toBe(lost.lease);
+
+      held.respond();
+      const response = await saving;
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).toMatchObject({ pushedToConfluence: true, version: 5 });
+      expectPageUpdateSent(seed);
+      await expectPublishedByTheRoute(seed);
+      const row = await leaseRow(intentId);
+      expect(row).toMatchObject({ status: 'completed', terminal: true, marked: false, lost: lost.lost });
+      // Settled: a new join is writable; the demoted tabs stay closed with their draft.
+      await joinWritable(pageId, seed.coEditor.token);
+      expect([a.closeInfo, b.closeInfo]).toEqual([UNKNOWN_CLOSE, UNKNOWN_CLOSE]);
+      expect(yDocToHtml(b.doc)).toContain('AFTER_THE_UNRENEWED_LEASE');
+    } finally {
+      held.respond();
+      await saving;
+    }
+  }, 60_000);
+
+  it('a media Save whose upload completes after the loss still starts its page update and completes', async () => {
+    shortLease();
+    const seed = await seedPage({ media: true });
+    const { pageId } = seed;
+    await joinWritable(pageId, seed.saver.token);
+    const b = await joinWritable(pageId, seed.coEditor.token);
+    rejectStatements(RENEWAL_STATEMENT);
+    const upload = confluence.gate('upload');
+    const update = confluence.gate('update');
+    const saving = save(seed);
+    try {
+      await upload.arrived;
+      const intentId = await pendingIntentId(pageId);
+      await databaseClockPassed((await leaseRow(intentId)).lease!, 0);
+      const lost = await lossRecordedByFrame(b, pageId, intentId, 'DURING_THE_UPLOAD');
+
+      upload.respond();
+      // The receipt of the upload is recorded and the next phase starts: no refusal.
+      await update.arrived;
+      expect((await leaseRow(intentId)).lease).toBe(lost.lease);
+      expect((await joinTab(pageId, seed.coEditor.token)).outcome).toBe('commit_unknown');
+      update.respond();
+      const response = await saving;
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).toMatchObject({ pushedToConfluence: true, version: 5 });
+      expectUploadSent(seed);
+      expectPageUpdateSent(seed);
+      await expectPublishedByTheRoute(seed);
+      expect(await leaseRow(intentId)).toMatchObject({ status: 'completed', terminal: true, lost: lost.lost });
+      await joinWritable(pageId, seed.coEditor.token);
+    } finally {
+      upload.respond();
+      update.respond();
+      await saving;
+    }
+  }, 60_000);
+
+  it('a receipt recorded after the loss keeps the page read-only when local publication fails; applied reconciliation ends the lineage', async () => {
+    shortLease();
+    const seed = await seedPage();
+    const { pageId } = seed;
+    await joinWritable(pageId, seed.saver.token);
+    const b = await joinWritable(pageId, seed.coEditor.token);
+    const reader = await attachFake(defaultRuntime(), seed, 'receipt-after-loss-reader', { writable: false });
+    const podB = await otherRuntime('receipt-after-loss-pod');
+    const podBWriter = await attachFake(podB, seed, 'receipt-after-loss-pod-writer');
+    const lineage = (await persistedDoc(pageId))!;
+    // Pod B learns of the loss only at its next frame.
+    watchDeadlinePublishes('cue', { drop: true });
+    rejectStatements(RENEWAL_STATEMENT);
+    const held = confluence.gate('update');
+    // Confluence accepts the page; the saver loses access before the local publication.
+    confluence.handlers.update = () => revokeSaverAccess(seed);
+    const saving = save(seed);
+    await held.arrived;
+    const intentId = await pendingIntentId(pageId);
+    try {
+      await databaseClockPassed((await leaseRow(intentId)).lease!, 0);
+      await lossRecordedByFrame(b, pageId, intentId, 'BEFORE_THE_RECEIPT');
+      held.respond();
+      const response = await saving;
+      expect(response.statusCode).toBe(409);
+      expect(response.json().reason).toBe('intent_actor_authority_unavailable');
+    } finally {
+      held.respond();
+      await saving;
+    }
+
+    // Receipt and loss: unknown, unlike a receipt without a loss.
+    expect(await leaseRow(intentId)).toMatchObject({ status: 'pending', terminal: true });
+    expect(await durableState(pageId)).toEqual({ state: 'unknown', intentId });
+    expect((await joinTab(pageId, seed.coEditor.token)).outcome).toBe('commit_unknown');
+    expect(await podB.handleInboundFrame(pageId, podBWriter.socket.id, typedFrame(new Y.Doc(), 'POD_B_AFTER_RECEIPT')))
+      .toBe('dropped');
+    expect(podBWriter.socket.closed()).toEqual(UNKNOWN_CLOSE);
+
+    confluence.handlers = {};
+    await grantSpaceRead(seed.saver.userId, seed.spaceKey);
+    await fenceSavingRuntime(intentId);
+    const admin = await createUser(`cu_admin_${entropy()}`, 'admin');
+    const reconciled = await reconcileSave(intentId, admin);
+    expect(reconciled.statusCode, reconciled.body).toBe(200);
+    expect(reconciled.json()).toEqual({ intentId, status: 'reconciled_applied' });
+    expect(await persistedDoc(pageId)).toBeNull();
+    expect(await bodyHtml(pageId)).toBe(await publishedHtml(seed, sentStorage()));
+    await vi.waitFor(() => expect(reader.socket.closed()).toEqual({ code: 1001, reason: 'doc_reset' }), {
+      timeout: 8_000,
+    });
+    expect(reader.socket.controls()).toContain('doc_reset');
+    await joinWritable(pageId, seed.coEditor.token);
+    expect((await persistedDoc(pageId))!.docEpoch).not.toBe(lineage.docEpoch);
+  }, 60_000);
+
+  describe('owner process (#2132)', () => {
+    it.each(['frame', 'join'] as const)(
+      'a SIGKILLed owner: the first %s after its last lease statement plus the TTL is refused, with no marker, Redis key, cue, fence or quiescence in play',
+      async (decision) => {
+        shortLease();
+        const seed = await seedPage();
+        const { pageId } = seed;
+        const a = await joinWritable(pageId, seed.saver.token);
+        const b = await joinWritable(pageId, seed.coEditor.token);
+        const podB = await otherRuntime(`sigkill-pod-b-${decision}`);
+        const writer = await attachFake(podB, seed, `sigkill-pod-b-writer-${decision}`);
+        const cues = watchDeadlinePublishes('cue', { drop: true });
+        const warn = vi.spyOn(logger, 'warn');
+        const owner = await startOwnerProcess(seed);
+        await owner.next('dispatched');
+        // While the owner lives, every writer of both runtimes is writable.
+        a.ws.send(typedFrame(a.doc, 'WHILE_THE_OWNER_LIVES'));
+        expect(await tabSees(b, 'WHILE_THE_OWNER_LIVES')).toBe(true);
+        expect(await podB.handleInboundFrame(pageId, writer.socket.id, typedFrame(new Y.Doc(), 'POD_B_WHILE_ALIVE')))
+          .toBe('ok');
+
+        await owner.kill();
+        const tExit = await databaseNow();
+        await databaseClockPassed(tExit, LEASE_TTL_MS);
+
+        if (decision === 'frame') {
+          a.ws.send(typedFrame(a.doc, 'AFTER_THE_BOUND'));
+          await frameDecided(a, defaultRuntime(), pageId, 'AFTER_THE_BOUND');
+          expect(a.closeInfo).toEqual(UNKNOWN_CLOSE);
+          expect(roomHtml(defaultRuntime(), pageId)).not.toContain('AFTER_THE_BOUND');
+          expectUnknownThenCompatibilityCue(controlTypes(a));
+        } else {
+          const late = await joinTab(pageId, seed.coEditor.token);
+          expect(late.outcome).toBe('commit_unknown');
+          expect(controlTypes(late.tab)).not.toContain('writable_admission');
+        }
+        await expectOnlyTheLeaseInPlay(pageId, owner);
+        await expectLossWithinBound(owner.intentId, tExit);
+        expect(logged(warn, 'collab.commit_lease_lost')).toBe(1);
+        // The decision that recorded the loss published the cue; the bus lost it.
+        expect(cues.attempts()).toBe(1);
+        // Pod B is refused through its own fence, without a second loss decision.
+        expect(await podB.handleInboundFrame(pageId, writer.socket.id, typedFrame(new Y.Doc(), 'POD_B_AFTER_BOUND')))
+          .toBe('dropped');
+        expect(writer.socket.closed()).toEqual(UNKNOWN_CLOSE);
+        expect(roomHtml(podB, pageId)).not.toContain('POD_B_AFTER_BOUND');
+        expect(logged(warn, 'collab.commit_lease_lost')).toBe(1);
+      },
+      60_000,
+    );
+
+    it('a frame waiting for the page lifecycle lock across the bound is refused once it reads after it', async () => {
+      shortLease();
+      const seed = await seedPage();
+      const { pageId } = seed;
+      const a = await joinWritable(pageId, seed.saver.token);
+      const owner = await startOwnerProcess(seed);
+      await owner.next('dispatched');
+      const lock = await holdLifecycleLock(pageId);
+      a.ws.send(typedFrame(a.doc, 'WAITED_ACROSS_THE_BOUND'));
+      expect(await lock.waiters(1)).toBe(true);
+
+      await owner.kill();
+      const tExit = await databaseNow();
+      await databaseClockPassed(tExit, LEASE_TTL_MS);
+      await lock.release();
+
+      await frameDecided(a, defaultRuntime(), pageId, 'WAITED_ACROSS_THE_BOUND');
+      expect(a.closeInfo).toEqual(UNKNOWN_CLOSE);
+      expect(roomHtml(defaultRuntime(), pageId)).not.toContain('WAITED_ACROSS_THE_BOUND');
+      await expectLossWithinBound(owner.intentId, tExit);
+    }, 60_000);
+
+    it('an owner cut off from PostgreSQL: the first frame after its last lease statement plus the TTL is refused on another process', async () => {
+      shortLease();
+      const seed = await seedPage();
+      const { pageId } = seed;
+      const a = await joinWritable(pageId, seed.saver.token);
+      const b = await joinWritable(pageId, seed.coEditor.token);
+      const proxy = await startPostgresWireProxy();
+      onTestFinished(() => proxy.close());
+      const owner = await startOwnerProcess(seed, { postgresUrl: proxy.url });
+      await owner.next('dispatched');
+
+      proxy.partition();
+      const tCut = await databaseNow();
+      // The partition, observed independently of the version: a fresh
+      // connection of the owner is accepted by the proxy and never reaches
+      // PostgreSQL, while this process's own connection works.
+      owner.send('probe');
+      expect((await owner.next('probe')).outcome).not.toBe('connected');
+      expect(proxy.stats.applicationsAcceptedWhilePartitioned).toContain(OWNER_PROBE_APPLICATION);
+      expect(proxy.stats.bytesForwardedUpstreamWhilePartitioned).toBe(0);
+      expect((await query<{ up: number }>('SELECT 1 AS up')).rows).toEqual([{ up: 1 }]);
+      expect([a.closeInfo, b.closeInfo]).toEqual([null, null]);
+      await databaseClockPassed(tCut, LEASE_TTL_MS);
+
+      a.ws.send(typedFrame(a.doc, 'AFTER_THE_CUT'));
+      await frameDecided(a, defaultRuntime(), pageId, 'AFTER_THE_CUT');
+      expect(a.closeInfo).toEqual(UNKNOWN_CLOSE);
+      expect(roomHtml(defaultRuntime(), pageId)).not.toContain('AFTER_THE_CUT');
+      const late = await joinTab(pageId, seed.coEditor.token);
+      expect(late.outcome).toBe('commit_unknown');
+      expect(controlTypes(late.tab)).not.toContain('writable_admission');
+      expect(proxy.stats.bytesForwardedUpstreamWhilePartitioned).toBe(0);
+      await expectLossWithinBound(owner.intentId, tCut);
+    }, 60_000);
+
+    it('a receipt with no loss and a dead owner: a writable peer that edits before the publishing transaction is reset, and the next join seeds the published body', async () => {
+      const seed = await seedPage();
+      const { pageId } = seed;
+      const a = await joinWritable(pageId, seed.saver.token);
+      const b = await joinWritable(pageId, seed.coEditor.token);
+      const lineage = (await persistedDoc(pageId))!;
+      const owner = await startOwnerProcess(seed, { defaultLease: true });
+      await owner.next('dispatched');
+      confluenceAppliedTheSave(seed);
+      owner.send('finish');
+      await owner.next('receipt');
+      await owner.kill();
+      // A receipt and no loss: the writers stay writable (Q1) and type.
+      expect(await durableState(pageId)).toEqual({ state: 'none' });
+      a.ws.send(typedFrame(a.doc, 'PEER_EDIT_BEFORE_PUBLICATION'));
+      expect(await tabSees(b, 'PEER_EDIT_BEFORE_PUBLICATION')).toBe(true);
+      const admin = await createUser(`cu_admin_${entropy()}`, 'admin');
+      const fenced = await fenceTerminatedRuntime(owner.runtimeId, admin);
+      expect(fenced.statusCode, fenced.body).toBe(200);
+      const info = vi.spyOn(logger, 'info');
+      const reconciled = await reconcileSave(owner.intentId, admin);
+      expect(reconciled.statusCode, reconciled.body).toBe(200);
+      expect(reconciled.json()).toEqual({ intentId: owner.intentId, status: 'reconciled_applied' });
+      const published = await publishedHtml(seed, PUBLISHED_STORAGE);
+
+      // A writer sends one more frame, unless the retire hint has reset it already.
+      if (b.ws.readyState === WebSocket.OPEN) b.ws.send(typedFrame(b.doc, 'PEER_EDIT_AFTER_PUBLICATION'));
+      await vi.waitFor(() => {
+        const persisted = info.mock.calls.some((call) => call[1] === 'collab.persist');
+        if (!persisted && b.closeInfo === null) throw new Error('the room neither persisted nor closed its writer');
+      }, { timeout: 10_000 });
+
+      expect(await bodyHtml(pageId)).toBe(published);
+      for (const tab of [a, b]) {
+        expect(await tab.closed).toEqual({ code: 1001, reason: 'doc_reset' });
+        expect(controlTypes(tab)).toContain('doc_reset');
+      }
+      const fresh = await joinWritable(pageId, seed.coEditor.token);
+      expect(yDocToHtml(fresh.doc)).toContain(PUBLISHED_SENTINEL);
+      expect((await persistedDoc(pageId))!.docEpoch).not.toBe(lineage.docEpoch);
+    }, 60_000);
+
+    it('a frame that read before the bound and commits after it is applied, and the loss COMMIT follows it', async () => {
+      shortLease();
+      const seed = await seedPage();
+      const { pageId } = seed;
+      const a = await joinWritable(pageId, seed.saver.token);
+      const b = await joinWritable(pageId, seed.coEditor.token);
+      const owner = await startOwnerProcess(seed);
+      await owner.next('dispatched');
+      // The first frame reads the commit state while the owner lives; its COMMIT waits.
+      const commit = pauseCommitAfterStateRead();
+      a.ws.send(typedFrame(a.doc, 'READ_BEFORE_THE_BOUND'));
+      const pausedPid = await commit.reached;
+      await owner.kill();
+      await databaseClockPassed((await leaseRow(owner.intentId)).lease!, 0);
+      b.ws.send(typedFrame(b.doc, 'READ_AFTER_THE_BOUND'));
+      expect(await waitForDatabaseCondition(async () => (await query<{ waiting: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1 FROM pg_stat_activity
+            WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))
+         ) AS waiting`,
+        [pausedPid],
+      )).rows[0]!.waiting)).toBe(true);
+      const tRelease = await databaseNow();
+
+      commit.release();
+
+      await frameDecided(b, defaultRuntime(), pageId, 'READ_AFTER_THE_BOUND');
+      expect(b.closeInfo).toEqual(UNKNOWN_CLOSE);
+      expect(roomHtml(defaultRuntime(), pageId)).not.toContain('READ_AFTER_THE_BOUND');
+      expect(roomHtml(defaultRuntime(), pageId)).toContain('READ_BEFORE_THE_BOUND');
+      expect(yDocToHtml(b.doc)).toContain('READ_BEFORE_THE_BOUND');
+      const order = await query<{ loss_after_release: boolean | null }>(
+        `SELECT remote_effect_lease_lost_at > $2::timestamptz AS loss_after_release
+           FROM page_write_intents WHERE id = $1`,
+        [owner.intentId, tRelease],
+      );
+      expect(order.rows).toEqual([{ loss_after_release: true }]);
+    }, 60_000);
+
+    /** P-4's setup through its refusal, without the probe: the cut owner's loss is recorded by a frame of `tab`. */
+    async function cutOffOwnerLosesItsLease(seed: Seed, tab: Tab) {
+      const proxy = await startPostgresWireProxy();
+      onTestFinished(() => proxy.close());
+      const owner = await startOwnerProcess(seed, { postgresUrl: proxy.url });
+      await owner.next('dispatched');
+      proxy.partition();
+      const tCut = await databaseNow();
+      // The renewer's replacement connections are accepted and held; nothing reaches PostgreSQL.
+      await vi.waitFor(() => expect(proxy.stats.acceptedWhilePartitioned).toBeGreaterThanOrEqual(1), {
+        timeout: 20_000,
+      });
+      expect(proxy.stats.applicationsAcceptedWhilePartitioned).not.toContain(OWNER_PROBE_APPLICATION);
+      expect(proxy.stats.bytesForwardedUpstreamWhilePartitioned).toBe(0);
+      await databaseClockPassed(tCut, LEASE_TTL_MS);
+      const lost = await lossRecordedByFrame(tab, seed.pageId, owner.intentId, 'AFTER_THE_CUT');
+      await expectLossWithinBound(owner.intentId, tCut);
+      expect(proxy.stats.bytesForwardedUpstreamWhilePartitioned).toBe(0);
+      proxy.restore();
+      // Reconnected, the owner cannot renew: the loss stays and the lease does not move.
+      await owner.logged('collab.commit_lease_renewal_refused');
+      expect((await leaseRow(owner.intentId)).lease).toBe(lost.lease);
+      return owner;
+    }
+
+    it('a cut-off owner cannot renew after reconnecting, its receipt keeps the page unknown, and its settlement re-opens it', async () => {
+      shortLease();
+      const seed = await seedPage();
+      const { pageId } = seed;
+      const a = await joinWritable(pageId, seed.saver.token);
+      const owner = await cutOffOwnerLosesItsLease(seed, a);
+
+      owner.send('finish');
+      await owner.next('receipt');
+      expect(await leaseRow(owner.intentId)).toMatchObject({ status: 'pending', terminal: true });
+      expect(await durableState(pageId)).toEqual({ state: 'unknown', intentId: owner.intentId });
+      expect((await joinTab(pageId, seed.coEditor.token)).outcome).toBe('commit_unknown');
+
+      owner.send('complete');
+      await owner.next('settled');
+      expect(await durableState(pageId)).toEqual({ state: 'none' });
+      await joinWritable(pageId, seed.coEditor.token);
+    }, 90_000);
+
+    it('a receipt recorded behind a loss, then the owner dies: editors stay read-only until a verified-termination fence and an applied reconciliation end the lineage', async () => {
+      shortLease();
+      const seed = await seedPage();
+      const { pageId } = seed;
+      const a = await joinWritable(pageId, seed.saver.token);
+      const reader = await attachFake(defaultRuntime(), seed, 'dead-after-receipt-reader', { writable: false });
+      const podB = await otherRuntime('dead-after-receipt-pod');
+      const podBWriter = await attachFake(podB, seed, 'dead-after-receipt-pod-writer');
+      // Pod B learns of the loss only at its next frame.
+      watchDeadlinePublishes('cue', { drop: true });
+      const lineage = (await persistedDoc(pageId))!;
+      const owner = await cutOffOwnerLosesItsLease(seed, a);
+      confluenceAppliedTheSave(seed);
+      owner.send('finish');
+      await owner.next('receipt');
+      await owner.kill();
+
+      expect((await joinTab(pageId, seed.coEditor.token)).outcome).toBe('commit_unknown');
+      expect(await podB.handleInboundFrame(pageId, podBWriter.socket.id, typedFrame(new Y.Doc(), 'POD_B_AFTER_DEATH')))
+        .toBe('dropped');
+      expect(podBWriter.socket.closed()).toEqual(UNKNOWN_CLOSE);
+      const admin = await createUser(`cu_admin_${entropy()}`, 'admin');
+      const fenced = await fenceTerminatedRuntime(owner.runtimeId, admin);
+      expect(fenced.statusCode, fenced.body).toBe(200);
+      const reconciled = await reconcileSave(owner.intentId, admin);
+      expect(reconciled.statusCode, reconciled.body).toBe(200);
+      expect(reconciled.json()).toEqual({ intentId: owner.intentId, status: 'reconciled_applied' });
+
+      expect(await persistedDoc(pageId)).toBeNull();
+      expect(await bodyHtml(pageId)).toBe(await publishedHtml(seed, PUBLISHED_STORAGE));
+      await vi.waitFor(() => expect(reader.socket.closed()).toEqual({ code: 1001, reason: 'doc_reset' }), {
+        timeout: 8_000,
+      });
+      const fresh = await joinWritable(pageId, seed.coEditor.token);
+      expect(yDocToHtml(fresh.doc)).toContain(PUBLISHED_SENTINEL);
+      expect((await persistedDoc(pageId))!.docEpoch).not.toBe(lineage.docEpoch);
+      // The tab demoted earlier keeps its draft and its one close.
+      expect(a.closeInfo).toEqual(UNKNOWN_CLOSE);
+      expect(controlTypes(a)).not.toContain('doc_reset');
+      expect(yDocToHtml(a.doc)).toContain('AFTER_THE_CUT');
+    }, 90_000);
+  });
+
+  describe('isolation (R13)', () => {
+    it.each(['frame', 'final join step'] as const)(
+      'with REPEATABLE READ as the database default, a %s whose snapshot predates the dispatch is refused once the #2035 marker has committed',
+      async (decision) => {
+        const seed = await seedPage();
+        const { pageId } = seed;
+        await repeatableReadDefault();
+        const podId = `isolation-marker-${decision === 'frame' ? 'frame' : 'join'}`;
+        const podB = await otherRuntime(podId);
+        const first = await attachFake(podB, seed, 'isolation-marker-writer');
+        // The decision has read its runtime row and waits before its hierarchy lock.
+        const gate = pauseHierarchyLock({ armed: decision === 'frame' });
+        const framed = decision === 'frame'
+          ? gate.run(() => podB.handleInboundFrame(pageId, first.socket.id, typedFrame(new Y.Doc(), 'BEFORE_DISPATCH')))
+          : null;
+        let joining: Promise<{ socket: FakeSocket; attached: CollabSocket }> | null = null;
+        if (decision === 'final join step') {
+          const paused = pauseJoinAtBookkeeping(podId, 'isolation-final-step');
+          joining = gate.run(() => attachFake(podB, seed, 'isolation-final-step'));
+          await paused.reached;
+          gate.arm();
+          paused.resume();
+        }
+        void framed?.catch(() => undefined);
+        void joining?.catch(() => undefined);
+        await gate.reached;
+
+        // On other sessions: the owner reserves, dispatches and fails, and proves its marker by its own read.
+        const intent = await reservePageWriteIntent({
+          pageIds: [pageId],
+          kind: 'collab.commit.confluence',
+          actorId: seed.saver.userId,
+          effect: publishedCollabCommit(seed).effect,
+        });
+        await expect(runPageWriteIntentEffect(
+          intent,
+          { kind: 'remote', completesRemoteWork: true },
+          async () => { throw new Error('connection reset after the request was sent'); },
+        )).rejects.toThrow('connection reset after the request was sent');
+        await declareCollabCommitUnknown(intent, () => undefined).record();
+        expect(await durableState(pageId)).toEqual({ state: 'unknown', intentId: intent.id });
+        gate.resume();
+
+        if (framed) {
+          expect(await framed).toBe('dropped');
+          expect(roomHtml(podB, pageId)).not.toContain('BEFORE_DISPATCH');
+          expect(first.socket.closed()).toEqual(UNKNOWN_CLOSE);
+        }
+        if (joining) {
+          const { socket, attached } = await joining;
+          expect(attached.writable).toBe(false);
+          expect(socket.controls()).not.toContain('writable_admission');
+          expectUnknownThenCompatibilityCue(socket.controls());
+        }
+        expect(gate.isolation()).toBe('read committed');
+      },
+      30_000,
+    );
+
+    it('with REPEATABLE READ as the database default, a frame whose snapshot predates the dispatch is refused once another session recorded the loss', async () => {
+      // No renewal runs: the test expires the lease itself.
+      vi.stubEnv('COLLAB_COMMIT_LEASE_RENEW_MS', '600000');
+      const seed = await seedPage();
+      const { pageId } = seed;
+      await repeatableReadDefault();
+      const podB = await otherRuntime('isolation-loss');
+      const first = await attachFake(podB, seed, 'isolation-loss-writer');
+      const local = await attachFake(defaultRuntime(), seed, 'isolation-loss-local');
+      const gate = pauseHierarchyLock();
+      const framed = gate.run(() => podB.handleInboundFrame(pageId, first.socket.id, typedFrame(new Y.Doc(), 'BEFORE_DISPATCH')));
+      framed.catch(() => undefined);
+      await gate.reached;
+
+      // On other sessions: the owner dispatches, its lease expires, and a decision on this runtime records the loss.
+      const intent = await reservePageWriteIntent({
+        pageIds: [pageId],
+        kind: 'collab.commit.confluence',
+        actorId: seed.saver.userId,
+        effect: publishedCollabCommit(seed).effect,
+      });
+      const finish = Promise.withResolvers<void>();
+      onTestFinished(() => finish.resolve());
+      const running = runPageWriteIntentEffect(
+        intent,
+        { kind: 'remote', completesRemoteWork: true, terminalResult: () => acceptedReceipt(seed) },
+        () => finish.promise,
+      );
+      running.catch(() => undefined);
+      expect(await waitForDatabaseCondition(async () => (await leaseRow(intent.id)).lease !== null)).toBe(true);
+      await query(
+        `UPDATE page_write_intents SET remote_effect_lease_expires_at = clock_timestamp() - interval '1 second'
+          WHERE id = $1`,
+        [intent.id],
+      );
+      expect(await defaultRuntime().handleInboundFrame(pageId, local.socket.id, typedFrame(new Y.Doc(), 'LOCAL_AFTER')))
+        .toBe('dropped');
+      expect(local.socket.closed()).toEqual(UNKNOWN_CLOSE);
+      const lost = (await leaseRow(intent.id)).lost;
+      expect(lost).not.toBeNull();
+      gate.resume();
+
+      expect(await framed).toBe('dropped');
+      expect(roomHtml(podB, pageId)).not.toContain('BEFORE_DISPATCH');
+      expect(first.socket.closed()).toEqual(UNKNOWN_CLOSE);
+      expect((await leaseRow(intent.id)).lost).toBe(lost);
+      expect(gate.isolation()).toBe('read committed');
+      finish.resolve();
+      await running;
     }, 30_000);
   });
 });

@@ -2007,8 +2007,11 @@ export async function createCollabRuntime(
                 demoteForUnknownCommit(room, socket, err.intentId);
               }
               // The room's other writers are demoted under the lifecycle lock,
-              // exactly as a cue would; this handler does not wait for it.
-              void handleCommitUnknownCue(room, err.intentId);
+              // exactly as a cue would; this handler does not wait for it. A
+              // loss of the dispatch lease that this frame recorded is cued to
+              // every other process too (#2132); the cue is a prompt only.
+              if (err.leaseLossRecorded) announceCommitUnknown(pageId, err.intentId);
+              else void handleCommitUnknownCue(room, err.intentId);
               return 'dropped';
             }
             // A failed read is not a released token. Keep ownership until
@@ -2182,8 +2185,11 @@ export async function createCollabRuntime(
           if (outcome) return outcome;
           throw error;
         }
-        // No admission was acquired for this join.
+        // No admission was acquired for this join. A loss of the dispatch
+        // lease that this join recorded demotes the room's writers and is
+        // cued to every other process (#2132).
         unknownCommitIntentId = error.intentId;
+        if (error.leaseLossRecorded) announceCommitUnknown(pageId, error.intentId);
       }
       if (writable && room.admission) {
         try {
@@ -2287,8 +2293,10 @@ export async function createCollabRuntime(
           });
           throw error;
         }
-        // The marker committed, or a latch arrived, after this join's admission.
+        // The marker committed, a latch arrived, or this final step recorded
+        // the loss of the dispatch lease (#2132), after this join's admission.
         unknownCommitIntentId = error.intentId;
+        if (error.leaseLossRecorded) announceCommitUnknown(pageId, error.intentId);
       }
       if (!granted && unknownCommitIntentId === null) {
         // The socket left during the join.

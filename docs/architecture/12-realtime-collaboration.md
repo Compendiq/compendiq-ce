@@ -835,18 +835,21 @@ its acknowledgement is lost, the delete, the publication and the settlement
 can all be durable while no hint is sent: every older room retires at its next
 boundary, nothing is republished, and operators read the intent row.
 
-**Isolation of the admission transactions (#2127).** `inTransaction` in
-`page-write-admission.ts` begins with `BEGIN ISOLATION LEVEL READ COMMITTED`,
-whatever the database or role default. Every transaction of that module that
-starts through it locks first and reads after the lock: the frame and join
-fences, room persists and seeds, the recovery claim and its verification,
-fences and admissions. Under READ COMMITTED each statement's snapshot is taken
-after the lock it waited for. On a default deployment (READ COMMITTED) nothing
-changes. Under a stricter default the snapshot would date from the runtime-row
-read, before the page lifecycle lock: a recovery's delete would miss a row a
-peer seeded while it waited for that lock, and a frame's epoch check could
-accept the row from before a publication. Transactions that callers open on
-their own client keep the database default.
+**Isolation of the admission transactions (#2127, #2132).** The two
+transaction helpers of `page-write-admission.ts` begin with `BEGIN ISOLATION
+LEVEL READ COMMITTED`, whatever the database or role default: `inTransaction`
+(#2127) and `inBoundedTransaction` (#2132), which runs the failure marker and
+its proof read, the lease renewal and the loss decision. Every transaction of
+that module locks first and reads after the lock: the frame and join fences,
+room persists and seeds, the recovery claim and its verification, fences,
+admissions, the marker and the loss decision. Under READ COMMITTED each
+statement's snapshot is taken after the lock it waited for. On a default
+deployment (READ COMMITTED) nothing changes. Under a stricter default the
+snapshot would date from the runtime-row read, before the page lifecycle lock:
+a recovery's delete would miss a row a peer seeded while it waited for that
+lock, a frame's epoch check could accept the row from before a publication,
+and a fence could miss a marker or a loss committed while it waited.
+Transactions that callers open on their own client keep the database default.
 
 **Owner convergence.** An idle superseded room keeps its admission until it is
 retired, and its hint can be lost. A join of the new generation converges
@@ -865,8 +868,10 @@ processes follows the rolling-upgrade gate in the
 [immutable-page baselines runbook](../runbooks/immutable-page-baselines.md):
 switch collaborative editing off, verify `GET /api/collab/config` on each old
 process directly, replace the processes, confirm the drain only after every
-old process has stopped and its database sessions have ended, then switch it
-on again. During an ungated mix no guarantee is given. Two kinds of older
+old process has stopped and its database sessions have ended, run the release
+checks of that runbook (Saves without a dispatch lease, idle older
+reconcilers), then switch it on again. During an ungated mix no guarantee is
+given. Two kinds of older
 peer exist. *Pre-epoch* is a version without #2034: no `doc_epoch`, neither
 join parameter. *Epoch-aware without the marker* is a build of #2034 from
 before `expectedDocEmpty`: it has the column, the `doc_epoch` control and
@@ -893,6 +898,12 @@ This is what to expect:
 | A pod without #2035 runs a Save that fails after dispatch | It records no failure marker (`remote_effect_failed_at`) and sends no cue. Every pod reads the intent as `in_flight` and keeps accepting edits, as before this change, until that pod's runtime is fenced or quiesced; from then on the state is `unknown` on every pod with #2035 |
 | A pod without #2035 hosts sockets of a page whose Save failed on a pod with #2035 | It does not know `commit_unknown` or the failure marker (`remote_effect_failed_at`): its sockets stay writable and their edits stay unpersisted, as before. A pod with #2035 cannot add the barrier to the sockets of a pod without it |
 | A bundle without #2035 on a pod with #2035, `commit_unknown` | Ignores the control and acts on the `permission_loss` that follows it: read-only draft with **Download draft**, no reconnect. Its banner keeps the generic sentence |
+| A pod without #2132 dispatches a Save | It writes no lease (NULL). Pods with #2132 read that intent as before: `in_flight` until a failure marker, a fence or a quiescence. The bound of the dispatch lease does not apply to it (release check 1 of the runbook lists such Saves) |
+| A pod without #2132 hosts sockets of a page whose Save runs on a pod with #2132 | It reads neither lease column. After the lease, and even after a recorded loss, it keeps granting write authority. If it receives the loss cue, its #2035 cue handling reads its own `in_flight` and latches the room, so it refuses until its durable read shows another intent or none; after a receipt its older reader answers `none` and the latch is cleared. This is why the gate is required |
+| A pod without #2132 or without #2127 reconciles or fences | Recovery and fencing never read the lease columns. Without #2127 the lineage is not ended (row above) |
+| Migration 162 applied while older pods run | Older code names its columns, its inserts leave both lease columns NULL, which satisfies the new checks, and its updates never name `remote_effect_lease_lost_at`, so the trigger never fires for them |
+| Downgrade to a version before migration 162 | Older code ignores a recorded loss: a pending Save whose write authority was withdrawn reads `in_flight` (no receipt) or `none` (receipt) again, and its page opens for editing on the downgraded fleet. Use the gate: collaboration off, and every pending collaborative Save with a recorded loss fenced and reconciled before it is switched on again |
+| A bundle without #2132 on a pod with #2132 | Wire-compatible: no new control and no contract change, and the withdrawal and the settlement are effective for it. Only the new bundle keeps the submitting tab's demoted draft when that tab's own Save answers 200; an older bundle whose submitted document did not change still closes that draft on the 200 |
 | A pod without #2127 reconciles a collaborative Save or an editor save as applied | It publishes `pages` only and keeps the row. A room on any pod can later write the pre-Save document over the published body. The rolling-upgrade gate keeps older reconcilers idle during the mix |
 | A pod with #2127 reconciles; a room of the page on a pod with #2034 but without #2127 | Fenced by the missing row and retired with `doc_reset`, as after an inbound publication |
 | A pod with #2127 reconciles; a room of the page on a pre-epoch pod | As in the pre-epoch rows: its unguarded upsert can reinsert the old document. The gate is required |
@@ -925,25 +936,66 @@ lifecycle or admission, and a fenced runtime still close a writable socket with
 is lineage-verified and replay-safe the server SyncStep1 asks it again for the
 refused frame (#1928).
 
-**When that Save fails after dispatch (#2035).** The transience above holds
-for a Save in flight only. A Save whose remote phase ends without a terminal
-result (a failed attachment upload, a refusal between the upload and the page
-update, a failed `updatePage`, the provider's 409 after dispatch) leaves its
-intent pending with `remote_effect_started_at` set: only reconciliation can
-tell whether Confluence applied it, and the room's persists stay deferred
-until then. The room therefore fails closed instead of collecting edits it
+**When that Save fails after dispatch or its owner stops renewing (#2035,
+#2132).** The transience above holds for a Save in flight only. A Save whose
+remote phase ends without a terminal result (a failed attachment upload, a
+refusal between the upload and the page update, a failed `updatePage`, the
+provider's 409 after dispatch) leaves its intent pending with
+`remote_effect_started_at` set: only reconciliation can tell whether Confluence
+applied it, and the room's persists stay deferred until then. The same holds
+for a Save whose owning process died, lost PostgreSQL or stalled after the
+dispatch. The room therefore fails closed instead of collecting edits it
 cannot persist. Nothing here settles, cancels or releases anything; it only
 removes write authority.
 
 - *Durable state.* One read under the page lifecycle lock looks for the
   pending `collab.commit.confluence[.media]` intent of exactly this page whose
-  remote effect started and has no terminal result. `none`: no such intent.
-  `unknown`: it carries the failure marker
-  (`page_write_intents.remote_effect_failed_at`, migration 160), or a recovery
-  claimed it (`recovery_started_at`), or its owning runtime is fenced or
-  quiesced. `in_flight` otherwise. The failure marker exists because the
-  issue's predicate alone is also true during a healthy Save (amendment A3).
-  Reconciliation does not read it.
+  remote effect started and has no terminal result, or has one recorded after
+  the loss of its dispatch lease. `none`: no such intent. `unknown`: it
+  carries the failure marker (`page_write_intents.remote_effect_failed_at`,
+  migration 160), or a recovery claimed it (`recovery_started_at`), or the
+  loss of its lease is recorded (`remote_effect_lease_lost_at`, migration
+  162), or its owning runtime is fenced or quiesced. `lease_expired`: none of
+  these, and its lease (`remote_effect_lease_expires_at`) is at or before
+  `clock_timestamp()`; this alone refuses nothing (next bullet). `in_flight`
+  otherwise, also for a NULL lease written by a process without #2132. The
+  failure marker exists because the issue's predicate alone is also true
+  during a healthy Save (amendment A3). A receipt recorded after a loss keeps
+  the Save `unknown` until it leaves `pending`; a receipt without a prior loss
+  reads `none`, as before. Reconciliation reads neither the marker nor the
+  lease columns.
+- *Dispatch lease and loss decision (#2132).* The statement that records the
+  dispatch sets `remote_effect_lease_expires_at` to `clock_timestamp()` plus
+  30 s, on the PostgreSQL clock. A later remote phase start and the owner's
+  renewals, one every 5 s after the previous attempt ended and each bounded at
+  2 s, write it again the same way, but never after a loss is recorded. A
+  renewal is no local operation, the Save never waits for it, and no phase
+  start is refused for a lost lease. A write-authority decision (a client
+  frame, the fenced answer to a verified writer's SyncStep1, a room
+  admission's precondition, or the final step of a join) whose locked read
+  answers `lease_expired` ends that transaction without an effect and runs the
+  loss decision in its own transaction, bounded at 5 s: it locks its own
+  runtime row `FOR SHARE` (neither fenced nor quiesced, otherwise it records
+  nothing and the decision fails transiently), then the page lifecycle, then
+  the intent row, and sets `remote_effect_lease_lost_at` only if the intent is
+  still pending and dispatched, has no receipt and no recorded loss, and its
+  lease is still at or before `clock_timestamp()`. Then the decision reads
+  again under the lock: a committed loss reads `unknown`, and so does one
+  another decision recorded first; a renewal or a later phase start that won
+  reads `in_flight` and grants; a receipt or a settlement that won reads
+  `none` and grants, without a cue. A loss decision that cannot complete
+  (deadline, lock or statement timeout, lost acknowledgement, retired deciding
+  runtime) fails the operation as `collab_state_unavailable`, neither a grant
+  nor a latch, and logs `collab.commit_lease_decision_failed`. A recorded loss
+  is final: a trigger refuses any change of it (`55000
+  collab_commit_lease_loss_final`). A loss is logged `collab.commit_lease_lost`
+  on the deciding process; an owner whose renewal finds it logs
+  `collab.commit_lease_renewal_refused`, stops renewing and lets its Save run
+  to its end. Only a committed loss establishes the lease-based `unknown`; the
+  failure marker, a recovery claim and a fenced or quiesced runtime establish
+  `unknown` as before. The lease and its loss remove write authority only:
+  reconciliation, fencing, quiescence, admission release and no-start
+  cancellation never read them.
 - *Effective state on a pod.* The durable state, raised from `in_flight` to
   `unknown` when a latch names the same intent: the owner's process-local set,
   the room's `unknownCommitIntentId` (set by a cue), or the Redis key
@@ -954,10 +1006,14 @@ removes write authority.
   transaction runs again. The answer is bound to the intent it was read for; a
   different intent in the second transaction starts over. Absent, unreadable
   and timed out all mean no latch. A member for another or a settled intent is
-  ignored.
+  ignored. The process-local set and the room latch refuse before a loss
+  decision runs; a `lease_expired` read runs the loss decision before the key
+  would be read. Lookups and loss decisions together are capped at three extra
+  rounds per decision, then `collab_state_unavailable`.
 - *Trigger and owner procedure.* On every exit of the commit route that leaves
   its own intent in that shape, the owner (1) adds the intent to its
-  process-local set synchronously, (2) records the failure marker in a
+  process-local set synchronously and stops renewing its lease (also for an
+  orphaned upload continuation), (2) records the failure marker in a
   transaction that locks the runtime row, the page lifecycle and then the
   intent row, with an exact-match `UPDATE` and a proof read of the committed
   row (up to three immediate attempts; the transaction and the proof read are
@@ -1018,13 +1074,25 @@ removes write authority.
 - *Fences.* The cue is only a prompt; these are the barrier. A client frame is
   applied only inside a transaction that asserts the effective state is not
   `unknown`. The `precondition` of a room admission asserts it, so no join
-  acquires an admission after the failure marker. The final step of the join
-  (above) asserts it in the transaction that writes `writable_admission`:
-  either the failure marker commits first and the join is gated, or the socket
-  is a registered writer before the failure marker commits and the cue or its
-  next frame demotes it.
+  acquires an admission after the failure marker or a recorded loss. The final
+  step of the join (above) asserts it in the transaction that writes
+  `writable_admission`: either the failure marker or the loss commits first
+  and the join is gated, or the socket is a registered writer before it
+  commits and the cue or its next frame demotes it. An expired lease adds a
+  round to each of them: the transaction ends without an effect, the loss
+  decision runs, and the transaction runs again. Every one of these
+  transactions holds the exclusive page lifecycle lock from its read through
+  its COMMIT, and so does the loss decision, so for a decision whose database
+  session stays live through its COMMIT every effect precedes the loss COMMIT
+  or none happens after it. A decision whose session PostgreSQL ends after its
+  read (connection loss, `pg_terminate_backend`) has no such atomicity: an
+  in-memory apply or a sent control is not rolled back, its COMMIT fails and
+  its socket is closed `1001 collab_validation_unavailable`, and the edit stays
+  only in that room's memory. Each of these transactions begins `READ
+  COMMITTED` (above).
   Peer replication, state dumps and room loads are unchanged, because an edit
-  a pod accepted under its fence must still converge.
+  a pod accepted under its fence must still converge; such an edit can still
+  reach other rooms after a loss.
 - *Cue.* A pod that receives the cue reads the durable state once under the
   lifecycle lock, outside the room's inbound queue. While that intent is still
   the page's pending commit, the room latches it and every socket that is
@@ -1033,7 +1101,13 @@ removes write authority.
   its other writers when the first of them types. A join that is registered
   but has not run its final step is told `commit_unknown` by the cue, ahead of
   its `doc_epoch` and `page_lifecycle` controls; its final step then gates it
-  and sends `permission_loss` without repeating `commit_unknown`.
+  and sends `permission_loss` without repeating `commit_unknown`. Besides the
+  owner, the process whose frame or join recorded a lease loss publishes the
+  cue (#2132): its own room's writers are demoted, and a #2035 pod without
+  #2132 latches it as an owner's cue. A decision that recorded a loss but
+  then reads a settlement that won meanwhile grants and publishes nothing,
+  which is correct. Without Redis, other pods' idle writers learn at their
+  own next decision.
 - *Demotion.* The socket loses write authority and its `collab:active`
   member, is sent `commit_unknown` and then `permission_loss`, and is closed
   `1001 commit_unknown`. Frames that still arrive from it are dropped and do
@@ -1042,24 +1116,59 @@ removes write authority.
   `room` member and `persistable`: the existing last-writer release defers on
   `collab_commit_pending` until the intent settles.
 - *What ends it.* Only the intent leaving `pending` (reconciled applied,
-  reconciled not applied, or cancelled). There is no timer. A join after
-  settlement is writable again; a tab already on the read-only draft stays
-  there until the user opens the current version. Edits typed after the
+  reconciled not applied, or cancelled; for a lost lease also the owner's own
+  completion, since nothing stops its Save). There is no timer. A join after
+  settlement is writable again if the user is otherwise authorised; a tab
+  already on the read-only draft stays there until the user opens the current
+  version, also the tab that submitted the Save when its own Save answers 200
+  after it was demoted (`04-frontend-structure.md`). Edits typed after the
   failed Save are not persisted or merged: **Download draft** is the recovery
   path. An applied recovery also ends the document lineage (#2127, above): the
   page's rooms are retired, readers get `doc_reset`, and writers demoted
   before keep their `commit_unknown` drafts without a second close.
-- *Limits (amendment A3).* A process that died mid-Save recorded no failure
-  marker: its intent reads `in_flight` until its runtime is fenced or
-  quiesced. While a living owner cannot record the failure marker, the owner
-  is fenced from its own set; another pod is fenced, for joins and for frames
-  alike, as soon as a cue reached its room or it reads the Redis key; a pod
-  with neither keeps admitting joins and applying frames, as for a Save in
-  flight, until the failure marker commits. The key is written only after the
-  immediate failure marker attempts failed (up to 30 s), and the cue only
-  after the route's release attempt, so both can be later than the failure
-  itself. During that time an orphaned finished upload phase keeps the owner's
-  quiesce waiting, as before.
+- *Limits (#2035, #2132).*
+  - The bound is at the fence. For a dead or cut-off owner the lease is at
+    most its last committed lease write plus 30 s on the PostgreSQL clock, so
+    at most 30 s after the death or the cut. A decision of a process with
+    #2132 that reads after it refuses while the intent is still eligible at
+    its loss decision: no receipt or settlement that the owner sent before it
+    disappeared commits first, the deciding process's database answers, and
+    the database clock did not step back below the lease. Otherwise it reads
+    the competing outcome, or fails transiently and the tab reconnects. Idle
+    tabs are told only by the cue, the 30 s SyncStep1 of a writable, verified
+    tab whose timer runs, or their next edit.
+  - False positive: an owner that cannot commit a renewal for a whole lease
+    period (pool exhausted, event-loop stall, slow PostgreSQL), while some
+    decision runs in that window, loses its editors' write authority although
+    its Save may still succeed. Every demoted tab stays on its draft after
+    that success, the submitting tab included; new joins are writable again.
+    The same holds when a #2035 marker races a late success.
+  - A pending dispatched Save with a NULL lease (dispatched by a process
+    without #2132) reads `in_flight` until its runtime is fenced or quiesced
+    (release check 1 of the runbook).
+  - The wall-clock meaning of the 30 s follows the PostgreSQL clock (steps,
+    failover); the loss being final and the receipt rule do not depend on it.
+  - Processes without #2132 ignore both lease columns; the gate is required.
+  - An owner partitioned inside an ordinary lifecycle-locked transaction
+    blocks every decision for the page, without granting anything, until
+    PostgreSQL drops that session. This holds for every protected write;
+    operators may set a server-side `idle_in_transaction_session_timeout` or
+    TCP keepalives.
+  - A receipt without a prior loss keeps rooms writable until settlement, and
+    quiescence's definite answer does not name such an intent (unchanged).
+  - Edits accepted before a loss can still replicate to other rooms after it.
+  - The loss cue needs Redis.
+  - A downgrade below migration 162 re-opens intents whose write authority was
+    withdrawn; use the gate.
+  - No session-failure atomicity (*Fences*, above), as for every fence.
+  - After its own Save answers 200, the submitting tab's banner still says the
+    Save's result is unknown (the existing copy); the success toast says the
+    page was saved.
+  - While a living owner cannot record the failure marker, another pod with
+    neither a cue nor the Redis key keeps granting until the marker commits or
+    the owner's lease is lost, which a declared failure stops renewing. During
+    that time an orphaned finished upload phase keeps the owner's quiesce
+    waiting, as before.
 
 **Quiescing the runtime that ran such a Save (#1934).** Known limit: the
 runtime that ran a Save whose outcome is unknown cannot drain while it hosts a
