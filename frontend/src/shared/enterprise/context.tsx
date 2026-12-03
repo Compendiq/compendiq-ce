@@ -30,8 +30,13 @@ import { useAuthStore } from '../../stores/auth-store';
  * non-blocking: every consumer already handles `ui === null`.
  */
 export function EnterpriseProvider({ children }: { children: ReactNode }) {
-  const [ui, setUi] = useState<EnterpriseUI | null>(null);
-  const [license, setLicense] = useState<LicenseInfo | null>(null);
+  // The loaded license/ui travel with the principal they were loaded for, so
+  // the render below can refuse them for anyone else in that very render.
+  const [held, setHeld] = useState<{
+    owner: string | null;
+    license: LicenseInfo | null;
+    ui: EnterpriseUI | null;
+  }>({ owner: null, license: null, ui: null });
   const [isLoading, setIsLoading] = useState(true);
   // Re-fetch whenever the access token changes. A login performed after mount
   // is a pure SPA transition (LoginPage/OidcCallbackPage do setAuth + navigate,
@@ -42,6 +47,9 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
   // A role change in the same session (an administrator demoted or promoted)
   // changes whether the license route may be asked, so it re-runs the effect.
   const role = useAuthStore((s) => s.user?.role ?? null);
+  // Stale state may survive a transient failure only for the same user id and role.
+  const userId = useAuthStore((s) => s.user?.id ?? null);
+  const principal = accessToken === null ? null : `${userId ?? ''}:${role ?? ''}`;
   // The deployment edition is a property of the backend, fetched until one
   // lookup succeeds and then kept for the page load. A failed lookup is not
   // kept: the effect asks again the next time it runs.
@@ -69,8 +77,7 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
       }
       if (editionRef.current === 'community' && !isAdmin) {
         // Same state a 401 / 403 from /admin/license sets, without the request.
-        setLicense(null);
-        setUi(null);
+        setHeld({ owner: principal, license: null, ui: null });
         setIsLoading(false);
         return;
       }
@@ -97,7 +104,7 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
       }
       // Set unconditionally so a logout (fetch now 401s → info null) drops the
       // previous session's license instead of leaving it stale in memory.
-      setLicense(info);
+      setHeld((h) => ({ owner: principal, license: info, ui: h.owner === principal ? h.ui : null }));
 
       // Only an EE backend (which marks itself with canUpdate: true) can
       // serve the overlay bundle, so don't even attempt the load otherwise.
@@ -110,10 +117,10 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
       if (info?.canUpdate === true) {
         const enterpriseUi = await loadEnterpriseUI();
         if (cancelled) return;
-        setUi(enterpriseUi);
+        setHeld((h) => ({ ...h, owner: principal, ui: enterpriseUi }));
       } else {
         // Not EE (or logged out) — drop any bundle loaded for a prior session.
-        setUi(null);
+        setHeld((h) => ({ ...h, ui: null }));
       }
 
       setIsLoading(false);
@@ -123,7 +130,12 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, role]);
+  }, [accessToken, role, userId, principal]);
+
+  // What the previous principal loaded is never exposed to another one, not
+  // even for the render that carries the change.
+  const current = held.owner === principal ? held : { owner: principal, license: null, ui: null };
+  const { license, ui } = current;
 
   const hasFeature = (feature: string): boolean => {
     if (!license || !license.valid) return false;
