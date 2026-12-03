@@ -152,12 +152,16 @@ ignores a loss, and code without #2127 recovers `collab.commit.confluence[.media
 the lineage; every other kind is handled the same. So a downgrade below
 migration 162 first settles every pending intent of those four kinds,
 dispatched or not, on a version with #2132 (the runbook's downgrade
-procedure; release check 1 does not see them), or collaboration stays off.
-Editing off does not stop new ones (the Save route and the editor's page save
-ignore the switch, and a Save request holding its `collab_request` admission
-dispatches later): that procedure stops every serving process (database
-sessions ended), settles through a maintenance process that takes no user
-traffic, and runs the final checks with no process of that version running.
+procedure; release check 1 does not cover all of them). Otherwise
+collaborative editing stays off and the older fleet is not started: the
+recovery route does not depend on the editing switch, so an older process
+could still reconcile such an intent without ending the lineage.
+Editing off does not stop new intents of those kinds (the Save route and the
+editor's page save ignore the switch, and a Save request holding its
+`collab_request` admission dispatches later): that procedure stops every
+serving process (database sessions ended), settles through a maintenance
+process that takes no user traffic, and runs the final checks with no process
+of that version running.
 Wherever admissions are drain evidence, count `collab_request` as well as
 `collab_room`.
 Recovery requires server-observed fencing evidence, never a caller's assertion,

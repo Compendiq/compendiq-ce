@@ -301,10 +301,13 @@ pending, kind by kind:
   whose remote effect started can be recovered as applied.
 - **#2132.** On this version a pending dispatched `collab.commit.confluence`
   or `.media` carries a lease, and a recorded loss keeps it an unknown outcome,
-  also after its receipt. A version without #2132 ignores both: such a Save
-  whose owner is gone reads as in flight (no receipt), so rooms of the page
-  accept edits, or, with a receipt, as no Save at all, so the page opens for
-  editing.
+  also after its receipt. A version without #2132 ignores both. Without a
+  receipt it still reads such a Save as unknown while an independent marker
+  remains (its owning runtime fenced or quiesced, a failure marker, a
+  recovery claim); when the recorded loss is the only one, it reads the Save
+  as in flight, so rooms of the page can accept edits again. With a receipt
+  it reads the Save as no Save at all, whatever else marks it, so the page
+  opens for editing.
 - **Every other intent kind**, and an intent of these four kinds that never
   started its remote effect, is fenced, cancelled, reconciled and read the
   same way by such a version: #2127 and #2132 change nothing else that an
@@ -1109,8 +1112,9 @@ accepting edits, because they could not persist them:
   `collab.commit_lease_renewal_failed` is a renewal that missed its 2 s
   deadline; the next one follows. A Save dispatched by a version without
   #2132 has no lease: it reads as in flight until its runtime is fenced or
-  quiesced (release check 1 above). A downgrade below migration 162 would
-  re-open pages whose lease was lost: follow the downgrade procedure above
+  quiesced (release check 1 above). A downgrade below migration 162 can
+  re-open a page whose Save lost its lease, once that Save has a receipt or
+  when no independent marker remains: follow the downgrade procedure above
   first, which stops every serving process and settles every pending intent
   of the four lineage-ending kinds on this version.
 - *Limits of the failure marker.* A living process that cannot reach
