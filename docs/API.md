@@ -70,6 +70,11 @@ repaired by this new-creation fix.
 - `POST /api/embeddings/force-embed-tree` is request-scoped. Closing its stream lets the current Confluence request or admitted embedding finish, but does not fetch another child listing or continuation page.
 - `GET /api/pages/bulk/:jobId/progress` doubles as the bulk cancellation control. Closing a live stream requests cancellation at the next chunk boundary, even if its POST has not started yet. A server-ended stream (done, already cancelled, a backend shutdown, or stream error) does **not** request cancellation. If the observer loses its Redis subscription, the stream ends with `event: error`. Open a new GET with the same job ID to replay stored progress; do not restart the POST.
 
+### Page presence
+
+- `GET /api/pages/:id/presence` is an SSE stream of the page's viewer list. It has no lifetime of its own: it ends when the client disconnects or when the backend shuts down. On shutdown the backend ends it with a normal end of stream (no error); clients reconnect with backoff, as after any other end of stream. Other request-owned streams (LLM answers, embedding runs, backup download) are drained, not cut, on shutdown.
+- `POST /api/pages/:id/presence/heartbeat` is limited to **30 requests per minute per authenticated user**, counted per backend process. The bucket is shared by that user's tabs and pages, and users behind one address (NAT, a reverse proxy) do not share it. It replaces the global per-address bucket on this route; it does not add to it. Exceeding it returns `429 Too Many Requests`.
+
 ### Standalone Trash and restore (#1742)
 
 `GET /api/pages/trash` lists only the caller's deleted standalone articles.
@@ -480,6 +485,7 @@ Response:
 The API enforces rate limiting:
 
 - **Global:** 300 requests per minute per IP (default; configurable by admins)
+- **Presence heartbeat:** 30 requests per minute per authenticated user, instead of the global bucket (see *Page presence*)
 - **Admin endpoints:** stricter limits
 - **LLM endpoints:** stricter limits (due to resource intensity)
 
