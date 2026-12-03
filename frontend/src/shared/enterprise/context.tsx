@@ -42,6 +42,10 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
   // A role change in the same session (an administrator demoted or promoted)
   // changes whether the license route may be asked, so it re-runs the effect.
   const role = useAuthStore((s) => s.user?.role ?? null);
+  // The signed-in principal the current license/ui belong to. Stale state may
+  // survive a transient failure only for the same user id and role.
+  const userId = useAuthStore((s) => s.user?.id ?? null);
+  const principalRef = useRef<string | null | undefined>(undefined);
   // The deployment edition is a property of the backend, fetched until one
   // lookup succeeds and then kept for the page load. A failed lookup is not
   // kept: the effect asks again the next time it runs.
@@ -49,6 +53,16 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
+    // A different principal or role (logout, another user, demotion, promotion)
+    // must not keep the previous one's license, ui, isEnterprise or hasFeature
+    // for the duration of any lookup or request: reset at once, synchronously.
+    // A token rotation of the same user and role keeps the UI up.
+    const principal = accessToken === null ? null : `${userId ?? ''}:${role ?? ''}`;
+    if (principalRef.current !== undefined && principalRef.current !== principal) {
+      setLicense(null);
+      setUi(null);
+    }
+    principalRef.current = principal;
     // isLoading starts true and is only ever set back to false, so skeletons
     // show on the initial load only — a token-change refetch (routine refresh)
     // keeps the current UI up while the license is re-checked, no flicker.
@@ -123,7 +137,7 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, role]);
+  }, [accessToken, role, userId]);
 
   const hasFeature = (feature: string): boolean => {
     if (!license || !license.valid) return false;

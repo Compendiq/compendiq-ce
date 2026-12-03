@@ -271,4 +271,143 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
     await waitFor(() => expect(screen.getByTestId('license').textContent).toBe('null'));
     expect(h.licenseCalls()).toBe(1);
   });
+
+  describe('previous principal state is masked at once (PR review F2)', () => {
+    const EE_ADMIN_LICENSE = { ...EE_LICENSE, canUpdate: true };
+
+    function PrincipalConsumer() {
+      const { ui, license, isEnterprise, hasFeature } = useEnterprise();
+      return (
+        <div>
+          <span data-testid="p-enterprise">{String(isEnterprise)}</span>
+          <span data-testid="p-license">{license === null ? 'null' : license.tier}</span>
+          <span data-testid="p-ui">{ui === null ? 'null' : 'loaded'}</span>
+          <span data-testid="p-feature">{String(hasFeature('oidc_sso'))}</span>
+        </div>
+      );
+    }
+
+    function loginAs(id: string, role: 'user' | 'admin', token: string) {
+      act(() => {
+        useAuthStore.getState().setAuth(token, { id, username: id, role });
+      });
+    }
+
+    /** EE backend; the license request answers per `licenseMode` for non-admins and admins. */
+    function installEe(licenseMode: { nonAdmin: 'refuse' | 'fail'; admin: 'ok' | 'fail' }) {
+      let release: (r: Response) => void = () => {};
+      const gate = new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+      let holdConfig = false;
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+        if (url.includes('/auth/refresh')) return new Response(null, { status: 401 });
+        if (url.includes('/auth/login-page-config')) {
+          return holdConfig ? gate : json({ variant: 'local-loop', edition: 'enterprise' });
+        }
+        if (url.includes('/admin/license')) {
+          const { accessToken, user } = useAuthStore.getState();
+          if (!accessToken) return new Response(null, { status: 401 });
+          if (user?.role === 'admin') {
+            return licenseMode.admin === 'ok' ? json(EE_ADMIN_LICENSE) : new Response(null, { status: 500 });
+          }
+          return licenseMode.nonAdmin === 'refuse' ? new Response(null, { status: 403 }) : new Response(null, { status: 500 });
+        }
+        return new Response(null, { status: 404 });
+      });
+      return {
+        holdConfig: () => { holdConfig = true; },
+        resolveConfig: () => release(json({ variant: 'local-loop', edition: 'enterprise' })),
+      };
+    }
+
+    beforeEach(() => {
+      _setScriptLoaderForTesting(async () => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (window as any).__COMPENDIQ_UI__ = { LicenseStatusCard: () => null, version: '1.0.0' };
+      });
+    });
+
+    async function mountLicensedAdmin(mode: Parameters<typeof installEe>[0]) {
+      loginAs('a1', 'admin', 'tok-a1');
+      const ctl = installEe(mode);
+      const failAdminAfterLoad = mode.admin;
+      mode.admin = 'ok';
+      render(
+        <EnterpriseProvider>
+          <PrincipalConsumer />
+        </EnterpriseProvider>,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('p-enterprise').textContent).toBe('true');
+        expect(screen.getByTestId('p-ui').textContent).toBe('loaded');
+      });
+      expect(screen.getByTestId('p-feature').textContent).toBe('true');
+      mode.admin = failAdminAfterLoad;
+      return ctl;
+    }
+
+    function expectMasked() {
+      expect(screen.getByTestId('p-enterprise').textContent).toBe('false');
+      expect(screen.getByTestId('p-license').textContent).toBe('null');
+      expect(screen.getByTestId('p-ui').textContent).toBe('null');
+      expect(screen.getByTestId('p-feature').textContent).toBe('false');
+    }
+
+    it('an EE admin demoted while the edition lookup is pending shows nothing during the wait and after a failing license request', async () => {
+      const ctl = await mountLicensedAdmin({ nonAdmin: 'fail', admin: 'ok' });
+      ctl.holdConfig();
+      loginAs('a1', 'user', 'tok-a1');
+      expectMasked();
+      await act(async () => {
+        ctl.resolveConfig();
+      });
+      await waitFor(() => expect(screen.getByTestId('p-enterprise').textContent).toBe('false'));
+      expectMasked();
+    });
+
+    it('a switch to another user masks the previous admin license even when the request fails', async () => {
+      const ctl = await mountLicensedAdmin({ nonAdmin: 'fail', admin: 'fail' });
+      ctl.holdConfig();
+      loginAs('b2', 'admin', 'tok-b2');
+      expectMasked();
+      await waitFor(() => expect(screen.getByTestId('p-license').textContent).toBe('null'));
+      expectMasked();
+    });
+
+    it('logout masks the license synchronously', async () => {
+      await mountLicensedAdmin({ nonAdmin: 'refuse', admin: 'ok' });
+      act(() => {
+        useAuthStore.getState().clearAuth();
+      });
+      expectMasked();
+    });
+
+    it('a token rotation of the same admin keeps the license through a transient failure', async () => {
+      let failNext = false;
+      loginAs('a1', 'admin', 'tok-a1');
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+        if (url.includes('/admin/license')) {
+          return failNext ? new Response(null, { status: 500 }) : json(EE_ADMIN_LICENSE);
+        }
+        return new Response(null, { status: 404 });
+      });
+      render(
+        <EnterpriseProvider>
+          <PrincipalConsumer />
+        </EnterpriseProvider>,
+      );
+      await waitFor(() => expect(screen.getByTestId('p-ui').textContent).toBe('loaded'));
+      failNext = true;
+      loginAs('a1', 'admin', 'tok-rotated');
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(screen.getByTestId('p-enterprise').textContent).toBe('true');
+      expect(screen.getByTestId('p-ui').textContent).toBe('loaded');
+      expect(screen.getByTestId('p-feature').textContent).toBe('true');
+    });
+  });
 });
