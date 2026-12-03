@@ -4,6 +4,8 @@ import {
   LlmProviderInputSchema,
   UsecaseAssignmentsSchema,
   UsecaseDefaultSchema,
+  UsecaseDefaultResponseSchema,
+  UsecaseUnassignedSchema,
   UsecaseLocalitySchema,
   VisionCapabilityDetailSchema,
   usecaseAdmitsLocalOnly,
@@ -280,3 +282,34 @@ describe('VisionCapabilityDetailSchema (#1184)', () => {
   });
 });
 
+
+describe('UsecaseDefaultResponseSchema (#2133)', () => {
+  const resolved = {
+    usecase: 'chat',
+    providerId: '11111111-1111-4111-8111-111111111111',
+    providerName: 'P',
+    model: 'm',
+    vision: null,
+  };
+  const empty = { usecase: 'chat', providerId: null, providerName: null, model: null, vision: null };
+
+  it('accepts a resolved tuple and a fully null tuple', () => {
+    expect(UsecaseDefaultResponseSchema.parse(resolved)).toEqual(resolved);
+    expect(UsecaseDefaultResponseSchema.parse(empty)).toEqual(empty);
+    expect(UsecaseUnassignedSchema.parse(empty)).toEqual(empty);
+  });
+
+  it.each([
+    ['null model only', { ...resolved, model: null }],
+    ['null provider only', { ...resolved, providerId: null }],
+    ['null name only', { ...resolved, providerName: null }],
+    ['null tuple with a vision verdict', { ...empty, vision: true }],
+    ['null tuple with an extra key', { ...empty, probeError: 'x' }],
+  ])('rejects a mixed tuple: %s', (_n, value) => {
+    expect(UsecaseDefaultResponseSchema.safeParse(value).success).toBe(false);
+  });
+
+  it('keeps UsecaseDefaultSchema strict about nulls', () => {
+    expect(UsecaseDefaultSchema.safeParse(empty).success).toBe(false);
+  });
+});

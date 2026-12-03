@@ -138,7 +138,9 @@ import { defaultLlmAuditWriter } from './domains/llm/services/llm-audit-default-
 import { ENTERPRISE_FEATURES } from './core/enterprise/features.js';
 import {
   COLLAB_WS_PROTOCOL,
+  ClientInferenceOrgPolicySchema,
   CollabCommitConflictSaveOutcomeSchema,
+  INACTIVE_CLIENT_INFERENCE_ORG_POLICY,
   LOGOUT_BUSY_CODE,
   REFRESH_BUSY_CODE,
   type OidcConfig,
@@ -626,6 +628,17 @@ export async function buildApp() {
       valid: true,
       features: [],
     }));
+  }
+
+  // Community-mode client-inference policy fallback (#2133). The EE plugin
+  // registers its own route; CE has no organization policy, so an authenticated
+  // caller gets the inactive one instead of a 404 the browser logs as an error.
+  if (enterprise.version === 'community') {
+    app.get(
+      '/api/client-inference/policy',
+      { onRequest: [app.authenticate] },
+      async () => ClientInferenceOrgPolicySchema.parse(INACTIVE_CLIENT_INFERENCE_ORG_POLICY),
+    );
   }
 
   // Community-mode OIDC config fallback.
