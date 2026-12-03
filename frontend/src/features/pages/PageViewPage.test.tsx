@@ -427,7 +427,7 @@ describe('PageViewPage', () => {
     vi.stubGlobal('Worker', InlineWorker);
     vi.mocked(apiFetch).mockImplementation(async (path, options) => {
       if (path === '/models/client-assets') return { enabled: true, activeModelId: 'qwen2.5-0.5b-instruct-q4', models: [] } as never;
-      if (path === '/client-inference/policy') return { active: false, mode: 'allowed', allowedModels: [] } as never;
+      if (path === '/client-inference/policy') return { active: false, mode: 'allowed', allowedModels: [], enforceWebGpuOnly: false } as never;
       if (path === '/llm/inline-completion/browser-authorization') {
         if (!canInfer) throw new ApiError(403, 'Forbidden');
         return { authorized: true, pageId: 42, aiPolicy: 'local_only', aiPolicyRevision: authorizationRevision } as never;

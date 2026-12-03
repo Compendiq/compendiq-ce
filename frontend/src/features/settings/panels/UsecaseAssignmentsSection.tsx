@@ -4,6 +4,7 @@ import * as Popover from '@radix-ui/react-popover';
 import type { LlmProvider, LlmUsecase, UsecaseAssignments, UsecaseDefault } from '@compendiq/contracts';
 import { LlmUsecaseSchema } from '@compendiq/contracts';
 import { apiFetch } from '../../../shared/lib/api';
+import { fetchUsecaseDefault } from '../../../shared/lib/usecase-default';
 import { ChatVisionCapability } from './ChatVisionCapability';
 import { ImageAnalysisCard } from './ImageAnalysisCard';
 import { SearchableSelect } from '../../../shared/components/SearchableSelect';
@@ -148,9 +149,9 @@ export function UsecaseAssignmentsSection({
   // configuration of whichever observer is active — so leaving it at the
   // default here would mean the badge's options silently decide refetch
   // scheduling for the chat pane whenever AiContext's instance unmounts first.
-  const { data: chatDefault } = useQuery<UsecaseDefault>({
+  const { data: chatDefault } = useQuery<UsecaseDefault | null>({
     queryKey: ['llm', 'usecase-default', 'chat'],
-    queryFn: () => apiFetch('/llm/usecase-default?usecase=chat'),
+    queryFn: () => fetchUsecaseDefault('chat'),
     retry: false,
     staleTime: 30_000,
   });

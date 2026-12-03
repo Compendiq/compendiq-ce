@@ -1,7 +1,8 @@
 import { useCallback, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { apiFetch } from '../lib/api';
+import type { UsecaseDefault } from '@compendiq/contracts';
+import { fetchUsecaseDefault } from '../lib/usecase-default';
 import { downloadArticlePdf } from '../lib/article-pdf-download';
 import { usePermission } from './use-permission';
 import { useResyncPage } from './use-pages';
@@ -16,9 +17,9 @@ export function useArticleActions(id: string | undefined, pageTitle?: string | n
   const [confirmResyncOpen, setConfirmResyncOpen] = useState(false);
 
   // Optimistic visibility while the query loads so Auto-tag never flickers out.
-  const autoTagDefaultQuery = useQuery<{ model?: string | null }>({
+  const autoTagDefaultQuery = useQuery<UsecaseDefault | null>({
     queryKey: ['llm', 'usecase-default', 'auto_tag'],
-    queryFn: () => apiFetch('/llm/usecase-default?usecase=auto_tag'),
+    queryFn: () => fetchUsecaseDefault('auto_tag'),
     retry: false,
     staleTime: 30_000,
   });

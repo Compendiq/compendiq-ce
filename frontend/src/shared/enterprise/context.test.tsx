@@ -36,6 +36,18 @@ function TestConsumer() {
   );
 }
 
+/**
+ * `/admin/license` answers `license`; the public edition lookup answers 404
+ * like a backend that predates it (edition unknown → the license is asked).
+ */
+function mockLicenseFetch(license: Record<string, unknown>) {
+  return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+    if (url.includes('/auth/login-page-config')) return new Response(null, { status: 404 });
+    return new Response(JSON.stringify(license), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  });
+}
+
 describe('EnterpriseProvider (community mode)', () => {
   beforeEach(() => {
     _resetForTesting();
@@ -84,12 +96,7 @@ describe('EnterpriseProvider (community mode)', () => {
   });
 
   it('always fetches /admin/license to determine edition', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({ edition: 'community', tier: 'community', features: [], valid: false }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+    const fetchSpy = mockLicenseFetch({ edition: 'community', tier: 'community', features: [], valid: false });
 
     render(
       <EnterpriseProvider>
@@ -101,18 +108,13 @@ describe('EnterpriseProvider (community mode)', () => {
       expect(screen.getByTestId('loading').textContent).toBe('false');
     });
 
-    expect(fetchSpy).toHaveBeenCalled();
+    expect(fetchSpy.mock.calls.map(([input]) => String(input))).toContain('/api/admin/license');
     expect(screen.getByTestId('enterprise').textContent).toBe('false');
     expect(screen.getByTestId('license').textContent).toBe('community');
   });
 
   it('isEnterprise is true when backend returns valid non-community edition', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({ edition: 'enterprise', tier: 'enterprise', features: ['oidc_sso'], valid: true }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+    mockLicenseFetch({ edition: 'enterprise', tier: 'enterprise', features: ['oidc_sso'], valid: true });
 
     render(
       <EnterpriseProvider>
@@ -143,12 +145,7 @@ describe('EnterpriseProvider EE bundle license gate', () => {
   });
 
   it('never requests the bundle URL when the license response is CE-shaped (no canUpdate)', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(
-        JSON.stringify({ edition: 'community', tier: 'community', features: [], valid: false }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+    const fetchSpy = mockLicenseFetch({ edition: 'community', tier: 'community', features: [], valid: false });
 
     render(
       <EnterpriseProvider>
@@ -169,18 +166,13 @@ describe('EnterpriseProvider EE bundle license gate', () => {
   });
 
   it('attempts the EE bundle load when the backend marks itself EE (canUpdate: true)', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(
-        JSON.stringify({
+    mockLicenseFetch({
           edition: 'enterprise',
           tier: 'enterprise',
           features: ['oidc_sso'],
           valid: true,
           canUpdate: true,
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+        });
     const mockCard = () => null;
     const loaderSpy = vi.fn(async () => {
       // Simulate IIFE bundle registering itself

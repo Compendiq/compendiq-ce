@@ -244,7 +244,7 @@ function mockRoutes(options?: {
     }
     // #1154: UsecaseAssignmentsSection's VisionBadge reads this same key live,
     // so it must resolve to a valid UsecaseDefault shape, not the catch-all [].
-    if (url.endsWith('/llm/usecase-default?usecase=chat')) {
+    if (url.endsWith('/llm/usecase-default?usecase=chat&unassigned=empty')) {
       return new Response(
         JSON.stringify({
           usecase: 'chat',
@@ -439,7 +439,7 @@ describe('LlmTab', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      if (url.endsWith('/llm/usecase-default?usecase=chat')) {
+      if (url.endsWith('/llm/usecase-default?usecase=chat&unassigned=empty')) {
         return new Response(
           JSON.stringify({
             usecase: 'chat',
@@ -521,7 +521,7 @@ describe('LlmTab', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      if (url.endsWith('/llm/usecase-default?usecase=chat')) {
+      if (url.endsWith('/llm/usecase-default?usecase=chat&unassigned=empty')) {
         return new Response(
           JSON.stringify({
             usecase: 'chat',

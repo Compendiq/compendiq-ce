@@ -67,8 +67,10 @@ import {
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useExportPdf, useVerifyPage } from '../../hooks/use-standalone';
 import { useSettings } from '../../hooks/use-settings';
-import { apiFetch, ApiError } from '../../lib/api';
+import { ApiError } from '../../lib/api';
 import { downloadArticlePdf } from '../../lib/article-pdf-download';
+import type { UsecaseDefault } from '@compendiq/contracts';
+import { fetchUsecaseDefault } from '../../lib/usecase-default';
 import { cn } from '../../lib/cn';
 import { BLOCK_REASON_LABEL } from '../../lib/article-ai-policy';
 import { ConfirmDialog } from '../ConfirmDialog';
@@ -596,9 +598,9 @@ export function ArticleRightPane({
   // 054). The backend resolves the auto_tag use-case itself; we only hide the button
   // when we positively know no provider can serve auto-tag. Default to VISIBLE while
   // the query is in flight so the button never flickers out on load.
-  const autoTagDefaultQuery = useQuery<{ model?: string | null }>({
+  const autoTagDefaultQuery = useQuery<UsecaseDefault | null>({
     queryKey: ['llm', 'usecase-default', 'auto_tag'],
-    queryFn: () => apiFetch('/llm/usecase-default?usecase=auto_tag'),
+    queryFn: () => fetchUsecaseDefault('auto_tag'),
     retry: false,
     staleTime: 30_000,
   });

@@ -195,8 +195,8 @@ describe('AskMode', () => {
       if (path === '/settings') {
         return Promise.resolve({ llmProvider: 'ollama', ollamaModel: 'llama3', openaiModel: null });
       }
-      if (path === '/llm/usecase-default?usecase=chat') {
-        return Promise.resolve({ model: 'llama3', vision: true });
+      if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
+        return Promise.resolve({ usecase: 'chat', providerId: '11111111-1111-4111-8111-111111111111', providerName: 'Local', model: 'llama3', vision: true });
       }
       if (path.startsWith('/ollama/models')) return Promise.resolve([{ name: 'llama3' }]);
       if (path === '/llm/conversations') return Promise.resolve([]);
@@ -241,8 +241,8 @@ describe('AskMode', () => {
       if (path === '/settings') {
         return Promise.resolve({ llmProvider: 'ollama', ollamaModel: 'llama3', openaiModel: null });
       }
-      if (path === '/llm/usecase-default?usecase=chat') {
-        return Promise.resolve({ model: 'llama3', vision: false });
+      if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
+        return Promise.resolve({ usecase: 'chat', providerId: '11111111-1111-4111-8111-111111111111', providerName: 'Local', model: 'llama3', vision: false });
       }
       if (path.startsWith('/ollama/models')) return Promise.resolve([{ name: 'llama3' }]);
       return Promise.resolve([]);

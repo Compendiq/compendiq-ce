@@ -75,6 +75,14 @@ repaired by this new-creation fix.
 - `GET /api/pages/:id/presence` is an SSE stream of the page's viewer list. It has no lifetime of its own: it ends when the client disconnects or when the backend shuts down. On shutdown the backend ends it with a normal end of stream (no error); clients reconnect with backoff, as after any other end of stream. Other request-owned streams (LLM answers, embedding runs, backup download) are drained, not cut, on shutdown.
 - `POST /api/pages/:id/presence/heartbeat` is limited to **30 requests per minute per authenticated user**, counted per backend process. The bucket is shared by that user's tabs and pages, and users behind one address (NAT, a reverse proxy) do not share it. It replaces the global per-address bucket on this route; it does not add to it. Exceeding it returns `429 Too Many Requests`.
 
+### Routine probes the SPA sends on every page view (#2133)
+
+The browser logs every non-2xx answer as a console error, so the probes below answer 200 on a default install.
+
+- `GET /api/llm/usecase-default?usecase=<use case>` answers `200` with the resolved `{ usecase, providerId, providerName, model, vision }`, and `404` when nothing resolves **or** the resolver fails. With the opt-in `unassigned=empty` query parameter (the SPA always sends it) an authoritatively unassigned use case answers `200 { usecase, providerId: null, providerName: null, model: null, vision: null }` (all four values `null`, never a mix), and a resolver failure answers a fixed `503 { "error": "The use case could not be resolved right now. Try again shortly." }` with no provider or driver text. A caller that reads `model === null` as "nothing assigned" also works against an older backend, which ignores the parameter and answers `404`. Any other value of `unassigned` is `400`. Authentication is required.
+- `GET /api/client-inference/policy` requires authentication. On the community edition it answers `200 { "active": false, "mode": "allowed", "allowedModels": [], "enforceWebGpuOnly": false }` (no organization policy); with the enterprise plugin loaded its own route answers. The SPA treats a response that is not a whole policy as a failure and fails closed.
+- `GET /api/admin/license` is unchanged: administrators only (`401` without a token, `403` for other users) on every edition. The SPA reads the public `edition` from `GET /api/auth/login-page-config` and does not send this request on a community deployment for a logged-out or non-admin caller.
+
 ### Standalone Trash and restore (#1742)
 
 `GET /api/pages/trash` lists only the caller's deleted standalone articles.
