@@ -913,7 +913,11 @@ async function inTransaction<T>(operation: (client: PoolClient) => Promise<T>): 
   const recordConnectionError = (error: Error) => { discard = error; };
   client.on('error', recordConnectionError);
   try {
-    await client.query('BEGIN');
+    // Pinned, not the database or role default: every caller locks first and
+    // reads after the lock, so each statement needs a snapshot taken after
+    // the lock it waited for. Under REPEATABLE READ the snapshot would date
+    // from the first statement, before the page lifecycle lock (#2127).
+    await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     began = true;
     const result = await operation(client);
     if (discard) throw discard;

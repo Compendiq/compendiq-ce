@@ -1,7 +1,10 @@
 import type { PoolClient } from 'pg';
+import { invalidateCollabDocAfterBodyWrite } from '../../../core/services/collab-guard.js';
+import { hintCollabDocRetired } from '../../../core/services/collab-room-service.js';
 import { confluenceToHtml, htmlToText } from '../../../core/services/content-converter.js';
 import { materializeDrawioPreviews } from '../../../core/services/drawio-previews.js';
 import { enqueuePageWriteInvalidation } from '../../../core/services/page-write-invalidation.js';
+import { logger } from '../../../core/utils/logger.js';
 import {
   userCanAccessPage,
   userCanEditPage,
@@ -238,6 +241,12 @@ function publicationFromRecoveryIntent(intent: PageWriteRecoveryIntent): CollabC
   };
 }
 
+/**
+ * Publish a Confluence-confirmed collaborative commit into `pages`. The Save
+ * route calls this for its own commit and keeps the document lineage: its
+ * room produced the published body. Recovery publishes only through
+ * `publishRecoveredCollabCommit`, which also ends the lineage (#2127).
+ */
 export async function publishCollabCommit(
   client: PoolClient,
   publication: CollabCommitPublication,
@@ -368,6 +377,44 @@ export async function publishCollabCommit(
   };
 }
 
+/**
+ * The applied recovery of a collaborative Save (#2127): end the page's
+ * collaborative lineage, then publish, in the caller's settlement
+ * transaction. The rooms of that lineage hold the pre-Save document and
+ * edits that never reached Confluence; a persist of theirs would overwrite
+ * the recovered body. Deleting the row fences every one of them (only the
+ * seed inserts a row) and makes the next writable join seed from the
+ * published `body_html`.
+ *
+ * Lock order: `verifyAndSettle` already holds the runtime row, the page
+ * lifecycle lock and the intent row; this takes the collab-init lock and
+ * deletes, then `publishCollabCommit` locks the page row. That is the order
+ * of every collab-init taker and of the page-put recovery. Any later failure
+ * rolls the delete back with the publication, so the lineage survives.
+ */
+async function publishRecoveredCollabCommit(
+  client: PoolClient,
+  publication: CollabCommitPublication,
+  observed: CollabCommitObservedPage,
+  intentId: string,
+): Promise<CollabCommitPublicationResult> {
+  await invalidateCollabDocAfterBodyWrite(publication.pageId, client);
+  return publishCollabCommit(client, publication, observed, intentId);
+}
+
+/**
+ * After the recovery's settlement committed: prompt the rooms of the ended
+ * lineage to retire. Starts the hint and returns at once, so recovery never
+ * waits for Redis or for a room's lifecycle-locked recheck. Every room also
+ * finds the row gone at its next boundary without the hint.
+ */
+function endRecoveredCollabLineage(pageId: number, intentId: string): () => void {
+  return () => {
+    logger.info({ pageId, intentId }, 'collab.recovered_commit_lineage_ended');
+    void hintCollabDocRetired(pageId);
+  };
+}
+
 const reconcileCollabCommit: PageWriteIntentReconciler = async (client, intent) => {
   const publication = publicationFromRecoveryIntent(intent);
   const confluence = await getClientForUser(publication.actorId, client);
@@ -417,7 +464,7 @@ const reconcileCollabCommit: PageWriteIntentReconciler = async (client, intent) 
   });
   const matches = observedDigest === publication.intendedStateDigest;
   if (matches) {
-    await publishCollabCommit(client, publication, {
+    await publishRecoveredCollabCommit(client, publication, {
       id: observed.id,
       title: observed.title,
       bodyStorage: storage,
@@ -447,6 +494,7 @@ const reconcileCollabCommit: PageWriteIntentReconciler = async (client, intent) 
       confluenceId: publication.confluenceId,
       observedVersion: acceptedVersion,
     },
+    afterCommit: matches ? endRecoveredCollabLineage(publication.pageId, intent.id) : undefined,
   };
 };
 
@@ -587,7 +635,7 @@ const reconcileCollabMediaCommit: PageWriteIntentReconciler = async (client, int
   }
   const observed = await confirmPagePublication(confluence, receipt);
   const storage = observed.body.storage.value;
-  await publishCollabCommit(client, publication, {
+  await publishRecoveredCollabCommit(client, publication, {
     id: observed.id,
     title: observed.title,
     bodyStorage: storage,
@@ -610,6 +658,7 @@ const reconcileCollabMediaCommit: PageWriteIntentReconciler = async (client, int
       observedVersion: observed.version.number,
       attachments: publication.images.length,
     },
+    afterCommit: endRecoveredCollabLineage(publication.pageId, intent.id),
   };
 };
 let registered = false;

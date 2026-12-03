@@ -11,12 +11,13 @@
  * runtime that ran the Save.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import type { FastifyInstance } from 'fastify';
 import type { AddressInfo } from 'node:net';
-import type { PoolClient } from 'pg';
+import pg, { type PoolClient } from 'pg';
 import * as Y from 'yjs';
 import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
@@ -41,14 +42,19 @@ import {
   waitForDatabaseCondition,
 } from '../../test-db-helper.js';
 import { isRedisAvailable } from '../../test-redis-helper.js';
-import { getPool, query } from '../../core/db/postgres.js';
+import { closePool, getPool, query } from '../../core/db/postgres.js';
+import { PAGE_LIFECYCLE_LOCK_KEY } from '../../core/db/advisory-locks.js';
 import { buildApp } from '../../app.js';
 import { generateAccessToken } from '../../core/plugins/auth.js';
 import { logger } from '../../core/utils/logger.js';
 import { COLLAB_WS_PROTOCOL } from '@compendiq/contracts';
 import { refreshCollabFlag } from '../../core/services/collab-flag.js';
+import { confluenceToHtml } from '../../core/services/content-converter.js';
+import { materializeDrawioPreviews } from '../../core/services/drawio-previews.js';
+import { describeCollabCommit } from '../../domains/confluence/services/collab-commit-intent-reconciler.js';
 import {
   _resetCollabRoomsForTest,
+  collabDocChannel,
   createCollabRuntime,
   getDefaultCollabRuntime,
   type CollabDocEpochDeclaration,
@@ -69,6 +75,7 @@ import {
   pageWriteIntentHoldsDrain,
   processCollabCommitLatches,
   readCollabCommitState,
+  reconcilePageWriteIntent,
   reservePageWriteIntent,
   runPageWriteIntentEffect,
   withPageLifecycleRead,
@@ -325,16 +332,23 @@ interface FakeSocket {
   id: string;
   ws: NodeWs;
   controls: () => string[];
+  /** The first close the server asked for. */
   closed: () => CloseInfo | null;
+  /** Every close the server asked for, in order. */
+  closes: () => CloseInfo[];
 }
 
-function fakeSocket(id: string): FakeSocket {
+function fakeSocket(id: string, onClose?: (info: CloseInfo) => void): FakeSocket {
   const frames: Uint8Array[] = [];
-  let closed: CloseInfo | null = null;
+  const closes: CloseInfo[] = [];
   const ws = {
     readyState: 1,
     send(data: Uint8Array) { frames.push(new Uint8Array(data)); },
-    close(code?: number, reason?: string) { closed ??= { code: code ?? 1005, reason: String(reason ?? '') }; },
+    close(code?: number, reason?: string) {
+      const info = { code: code ?? 1005, reason: String(reason ?? '') };
+      closes.push(info);
+      if (closes.length === 1) onClose?.(info);
+    },
   };
   return {
     id,
@@ -343,7 +357,8 @@ function fakeSocket(id: string): FakeSocket {
       const control = decodeControl(frame);
       return control ? [control.type] : [];
     }),
-    closed: () => closed,
+    closed: () => closes[0] ?? null,
+    closes: () => [...closes],
   };
 }
 
@@ -351,9 +366,14 @@ async function attachFake(
   runtime: CollabRuntime,
   seed: Seed,
   id: string,
-  options: { userId?: string; writable?: boolean; declaration?: CollabDocEpochDeclaration } = {},
+  options: {
+    userId?: string;
+    writable?: boolean;
+    declaration?: CollabDocEpochDeclaration;
+    onClose?: (info: CloseInfo) => void;
+  } = {},
 ): Promise<{ socket: FakeSocket; attached: CollabSocket }> {
-  const socket = fakeSocket(id);
+  const socket = fakeSocket(id, options.onClose);
   const attached = await runtime.attachSocket(seed.pageId, {
     id,
     ws: socket.ws,
@@ -500,25 +520,35 @@ function expectUnknownThenCompatibilityCue(types: string[]): void {
 }
 
 /**
- * Watch the `commit_unknown` cues this process publishes. With `drop` the bus
- * loses every one of them; all other messages are delivered either way.
+ * Watch what this process publishes through a command deadline: the
+ * `commit_unknown` cue (#2035) and the retire hint (#2127). Each matching
+ * publish is counted; with `drop` the bus loses it. Every other message is
+ * delivered.
  */
-function watchCommitUnknownCues(options: { drop: boolean }): { published: () => number } {
+function watchDeadlinePublishes(
+  match: 'cue' | 'hint',
+  options: { drop?: boolean } = {},
+): { attempts: () => number } {
   const redis = getRedisClient()!;
   const withAbortSignal = redis.withAbortSignal.bind(redis);
-  let published = 0;
-  // The cue is the only message published through a command deadline.
+  const needle = match === 'cue' ? '"kind":"commit_unknown"' : '"hint":true';
+  let attempts = 0;
   vi.spyOn(redis, 'withAbortSignal').mockImplementation(((signal: AbortSignal) => {
     const client = withAbortSignal(signal);
     const publish = client.publish.bind(client);
     client.publish = ((channel: string, message: string) => {
-      if (!message.includes('"kind":"commit_unknown"')) return publish(channel, message);
-      published += 1;
+      if (!message.includes(needle)) return publish(channel, message);
+      attempts += 1;
       return options.drop ? Promise.resolve(0) : publish(channel, message);
     }) as typeof client.publish;
     return client;
   }) as typeof redis.withAbortSignal);
-  return { published: () => published };
+  return { attempts: () => attempts };
+}
+
+/** The `commit_unknown` cues this process publishes; with `drop` the bus loses every one of them. */
+function watchCommitUnknownCues(options: { drop: boolean }): { published: () => number } {
+  return { published: watchDeadlinePublishes('cue', options).attempts };
 }
 
 /** Hold the page lifecycle lock until released. `waiters` counts the backends queued behind it. */
@@ -586,6 +616,241 @@ async function settleBySql(intentId: string, status: string): Promise<void> {
       WHERE id = $1`,
     [intentId, status],
   );
+}
+
+/** A plain Save whose page update Confluence read and whose answer was lost: pending, marked, the saver demoted. */
+async function failedPlainSave(): Promise<{ seed: Seed; intentId: string; published: { title: string; storage: string } }> {
+  const seed = await seedPage();
+  const a = await joinWritable(seed.pageId, seed.saver.token);
+  // Confluence reads the page update and drops the connection: the response is lost.
+  confluence.handlers.update = () => 'reset';
+  expect((await save(seed)).statusCode).toBe(500);
+  expectPageUpdateSent(seed);
+  const published = { title: 'Saved title', storage: sentStorage() };
+  confluence.handlers = {};
+  expect(await a.closed).toEqual(UNKNOWN_CLOSE);
+  const intentId = await pendingIntentId(seed.pageId);
+  const gated = await joinTab(seed.pageId, seed.coEditor.token);
+  expect(gated.outcome).toBe('commit_unknown');
+  return { seed, intentId, published };
+}
+
+/** The sentence a Save publishes in the #2127 cases; the old lineage's document never holds it. */
+const PUBLISHED_SENTINEL = 'PUBLISHED_BY_SAVE';
+
+async function bodyHtml(pageId: number): Promise<string> {
+  const page = await query<{ body_html: string }>('SELECT body_html FROM pages WHERE id = $1', [pageId]);
+  return page.rows[0]!.body_html;
+}
+
+/** The page's persisted collaborative document, as HTML, with its epoch and bytes; null without a row. */
+async function persistedDoc(pageId: number): Promise<{ html: string; docEpoch: string; docState: Buffer } | null> {
+  const row = (await query<{ doc_state: Buffer; doc_epoch: string }>(
+    'SELECT doc_state, doc_epoch::text FROM page_collaborative_docs WHERE page_id = $1',
+    [pageId],
+  )).rows[0];
+  if (!row) return null;
+  const doc = new Y.Doc();
+  try {
+    Y.applyUpdate(doc, new Uint8Array(row.doc_state));
+    return { html: yDocToHtml(doc), docEpoch: row.doc_epoch, docState: row.doc_state };
+  } finally {
+    doc.destroy();
+  }
+}
+
+async function admissionReleased(admissionId: string): Promise<boolean> {
+  const row = await query<{ released: boolean }>(
+    'SELECT released_at IS NOT NULL AS released FROM page_runtime_admissions WHERE id = $1',
+    [admissionId],
+  );
+  return row.rows[0]?.released === true;
+}
+
+/** The storage of the page update this Save sent. */
+function sentStorage(): string {
+  const update: unknown = confluence.sent('update')[0]?.json;
+  const body = typeof update === 'object' && update !== null && 'body' in update ? update.body : null;
+  const storage = typeof body === 'object' && body !== null && 'storage' in body ? body.storage : null;
+  const value = typeof storage === 'object' && storage !== null && 'value' in storage ? storage.value : null;
+  if (typeof value !== 'string') throw new Error('No page update with a storage body was sent');
+  return value;
+}
+
+/** What an applied recovery publishes for `storage`: the reconciler's own conversion. */
+async function publishedHtml(seed: Seed, storage: string): Promise<string> {
+  return (await materializeDrawioPreviews(
+    confluenceToHtml(storage, seed.confluenceId, seed.spaceKey),
+    seed.confluenceId,
+  )).html;
+}
+
+/** The pod that ran the Save was terminated and fenced; another pod reconciles. */
+async function fenceSavingRuntime(intentId: string): Promise<void> {
+  const terminated = await insertTestRuntime({ fenced: true });
+  await query('UPDATE page_write_intents SET runtime_id = $2 WHERE id = $1', [intentId, terminated]);
+}
+
+/**
+ * The pod that ran the Save also hosted the page's room, and it is gone: no
+ * room of the page is left in memory, and the verified-termination fence of
+ * its runtime released the room's admissions, as `fencePageWriterRuntime`
+ * does. Another pod reconciles.
+ */
+async function savingProcessGone(pageId: number, intentId: string): Promise<void> {
+  await _resetCollabRoomsForTest();
+  const terminated = await insertTestRuntime({ fenced: true });
+  await query('UPDATE page_write_intents SET runtime_id = $2 WHERE id = $1', [intentId, terminated]);
+  await query(
+    `UPDATE page_runtime_admissions
+        SET runtime_id = $2, released_at = NOW(), release_kind = 'runtime_fenced'
+      WHERE page_id = $1 AND released_at IS NULL`,
+    [pageId, terminated],
+  );
+}
+
+function reconcileSave(intentId: string, admin: Account) {
+  return app.inject({
+    method: 'POST',
+    url: `/api/admin/page-write-recovery/intents/${intentId}/reconcile`,
+    headers: { authorization: `Bearer ${admin.token}` },
+    payload: { reason: 'Settle the collaborative Save whose outcome was unknown' },
+  });
+}
+
+/**
+ * Every insert and update of a collaborative row fails until released, so a
+ * room's timed persist cannot record what a tab typed. Lets a case type the
+ * sentence a Save publishes without racing the 2 s persist.
+ */
+async function holdPersists(): Promise<() => Promise<void>> {
+  await query(`ALTER TABLE page_collaborative_docs
+    ADD CONSTRAINT collab_test_hold_persists CHECK (FALSE) NOT VALID`);
+  let released = false;
+  const release = async (): Promise<void> => {
+    if (released) return;
+    released = true;
+    await query('ALTER TABLE page_collaborative_docs DROP CONSTRAINT IF EXISTS collab_test_hold_persists');
+  };
+  onTestFinished(release);
+  return release;
+}
+
+/** The bus loses every `sync` message of `pageId` until `restore`. */
+function loseSyncMessages(pageId: number): { lost: () => number; restore: () => void } {
+  const redis = getRedisClient()!;
+  const publish = redis.publish.bind(redis);
+  let lost = 0;
+  const spy = vi.spyOn(redis, 'publish').mockImplementation(((channel: string, message: string) => {
+    if (channel === collabDocChannel(pageId) && message.includes('"kind":"sync"')) {
+      lost += 1;
+      return Promise.resolve(0);
+    }
+    return publish(channel, message);
+  }) as typeof redis.publish);
+  return { lost: () => lost, restore: () => spy.mockRestore() };
+}
+
+/**
+ * REPEATABLE READ becomes the database's default for new sessions until the
+ * test ends, with the mechanism of `body-text-backfill.integration.test.ts`.
+ */
+async function repeatableReadDefault(): Promise<void> {
+  const database = (await query<{ db: string }>('SELECT current_database() AS db')).rows[0]!.db;
+  await query(`ALTER DATABASE "${database}" SET default_transaction_isolation TO 'repeatable read'`);
+  onTestFinished(async () => {
+    await query(`ALTER DATABASE "${database}" RESET default_transaction_isolation`);
+    await closePool();
+  });
+  await closePool();
+  expect((await query<{ transaction_isolation: string }>('SHOW transaction_isolation')).rows[0]!.transaction_isolation)
+    .toBe('repeatable read');
+}
+
+/**
+ * The query gate of `pages-collab.test.ts` (`interceptJoin`), bound to one
+ * operation: the first page lifecycle lock statement for `pageId` that the
+ * operation sends from its own asynchronous context waits until `resume`.
+ * With `afterClaimCommit` the gate arms only once that operation's recovery
+ * claim committed, so it holds the verification. The statements before it,
+ * among them the runtime-row read, have run: under a stricter default
+ * isolation the transaction's snapshot is already taken.
+ */
+function pauseLifecycleLock(pageId: number, options: { afterClaimCommit?: boolean } = {}): {
+  run: <T>(operation: () => Promise<T>) => Promise<T>;
+  reached: Promise<void>;
+  resume: () => void;
+} {
+  const context = new AsyncLocalStorage<true>();
+  const reached = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const claimClients = new Set<pg.Client>();
+  let armed = options.afterClaimCommit !== true;
+  let paused = false;
+  const sendQuery = pg.Client.prototype.query as (...args: unknown[]) => unknown;
+  vi.spyOn(pg.Client.prototype, 'query').mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+    const [text, values] = args;
+    if (!context.getStore() || typeof text !== 'string') return sendQuery.apply(this, args);
+    if (text.includes('WITH recovery_attempt(value)')) claimClients.add(this);
+    if (text === 'COMMIT' && claimClients.delete(this)) {
+      const sent = sendQuery.apply(this, args) as Promise<unknown>;
+      void sent.then(() => { armed = true; }, () => undefined);
+      return sent;
+    }
+    if (
+      armed && !paused && text === 'SELECT pg_advisory_xact_lock($1, $2)' && Array.isArray(values)
+      && values[0] === PAGE_LIFECYCLE_LOCK_KEY && values[1] === pageId
+    ) {
+      paused = true;
+      reached.resolve();
+      return resume.promise.then(() => sendQuery.apply(this, args));
+    }
+    return sendQuery.apply(this, args);
+  } as never);
+  onTestFinished(() => resume.resolve());
+  return {
+    run: (operation) => context.run(true, operation),
+    reached: reached.promise,
+    resume: () => resume.resolve(),
+  };
+}
+
+/**
+ * J17's permitted case with no room (#2127): Confluence accepted this page's
+ * collaborative Save and its receipt is recorded, while the local
+ * publication never ran and no loss was recorded. No collaborative row
+ * exists. The published body carries `PUBLISHED_SENTINEL`.
+ */
+async function dispatchedSaveWithReceipt(seed: Seed): Promise<string> {
+  const storage = `<p>${PUBLISHED_SENTINEL}</p>`;
+  const publication = describeCollabCommit({
+    actorId: seed.saver.userId,
+    pageId: seed.pageId,
+    confluenceId: seed.confluenceId,
+    title: 'Saved title',
+    bodyStorage: storage,
+    expectedRemoteVersion: 4,
+    expectedLocalVersion: 4,
+    expectedLifecycleRevision: seed.revision,
+  });
+  const intent = await reservePageWriteIntent({
+    pageIds: [seed.pageId],
+    kind: 'collab.commit.confluence',
+    actorId: seed.saver.userId,
+    effect: publication.effect,
+  });
+  await runPageWriteIntentEffect(
+    intent,
+    {
+      kind: 'remote',
+      completesRemoteWork: true,
+      terminalResult: () => ({ accepted: true, confluenceId: seed.confluenceId, expectedVersion: 5 }),
+    },
+    async () => {
+      Object.assign(confluence.page(seed.confluenceId), { version: 5, title: 'Saved title', storage });
+    },
+  );
+  return intent.id;
 }
 
 beforeAll(async () => {
@@ -792,23 +1057,6 @@ describe.skipIf(!canRun)('collaborative Save that fails after dispatch (#2035)',
   );
 
   describe('after the intent is settled', () => {
-    async function failedPlainSave(): Promise<{ seed: Seed; intentId: string; published: { title: string; storage: string } }> {
-      const seed = await seedPage();
-      const a = await joinWritable(seed.pageId, seed.saver.token);
-      // Confluence reads the page update and drops the connection: the response is lost.
-      confluence.handlers.update = () => 'reset';
-      expect((await save(seed)).statusCode).toBe(500);
-      expectPageUpdateSent(seed);
-      const sent = confluence.sent('update')[0]!.json as { title: string; body: { storage: { value: string } } };
-      const published = { title: sent.title, storage: sent.body.storage.value };
-      confluence.handlers = {};
-      expect(await a.closed).toEqual(UNKNOWN_CLOSE);
-      const intentId = await pendingIntentId(seed.pageId);
-      const gated = await joinTab(seed.pageId, seed.coEditor.token);
-      expect(gated.outcome).toBe('commit_unknown');
-      return { seed, intentId, published };
-    }
-
     /** A tab reconnects on a 1001 close, as y-websocket does; the join after settlement must end writable. */
     async function joinAfterSettlement(seed: Seed): Promise<Tab> {
       for (let attempt = 0; ; attempt += 1) {
@@ -1727,5 +1975,394 @@ describe.skipIf(!canRun)('collaborative Save that fails after dispatch (#2035)',
     expect(await durableState(seed.pageId)).toEqual({ state: 'none' });
     // Nothing is left to retry, and this process fences nothing for it.
     expect(processCollabCommitLatches.locallyUnknown(foreign.id)).toBe(false);
+  });
+});
+
+describe.skipIf(!canRun)('a Save recovered as applied ends the document lineage (#2127)', () => {
+  it.each(['plain', 'media'] as const)(
+    'a fresh room after reconciled_applied seeds from the published body and its persist keeps it (%s)',
+    async (variant) => {
+      const media = variant === 'media';
+      const seed = await seedPage({ media });
+      const { pageId } = seed;
+      const saver = await joinWritable(pageId, seed.saver.token);
+      const lineage = (await persistedDoc(pageId))!;
+      const releasePersists = await holdPersists();
+      // The saver types the sentence this Save publishes. Its room cannot
+      // persist it before the Save dispatches, and the Save fences it after.
+      saver.ws.send(typedFrame(saver.doc, PUBLISHED_SENTINEL));
+      await vi.waitFor(() => {
+        expect(roomHtml(defaultRuntime(), pageId)).toContain(PUBLISHED_SENTINEL);
+      }, { timeout: 8_000 });
+      confluence.handlers.update = media
+        // Confluence accepts the update; the saver loses access before the local publication.
+        ? () => revokeSaverAccess(seed)
+        // Confluence reads the update and drops the connection: the answer is lost.
+        : () => 'reset';
+
+      const response = await save(seed);
+
+      expect(response.statusCode, response.body).toBe(media ? 409 : 500);
+      if (media) expectUploadSent(seed);
+      expectPageUpdateSent(seed);
+      await releasePersists();
+      confluence.handlers = {};
+      const storage = sentStorage();
+      const intentId = await pendingIntentId(pageId);
+      if (media) await grantSpaceRead(seed.saver.userId, seed.spaceKey);
+      else Object.assign(confluence.page(seed.confluenceId), { version: 5, title: 'Saved title', storage });
+      // Confluence holds the version with the sentence; the durable document
+      // of the old lineage does not.
+      expect(storage).toContain(PUBLISHED_SENTINEL);
+      expect(confluence.page(seed.confluenceId)).toMatchObject({ version: 5, storage });
+      const before = (await persistedDoc(pageId))!;
+      expect(before.docEpoch).toBe(lineage.docEpoch);
+      expect(before.html).not.toContain(PUBLISHED_SENTINEL);
+      await savingProcessGone(pageId, intentId);
+      const admin = await createUser(`cu_admin_${entropy()}`, 'admin');
+
+      const reconciled = await reconcileSave(intentId, admin);
+
+      expect(reconciled.statusCode, reconciled.body).toBe(200);
+      expect(reconciled.json()).toEqual({ intentId, status: 'reconciled_applied' });
+      const rowAfterSettlement = await persistedDoc(pageId);
+      const fresh = await joinWritable(pageId, seed.coEditor.token);
+      fresh.ws.send(typedFrame(fresh.doc, 'FRESH_EDIT'));
+      // The fresh room's timed persist wrote `body_html`.
+      expect(await waitForDatabaseCondition(async () => (await bodyHtml(pageId)).includes('FRESH_EDIT'))).toBe(true);
+      expect(await bodyHtml(pageId)).toContain(PUBLISHED_SENTINEL);
+      // The settlement ended the old lineage; the join seeded a new one from the published body.
+      expect(rowAfterSettlement).toBeNull();
+      const after = (await persistedDoc(pageId))!;
+      expect(after.docEpoch).not.toBe(lineage.docEpoch);
+      expect(after.html).toContain(PUBLISHED_SENTINEL);
+    },
+    30_000,
+  );
+
+  it.each(['hint lost', 'hint delivered'] as const)(
+    'a reader of a surviving room on another runtime is reset, and the writer demoted before keeps its own close (%s)',
+    async (variant) => {
+      vi.stubEnv('COLLAB_DEFERRED_RELEASE_RETRY_MS', '200');
+      const seed = await seedPage();
+      const { pageId } = seed;
+      const podB = await otherRuntime(`recovered-survivor-${variant === 'hint lost' ? 'lost' : 'delivered'}`);
+      const writer = await attachFake(podB, seed, 'survivor-writer');
+      expect(writer.socket.controls()).toContain('writable_admission');
+      const podBRoom = podB.getRoom(pageId)!;
+      const podBAdmission = podBRoom.admission!.id;
+      let persistErrorAtReaderClose: unknown;
+      const reader = await attachFake(podB, seed, 'survivor-reader', {
+        writable: false,
+        onClose: () => { persistErrorAtReaderClose = podBRoom.persistError; },
+      });
+      const saver = await joinWritable(pageId, seed.saver.token);
+      const releasePersists = await holdPersists();
+      // The bus loses the sentence the saver types: pod B's room never holds it.
+      const lostSync = loseSyncMessages(pageId);
+      saver.ws.send(typedFrame(saver.doc, PUBLISHED_SENTINEL));
+      await vi.waitFor(() => {
+        expect(roomHtml(defaultRuntime(), pageId)).toContain(PUBLISHED_SENTINEL);
+        expect(lostSync.lost()).toBeGreaterThan(0);
+      }, { timeout: 8_000 });
+      lostSync.restore();
+      const put = confluence.gate('update');
+      const saving = save(seed);
+      await put.arrived;
+      // Pod B's writer edits while the Save is pending: applied in memory, never published.
+      expect(await podB.handleInboundFrame(pageId, writer.socket.id, typedFrame(new Y.Doc(), 'PEER_EDIT_WHILE_PENDING')))
+        .toBe('ok');
+      put.respond('reset');
+      expect((await saving).statusCode).toBe(500);
+      await releasePersists();
+      const storage = sentStorage();
+      // The writer is demoted with its own close; the reader is told and stays.
+      await vi.waitFor(() => expect(writer.socket.closed()).toEqual(UNKNOWN_CLOSE), { timeout: 8_000 });
+      expectUnknownThenCompatibilityCue(writer.socket.controls());
+      await vi.waitFor(() => expect(reader.socket.controls()).toContain('commit_unknown'), { timeout: 8_000 });
+      expect(reader.socket.closed()).toBeNull();
+      // Neither pod B's surviving document nor the durable one holds the published sentence.
+      expect(roomHtml(podB, pageId)).toContain('PEER_EDIT_WHILE_PENDING');
+      expect(roomHtml(podB, pageId)).not.toContain(PUBLISHED_SENTINEL);
+      expect((await persistedDoc(pageId))!.html).not.toContain(PUBLISHED_SENTINEL);
+      Object.assign(confluence.page(seed.confluenceId), { version: 5, title: 'Saved title', storage });
+      const intentId = await pendingIntentId(pageId);
+      await fenceSavingRuntime(intentId);
+      const hint = watchDeadlinePublishes('hint', { drop: variant === 'hint lost' });
+      const info = vi.spyOn(logger, 'info');
+      // The demoted writer's socket goes away: its room's last-writer release
+      // waits for the pending Save, while the reader stays attached.
+      await podB.detachSocket(pageId, writer.socket.id);
+      expect(info.mock.calls.some((call) => call[1] === 'collab.release_deferred')).toBe(true);
+      expect(podBRoom.deferredRelease).not.toBeNull();
+      expect(podBRoom.admission?.id).toBe(podBAdmission);
+      const published = await publishedHtml(seed, storage);
+      const admin = await createUser(`cu_admin_${entropy()}`, 'admin');
+
+      const reconciled = await reconcileSave(intentId, admin);
+
+      expect(reconciled.statusCode, reconciled.body).toBe(200);
+      expect(reconciled.json()).toEqual({ intentId, status: 'reconciled_applied' });
+      // Pod B gave its admission up: by a retirement or by its flush.
+      await vi.waitFor(async () => expect(await admissionReleased(podBAdmission)).toBe(true), { timeout: 20_000 });
+      expect(await bodyHtml(pageId)).toBe(published);
+      expect(published).toContain(PUBLISHED_SENTINEL);
+      await vi.waitFor(() => expect(reader.socket.closed()).toEqual({ code: 1001, reason: 'doc_reset' }), {
+        timeout: 8_000,
+      });
+      expect(reader.socket.controls()).toContain('doc_reset');
+      // The writer demoted before keeps its single close and gets no reset.
+      expect(writer.socket.closes()).toEqual([UNKNOWN_CLOSE]);
+      expect(writer.socket.controls()).not.toContain('doc_reset');
+      expect(hint.attempts()).toBe(1);
+      if (variant === 'hint lost') {
+        // Without the hint, pod B's deferred retry reached the epoch guard before the reader's reset.
+        expect(persist.isCollabLineageChanged(persistErrorAtReaderClose)).toBe(true);
+        expect(info.mock.calls.some((call) => call[1] === 'collab.persist_lineage_changed')).toBe(true);
+      }
+    },
+    40_000,
+  );
+
+  it('reconciled_not_applied keeps the lineage and the deferred flush persists the room', async () => {
+    vi.stubEnv('COLLAB_DEFERRED_RELEASE_RETRY_MS', '200');
+    const seed = await seedPage();
+    const { pageId } = seed;
+    const a = await joinWritable(pageId, seed.saver.token);
+    const b = await joinWritable(pageId, seed.coEditor.token);
+    const lineage = (await persistedDoc(pageId))!;
+    const put = confluence.gate('update');
+    const saving = save(seed);
+    await put.arrived;
+    // An edit the room accepts while the Save is pending, before the demotion.
+    b.ws.send(typedFrame(b.doc, 'ACCEPTED_BEFORE_DEMOTION'));
+    expect(await tabSees(a, 'ACCEPTED_BEFORE_DEMOTION')).toBe(true);
+    put.respond('reset');
+    expect((await saving).statusCode).toBe(500);
+    for (const tab of [a, b]) expect(await tab.closed).toEqual(UNKNOWN_CLOSE);
+    const intentId = await pendingIntentId(pageId);
+    await fenceSavingRuntime(intentId);
+    // Another writer took the version this Save asked for.
+    Object.assign(confluence.page(seed.confluenceId), {
+      version: 5,
+      title: 'Somebody else',
+      storage: '<p>another writer took version 5</p>',
+    });
+    const admin = await createUser(`cu_admin_${entropy()}`, 'admin');
+
+    const reconciled = await reconcileSave(intentId, admin);
+
+    expect(reconciled.statusCode, reconciled.body).toBe(200);
+    expect(reconciled.json()).toEqual({ intentId, status: 'reconciled_not_applied' });
+    // The room's deferred release flushes its document once the intent settled.
+    await vi.waitFor(async () => {
+      expect(await bodyHtml(pageId)).toContain('ACCEPTED_BEFORE_DEMOTION');
+    }, { timeout: 20_000 });
+    expect((await persistedDoc(pageId))!.docEpoch).toBe(lineage.docEpoch);
+  }, 30_000);
+
+  it('a recovery whose publication fails after the lineage delete keeps the row, the epoch and the pending intent', async () => {
+    const { seed, intentId, published } = await failedPlainSave();
+    const { pageId } = seed;
+    const podB = await otherRuntime('recovery-rollback-reader');
+    const reader = await attachFake(podB, seed, 'rollback-reader', { writable: false });
+    const before = (await persistedDoc(pageId))!;
+    const bodyBefore = await bodyHtml(pageId);
+    // Confluence still serves the applied version.
+    Object.assign(confluence.page(seed.confluenceId), { version: 5, title: published.title, storage: published.storage });
+    await fenceSavingRuntime(intentId);
+    // The original writer loses its edit permission; the page's revisions do not change.
+    await revokeSaverAccess(seed);
+    const hint = watchDeadlinePublishes('hint');
+    const admin = await createUser(`cu_admin_${entropy()}`, 'admin');
+
+    const reconciled = await reconcileSave(intentId, admin);
+
+    expect(reconciled.statusCode, reconciled.body).toBe(409);
+    expect(reconciled.json().reason).toBe('intent_actor_authority_unavailable');
+    const after = (await persistedDoc(pageId))!;
+    expect(after.docEpoch).toBe(before.docEpoch);
+    expect(after.docState.equals(before.docState)).toBe(true);
+    expect(await bodyHtml(pageId)).toBe(bodyBefore);
+    const intent = await query<{ status: string; claimed: boolean }>(
+      'SELECT status, recovery_started_at IS NOT NULL AS claimed FROM page_write_intents WHERE id = $1',
+      [intentId],
+    );
+    expect(intent.rows).toEqual([{ status: 'pending', claimed: true }]);
+    expect(hint.attempts()).toBe(0);
+    expect(reader.socket.closed()).toBeNull();
+    expect(reader.socket.controls()).not.toContain('doc_reset');
+  }, 30_000);
+
+  it('a successful Save keeps the document lineage', async () => {
+    const seed = await seedPage();
+    const { pageId } = seed;
+    const a = await joinWritable(pageId, seed.saver.token);
+    const b = await joinWritable(pageId, seed.coEditor.token);
+    const lineage = (await persistedDoc(pageId))!;
+    a.ws.send(typedFrame(a.doc, 'SAVED_WITH_THE_ROOM'));
+    expect(await tabSees(b, 'SAVED_WITH_THE_ROOM')).toBe(true);
+
+    expect((await save(seed)).statusCode).toBe(200);
+
+    await vi.waitFor(() => expect(controlTypes(b)).toContain('pages_version'), { timeout: 8_000 });
+    b.ws.send(typedFrame(b.doc, 'AFTER_PAGES_VERSION'));
+    expect(await tabSees(a, 'AFTER_PAGES_VERSION')).toBe(true);
+    expect(await waitForDatabaseCondition(async () => (await bodyHtml(pageId)).includes('AFTER_PAGES_VERSION')))
+      .toBe(true);
+    expect((await persistedDoc(pageId))!.docEpoch).toBe(lineage.docEpoch);
+    expect(defaultRuntime().getRoom(pageId)!.docEpoch).toBe(lineage.docEpoch);
+    for (const tab of [a, b]) {
+      expect(tab.closeInfo).toBeNull();
+      expect(controlTypes(tab)).not.toContain('doc_reset');
+    }
+  }, 30_000);
+
+  it('a writable peer of a Save whose receipt was recorded without a loss is reset at its next frame and never writes body_html', async () => {
+    const seed = await seedPage();
+    const { pageId } = seed;
+    await joinWritable(pageId, seed.saver.token);
+    const podB = await otherRuntime('receipt-first-peer');
+    const writer = await attachFake(podB, seed, 'receipt-first-writer');
+    const lineage = (await persistedDoc(pageId))!;
+    // Confluence accepts the page; the saver loses access before the local publication.
+    confluence.handlers.update = () => revokeSaverAccess(seed);
+    const response = await save(seed);
+    expect(response.statusCode).toBe(409);
+    expect(response.json().reason).toBe('intent_actor_authority_unavailable');
+    expectPageUpdateSent(seed);
+    confluence.handlers = {};
+    // A receipt and no loss: the peer stays writable and its edit is applied, its persist deferred.
+    expect(await durableState(pageId)).toEqual({ state: 'none' });
+    expect(await podB.handleInboundFrame(pageId, writer.socket.id, typedFrame(new Y.Doc(), 'PRE_PUBLICATION_EDIT')))
+      .toBe('ok');
+    // Pod B learns of the publication only at its next boundary.
+    watchDeadlinePublishes('hint', { drop: true });
+    await grantSpaceRead(seed.saver.userId, seed.spaceKey);
+    const intentId = await pendingIntentId(pageId);
+    await fenceSavingRuntime(intentId);
+    const admin = await createUser(`cu_admin_${entropy()}`, 'admin');
+    const reconciled = await reconcileSave(intentId, admin);
+    expect(reconciled.statusCode, reconciled.body).toBe(200);
+    expect(reconciled.json()).toEqual({ intentId, status: 'reconciled_applied' });
+    const published = await publishedHtml(seed, sentStorage());
+    const podBAdmission = podB.getRoom(pageId)!.admission!.id;
+    const info = vi.spyOn(logger, 'info');
+
+    const frame = await podB.handleInboundFrame(
+      pageId,
+      writer.socket.id,
+      typedFrame(new Y.Doc(), 'POST_SETTLEMENT_EDIT'),
+    );
+
+    // Pod B either persisted or its writer was closed.
+    await vi.waitFor(() => {
+      const persisted = info.mock.calls.some((call) => call[1] === 'collab.persist');
+      if (!persisted && writer.socket.closed() === null) throw new Error('pod B neither persisted nor closed its writer');
+    }, { timeout: 10_000 });
+    expect(await bodyHtml(pageId)).toBe(published);
+    expect(frame).toBe('dropped');
+    expect(roomHtml(podB, pageId)).not.toContain('POST_SETTLEMENT_EDIT');
+    await vi.waitFor(() => expect(writer.socket.closed()).toEqual({ code: 1001, reason: 'doc_reset' }), {
+      timeout: 8_000,
+    });
+    expect(writer.socket.controls()).toContain('doc_reset');
+    await vi.waitFor(async () => expect(await admissionReleased(podBAdmission)).toBe(true), { timeout: 8_000 });
+    const fresh = await joinWritable(pageId, seed.coEditor.token);
+    expect(yDocToHtml(fresh.doc)).not.toContain('PRE_PUBLICATION_EDIT');
+    expect((await persistedDoc(pageId))!.docEpoch).not.toBe(lineage.docEpoch);
+  }, 30_000);
+
+  describe('under a REPEATABLE READ database default', () => {
+    it('a recovery still ends a lineage that a peer seeded while the recovery waited for the page lock', async () => {
+      const seed = await seedPage();
+      const { pageId } = seed;
+      await repeatableReadDefault();
+      const intentId = await dispatchedSaveWithReceipt(seed);
+      expect(await persistedDoc(pageId)).toBeNull();
+      expect(await durableState(pageId)).toEqual({ state: 'none' });
+      await fenceSavingRuntime(intentId);
+      const podB = await otherRuntime('isolation-seeding-pod');
+      // The peer learns of the publication only at its next boundary.
+      watchDeadlinePublishes('hint', { drop: true });
+      const admin = await createUser(`cu_admin_${entropy()}`, 'admin');
+      const gate = pauseLifecycleLock(pageId, { afterClaimCommit: true });
+      const reconciling = gate.run(() => reconcilePageWriteIntent(intentId, {
+        actorId: admin.userId,
+        reason: 'Settle the collaborative Save whose receipt was recorded',
+      }));
+      reconciling.catch(() => undefined);
+      await gate.reached;
+
+      // The verification read its runtime row and waits before its page lock:
+      // a writable peer joins and seeds the page's lineage meanwhile.
+      const peer = await attachFake(podB, seed, 'isolation-seeding-peer');
+      expect(peer.attached.writable).toBe(true);
+      const seeded = (await persistedDoc(pageId))!;
+      gate.resume();
+
+      await expect(reconciling).resolves.toEqual({ intentId, status: 'reconciled_applied' });
+      expect(await persistedDoc(pageId)).toBeNull();
+      expect(await bodyHtml(pageId)).toBe(await publishedHtml(seed, `<p>${PUBLISHED_SENTINEL}</p>`));
+      expect(await podB.handleInboundFrame(pageId, peer.socket.id, typedFrame(new Y.Doc(), 'PEER_AFTER_RECOVERY')))
+        .toBe('dropped');
+      await vi.waitFor(() => expect(peer.socket.closed()).toEqual({ code: 1001, reason: 'doc_reset' }), {
+        timeout: 8_000,
+      });
+      expect(peer.socket.controls()).toContain('doc_reset');
+      const fresh = await joinWritable(pageId, seed.coEditor.token);
+      fresh.ws.send(typedFrame(fresh.doc, 'FRESH_AFTER_RECOVERY'));
+      expect(await waitForDatabaseCondition(async () => (await bodyHtml(pageId)).includes('FRESH_AFTER_RECOVERY')))
+        .toBe(true);
+      expect(await bodyHtml(pageId)).toContain(PUBLISHED_SENTINEL);
+      expect(await bodyHtml(pageId)).not.toContain('PEER_AFTER_RECOVERY');
+      const lineage = (await persistedDoc(pageId))!;
+      expect(lineage.docEpoch).not.toBe(seeded.docEpoch);
+      expect(lineage.html).toContain(PUBLISHED_SENTINEL);
+    }, 30_000);
+
+    it('a frame that straddles the publication fails its epoch proof', async () => {
+      const seed = await seedPage();
+      const { pageId } = seed;
+      await repeatableReadDefault();
+      await joinWritable(pageId, seed.saver.token);
+      const podB = await otherRuntime('isolation-straddling-pod');
+      const peer = await attachFake(podB, seed, 'straddling-peer');
+      const peerRoom = podB.getRoom(pageId)!;
+      // Receipt first: Confluence accepts the page, the saver loses access before the local publication.
+      confluence.handlers.update = () => revokeSaverAccess(seed);
+      const response = await save(seed);
+      expect(response.statusCode).toBe(409);
+      expect(response.json().reason).toBe('intent_actor_authority_unavailable');
+      confluence.handlers = {};
+      await grantSpaceRead(seed.saver.userId, seed.spaceKey);
+      const intentId = await pendingIntentId(pageId);
+      await fenceSavingRuntime(intentId);
+      // The peer is on another pod, and the bus loses the retire hint.
+      watchDeadlinePublishes('hint', { drop: true });
+      const gate = pauseLifecycleLock(pageId);
+      const frame = gate.run(() => podB.handleInboundFrame(
+        pageId,
+        peer.socket.id,
+        typedFrame(new Y.Doc(), 'STRADDLING_FRAME'),
+      ));
+      await gate.reached;
+      const admin = await createUser(`cu_admin_${entropy()}`, 'admin');
+
+      // The frame's fenced transaction read its runtime row; the recovery publishes and commits meanwhile.
+      const reconciled = await reconcileSave(intentId, admin);
+      expect(reconciled.statusCode, reconciled.body).toBe(200);
+      expect(reconciled.json()).toEqual({ intentId, status: 'reconciled_applied' });
+      gate.resume();
+
+      expect(await frame).toBe('dropped');
+      expect(yDocToHtml(peerRoom.doc)).not.toContain('STRADDLING_FRAME');
+      expect(await bodyHtml(pageId)).not.toContain('STRADDLING_FRAME');
+      await vi.waitFor(() => expect(peer.socket.closed()).toEqual({ code: 1001, reason: 'doc_reset' }), {
+        timeout: 8_000,
+      });
+      // The retirement removes the room once its admission is released.
+      await vi.waitFor(() => expect(podB.getRoom(pageId)).toBeUndefined(), { timeout: 8_000 });
+    }, 30_000);
   });
 });

@@ -89,6 +89,12 @@ locks: the #1116 DDL order, so it never holds `pages` while queueing behind
 that DDL (#1981). Other policy writes skip it. A durable intent precedes
 external mutation; its effect gate must finish before settlement. Unknown
 outcomes stay pending without TTL expiry.
+`inTransaction` in `page-write-admission.ts` begins `BEGIN ISOLATION LEVEL
+READ COMMITTED` whatever the database or role default (#2127): its callers
+lock first and read after the lock, so every statement must take its snapshot
+after the lock it waited for. A transaction a caller opens on its own client
+keeps the database default; a fence or write-authority decision starts through
+the admission helpers and reads after its lifecycle lock.
 A pending collaborative commit (`collab.commit.confluence[.media]`) is transient
 only for its own room's steps that write no protected page row
 (`ownCollabCommit: 'proceed'`: frames, peer updates, state reads, joins). The
@@ -138,6 +144,12 @@ the remote-start and all-remote-complete markers across later local phases;
 local filesystem work is never evidence that Confluence was contacted.
 Known terminal remote work may be published locally by its registered kind's
 reconciler. Unversioned work without a terminal result stays pending.
+An applied recovery of a collaborative Save or an editor PUT also deletes the
+page's `page_collaborative_docs` row in the publishing transaction
+(collab-init after the lifecycle lock, before the page row lock) and starts
+`hintCollabDocRetired` after COMMIT without awaiting it (#2127);
+`reconciled_not_applied`, a Save that never dispatched and the Save route keep
+the lineage.
 Claim every recovery on the current active runtime before invoking any verifier,
 with a durable `recovery_started_at` marker and local drain ownership covering
 verification through settlement/publication. No-start fencing must inspect that

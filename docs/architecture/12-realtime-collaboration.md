@@ -713,8 +713,9 @@ restore, Apply, draft-publish, flag-off rollback) must
 is how the next join recovers — not first-ever join only — and that seed is a
 new lineage with a new `doc_epoch`. A live room still 409s those HTTP writers; it does not
 DELETE. Draft publish, the Confluence page-PUT publication (normal and
-recovered), relocation and the draw.io preview publication delete inside their
-write transaction, so body and lineage commit together. `PUT /pages/:id`,
+recovered), relocation, the draw.io preview publication and the applied
+recovery of a collaborative Save or an editor save (#2127, below) delete inside
+their write transaction, so body and lineage commit together. `PUT /pages/:id`,
 local version restore and AI-improve Apply delete in their own transaction
 after the body commit: that short window is unchanged, and a room that races
 it is fenced by the missing row as described next.
@@ -791,14 +792,61 @@ published body. This replaces `resetFromHtml` / `resetCollabRoomFromHtml`,
 exist. The conflict policy and its `live_collab_hold` rule are unchanged.
 
 After the COMMIT the writer sends a retire hint (`hintCollabDocRetired`): the
-local room and, through a `doc_reset` tombstone marked `hint: true`, the rooms
-on other pods re-read the row under the lifecycle lock and retire only when
-their own row is gone or replaced. A hint that reaches a room of a newer
+rooms on other pods, through a `doc_reset` tombstone marked `hint: true`, and
+then the local room re-read the row under the lifecycle lock and retire only
+when their own row is gone or replaced. A hint that reaches a room of a newer
 generation does nothing, even when the body is byte-identical again; a lost
-hint only delays the retirement to the room's next boundary. The hint does
-not delete the page's `collab:active` key; each retired room removes its own
-members. An untagged `freeze` or `doc_reset` tombstone from an older pod and
-the delete (4404) and `flag_off` tombstones behave as before.
+hint only delays the retirement to the room's next boundary. The publish runs
+under the 5 s command deadline that also bounds the `commit_unknown` cue: a
+command still queued behind a stalled or reconnecting Redis connection is
+removed at the deadline and logged `collab.retire_hint_unpublished`, and the
+local recheck runs either way (#2127). The hint does not delete the page's
+`collab:active` key; each retired room removes its own members. An untagged
+`freeze` or `doc_reset` tombstone from an older pod and the delete (4404) and
+`flag_off` tombstones behave as before.
+
+**An applied recovery ends the lineage (#2127).** Reconciling a collaborative
+Save (`collab.commit.confluence[.media]`) or an editor save
+(`pages.update.confluence`) as applied deletes the page's row inside the
+settlement transaction: in the verifier, after the provider confirmation and
+before the page row lock, under the lifecycle lock `verifyAndSettle` holds plus
+the collab-init lock. Publication, settlement and the end of the lineage commit
+or roll back together; a publication that fails after the delete rolls the
+delete back. After that COMMIT the recovery logs
+`collab.recovered_commit_lineage_ended`, starts the retire hint and does not
+wait for it, so a stalled Redis or a room's lifecycle-locked recheck never
+holds the recovery. Without the hint every room of the old lineage still
+finds its row gone at its next boundary; a room seeded after the COMMIT
+carries the current epoch and is left alone. `reconciled_not_applied`, a Save
+that never dispatched and the Save route's own publication keep the lineage.
+A draft publish deleted its row before dispatch, so its recovery deletes
+nothing. What an editor sees after an applied recovery:
+
+| Situation | Server | Editor |
+|---|---|---|
+| Fresh room (no tab of the old session open) | No row: the first writable join seeds a new lineage from the published `body_html` | The recovered page, editable; edits that existed only in a closed tab are gone |
+| Writer still writable when the recovery commits (only a Save whose receipt was recorded without its outcome being withdrawn) | Retired at the hint or at its next frame, peer exchange or deferred-release retry: `doc_reset`, close `1001 doc_reset`, admission released without a flush | Read-only draft with **Download draft** and **Open current version** |
+| Writer already demoted to `commit_unknown` (#2035) | Its socket is gone; its room retires as above | Keeps its `commit_unknown` draft; no second close |
+| Connected reader | Retired as above | `doc_reset`: read-only draft |
+| `reconciled_not_applied` | Lineage kept; the deferred release or the next persist writes the room document, edits accepted before the demotion included | Writable tabs continue; drafts stay until the user opens the current version |
+
+No edit is re-applied automatically. When the settlement's COMMIT executes but
+its acknowledgement is lost, the delete, the publication and the settlement
+can all be durable while no hint is sent: every older room retires at its next
+boundary, nothing is republished, and operators read the intent row.
+
+**Isolation of the admission transactions (#2127).** `inTransaction` in
+`page-write-admission.ts` begins with `BEGIN ISOLATION LEVEL READ COMMITTED`,
+whatever the database or role default. Every transaction of that module that
+starts through it locks first and reads after the lock: the frame and join
+fences, room persists and seeds, the recovery claim and its verification,
+fences and admissions. Under READ COMMITTED each statement's snapshot is taken
+after the lock it waited for. On a default deployment (READ COMMITTED) nothing
+changes. Under a stricter default the snapshot would date from the runtime-row
+read, before the page lifecycle lock: a recovery's delete would miss a row a
+peer seeded while it waited for that lock, and a frame's epoch check could
+accept the row from before a publication. Transactions that callers open on
+their own client keep the database default.
 
 **Owner convergence.** An idle superseded room keeps its admission until it is
 retired, and its hint can be lost. A join of the new generation converges
@@ -845,6 +893,10 @@ This is what to expect:
 | A pod without #2035 runs a Save that fails after dispatch | It records no failure marker (`remote_effect_failed_at`) and sends no cue. Every pod reads the intent as `in_flight` and keeps accepting edits, as before this change, until that pod's runtime is fenced or quiesced; from then on the state is `unknown` on every pod with #2035 |
 | A pod without #2035 hosts sockets of a page whose Save failed on a pod with #2035 | It does not know `commit_unknown` or the failure marker (`remote_effect_failed_at`): its sockets stay writable and their edits stay unpersisted, as before. A pod with #2035 cannot add the barrier to the sockets of a pod without it |
 | A bundle without #2035 on a pod with #2035, `commit_unknown` | Ignores the control and acts on the `permission_loss` that follows it: read-only draft with **Download draft**, no reconnect. Its banner keeps the generic sentence |
+| A pod without #2127 reconciles a collaborative Save or an editor save as applied | It publishes `pages` only and keeps the row. A room on any pod can later write the pre-Save document over the published body. The rolling-upgrade gate keeps older reconcilers idle during the mix |
+| A pod with #2127 reconciles; a room of the page on a pod with #2034 but without #2127 | Fenced by the missing row and retired with `doc_reset`, as after an inbound publication |
+| A pod with #2127 reconciles; a room of the page on a pre-epoch pod | As in the pre-epoch rows: its unguarded upsert can reinsert the old document. The gate is required |
+| A pod without #2127 sends a retire hint | An unbounded publish, as before. Receivers re-prove the row either way |
 
 **While the page's own collaborative Save is pending (#1763).** A Confluence
 commit compares its provider read with `pages.remote_version`, including
@@ -865,8 +917,10 @@ resumes both at once on every pod: a waiting persist while a writer is
 connected, and a deferred last-writer release. Without that control (a
 cancelled Save, or one settled by recovery) a waiting persist runs again on the
 next edit or the last-writer flush, and a deferred release retries from 1 s,
-doubling to 30 s. Any other pending page write, a stale lifecycle or admission,
-and a fenced runtime still close a writable socket with
+doubling to 30 s. After a cancellation or `reconciled_not_applied` it writes
+the room document; after `reconciled_applied` it finds the lineage ended and
+the room is retired (#2127, above). Any other pending page write, a stale
+lifecycle or admission, and a fenced runtime still close a writable socket with
 `1001 collab_validation_unavailable`. The tab reconnects, and when that join
 is lineage-verified and replay-safe the server SyncStep1 asks it again for the
 refused frame (#1928).
@@ -992,7 +1046,9 @@ removes write authority.
   settlement is writable again; a tab already on the read-only draft stays
   there until the user opens the current version. Edits typed after the
   failed Save are not persisted or merged: **Download draft** is the recovery
-  path.
+  path. An applied recovery also ends the document lineage (#2127, above): the
+  page's rooms are retired, readers get `doc_reset`, and writers demoted
+  before keep their `commit_unknown` drafts without a second close.
 - *Limits (amendment A3).* A process that died mid-Save recorded no failure
   marker: its intent reads `in_flight` until its runtime is fenced or
   quiesced. While a living owner cannot record the failure marker, the owner

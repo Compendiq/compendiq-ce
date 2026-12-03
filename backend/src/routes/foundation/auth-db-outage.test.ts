@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { once } from 'node:events';
-import { createConnection, createServer, type Server, type Socket } from 'node:net';
+import { createServer, type Server, type Socket } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import bcrypt from 'bcrypt';
 import pg from 'pg';
@@ -20,6 +20,7 @@ import {
 import { closePool } from '../../core/db/postgres.js';
 import { isDatabaseConnectionUnavailableError } from '../../core/db/database-connection-errors.js';
 import { generateAccessToken, generateRefreshToken } from '../../core/plugins/auth.js';
+import { withPostgresWireFault } from '../../test-pg-wire-fault.js';
 
 /**
  * #2013: a refresh or login that cannot get, or loses, its database
@@ -160,79 +161,6 @@ describe.skipIf(!dbAvailable)('refresh and login when the database connection is
     }
   }
 
-  type WireFault =
-    /** Drops the acknowledgment of the COMMIT on the connection that carried `onConnectionCarrying`. */
-    | { kind: 'lose-commit-acknowledgment'; onConnectionCarrying: string }
-    /** Cuts a connection instead of forwarding the statement that contains `containing`. */
-    | { kind: 'cut-before-statement'; containing: string };
-
-  /**
-   * Runs `operation` with the app's pool connected through a TCP proxy that
-   * injects one real wire fault (the pattern of
-   * `body-text-backfill.integration.test.ts`). Resolves whether it fired.
-   */
-  async function throughFaultyWire(fault: WireFault, operation: () => Promise<void>): Promise<boolean> {
-    const upstreamUrl = new URL(directUrl);
-    const marker = Buffer.from(fault.kind === 'cut-before-statement' ? fault.containing : fault.onConnectionCarrying);
-    const sockets = new Set<Socket>();
-    let fired = false;
-    const proxy = createServer((downstream) => {
-      const upstream = createConnection({ host: upstreamUrl.hostname, port: Number(upstreamUrl.port || 5432) });
-      sockets.add(downstream);
-      sockets.add(upstream);
-      const cut = () => {
-        fired = true;
-        downstream.destroy();
-        upstream.destroy();
-      };
-      let carriesMarker = false;
-      // The marker may straddle two chunks: keep the end of the previous one.
-      let tail: Buffer = Buffer.alloc(0);
-      downstream.on('data', (chunk: Buffer) => {
-        const seen = Buffer.concat([tail, chunk]);
-        tail = seen.subarray(Math.max(0, seen.length - (marker.length - 1)));
-        if (!fired && seen.includes(marker)) {
-          if (fault.kind === 'cut-before-statement') {
-            cut();
-            return;
-          }
-          carriesMarker = true;
-        }
-        upstream.write(chunk);
-      });
-      let buffered: Buffer = Buffer.alloc(0);
-      upstream.on('data', (chunk: Buffer) => {
-        buffered = Buffer.concat([buffered, chunk]);
-        while (buffered.length >= 5) {
-          const size = 1 + buffered.readUInt32BE(1);
-          if (buffered.length < size) break;
-          const message = buffered.subarray(0, size);
-          buffered = buffered.subarray(size);
-          // CommandComplete proves PostgreSQL committed; the client never sees it.
-          if (carriesMarker && !fired && message[0] === 0x43 && message.subarray(5).toString() === 'COMMIT\0') {
-            cut();
-            return;
-          }
-          downstream.write(message);
-        }
-      });
-      downstream.on('error', () => upstream.destroy());
-      upstream.on('error', () => downstream.destroy());
-      downstream.on('close', () => { sockets.delete(downstream); upstream.destroy(); });
-      upstream.on('close', () => { sockets.delete(upstream); downstream.destroy(); });
-    });
-    const proxyUrl = new URL(directUrl);
-    proxyUrl.hostname = '127.0.0.1';
-    proxyUrl.port = String(await listening(proxy));
-    try {
-      await withAppPoolAt(proxyUrl.toString(), operation);
-    } finally {
-      for (const socket of sockets) socket.destroy();
-      await closed(proxy);
-    }
-    return fired;
-  }
-
   beforeAll(async () => {
     await setupTestDb();
     directUrl = process.env.POSTGRES_URL!;
@@ -332,7 +260,7 @@ describe.skipIf(!dbAvailable)('refresh and login when the database connection is
       const initial = await generateRefreshToken(claims());
       let during!: Reply;
 
-      const lost = await throughFaultyWire(
+      const lost = await withPostgresWireFault(
         { kind: 'lose-commit-acknowledgment', onConnectionCarrying: initial.jti },
         async () => { during = await refresh(initial.token); },
       );
@@ -439,7 +367,7 @@ describe.skipIf(!dbAvailable)('refresh and login when the database connection is
     it('connection lost on the refresh-token insert: 503 with the generic body, no cookie and no stored token', async () => {
       let during!: Reply;
 
-      const cut = await throughFaultyWire(
+      const cut = await withPostgresWireFault(
         { kind: 'cut-before-statement', containing: 'INSERT INTO refresh_tokens' },
         async () => { during = await login('outage_user', PASSWORD); },
       );
