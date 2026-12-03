@@ -103,6 +103,13 @@ export interface UseCollabProviderResult {
    * is no longer the mounted one is ignored.
    */
   declareCommitUnknown: (document: Y.Doc) => void;
+  /**
+   * The reason of the read-only state `document` is in right now, or null when
+   * it is writable or is not the mounted session's document. Read at call
+   * time, not at render: an async Save answer needs the state it is in when
+   * the answer arrives (a demoted draft must outlive its own late 200).
+   */
+  readOnlyReasonOf: (document: Y.Doc) => CollabReadOnlyReason | null;
 }
 
 function collabWsUrl(): string {
@@ -297,6 +304,8 @@ export function useCollabProvider({
   const retryRef = useRef<() => void>(() => undefined);
   const retry = useCallback(() => retryRef.current(), []);
   const declareCommitUnknownRef = useRef<(document: Y.Doc) => void>(() => undefined);
+  const readOnlyReasonOfRef = useRef<(document: Y.Doc) => CollabReadOnlyReason | null>(() => null);
+  const readOnlyReasonOf = useCallback((document: Y.Doc) => readOnlyReasonOfRef.current(document), []);
   const declareCommitUnknown = useCallback((document: Y.Doc) => declareCommitUnknownRef.current(document), []);
   // A session that ended before its first sync with bytes in its document asks
   // for a clean one (#1928): bumping `session` runs the effect's teardown and
@@ -478,6 +487,7 @@ export function useCollabProvider({
     declareCommitUnknownRef.current = (document) => {
       if (document === doc) preserveReadOnly('commit_unknown');
     };
+    readOnlyReasonOfRef.current = (document) => (document === doc ? readOnlyNow : null);
     // A refused first join has no document to preserve; a retry is explicit.
     const refuseBeforeSync = (joinError: Exclude<CollabJoinError, 'unauthorized' | 'forbidden' | 'not_found'>) => {
       if (cancelled || blocked) return;
@@ -768,6 +778,7 @@ export function useCollabProvider({
       clearInterval(resyncTimer);
       retryRef.current = () => undefined;
       declareCommitUnknownRef.current = () => undefined;
+      readOnlyReasonOfRef.current = () => null;
       awareness.off('update', refreshAwareness);
       ws.destroy();
       awareness.destroy();
@@ -788,5 +799,6 @@ export function useCollabProvider({
     ydoc, provider, synced, connected, writable, readOnlyReason, awarenessUsers, error,
     reconnecting, canRetry, retry, docEpochPinned, rejoinOffered, rejoinAttempt,
     declareCommitUnknown,
+    readOnlyReasonOf,
   };
 }

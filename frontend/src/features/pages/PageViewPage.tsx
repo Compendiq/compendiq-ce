@@ -514,6 +514,7 @@ export function PageViewPage() {
   // error and the `commit_unknown` control arrived first (#2035).
   const commitUnknown = collab.readOnlyReason === 'commit_unknown';
   const declareCommitUnknown = collab.declareCommitUnknown;
+  const readOnlyReasonOf = collab.readOnlyReasonOf;
   useEffect(() => {
     if (commitUnknown && confluenceModified) setConfluenceModified(null);
   }, [commitUnknown, confluenceModified]);
@@ -1090,11 +1091,19 @@ export function PageViewPage() {
         }
       }
       if (editSessionRef.current !== session) return;
-      if (collabLive && (
+      const changedSinceSubmit = collabLive && (
         metadataRevisionRef.current !== metadataRevision ||
         !document || document.isDestroyed || !submittedState ||
         !Y.equalSnapshots(submittedState, Y.snapshot(document))
-      )) {
+      );
+      // A document demoted to a read-only draft while this Save was in flight
+      // keeps that draft when its own answer arrives (the owner's Save is
+      // never stopped): leaving it is the user's action. Read at answer time.
+      const demotedToDraft = collabLive && !!document && readOnlyReasonOf(document) !== null;
+      const isConfluence = collabLive
+        ? pushedToConfluence
+        : page.source === 'confluence' || Boolean(page.confluenceId);
+      if (changedSinceSubmit || demotedToDraft) {
         if (committedLabels) {
           // The session stays open: rebase onto what the server committed
           // (it normalizes, and peers may have changed tags), keeping only
@@ -1109,7 +1118,11 @@ export function PageViewPage() {
           setLabelBaselineState([...committedLabels]);
           updateDraftLabels(rebased);
         }
-        toast.info('Saved the captured version. The document changed while saving; it remains open.');
+        if (changedSinceSubmit) {
+          toast.info('Saved the captured version. The document changed while saving; it remains open.');
+        } else {
+          toast.success(isConfluence ? 'Page saved & synced to Confluence DC.' : 'Page saved.');
+        }
         return;
       }
       if (draftKey) clearDraft(draftKey);
@@ -1118,9 +1131,6 @@ export function PageViewPage() {
       setIsDirty(false);
       seedLabelSession([]);
       setEditing(false);
-      const isConfluence = collabLive
-        ? pushedToConfluence
-        : page.source === 'confluence' || Boolean(page.confluenceId);
       toast.success(isConfluence ? 'Page saved & synced to Confluence DC.' : 'Page saved.');
     } catch (error) {
       if (editSessionRef.current !== session) return;
@@ -1168,7 +1178,7 @@ export function PageViewPage() {
       saveInFlightRef.current = false;
       setSaveInFlight(false);
     }
-  }, [collab.ydoc, collabLive, declareCommitUnknown, draftKey, editTitle, editing, editorInstance, id, labelsMutation, page, queryClient, saveBlocked, seedLabelSession, sessionLifecycleRevision, updateDraftLabels, updateMutation]);
+  }, [collab.ydoc, collabLive, declareCommitUnknown, draftKey, editTitle, editing, editorInstance, id, labelsMutation, page, queryClient, readOnlyReasonOf, saveBlocked, seedLabelSession, sessionLifecycleRevision, updateDraftLabels, updateMutation]);
 
   // Draw.io inline editing handlers
   const handleEditDiagram = useCallback(async (diagramName: string) => {

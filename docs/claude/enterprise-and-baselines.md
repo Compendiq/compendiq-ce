@@ -88,13 +88,17 @@ EXCLUSIVE mode after the lifecycle locks and before the subsystem and page
 locks: the #1116 DDL order, so it never holds `pages` while queueing behind
 that DDL (#1981). Other policy writes skip it. A durable intent precedes
 external mutation; its effect gate must finish before settlement. Unknown
-outcomes stay pending without TTL expiry.
-`inTransaction` in `page-write-admission.ts` begins `BEGIN ISOLATION LEVEL
-READ COMMITTED` whatever the database or role default (#2127): its callers
-lock first and read after the lock, so every statement must take its snapshot
-after the lock it waited for. A transaction a caller opens on its own client
-keeps the database default; a fence or write-authority decision starts through
-the admission helpers and reads after its lifecycle lock.
+outcomes stay pending without TTL expiry; the collaborative dispatch lease
+expires write authority, never the intent (#2132).
+`inTransaction` (#2127) and `inBoundedTransaction` (#2132) in
+`page-write-admission.ts` begin `BEGIN ISOLATION LEVEL READ COMMITTED` whatever
+the database or role default: their callers lock first and read after the
+lock, so every statement must take its snapshot after the lock it waited for.
+`inBoundedTransaction` also sets `idle_in_transaction_session_timeout` to its
+deadline, so the server ends a session whose client vanished between
+statements. A transaction a caller opens on its own client keeps the database
+default; a fence or write-authority decision starts through the admission
+helpers and reads after its lifecycle lock.
 A pending collaborative commit (`collab.commit.confluence[.media]`) is transient
 only for its own room's steps that write no protected page row
 (`ownCollabCommit: 'proceed'`: frames, peer updates, state reads, joins). The
@@ -128,11 +132,24 @@ final fenced transaction. The failure marker, the latches and the cue never
 settle, cancel or release anything, and reconciliation does not read the
 failure marker. A proven failure marker retires only a finished upload phase
 whose next phase cannot run; never touch a `running` effect. Peer replication
-and room loads keep `'proceed'`. Without the failure marker a Save reads
-`in_flight`: a process that died mid-Save is unknown only once its runtime is
-fenced or quiesced.
+and room loads keep `'proceed'`. A dispatched Save also carries a lease
+(`remote_effect_lease_expires_at`, migration 162, `clock_timestamp()` plus
+30 s, set by the dispatch and later phase starts and renewed every 5 s by the
+owner, which never refuses its own phases). A decision that reads it expired
+does not refuse on the time alone: in its own bounded transaction it locks
+its own runtime row `FOR SHARE` (neither fenced nor quiesced), then the page
+lifecycle, then the intent row, and records `remote_effect_lease_lost_at`
+only if the intent is still pending, dispatched, without receipt or loss, and
+unrenewed; then it reads again. Only a committed loss reads `unknown`; it is
+final (trigger) and keeps the Save `unknown` while pending, also after a
+receipt. A Save with neither marker nor loss reads `in_flight`, and one
+dispatched by a process without #2132 (NULL lease) stays so until its runtime
+is fenced or quiesced. The lease and its loss settle, cancel and release
+nothing; reconciliation, fencing, quiescence, admission release and no-start
+cancellation never read them.
 Recovery requires server-observed fencing evidence, never a caller's assertion,
-a missing heartbeat or a force-clear. A read-only HTTP fetch needs no durable
+a missing heartbeat or a force-clear; the dispatch lease and its loss are not
+recovery evidence. A read-only HTTP fetch needs no durable
 mutation intent: capture current authority and revisions, then check the same
 pair under admission before the final SQL write.
 Successful effect phases keep their continuation owned until final settlement;

@@ -1595,6 +1595,9 @@ async function markPageWriteIntentEffectStarted<T>(
         'No remote phase may start after all declared remote work completed',
       );
     }
+    // A remote phase of a collaborative commit also writes its dispatch lease
+    // (#2132), but never after a loss is recorded. The WHERE is unchanged: a
+    // lost lease refuses no phase start.
     await client.query(
       `UPDATE page_write_intents
           SET effect_started_at = COALESCE(effect_started_at, NOW()),
@@ -1602,9 +1605,14 @@ async function markPageWriteIntentEffectStarted<T>(
               remote_effect_started_at = CASE
                 WHEN $2::boolean THEN COALESCE(remote_effect_started_at, NOW())
                 ELSE remote_effect_started_at
+              END,
+              remote_effect_lease_expires_at = CASE
+                WHEN $2::boolean AND kind = ANY($3::text[]) AND remote_effect_lease_lost_at IS NULL
+                  THEN clock_timestamp() + $4::integer * interval '1 millisecond'
+                ELSE remote_effect_lease_expires_at
               END
         WHERE id = $1 AND status = 'pending'`,
-      [intent.id, phase.kind === 'remote'],
+      [intent.id, phase.kind === 'remote', COLLAB_COMMIT_INTENT_KINDS, collabCommitLeaseTtlMs()],
     );
     return durable;
   });
@@ -1714,13 +1722,21 @@ export async function runPageWriteIntentEffect<T>(
     if (needsDurableAdoption) {
       localIntentRecoveryModes.set(intent.id, durable.recovery_mode);
     }
+    if (phase.kind === 'remote' && COLLAB_COMMIT_INTENT_KINDS.some((kind) => kind === durable.kind)) {
+      startCollabCommitLeaseRenewal(intent);
+    }
     const result = await operation();
     await markPageWriteIntentEffectFinished(intent, phase, result, durable);
+    if (phase.kind === 'remote' && phase.completesRemoteWork) stopCollabCommitLeaseRenewal(intent.id);
     setLocalIntentEffect(intent.id, 'succeeded');
     localIntentFailedRemotePhases.delete(intent.id);
     return result;
   } catch (error) {
-    if (phase.kind === 'remote') localIntentFailedRemotePhases.add(intent.id);
+    if (phase.kind === 'remote') {
+      // A failed remote phase is never reissued: its lease is no longer renewed.
+      stopCollabCommitLeaseRenewal(intent.id);
+      localIntentFailedRemotePhases.add(intent.id);
+    }
     if (needsDurableAdoption && localIntentRecoveryModes.get(intent.id) === undefined) {
       deleteLocalIntentEffect(intent.id);
       localIntentFailedRemotePhases.delete(intent.id);
@@ -2157,15 +2173,20 @@ export function deferPageRequestAdmissionRelease(admission: PageRuntimeAdmission
 
 /*
  * A collaborative Save whose remote phase ended after dispatch without a
- * terminal result (#2035). Its intent stays pending and only reconciliation
- * can settle it; until then the page's room accepts no writable frame and no
- * writable join. Everything in this section only removes write authority: the
- * marker, the latches and the cue never settle, cancel or release anything.
+ * terminal result (#2035), or whose owner stopped renewing its dispatch lease
+ * (#2132). Its intent stays pending and only reconciliation can settle it;
+ * until then the page's room accepts no writable frame and no writable join.
+ * Everything in this section only removes write authority: the marker, the
+ * latches, the cue, the lease and its loss never settle, cancel or release
+ * anything.
  */
 
 const COLLAB_COMMIT_MARKER_ATTEMPTS = 3;
 const COLLAB_COMMIT_LATCH_READ_MS = 250;
-/** Lookups one fence may spend on intents that keep changing between its transactions. */
+/**
+ * Extra rounds one fence may spend between its transactions, each a Redis
+ * latch lookup or a loss decision, for intents that keep changing meanwhile.
+ */
 const COLLAB_COMMIT_LATCH_LOOKUPS = 3;
 /** Members of a page's latch set one prune looks at; the rest wait for the next prune. */
 const COLLAB_COMMIT_LATCH_PRUNE_MEMBERS = 32;
@@ -2173,12 +2194,32 @@ const INTENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 
 /**
  * Deadline of one marker transaction, of its proof read, of each Redis latch
- * write and of each cue publication. The marker transaction and its proof
- * read each have their own, so the three immediate attempts can take up to six
- * deadlines before the Redis latch is written.
+ * write, of each cue publication and of each loss decision (#2132). The
+ * marker transaction and its proof read each have their own, so the three
+ * immediate attempts can take up to six deadlines before the Redis latch is
+ * written.
  */
 export function collabCommitDeadlineMs(): number {
   return vitestIntOr('COLLAB_COMMIT_MARKER_DEADLINE_MS', 5_000);
+}
+
+/*
+ * The dispatch lease (#2132), on the PostgreSQL clock. T: every lease write
+ * sets `clock_timestamp() + T`. R: the delay from the end of one renewal
+ * attempt to the start of the next. D: the deadline of one renewal attempt.
+ * D < R and R + D ≤ T / 3 is a margin of the schedule, not a promise that the
+ * owner's timers run. Read per call; production always gets the fallback.
+ */
+export function collabCommitLeaseTtlMs(): number {
+  return vitestIntOr('COLLAB_COMMIT_LEASE_TTL_MS', 30_000);
+}
+
+export function collabCommitLeaseRenewMs(): number {
+  return vitestIntOr('COLLAB_COMMIT_LEASE_RENEW_MS', 5_000);
+}
+
+export function collabCommitLeaseRenewDeadlineMs(): number {
+  return vitestIntOr('COLLAB_COMMIT_LEASE_RENEW_DEADLINE_MS', 2_000);
 }
 
 /**
@@ -2201,49 +2242,61 @@ export function collabCommitUnknownKey(pageId: number): string {
 
 export type CollabCommitState =
   | { state: 'none' }
-  | { state: 'in_flight' | 'unknown'; intentId: string };
+  | { state: 'in_flight' | 'lease_expired' | 'unknown'; intentId: string };
 
 /**
  * Durable state of a page's own collaborative commit, in one read. The intent
  * in question is the pending `collab.commit.confluence[.media]` of exactly this
- * page whose remote effect started and has no terminal result. `none`: there
+ * page whose remote effect started and has no terminal result, or has one
+ * recorded after the loss of its dispatch lease (#2132): a receipt that
+ * arrives after a recorded loss does not re-open writing (P3). `none`: there
  * is no such intent. `unknown`: its owner marked the remote phase failed, a
- * recovery claimed it, or its owning runtime is fenced or quiesced. `in_flight`
- * otherwise: a healthy Save looks exactly like this.
+ * recovery claimed it, the loss of its lease is recorded, or its owning
+ * runtime is fenced or quiesced. `lease_expired`: none of these, and its
+ * lease is at or before `clock_timestamp()`; this alone refuses nothing, the
+ * caller decides the loss first. `in_flight` otherwise, also for a lease that
+ * a process without #2132 left NULL: a healthy Save looks exactly like this.
  *
  * A caller that decides on the answer holds the page lifecycle lock on
- * `client`: the marker, every settlement and every join's final step take it.
+ * `client`: the marker, the loss decision, every settlement and every join's
+ * final step take it.
  */
 export async function readCollabCommitState(client: PoolClient, pageId: number): Promise<CollabCommitState> {
-  const result = await client.query<{ id: string; unknown: boolean }>(
+  const result = await client.query<{ id: string; unknown: boolean; lease_expired: boolean }>(
     `SELECT i.id::text,
             (i.remote_effect_failed_at IS NOT NULL
               OR i.recovery_started_at IS NOT NULL
+              OR i.remote_effect_lease_lost_at IS NOT NULL
               OR r.fenced_at IS NOT NULL
-              OR r.quiesced_at IS NOT NULL) AS unknown
+              OR r.quiesced_at IS NOT NULL) AS unknown,
+            COALESCE(i.remote_effect_lease_expires_at <= clock_timestamp(), FALSE) AS lease_expired
        FROM page_write_intents i
        JOIN page_writer_runtimes r ON r.runtime_id = i.runtime_id
       WHERE i.status = 'pending'
         AND i.kind = ANY($2::text[])
         AND i.page_ids = ARRAY[$1]::integer[]
         AND i.remote_effect_started_at IS NOT NULL
-        AND i.remote_terminal_result IS NULL
+        AND (i.remote_terminal_result IS NULL OR i.remote_effect_lease_lost_at IS NOT NULL)
       ORDER BY i.created_at, i.id
       LIMIT 1`,
     [pageId, COLLAB_COMMIT_INTENT_KINDS],
   );
   const row = result.rows[0];
   if (!row) return { state: 'none' };
-  return { state: row.unknown ? 'unknown' : 'in_flight', intentId: row.id };
+  if (row.unknown) return { state: 'unknown', intentId: row.id };
+  return { state: row.lease_expired ? 'lease_expired' : 'in_flight', intentId: row.id };
 }
 
 /** The page's own collaborative commit is unknown: nothing is applied and no join is admitted writable. */
 export class CollabCommitUnknownError extends PageWriteError {
   readonly intentId: string;
+  /** This very call recorded the loss of the intent's dispatch lease (#2132): it publishes the cue. */
+  readonly leaseLossRecorded: boolean;
 
-  constructor(intentId: string) {
+  constructor(intentId: string, leaseLossRecorded = false) {
     super(409, 'collab_commit_unknown', "The page's own collaborative Save has an unknown outcome");
     this.intentId = intentId;
+    this.leaseLossRecorded = leaseLossRecorded;
   }
 }
 
@@ -2257,6 +2310,16 @@ class CollabCommitLatchLookupDue extends Error {
 
   constructor(intentId: string) {
     super('The shared latch of a collaborative commit in flight must be read outside the transaction');
+    this.intentId = intentId;
+  }
+}
+
+/** Ends a fenced transaction without effect so the loss of an expired dispatch lease can be decided (#2132). */
+class CollabCommitLeaseLossDue extends Error {
+  readonly intentId: string;
+
+  constructor(intentId: string) {
+    super('The expired dispatch lease of a collaborative commit must be decided outside the transaction');
     this.intentId = intentId;
   }
 }
@@ -2335,8 +2398,8 @@ export const processCollabCommitLatches: CollabCommitLatches = {
  * Run `transaction` so that it decides on the effective state of the page's
  * own collaborative commit. `transaction` must call `assertKnown` on its
  * client while that client holds the page lifecycle lock and before it applies
- * or admits anything; it runs again after a shared-latch read, so nothing
- * before that call may have an effect.
+ * or admits anything; it runs again after a shared-latch read or a loss
+ * decision, so nothing before that call may have an effect.
  *
  * Effective state = durable state, raised from `in_flight` to `unknown` when
  * the process-local set, the room latch or the Redis key names the same
@@ -2348,7 +2411,19 @@ export const processCollabCommitLatches: CollabCommitLatches = {
  * sample stays as the room latch until the durable read shows another intent
  * or none.
  *
- * Throws `CollabCommitUnknownError` when the effective state is `unknown`.
+ * An expired dispatch lease (`lease_expired`, #2132) refuses nothing by
+ * itself, and the process and room latches still refuse first. The
+ * transaction ends without an effect, the serialized loss decision runs, and
+ * the transaction runs again: it reads a recorded loss as `unknown`, or the
+ * outcome that won against it (a receipt or settlement: `none`; a renewal or
+ * later phase start: `in_flight`). A loss decision that cannot complete fails
+ * the call as 503 `collab_state_unavailable`: neither a grant nor a latch.
+ * Every extra round, lookup or loss decision, counts against
+ * `COLLAB_COMMIT_LATCH_LOOKUPS`.
+ *
+ * Throws `CollabCommitUnknownError` when the effective state is `unknown`;
+ * its `leaseLossRecorded` is true only when this call recorded the loss of
+ * that intent.
  */
 export async function withCollabCommitKnown<T>(
   pageId: number,
@@ -2356,7 +2431,13 @@ export async function withCollabCommitKnown<T>(
   transaction: (assertKnown: (client: PoolClient) => Promise<void>) => Promise<T>,
   latches: CollabCommitLatches = processCollabCommitLatches,
 ): Promise<T> {
+  const stateUnavailable = (): PageWriteError => new PageWriteError(
+    503,
+    'collab_state_unavailable',
+    "The state of the page's own collaborative Save kept changing and could not be confirmed",
+  );
   let sample: { intentId: string; latched: boolean } | null = null;
+  let lossRecordedFor: string | null = null;
   for (let lookups = 0; ; lookups += 1) {
     const bound = sample;
     const assertKnown = async (client: PoolClient): Promise<void> => {
@@ -2372,7 +2453,8 @@ export async function withCollabCommitKnown<T>(
         durable.state === 'unknown'
         || latches.locallyUnknown(durable.intentId)
         || room.unknownCommitIntentId === durable.intentId
-      ) throw new CollabCommitUnknownError(durable.intentId);
+      ) throw new CollabCommitUnknownError(durable.intentId, lossRecordedFor === durable.intentId);
+      if (durable.state === 'lease_expired') throw new CollabCommitLeaseLossDue(durable.intentId);
       if (bound?.intentId !== durable.intentId) throw new CollabCommitLatchLookupDue(durable.intentId);
       if (!bound.latched) return;
       room.unknownCommitIntentId = durable.intentId;
@@ -2381,14 +2463,18 @@ export async function withCollabCommitKnown<T>(
     try {
       return await transaction(assertKnown);
     } catch (error) {
-      if (!(error instanceof CollabCommitLatchLookupDue)) throw error;
-      if (lookups >= COLLAB_COMMIT_LATCH_LOOKUPS) {
-        throw new PageWriteError(
-          503,
-          'collab_state_unavailable',
-          "The state of the page's own collaborative Save kept changing and could not be confirmed",
-        );
+      if (error instanceof CollabCommitLeaseLossDue) {
+        if (lookups >= COLLAB_COMMIT_LATCH_LOOKUPS) throw stateUnavailable();
+        try {
+          if (await decideCollabCommitLeaseLoss(pageId, error.intentId)) lossRecordedFor = error.intentId;
+        } catch (cause) {
+          logger.warn({ err: cause, pageId, intentId: error.intentId }, 'collab.commit_lease_decision_failed');
+          throw stateUnavailable();
+        }
+        continue;
       }
+      if (!(error instanceof CollabCommitLatchLookupDue)) throw error;
+      if (lookups >= COLLAB_COMMIT_LATCH_LOOKUPS) throw stateUnavailable();
       sample = {
         intentId: error.intentId,
         latched: await latches.sharedLatchNames(pageId, error.intentId),
@@ -2397,15 +2483,37 @@ export async function withCollabCommitKnown<T>(
   }
 }
 
+/** What a bounded transaction rejects with when it did not answer before its deadline. */
+type BoundedTransactionUnavailable = { reason: string; message: string };
+
+const MARKER_UNAVAILABLE: BoundedTransactionUnavailable = {
+  reason: 'collab_commit_marker_unavailable',
+  message: 'The collaborative commit marker was not answered before its deadline',
+};
+
+/** Internal to the renewal and the loss decision: logged, or mapped to `collab_state_unavailable`. */
+const LEASE_UNAVAILABLE: BoundedTransactionUnavailable = {
+  reason: 'collab_commit_lease_unavailable',
+  message: 'The dispatch lease of the collaborative Save was not answered before its deadline',
+};
+
 /**
  * One transaction with a deadline that covers pool checkout, every lock wait
  * and COMMIT. An attempt that has not answered by then is abandoned, never
  * awaited: its connection is destroyed, so PostgreSQL rolls back what had not
  * committed. A COMMIT whose answer was lost is found by the caller's next read.
+ *
+ * READ COMMITTED whatever the database default (#2132): each statement reads
+ * after the lock it waited for. The server also ends the session once it sat
+ * idle in the open transaction for the deadline, which frees its row and
+ * advisory locks when the client vanished without the server noticing; a
+ * statement in progress is bounded by the lock and statement timeouts, and a
+ * COMMIT the server received commits whatever happens to its answer.
  */
 async function inBoundedTransaction<T>(
   deadlineMs: number,
   operation: (client: PoolClient) => Promise<T>,
+  unavailable: BoundedTransactionUnavailable = MARKER_UNAVAILABLE,
 ): Promise<T> {
   let client: PoolClient | undefined;
   let abandoned = false;
@@ -2418,11 +2526,7 @@ async function inBoundedTransaction<T>(
         released = true;
         client.release(true);
       }
-      reject(new PageWriteError(
-        503,
-        'collab_commit_marker_unavailable',
-        'The collaborative commit marker was not answered before its deadline',
-      ));
+      reject(new PageWriteError(503, unavailable.reason, unavailable.message));
     }, deadlineMs);
     timer.unref();
   });
@@ -2434,11 +2538,13 @@ async function inBoundedTransaction<T>(
     client = checkedOut;
     let broken = false;
     try {
-      if (abandoned) throw new Error('The collaborative commit marker attempt was abandoned');
-      await checkedOut.query('BEGIN');
-      // The server gives up a lock wait at the same deadline.
+      if (abandoned) throw new Error('The bounded transaction was abandoned before it began');
+      await checkedOut.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      // The server gives up a lock wait, a statement and an idle open
+      // transaction at the same deadline.
       await checkedOut.query(`SET LOCAL lock_timeout = '${Number(deadlineMs)}ms'`);
       await checkedOut.query(`SET LOCAL statement_timeout = '${Number(deadlineMs)}ms'`);
+      await checkedOut.query(`SET LOCAL idle_in_transaction_session_timeout = '${Number(deadlineMs)}ms'`);
       const result = await operation(checkedOut);
       await checkedOut.query('COMMIT');
       return result;
@@ -2465,6 +2571,171 @@ async function inBoundedTransaction<T>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * The serialized loss decision of an expired dispatch lease (#2132). True
+ * when this call recorded the loss; false when the intent no longer matched
+ * (a renewal or later phase start revived the lease, a receipt or settlement
+ * won, or another decision recorded the loss first); the caller's next read
+ * tells which. Throws when it could not complete.
+ *
+ * Lock order: the deciding runtime's row (share, which must be neither fenced
+ * nor quiesced), hierarchy share, the page lifecycle lock, then the intent
+ * row, which the UPDATE locks and re-checks on its newest version. The owner's
+ * runtime is not read: the lease is no fence of the owner. Not a local
+ * operation: the runtime row lock already orders a loss before or after a
+ * quiescence acknowledgement or fence of the deciding epoch, and a loss
+ * settles nothing that a drain would wait for.
+ */
+async function decideCollabCommitLeaseLoss(pageId: number, intentId: string): Promise<boolean> {
+  const decided = await inBoundedTransaction(collabCommitDeadlineMs(), async (client) => {
+    await lockPageWriterRuntime(client, processRuntimeId);
+    await lockPageLifecycle(client, [pageId]);
+    return client.query<{ lease_expires_at: Date; lost_at: Date }>(
+      `UPDATE page_write_intents
+          SET remote_effect_lease_lost_at = clock_timestamp()
+        WHERE id = $1
+          AND page_ids = ARRAY[$2]::integer[]
+          AND kind = ANY($3::text[])
+          AND status = 'pending'
+          AND remote_effect_started_at IS NOT NULL
+          AND remote_terminal_result IS NULL
+          AND remote_effect_lease_lost_at IS NULL
+          AND remote_effect_lease_expires_at <= clock_timestamp()
+        RETURNING remote_effect_lease_expires_at AS lease_expires_at, remote_effect_lease_lost_at AS lost_at`,
+      [intentId, pageId, COLLAB_COMMIT_INTENT_KINDS],
+    );
+  }, LEASE_UNAVAILABLE);
+  const lost = decided.rows[0];
+  if (!lost) return false;
+  logger.warn(
+    { pageId, intentId, leaseExpiresAt: lost.lease_expires_at, lostAt: lost.lost_at },
+    'collab.commit_lease_lost',
+  );
+  return true;
+}
+
+/*
+ * The owner's renewal of a dispatch lease (#2132). A chain of attempts per
+ * intent, each started R after the previous one ended, so attempts never
+ * overlap. It is not a local operation and is never awaited by the Save: it
+ * holds no drain, takes no page lock, and nothing of the Save waits for it.
+ */
+type CollabCommitLease = {
+  intent: PageWriteIntent;
+  timer: NodeJS.Timeout | null;
+  stopped: boolean;
+};
+
+const collabCommitLeases = new Map<string, CollabCommitLease>();
+/** Renewal attempts in flight. Tracked apart from the leases: a stop deletes the lease, not its attempt. */
+const collabCommitLeaseAttempts = new Set<Promise<void>>();
+
+/**
+ * One renewal: a single-row UPDATE that takes only that row's lock and fires
+ * no trigger. No unexpired requirement: an expired lease without a recorded
+ * loss may still be renewed, because no refusal rests on it.
+ */
+function collabCommitLeaseRenewal(intent: PageWriteIntent): { text: string; values: unknown[] } {
+  return {
+    text: `UPDATE page_write_intents
+          SET remote_effect_lease_expires_at = clock_timestamp() + $3::integer * interval '1 millisecond'
+        WHERE id = $1
+          AND runtime_id = $2
+          AND status = 'pending'
+          AND kind = ANY($4::text[])
+          AND remote_effect_started_at IS NOT NULL
+          AND remote_terminal_result IS NULL
+          AND remote_effect_failed_at IS NULL
+          AND recovery_started_at IS NULL
+          AND remote_effect_lease_lost_at IS NULL`,
+    values: [intent.id, intent.runtimeId, collabCommitLeaseTtlMs(), COLLAB_COMMIT_INTENT_KINDS],
+  };
+}
+
+/** Idempotent while a chain runs, so a later media phase keeps it. After a stop, a later phase starts a new chain. */
+function startCollabCommitLeaseRenewal(intent: PageWriteIntent): void {
+  if (collabCommitLeases.has(intent.id)) return;
+  const lease: CollabCommitLease = { intent, timer: null, stopped: false };
+  collabCommitLeases.set(intent.id, lease);
+  scheduleCollabCommitLeaseRenewal(lease);
+}
+
+function scheduleCollabCommitLeaseRenewal(lease: CollabCommitLease): void {
+  if (lease.stopped) return;
+  lease.timer = setTimeout(() => {
+    lease.timer = null;
+    const attempt = renewCollabCommitLease(lease);
+    collabCommitLeaseAttempts.add(attempt);
+    void attempt.finally(() => collabCommitLeaseAttempts.delete(attempt));
+  }, collabCommitLeaseRenewMs());
+  lease.timer.unref();
+}
+
+/** Synchronous: an attempt in flight finishes and schedules nothing more. */
+function stopCollabCommitLease(lease: CollabCommitLease): void {
+  lease.stopped = true;
+  clearTimeout(lease.timer ?? undefined);
+  lease.timer = null;
+  if (collabCommitLeases.get(lease.intent.id) === lease) collabCommitLeases.delete(lease.intent.id);
+}
+
+function stopCollabCommitLeaseRenewal(intentId: string): void {
+  const lease = collabCommitLeases.get(intentId);
+  if (lease) stopCollabCommitLease(lease);
+}
+
+async function renewCollabCommitLease(lease: CollabCommitLease): Promise<void> {
+  if (lease.stopped) return;
+  const { intent } = lease;
+  const pageId = intent.pageIds[0];
+  try {
+    const statement = collabCommitLeaseRenewal(intent);
+    const renewed = await inBoundedTransaction(
+      collabCommitLeaseRenewDeadlineMs(),
+      (client) => client.query(statement.text, statement.values),
+      LEASE_UNAVAILABLE,
+    );
+    if (renewed.rowCount === 1) {
+      scheduleCollabCommitLeaseRenewal(lease);
+      return;
+    }
+  } catch (error) {
+    // Deadline, connection, lock or statement timeout: the Save is not touched.
+    logger.warn({ err: error, intentId: intent.id, pageId }, 'collab.commit_lease_renewal_failed');
+    scheduleCollabCommitLeaseRenewal(lease);
+    return;
+  }
+  // The intent no longer has a lease to renew. One read, for the log only.
+  stopCollabCommitLease(lease);
+  try {
+    const row = await inBoundedTransaction(collabCommitLeaseRenewDeadlineMs(), (client) => client.query<{
+      status: string;
+      lost_at: Date | null;
+    }>(
+      'SELECT status, remote_effect_lease_lost_at AS lost_at FROM page_write_intents WHERE id = $1',
+      [intent.id],
+    ), LEASE_UNAVAILABLE);
+    const current = row.rows[0];
+    if (current?.status === 'pending' && current.lost_at) {
+      logger.warn({ intentId: intent.id, pageId, lostAt: current.lost_at }, 'collab.commit_lease_renewal_refused');
+      return;
+    }
+    logger.debug({ intentId: intent.id, pageId, status: current?.status ?? null }, 'collab.commit_lease_renewal_ended');
+  } catch (error) {
+    logger.debug({ err: error, intentId: intent.id, pageId }, 'collab.commit_lease_renewal_ended');
+  }
+}
+
+/** The intents whose lease renewal chain runs, and the renewal attempts in flight. */
+export function _collabCommitLeaseRenewalsForTest(): { running: string[]; inFlight: number } {
+  return { running: [...collabCommitLeases.keys()], inFlight: collabCommitLeaseAttempts.size };
+}
+
+/** The exact renewal statement for `intent`, so a test can run it in a transaction it controls. */
+export function _collabCommitLeaseRenewalStatementForTest(intent: PageWriteIntent): { text: string; values: unknown[] } {
+  return collabCommitLeaseRenewal(intent);
 }
 
 type CollabCommitMarkerOutcome =
@@ -2764,7 +3035,9 @@ export type CollabCommitUnknownDeclaration = {
 /**
  * The owning runtime's own remote phase of a collaborative commit ended
  * without a terminal result. Synchronously, before the first await of the
- * caller, every fence of this process treats `intent` as unknown.
+ * caller, every fence of this process treats `intent` as unknown, and the
+ * intent's dispatch lease is no longer renewed (#2132), also for an orphaned
+ * upload continuation.
  *
  * `publishCue` must not block: once `announce` opened the gate it is repeated
  * on every background retry and once more after a late marker success.
@@ -2774,6 +3047,7 @@ export function declareCollabCommitUnknown(
   publishCue: () => void,
 ): CollabCommitUnknownDeclaration {
   localUnknownCollabCommits.add(intent.id);
+  stopCollabCommitLeaseRenewal(intent.id);
   const owner: UnknownCollabCommit = unknownCollabCommits.get(intent.id) ?? {
     intent,
     publishCue,
@@ -2808,9 +3082,10 @@ export function pageWriteIntentHoldsDrain(intentId: string): boolean {
 }
 
 /**
- * Withdraw every declaration and wait for the marker work that was in flight:
- * afterwards nothing of an earlier test publishes a cue, schedules a retry or
- * writes to PostgreSQL or Redis.
+ * Withdraw every declaration and stop every lease renewal, and wait for the
+ * marker work and renewal attempts that were in flight: afterwards nothing of
+ * an earlier test publishes a cue, schedules a retry or a renewal, or writes
+ * to PostgreSQL or Redis.
  */
 export async function _resetCollabCommitUnknownForTest(): Promise<void> {
   for (const owner of [...unknownCollabCommits.values(), ...unknownCollabCommitRuns.values()]) {
@@ -2820,7 +3095,8 @@ export async function _resetCollabCommitUnknownForTest(): Promise<void> {
   }
   unknownCollabCommits.clear();
   localUnknownCollabCommits.clear();
-  await Promise.allSettled([...unknownCollabCommitRuns.keys()]);
+  for (const lease of [...collabCommitLeases.values()]) stopCollabCommitLease(lease);
+  await Promise.allSettled([...unknownCollabCommitRuns.keys(), ...collabCommitLeaseAttempts]);
 }
 
 export async function getPageWriterRuntimeId(): Promise<string> {

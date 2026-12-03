@@ -245,6 +245,8 @@ erDiagram
         timestamptz effect_finished_at
         timestamptz remote_effect_started_at "first mutating remote phase"
         timestamptz remote_effect_failed_at "migration 160: the owner's remote phase ended without a terminal result (#2035); NULL unless remote_effect_started_at is set"
+        timestamptz remote_effect_lease_expires_at "migration 162: dispatch lease of a collaborative Save, DB clock (#2132); NULL unless remote_effect_started_at is set"
+        timestamptz remote_effect_lease_lost_at "migration 162: loss of that lease, recorded once by the first deciding process; final; removes write authority only"
         timestamptz remote_effects_completed_at "all remote phases succeeded"
         jsonb remote_terminal_result "bounded server-owned terminal identity"
         boolean cache_invalidation_pending "retry until pages/search eviction succeeds"

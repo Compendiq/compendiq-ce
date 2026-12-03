@@ -636,7 +636,15 @@ flowchart TB
   late or lost. `ConfluenceModifiedAlert` is for `not_dispatched` (or no
   field) only, the version check before dispatch, where the session really is
   still open; it is not rendered in the `commit_unknown` state, whichever of
-  the 409 and the control arrived first.
+  the 409 and the control arrived first. A Save that answers 200 after the
+  document it submitted entered a read-only state (for example
+  `commit_unknown` from the room while the request was in flight, #2132) does
+  not close that draft. The success toast appears; the banner, `Download
+  draft` and `Open current version` stay; a newly opened editor joins
+  writable if the user may still edit. `useCollabProvider` exposes the
+  document's current reason as `readOnlyReasonOf(document)` for this check,
+  read when the answer arrives; it covers every read-only reason of the
+  submitted document, not only `commit_unknown`.
 - **Carets** use a dedicated palette (`shared/lib/collab-colors.ts`), measured
   ≥3:1 on Graphite and Paper `--surface-card`. Steel and status hues are not a
   caret palette. `@tiptap/extension-collaboration-caret` — not the v2
