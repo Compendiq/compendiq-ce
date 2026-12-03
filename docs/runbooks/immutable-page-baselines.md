@@ -209,16 +209,24 @@ so a deployment with several backend processes upgrades in this order:
 
    ```sql
    SELECT count(*) FROM page_runtime_admissions
-    WHERE released_at IS NULL AND purpose = 'collab_room';
+    WHERE released_at IS NULL AND purpose IN ('collab_room', 'collab_request');
    ```
 
-   must return 0, and no `collab:active:*` key may have members. A stopped
-   process cannot finish a join that had already passed its flag check; a
-   config answer or an empty count taken while it still runs does not prove
-   that. An admission left by a stopped process is handled by the existing
-   recovery procedure (fence that runtime) and is never force-cleared. If that
-   procedure answers `runtime_termination_unverified`, the gate stays closed
-   and collaboration stays off.
+   must return 0, and no `collab:active:*` key may have members. A
+   `collab_room` admission belongs to a room; a `collab_request` admission
+   belongs to a collaborative Save request, which holds it from its snapshot
+   until it answers. One that a stopped process left means that Save was still
+   in progress. A new-version process may hold a `collab_request` admission
+   while it answers a Save; it is released when that request ends, and such a
+   Save carries a lease. A stopped process cannot finish a join that had
+   already passed its flag check, nor a Save request; a config answer or an
+   empty count taken while it still runs does not prove that. An admission
+   left by a stopped process is handled by the existing recovery procedure
+   (fence that runtime: this releases its admissions and cancels a
+   reservation that never dispatched; a dispatched one is listed by step 5)
+   and is never force-cleared. If that procedure answers
+   `runtime_termination_unverified`, the gate stays closed and collaboration
+   stays off.
 5. Run the release checks of the dispatch lease (#2132), with collaborative
    editing still off. **Check 1 (gate condition): Saves without a lease that
    still grant write authority.** A dispatched collaborative Save recorded by
@@ -275,8 +283,8 @@ with editing off, run check 1, and reconcile none of these kinds before the old
 process has stopped (check 2). Then switch editing on. Later restarts of a
 version with #2132 need no check: it leases every Save it dispatches, and a
 Save it leaves behind is covered by the lease. Release check 1 does not find
-a Save whose lease was lost (its lease is set); a downgrade has its own check
-(next paragraph).
+a Save whose lease was lost (its lease is set); a downgrade has its own
+procedure (next paragraph).
 
 **Downgrading below migration 162 (#2132).** A version without #2132 ignores
 both lease columns. It reads a pending Save whose lease was lost as in flight
@@ -284,15 +292,32 @@ both lease columns. It reads a pending Save whose lease was lost as in flight
 receipt, as no Save at all, so its pages open for editing. A version without
 #2127 also reconciles such a Save without ending the page's collaborative
 document. So before an older fleet takes collaborative editing back, every
-pending dispatched collaborative Save is settled on this version:
+pending dispatched collaborative Save is settled on this version, and no
+process may start or continue a collaborative Save after the final check.
+Switching editing off is not enough for that: it stops new joins, but a Save
+request that already holds its `collab_request` admission continues, and one
+that is still waiting for its first Confluence read reserves and dispatches
+its intent afterwards, editing off or not. Repeating the check while serving
+processes still run, or waiting a while, does not drain them.
 
 1. On this version, switch collaborative editing off and verify `GET
-   /api/collab/config` on each process (steps 1 and 2 above). Confirm with the
-   query of step 4 that no `collab_room` admission is left and that no
-   `collab:active:*` key has members, so that no Save can be started.
-2. **Downgrade check (gate condition).** This lists every pending dispatched
-   collaborative Save, every one with a recorded loss included, with or
-   without a receipt:
+   /api/collab/config` on each process (gate steps 1 and 2 above).
+2. Take every serving process of this version out of traffic and stop it.
+   Each counts as stopped only when its database sessions have ended (no
+   session of that process left in `pg_stat_activity`, as in gate step 4). A
+   stopped process can neither start nor continue a Save.
+3. Start one maintenance process of this version that takes no
+   collaboration traffic: not behind the load balancer, editing off, reached
+   by administrators directly. It fences and reconciles below, and it keeps
+   running until the older fleet replaces it.
+4. Confirm the drain with the admission query of gate step 4: no unreleased
+   `collab_room` or `collab_request` admission, and no `collab:active:*` key
+   with members. An admission that a stopped process left is released by
+   fencing that runtime with *Independently verified local termination*
+   (below), never by hand.
+5. **Downgrade check (gate condition).** While only the maintenance process
+   runs, this lists every pending dispatched collaborative Save, every one
+   with a recorded loss included, with or without a receipt:
 
    ```sql
    SELECT i.id, i.kind, i.page_ids, i.runtime_id, i.remote_effect_started_at,
@@ -307,24 +332,25 @@ pending dispatched collaborative Save is settled on this version:
       AND i.remote_effect_started_at IS NOT NULL;
    ```
 
-   It must return no row. Settle each listed intent on this version, before
-   any process is replaced: a Save whose owning process still runs may
-   complete by itself; otherwise stop that process, fence its runtime with
-   *Independently verified local termination* (below) and reconcile the
-   intent per *Reconciling a fenced intent*. For a row with
-   `recovery_started_at` set, retry the reconciliation where it was claimed;
-   do not fence a healthy reconciling runtime for it. Only the owner's
-   completion or a verified reconciliation (`reconciled_applied` or
-   `reconciled_not_applied`) settles a row.
-3. If a listed intent cannot be settled safely (the fence answers
+   It must return no row. Settle each listed intent through the maintenance
+   process: fence the owning runtime with *Independently verified local
+   termination* unless it is fenced already, and reconcile the intent per
+   *Reconciling a fenced intent*. A row with `recovery_started_at` set names
+   the runtime that claimed it: if that is a stopped serving process, fence it
+   the same way and reconcile through the maintenance process; if it is the
+   maintenance process, retry there. Only a verified reconciliation
+   (`reconciled_applied` or `reconciled_not_applied`) settles a row.
+6. If a listed intent cannot be settled safely (the fence answers
    `runtime_termination_unverified`, or a `.media` commit without a receipt
-   answers `409 intent_outcome_unrecoverable`), the gate stays closed: do not
-   switch collaborative editing on for the older fleet. Never set or clear a
-   lease, a loss or a failure marker by hand, and never force a settlement to
-   make the check pass.
-4. Only when the check returns no row, replace the processes with the older
-   version and follow that version's runbook to switch collaborative editing
-   on.
+   answers `409 intent_outcome_unrecoverable`), the gate stays closed: keep
+   collaborative editing off and do not enable the older fleet. Never set or
+   clear a lease, a loss or a failure marker by hand, and never force a
+   settlement to make the check pass.
+7. Immediately before the older fleet is enabled, while only the maintenance
+   process runs, run the admission query of gate step 4 and the downgrade
+   check once more; both must return nothing. Then replace the maintenance
+   process with the older version and follow that version's runbook to switch
+   collaborative editing on.
 
 Upgrading again later runs the release checks above once more.
 
@@ -1048,8 +1074,9 @@ accepting edits, because they could not persist them:
   deadline; the next one follows. A Save dispatched by a version without
   #2132 has no lease: it reads as in flight until its runtime is fenced or
   quiesced (release check 1 above). A downgrade below migration 162 would
-  re-open pages whose lease was lost: run the downgrade check above first,
-  which settles every pending dispatched collaborative Save on this version.
+  re-open pages whose lease was lost: follow the downgrade procedure above
+  first, which stops every serving process and settles every pending
+  dispatched collaborative Save on this version.
 - *Limits of the failure marker.* A living process that cannot reach
   PostgreSQL keeps retrying the failure marker (from 1 s, doubling to 30 s)
   and meanwhile refuses edits itself, tells the other processes over Redis

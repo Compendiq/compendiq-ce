@@ -149,8 +149,12 @@ nothing; reconciliation, fencing, quiescence, admission release and no-start
 cancellation never read them; never set or clear either by hand. Older code
 ignores a loss, so a downgrade below migration 162 first settles every pending
 dispatched collaborative Save on a version with #2132 (the runbook's
-downgrade check; release check 1 does not see a lost lease), or collaboration
-stays off.
+downgrade procedure; release check 1 does not see a lost lease), or
+collaboration stays off. Editing off does not stop a Save request that holds
+its `collab_request` admission from dispatching later: that procedure stops
+every serving process (database sessions ended) and checks from a
+maintenance process that takes no collaboration traffic. Wherever admissions
+are drain evidence, count `collab_request` as well as `collab_room`.
 Recovery requires server-observed fencing evidence, never a caller's assertion,
 a missing heartbeat or a force-clear; the dispatch lease and its loss are not
 recovery evidence. A read-only HTTP fetch needs no durable
