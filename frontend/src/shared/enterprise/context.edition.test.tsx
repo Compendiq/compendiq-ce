@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor, act } from '@testing-library/react';
+import { render, screen, waitFor, act, cleanup } from '@testing-library/react';
 import { EnterpriseProvider } from './context';
 import { useEnterprise } from './use-enterprise';
 import { _resetForTesting, _setScriptLoaderForTesting } from './loader';
@@ -354,6 +354,46 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
       expect(screen.getByTestId('p-ui').textContent).toBe('null');
       expect(screen.getByTestId('p-feature').textContent).toBe('false');
     }
+
+    it.each([
+      ['demotion', () => loginAs('a1', 'user', 'tok-a1')],
+      ['another user', () => loginAs('b2', 'user', 'tok-b2')],
+      ['logout', () => useAuthStore.getState().clearAuth()],
+    ] as const)('no render after a %s carries the previous principal\'s license, ui or feature', async (_n, change) => {
+      await mountLicensedAdmin({ nonAdmin: 'refuse', admin: 'ok' });
+      cleanup();
+      useAuthStore.getState().clearAuth();
+      loginAs('a1', 'admin', 'tok-a1');
+      const renders: Array<{ license: string | null; ui: boolean; enterprise: boolean; feature: boolean }> = [];
+      function Recorder() {
+        const { ui, license, isEnterprise, hasFeature } = useEnterprise();
+        renders.push({
+          license: license === null ? null : license.tier,
+          ui: ui !== null,
+          enterprise: isEnterprise,
+          feature: hasFeature('oidc_sso'),
+        });
+        return null;
+      }
+      render(
+        <EnterpriseProvider>
+          <Recorder />
+        </EnterpriseProvider>,
+      );
+      await waitFor(() => expect(renders.some((r) => r.ui && r.enterprise && r.feature)).toBe(true));
+      const before = renders.length;
+      act(() => {
+        change();
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      const after = renders.slice(before);
+      expect(after.length).toBeGreaterThan(0);
+      for (const r of after) {
+        expect(r).toEqual({ license: null, ui: false, enterprise: false, feature: false });
+      }
+    });
 
     it('an EE admin demoted while the edition lookup is pending shows nothing during the wait and after a failing license request', async () => {
       const ctl = await mountLicensedAdmin({ nonAdmin: 'fail', admin: 'ok' });
