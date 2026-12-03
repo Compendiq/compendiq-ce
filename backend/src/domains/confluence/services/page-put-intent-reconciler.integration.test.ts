@@ -5,18 +5,37 @@ import { join } from 'node:path';
 import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
 import { createClient, type RedisClientType } from 'redis';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { request } from 'undici';
 import type * as Undici from 'undici';
+import type { WebSocket } from 'ws';
+import * as Y from 'yjs';
+import * as decoding from 'lib0/decoding';
+import * as encoding from 'lib0/encoding';
 import {
   isDbAvailable,
   setupTestDb,
   teardownTestDb,
   truncateAllTables,
+  waitForDatabaseCondition,
 } from '../../../test-db-helper.js';
 import { isRedisAvailable } from '../../../test-redis-helper.js';
+import { withPostgresWireFault } from '../../../test-pg-wire-fault.js';
 import { getPool, query } from '../../../core/db/postgres.js';
-import { reconcilePageWriteIntent } from '../../../core/services/page-write-admission.js';
+import {
+  collabDocChannel,
+  createCollabRuntime,
+  getDefaultCollabRuntime,
+  initCollabBus,
+} from '../../../core/services/collab-room-service.js';
+import type * as CollabModule from '../../../core/services/collab-room-service.js';
+import type * as PersistModule from '../../../core/services/collab-persistence.js';
+import {
+  lockPageLifecycle,
+  pageWriteIntentHoldsDrain,
+  reconcilePageWriteIntent,
+  withPageLifecycleRead,
+} from '../../../core/services/page-write-admission.js';
 import {
   previewPageBaseline,
   setPageBaselineCreationEnabled,
@@ -66,6 +85,15 @@ async function insertUser(role: 'user' | 'admin'): Promise<string> {
   return result.rows[0]!.id;
 }
 
+interface SeededIntent {
+  intentId: string;
+  pageId: number;
+  confluenceId: string;
+  digest: string;
+  improvementId: string | null;
+  targetVersion: number | null;
+}
+
 async function seedPendingIntent(input: {
   kind:
     | 'page.ai_apply'
@@ -79,14 +107,7 @@ async function seedPendingIntent(input: {
   intendedTitle: string;
   intendedStorage: string;
   mediaImages?: CollabCommitImage[];
-}): Promise<{
-  intentId: string;
-  pageId: number;
-  confluenceId: string;
-  digest: string;
-  improvementId: string | null;
-  targetVersion: number | null;
-}> {
+}): Promise<SeededIntent> {
   const confluenceId = `conf-${sequence}-${input.kind}`;
   const page = await query<{
     id: number;
@@ -248,12 +269,86 @@ async function localPageState(pageId: number): Promise<{
   return result.rows[0]!;
 }
 
+/** A paragraph typed into a fresh document. */
+function typedDocument(text: string): Y.Doc {
+  const doc = new Y.Doc();
+  const paragraph = new Y.XmlElement('paragraph');
+  const content = new Y.XmlText();
+  content.insert(0, text);
+  paragraph.insert(0, [content]);
+  doc.getXmlFragment('default').push([paragraph]);
+  return doc;
+}
+
+/** `text` typed by a client, as the sync update frame it sends. */
+function editFrame(text: string): Uint8Array {
+  const doc = typedDocument(text);
+  try {
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, 0); // sync
+    encoding.writeVarUint(encoder, 2); // update
+    encoding.writeVarUint8Array(encoder, Y.encodeStateAsUpdate(doc));
+    return encoding.toUint8Array(encoder);
+  } finally {
+    doc.destroy();
+  }
+}
+
+/** The persisted document of an earlier collaborative session of the page. */
+async function insertCollaborativeRow(
+  pageId: number,
+  text: string,
+): Promise<{ doc_state: Buffer; doc_epoch: string }> {
+  const doc = typedDocument(text);
+  try {
+    const row = await query<{ doc_state: Buffer; doc_epoch: string }>(
+      `INSERT INTO page_collaborative_docs (page_id, doc_state, state_vector, version, updated_at)
+       VALUES ($1, $2, $3, 1, NOW())
+       RETURNING doc_state, doc_epoch::text`,
+      [pageId, Buffer.from(Y.encodeStateAsUpdate(doc)), Buffer.from(Y.encodeStateVector(doc))],
+    );
+    return row.rows[0]!;
+  } finally {
+    doc.destroy();
+  }
+}
+
+async function collaborativeRow(pageId: number): Promise<{ doc_state: Buffer; doc_epoch: string } | null> {
+  const row = await query<{ doc_state: Buffer; doc_epoch: string }>(
+    'SELECT doc_state, doc_epoch::text FROM page_collaborative_docs WHERE page_id = $1',
+    [pageId],
+  );
+  return row.rows[0] ?? null;
+}
+
+/** A socket attached straight to a runtime that records the controls and closes the server sent it. */
+function recordingSocket(): { ws: WebSocket; controls: string[]; closes: Array<{ code: number; reason: string }> } {
+  const controls: string[] = [];
+  const closes: Array<{ code: number; reason: string }> = [];
+  const ws = {
+    readyState: 1,
+    send(data: Uint8Array) {
+      const decoder = decoding.createDecoder(new Uint8Array(data));
+      if (decoding.readVarUint(decoder) !== 4) return; // control
+      const control: unknown = JSON.parse(decoding.readVarString(decoder));
+      if (typeof control === 'object' && control !== null && 'type' in control && typeof control.type === 'string') {
+        controls.push(control.type);
+      }
+    },
+    close(code?: number, reason?: string) {
+      closes.push({ code: code ?? 1005, reason: String(reason ?? '') });
+    },
+  };
+  return { ws: ws as unknown as WebSocket, controls, closes };
+}
+
 describe.skipIf(!dbAvailable || !redisAvailable)('conditional Confluence page PUT intent recovery — real PostgreSQL and Redis', () => {
   let originalActorId = '';
   let administratorId = '';
   let attachmentsDir: string;
   let cacheProducer: RedisClientType;
   let cacheObserver: RedisClientType;
+  let closeCollabBus: (() => Promise<void>) | undefined;
 
   beforeAll(async () => {
     await setupTestDb();
@@ -269,6 +364,9 @@ describe.skipIf(!dbAvailable || !redisAvailable)('conditional Confluence page PU
     cacheObserver = cacheProducer.duplicate();
     await Promise.all([cacheProducer.connect(), cacheObserver.connect()]);
     setRedisClient(cacheProducer);
+    // The reconciling pod's collaboration runtime: an applied recovery of a
+    // collaborative Save hints its rooms through it (#2127).
+    closeCollabBus = await initCollabBus(cacheProducer);
   });
 
   beforeEach(async () => {
@@ -301,6 +399,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('conditional Confluence page PU
   });
 
   afterAll(async () => {
+    await closeCollabBus?.();
     await Promise.all(
       [cacheProducer, cacheObserver]
         .filter((client) => client.isOpen)
@@ -311,6 +410,121 @@ describe.skipIf(!dbAvailable || !redisAvailable)('conditional Confluence page PU
     vi.unstubAllEnvs();
     await rm(attachmentsDir, { recursive: true, force: true });
   });
+
+  /** The messages published on the page's collaborative channel, seen on a connection of their own. */
+  async function observeDocChannel(pageId: number): Promise<unknown[]> {
+    const messages: unknown[] = [];
+    const observer = cacheProducer.duplicate();
+    await observer.connect();
+    onTestFinished(() => observer.quit().then(() => undefined));
+    await observer.subscribe(collabDocChannel(pageId), (message) => { messages.push(JSON.parse(message)); });
+    return messages;
+  }
+
+  const RETIRE_HINT = expect.objectContaining({ kind: 'tombstone', reason: 'doc_reset', hint: true });
+
+  const MEDIA_TITLE = 'Acknowledged media commit';
+  const MEDIA_STORAGE = '<ac:image><ri:attachment ri:filename="planned.png"/></ac:image><p>PUBLISHED_BY_SAVE</p>';
+
+  /** A media Save of the original actor whose upload and page update returned; its terminal response is recorded. */
+  async function seedAcknowledgedMediaIntent(): Promise<SeededIntent> {
+    const intent = await seedPendingIntent({
+      kind: 'collab.commit.confluence.media',
+      actorId: originalActorId,
+      fencedBy: administratorId,
+      expectedRemoteVersion: 5,
+      intendedTitle: MEDIA_TITLE,
+      intendedStorage: MEDIA_STORAGE,
+    });
+    await query(
+      `UPDATE page_write_intents
+          SET effect_started_at = NOW(),
+              effect_finished_at = NOW(),
+              remote_effect_started_at = NOW(),
+              remote_effects_completed_at = NOW(),
+              remote_terminal_result = $2::jsonb
+        WHERE id = $1`,
+      [
+        intent.intentId,
+        JSON.stringify({
+          accepted: true,
+          confluenceId: intent.confluenceId,
+          expectedVersion: 6,
+          observedConfluenceId: intent.confluenceId,
+          version: 6,
+          attachments: [{ accepted: true, filename: 'planned.png' }],
+        }),
+      ],
+    );
+    mockRequest.mockResolvedValueOnce(jsonResponse({
+      id: intent.confluenceId,
+      type: 'page',
+      status: 'current',
+      title: MEDIA_TITLE,
+      version: { number: 6, when: '2026-09-01T00:00:00Z' },
+      body: { storage: { value: MEDIA_STORAGE } },
+    }) as never);
+    return intent;
+  }
+
+  function reconcileMedia(intentId: string) {
+    return reconcilePageWriteIntent(intentId, {
+      actorId: administratorId,
+      reason: 'Publish the acknowledged collaborative media Save after its owner stopped',
+    });
+  }
+
+  /** Hold the page lifecycle lock until released. `waiters` counts the backends queued behind it. */
+  async function holdLifecycleLock(pageId: number): Promise<{
+    release: () => Promise<void>;
+    waiters: (count: number) => Promise<boolean>;
+  }> {
+    const holder: PoolClient = await getPool().connect();
+    await holder.query('BEGIN');
+    await lockPageLifecycle(holder, [pageId]);
+    const pid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+    let released = false;
+    const release = async (): Promise<void> => {
+      if (released) return;
+      released = true;
+      await holder.query('ROLLBACK').catch(() => undefined);
+      holder.release();
+    };
+    onTestFinished(release);
+    return {
+      release,
+      waiters: (count) => waitForDatabaseCondition(async () => {
+        const blocked = await query<{ count: string }>(
+          `SELECT COUNT(*)::text AS count FROM pg_stat_activity
+            WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))`,
+          [pid],
+        );
+        return Number(blocked.rows[0]!.count) >= count;
+      }),
+    };
+  }
+
+  /**
+   * Another backend process inside this one: fresh module instances with
+   * their own runtime id, pool and rooms (the replica of
+   * `page-write-quiescence.integration.test.ts`), on the same Redis.
+   */
+  async function anotherProcess(): Promise<{ runtime: CollabModule.CollabRuntime; persist: typeof PersistModule }> {
+    vi.resetModules();
+    // Dynamic on purpose: each replica needs fresh module instances.
+    const pg = await import('../../../core/db/postgres.js');
+    const redisCache = await import('../../../core/services/redis-cache.js');
+    const collab = await import('../../../core/services/collab-room-service.js');
+    const persist = await import('../../../core/services/collab-persistence.js');
+    vi.resetModules();
+    redisCache.setRedisClient(cacheProducer);
+    const runtime = await collab.createCollabRuntime(cacheProducer, `recovery-replica-${randomUUID()}`);
+    onTestFinished(async () => {
+      await runtime.close();
+      await pg.closePool();
+    });
+    return { runtime, persist };
+  }
 
   it.each([
     ['page.ai_apply', false],
@@ -480,7 +694,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('conditional Confluence page PU
     },
   );
 
-  it.each([undefined, 6])('recovers a collaborative commit without deleting its durable Yjs state (expected local: %s)', async (expectedLocalVersion) => {
+  it.each([undefined, 6])('recovers a collaborative commit and ends its document lineage (expected local: %s)', async (expectedLocalVersion) => {
     const expectedRemoteVersion = 5;
     const intendedTitle = 'Recovered collaborative title';
     const intendedStorage = '<p>recovered collaborative body</p>';
@@ -524,12 +738,166 @@ describe.skipIf(!dbAvailable || !redisAvailable)('conditional Confluence page PU
       embedding_dirty: true,
       image_analysis_dirty: true,
     });
-    expect(
-      (await query('SELECT 1 FROM page_collaborative_docs WHERE page_id = $1', [intent.pageId])).rows,
-    ).toHaveLength(1);
+    // The publishing transaction ended the lineage (#2127): the next room seeds from the published body.
+    expect(await collaborativeRow(intent.pageId)).toBeNull();
     expect((await query('SELECT remote_version FROM pages WHERE id = $1', [intent.pageId])).rows)
       .toEqual([{ remote_version: expectedRemoteVersion + 1 }]);
     expect((await statusAndProof(intent.intentId)).status).toBe('reconciled_applied');
+  });
+
+  describe('a recovered collaborative Save ends the document lineage (#2127)', () => {
+    it('ends the collaborative lineage when it recovers a media Save with a durable terminal result, and hints after COMMIT', async () => {
+      const intent = await seedAcknowledgedMediaIntent();
+      await insertCollaborativeRow(intent.pageId, 'Earlier collaborative document');
+      const published = await observeDocChannel(intent.pageId);
+
+      await expect(reconcileMedia(intent.intentId)).resolves.toEqual({
+        intentId: intent.intentId,
+        status: 'reconciled_applied',
+      });
+
+      expect(await collaborativeRow(intent.pageId)).toBeNull();
+      expect(await localPageState(intent.pageId)).toMatchObject({ body_storage: MEDIA_STORAGE, version: 6 });
+      await vi.waitFor(() => expect(published).toContainEqual(RETIRE_HINT), { timeout: 8_000 });
+    });
+
+    it('keeps the lineage of a media Save that never dispatched', async () => {
+      const intent = await seedPendingIntent({
+        kind: 'collab.commit.confluence.media',
+        actorId: originalActorId,
+        fencedBy: administratorId,
+        expectedRemoteVersion: 5,
+        intendedTitle: 'Undispatched media commit',
+        intendedStorage: '<ac:image><ri:attachment ri:filename="planned.png"/></ac:image>',
+      });
+      const lineage = await insertCollaborativeRow(intent.pageId, 'Collaborative document of the open session');
+
+      await expect(reconcileMedia(intent.intentId)).resolves.toEqual({
+        intentId: intent.intentId,
+        status: 'reconciled_not_applied',
+      });
+
+      const kept = await collaborativeRow(intent.pageId);
+      expect(kept?.doc_epoch).toBe(lineage.doc_epoch);
+      expect(kept?.doc_state.equals(lineage.doc_state)).toBe(true);
+    });
+
+    it('a settlement whose COMMIT acknowledgement is lost is found durable; rooms retire without a hint and local cleanup ends', async () => {
+      vi.stubEnv('COLLAB_DEFERRED_RELEASE_RETRY_MS', '200');
+      onTestFinished(() => { vi.stubEnv('COLLAB_DEFERRED_RELEASE_RETRY_MS', undefined); });
+      const intent = await seedAcknowledgedMediaIntent();
+      await insertCollaborativeRow(intent.pageId, 'Collaborative document of the open session');
+      const published = await observeDocChannel(intent.pageId);
+      // The page's room is on another process, with a pool of its own: the
+      // wire fault below never reaches the room's own transactions.
+      const other = await anotherProcess();
+      const reader = recordingSocket();
+      const writer = await other.runtime.attachSocket(intent.pageId, {
+        id: 'open-session-writer', ws: recordingSocket().ws, userId: originalActorId, writable: true,
+      });
+      expect(writer.writable).toBe(true);
+      await other.runtime.attachSocket(intent.pageId, {
+        id: 'open-session-reader', ws: reader.ws, userId: originalActorId, writable: false,
+      });
+      const room = other.runtime.getRoom(intent.pageId)!;
+      // The last writer leaves: its release waits for the page's pending Save.
+      await other.runtime.detachSocket(intent.pageId, 'open-session-writer');
+      expect(room.deferredRelease).not.toBeNull();
+
+      const lost = await withPostgresWireFault(
+        { kind: 'lose-commit-acknowledgment', onConnectionCarrying: 'DELETE FROM page_collaborative_docs' },
+        async () => { await expect(reconcileMedia(intent.intentId)).rejects.toThrow(); },
+      );
+
+      expect(lost).toBe(true);
+      // On a healthy connection the settlement is durable, with the end of the lineage and the publication.
+      expect((await statusAndProof(intent.intentId)).status).toBe('reconciled_applied');
+      expect(await collaborativeRow(intent.pageId)).toBeNull();
+      expect(await localPageState(intent.pageId)).toMatchObject({ body_storage: MEDIA_STORAGE, version: 6 });
+      // No hint was sent; the room's deferred release retry finds the lineage gone.
+      await vi.waitFor(() => expect(reader.closes).toEqual([{ code: 1001, reason: 'doc_reset' }]), { timeout: 15_000 });
+      expect(reader.controls).toContain('doc_reset');
+      expect(other.persist.isCollabLineageChanged(room.persistError)).toBe(true);
+      expect(published).not.toContainEqual(RETIRE_HINT);
+      expect(pageWriteIntentHoldsDrain(intent.intentId)).toBe(false);
+      // A retry on this runtime after the failed attempt finds the intent settled.
+      await expect(reconcileMedia(intent.intentId)).rejects.toMatchObject({
+        statusCode: 409,
+        reason: 'intent_not_pending',
+      });
+    });
+
+    it('recovery returns while its retire hint never answers, and a late hint leaves the next generation alone (regression guard)', async () => {
+      // The hint's command deadline outlasts the case.
+      vi.stubEnv('COLLAB_COMMIT_MARKER_DEADLINE_MS', '60000');
+      onTestFinished(() => { vi.stubEnv('COLLAB_COMMIT_MARKER_DEADLINE_MS', undefined); });
+      const intent = await seedAcknowledgedMediaIntent();
+      await insertCollaborativeRow(intent.pageId, 'Earlier collaborative document');
+      const withAbortSignal = cacheProducer.withAbortSignal.bind(cacheProducer);
+      const held = Promise.withResolvers<void>();
+      let attempts = 0;
+      let unanswered = 0;
+      const spy = vi.spyOn(cacheProducer, 'withAbortSignal').mockImplementation(((signal: AbortSignal) => {
+        const client = withAbortSignal(signal);
+        const publish = client.publish.bind(client);
+        client.publish = ((channel: string, message: string) => {
+          if (!message.includes('"hint":true')) return publish(channel, message);
+          attempts += 1;
+          unanswered += 1;
+          return held.promise.then(() => publish(channel, message)).finally(() => { unanswered -= 1; });
+        }) as typeof client.publish;
+        return client;
+      }) as typeof cacheProducer.withAbortSignal);
+      onTestFinished(() => {
+        held.resolve();
+        spy.mockRestore();
+      });
+
+      await expect(reconcileMedia(intent.intentId)).resolves.toEqual({
+        intentId: intent.intentId,
+        status: 'reconciled_applied',
+      });
+
+      // The recovery returned while its hint is still unanswered.
+      expect(attempts).toBe(1);
+      expect(unanswered).toBe(1);
+      expect(pageWriteIntentHoldsDrain(intent.intentId)).toBe(false);
+      // The next generation: a writable join here seeds it, and a room on pod B joins it.
+      const runtime = getDefaultCollabRuntime()!;
+      onTestFinished(() => runtime.tombstone(intent.pageId, 1001, 'test_cleanup'));
+      const local = recordingSocket();
+      expect((await runtime.attachSocket(intent.pageId, {
+        id: 'next-generation-local', ws: local.ws, userId: originalActorId, writable: true,
+      })).writable).toBe(true);
+      const nextEpoch = (await collaborativeRow(intent.pageId))!.doc_epoch;
+      expect(runtime.getRoom(intent.pageId)!.docEpoch).toBe(nextEpoch);
+      const podB = await createCollabRuntime(cacheProducer, `late-hint-peer-${randomUUID()}`);
+      onTestFinished(() => podB.close());
+      const peer = recordingSocket();
+      expect((await podB.attachSocket(intent.pageId, {
+        id: 'next-generation-peer', ws: peer.ws, userId: originalActorId, writable: true,
+      })).writable).toBe(true);
+      expect(podB.getRoom(intent.pageId)!.docEpoch).toBe(nextEpoch);
+
+      // The late hint is answered: the local recheck and pod B's receipt both
+      // read the row under the page lock, which carries the next generation.
+      const lock = await holdLifecycleLock(intent.pageId);
+      held.resolve();
+      expect(await lock.waiters(2)).toBe(true);
+      await lock.release();
+      await withPageLifecycleRead(intent.pageId, async () => undefined);
+
+      expect(unanswered).toBe(0);
+      expect(await runtime.handleInboundFrame(intent.pageId, 'next-generation-local', editFrame('LOCAL_AFTER_LATE_HINT')))
+        .toBe('ok');
+      expect(await podB.handleInboundFrame(intent.pageId, 'next-generation-peer', editFrame('PEER_AFTER_LATE_HINT')))
+        .toBe('ok');
+      expect(local.closes).toEqual([]);
+      expect(peer.closes).toEqual([]);
+      expect(local.controls).not.toContain('doc_reset');
+      expect(peer.controls).not.toContain('doc_reset');
+      expect((await collaborativeRow(intent.pageId))!.doc_epoch).toBe(nextEpoch);
+    });
   });
 
   it('keeps a proven collaborative commit pending when the original editor is deactivated', async () => {

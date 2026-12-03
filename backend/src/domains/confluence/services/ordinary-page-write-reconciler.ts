@@ -6,6 +6,8 @@ import type { PoolClient } from 'pg';
 import { confluenceToHtml, htmlToText } from '../../../core/services/content-converter.js';
 import { materializeDrawioPreviews } from '../../../core/services/drawio-previews.js';
 import { attachmentCacheDir } from '../../../core/services/attachment-store.js';
+import { invalidateCollabDocAfterBodyWrite } from '../../../core/services/collab-guard.js';
+import { hintCollabDocRetired } from '../../../core/services/collab-room-service.js';
 import { tombstoneCollabRoomAfterCommit } from '../../../core/services/collab-tombstone.js';
 import { logger } from '../../../core/utils/logger.js';
 import {
@@ -1055,6 +1057,13 @@ const reconcilePagePut: PageWriteIntentReconciler = async (client, intent) => {
   const observed = await confirmPagePublication(confluence, terminal);
   const storage = observed.body.storage.value;
   const storageDigest = createHash('sha256').update(storage).digest('hex');
+  // The publication ends the page's collaborative lineage in this transaction
+  // (#2127): a room of an older session would otherwise persist its document
+  // over the recovered body. Collab-init and the delete come before the page
+  // row lock, the order of every collab-init taker; a later failure rolls the
+  // delete back with the publication. For a draft publish the row is already
+  // gone (deleted before dispatch), so this deletes nothing.
+  await invalidateCollabDocAfterBodyWrite(pageId, client);
   const local = await client.query<{ space_key: string | null; version: number; remote_version: number | null }>(
     `SELECT space_key, version, remote_version FROM pages
       WHERE id = $1 AND confluence_id = $2 AND source = 'confluence' FOR UPDATE`,
@@ -1107,6 +1116,9 @@ const reconcilePagePut: PageWriteIntentReconciler = async (client, intent) => {
       details: { remoteEffectsCompleted: true, terminalEvidence: storageDigest },
     },
     result: { pageId, version: updated.rows[0]!.version },
+    // Started after COMMIT and never awaited: every room of the ended lineage
+    // also finds the row gone at its next boundary without it.
+    afterCommit: () => { void hintCollabDocRetired(pageId); },
   };
 };
 

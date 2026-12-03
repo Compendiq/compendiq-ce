@@ -195,7 +195,11 @@ processes upgrades in this order:
    directly, not through the load balancer, and require `enabled: false`. Stop
    a process that cannot be verified.
 3. Replace the processes. New-version processes start with the switch off and
-   accept no join.
+   accept no join. From now until step 4 is complete, reconcile no
+   `collab.commit.confluence`, `collab.commit.confluence.media` or
+   `pages.update.confluence` intent: the recovery route does not depend on the
+   editing switch, and an older process would publish the recovered body
+   without ending the page's collaborative document (#2127).
 4. Only after **every old-version process has been stopped** and its database
    sessions have ended (no session of that process left in
    `pg_stat_activity`, or its runtime fenced through the recovery procedure
@@ -220,6 +224,24 @@ processes upgrades in this order:
 During an ungated mix no guarantee is given; the mixed-version table in
 [`12-realtime-collaboration.md`](../architecture/12-realtime-collaboration.md)
 describes what to expect.
+
+**Collaborative documents left behind an applied recovery (#2127,
+informational).** A recovery that an older version applied published the
+recovered body and kept the page's collaborative document. The next writable
+join on such a page loads that older document, and its persist can overwrite
+the published body. This lists them:
+
+```sql
+SELECT i.id, i.kind, i.page_ids, i.settled_at, d.doc_epoch, d.updated_at
+  FROM page_write_intents i
+  JOIN page_collaborative_docs d ON d.page_id = i.page_ids[1]
+ WHERE i.status = 'reconciled_applied'
+   AND i.kind IN ('collab.commit.confluence', 'collab.commit.confluence.media', 'pages.update.confluence')
+   AND d.updated_at <= i.settled_at;
+```
+
+Such rows exist before and after the upgrade alike, so this is not a gate
+condition. Record the listed pages; do not delete collaborative rows by hand.
 
 ## Trust and retention boundary
 
@@ -856,7 +878,9 @@ persist them:
 - *What ends it.* Only the intent leaving `pending`: reconcile it (below).
   Nothing else clears the state and no timer does. After settlement a newly
   opened editor is writable again; tabs already on the read-only draft stay
-  there until the user opens the current version.
+  there until the user opens the current version. A reconciliation that finds
+  the Save applied also ends the page's collaborative document (#2127): the
+  next editor starts from the recovered page.
 - *How to see it.* The intent carries the failure marker
   (`remote_effect_failed_at`, migration 160):
 
@@ -911,8 +935,15 @@ persist them:
   marker is not recorded, a Save that failed between its phases keeps holding
   the drain as before.
 
-After reconciliation, rooms of the page on other runtimes persist on their
-next edit, last-writer flush or release retry. The runtime that ran the Save
+After reconciliation the outcome decides what happens to the page's open rooms
+(#2127). **Applied:** the recovery deleted the page's collaborative document in
+its publishing transaction, so every room of the page, on any runtime, is
+retired with `doc_reset` at the retire hint or at its next edit, last-writer
+flush or release retry, and never writes the old document over the recovered
+body. Readers move to a read-only draft; writers already on the
+`commit_unknown` draft keep it and get no second close. **Not applied:** rooms
+of the page on other runtimes persist on their next edit, last-writer flush or
+release retry, as before. The runtime that ran the Save
 cannot get there while it hosts a room of that page. Reconciliation needs that
 runtime fenced, and the room admission it holds behind the pending intent
 keeps it from draining. When that is all that is left on that runtime (no
@@ -1269,6 +1300,22 @@ rolled back still follows the original owner's verified-fence path. Every retry
 rechecks durable ownership and current administration. Connection loss before
 acknowledged completion fails the request and discards the broken connection,
 rather than escaping as an unhandled client-error event.
+
+A lost **settlement** acknowledgment is different: the connection drops at the
+COMMIT that settles the intent, so the request fails although the settlement,
+the local publication and, for a collaborative Save or an editor save, the end
+of the page's collaborative document can all be durable. Nothing has to be
+republished: rooms of the page find the ended document at their next boundary.
+Read the intent row instead of inferring the outcome from a retry's answer:
+
+```sql
+SELECT status, settled_at, runtime_id FROM page_write_intents WHERE id = '<intentId>';
+```
+
+A retry on the same process answers `409 intent_not_pending`, on another
+process `409 runtime_not_safely_fenced` (the claim moved the intent to the
+first process), and during a running attempt `409 intent_recovery_running`;
+none of these says whether the settlement committed.
 
 ### `local_verified`
 

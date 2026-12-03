@@ -20,7 +20,8 @@ import {
   waitForDatabaseCondition,
 } from '../../test-db-helper.js';
 import { isRedisAvailable } from '../../test-redis-helper.js';
-import { closePool, getPool, query } from '../db/postgres.js';
+import { withPostgresWireFault } from '../../test-pg-wire-fault.js';
+import { getPool, query } from '../db/postgres.js';
 import { logger } from '../utils/logger.js';
 import { collabDocChannel, createCollabRuntime } from './collab-room-service.js';
 import { getRedisClient, setRedisClient } from './redis-cache.js';
@@ -287,65 +288,11 @@ function shortMarkerTimings(deadlineMs: number, retryMs: number): void {
  * the application. Every other connection passes through untouched.
  */
 async function withLostMarkerCommitAcknowledgment(operation: () => Promise<void>): Promise<void> {
-  const originalUrl = process.env.POSTGRES_URL!;
-  const upstreamUrl = new URL(originalUrl);
-  const sockets = new Set<Socket>();
-  let dropped = false;
-  const proxy = createServer((downstream) => {
-    const upstream = createConnection({ host: upstreamUrl.hostname, port: Number(upstreamUrl.port || 5432) });
-    sockets.add(downstream);
-    sockets.add(upstream);
-    let carriesMarker = false;
-    let buffered: Buffer = Buffer.alloc(0);
-    downstream.on('data', (chunk: Buffer) => {
-      if (chunk.includes('SET remote_effect_failed_at = NOW()')) carriesMarker = true;
-      upstream.write(chunk);
-    });
-    upstream.on('data', (chunk: Buffer) => {
-      if (!carriesMarker || dropped) {
-        downstream.write(chunk);
-        return;
-      }
-      buffered = Buffer.concat([buffered, chunk]);
-      while (buffered.length >= 5) {
-        const size = 1 + buffered.readUInt32BE(1);
-        if (buffered.length < size) break;
-        const message = buffered.subarray(0, size);
-        buffered = buffered.subarray(size);
-        if (message[0] === 0x43 && message.subarray(5).toString() === 'COMMIT\0') {
-          dropped = true;
-          downstream.destroy();
-          upstream.destroy();
-          return;
-        }
-        downstream.write(message);
-      }
-    });
-    downstream.on('error', () => upstream.destroy());
-    upstream.on('error', () => downstream.destroy());
-    downstream.on('close', () => { sockets.delete(downstream); upstream.destroy(); });
-    upstream.on('close', () => { sockets.delete(upstream); downstream.destroy(); });
-  });
-  await new Promise<void>((resolve, reject) => {
-    proxy.once('error', reject);
-    proxy.listen(0, '127.0.0.1', resolve);
-  });
-  const proxyUrl = new URL(originalUrl);
-  proxyUrl.hostname = '127.0.0.1';
-  proxyUrl.port = String((proxy.address() as AddressInfo).port);
-  try {
-    await closePool();
-    process.env.POSTGRES_URL = proxyUrl.toString();
-    await operation();
-    expect(dropped).toBe(true);
-  } finally {
-    await closePool();
-    process.env.POSTGRES_URL = originalUrl;
-    for (const socket of sockets) socket.destroy();
-    await new Promise<void>((resolve, reject) => {
-      proxy.close((error) => (error ? reject(error) : resolve()));
-    });
-  }
+  const dropped = await withPostgresWireFault(
+    { kind: 'lose-commit-acknowledgment', onConnectionCarrying: 'SET remote_effect_failed_at = NOW()' },
+    operation,
+  );
+  expect(dropped).toBe(true);
 }
 
 describe.skipIf(!canRun)('unknown collaborative commit — real PostgreSQL and Redis (#2035)', () => {
