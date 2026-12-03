@@ -147,14 +147,19 @@ dispatched by a process without #2132 (NULL lease) stays so until its runtime
 is fenced or quiesced. The lease and its loss settle, cancel and release
 nothing; reconciliation, fencing, quiescence, admission release and no-start
 cancellation never read them; never set or clear either by hand. Older code
-ignores a loss, so a downgrade below migration 162 first settles every pending
-dispatched collaborative Save on a version with #2132 (the runbook's
-downgrade procedure; release check 1 does not see a lost lease), or
-collaboration stays off. Editing off does not stop a Save request that holds
-its `collab_request` admission from dispatching later: that procedure stops
-every serving process (database sessions ended) and checks from a
-maintenance process that takes no collaboration traffic. Wherever admissions
-are drain evidence, count `collab_request` as well as `collab_room`.
+ignores a loss, and code without #2127 recovers `collab.commit.confluence[.media]`,
+`pages.update.confluence` and `pages.draft.publish.confluence` without ending
+the lineage; every other kind is handled the same. So a downgrade below
+migration 162 first settles every pending intent of those four kinds,
+dispatched or not, on a version with #2132 (the runbook's downgrade
+procedure; release check 1 does not see them), or collaboration stays off.
+Editing off does not stop new ones (the Save route and the editor's page save
+ignore the switch, and a Save request holding its `collab_request` admission
+dispatches later): that procedure stops every serving process (database
+sessions ended), settles through a maintenance process that takes no user
+traffic, and runs the final checks with no process of that version running.
+Wherever admissions are drain evidence, count `collab_request` as well as
+`collab_room`.
 Recovery requires server-observed fencing evidence, never a caller's assertion,
 a missing heartbeat or a force-clear; the dispatch lease and its loss are not
 recovery evidence. A read-only HTTP fetch needs no durable

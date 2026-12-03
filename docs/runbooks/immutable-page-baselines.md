@@ -197,10 +197,12 @@ so a deployment with several backend processes upgrades in this order:
    a process that cannot be verified.
 3. Replace the processes. New-version processes start with the switch off and
    accept no join. From now until step 4 is complete, reconcile no
-   `collab.commit.confluence`, `collab.commit.confluence.media` or
-   `pages.update.confluence` intent: the recovery route does not depend on the
-   editing switch, and an older process would publish the recovered body
-   without ending the page's collaborative document (#2127).
+   `collab.commit.confluence`, `collab.commit.confluence.media`,
+   `pages.update.confluence` or `pages.draft.publish.confluence` intent (the
+   kinds whose applied recovery ends the page's collaborative document on this
+   version; the last two share one reconciler): the recovery route does not
+   depend on the editing switch, and an older process would publish the
+   recovered body without ending the page's collaborative document (#2127).
 4. Only after **every old-version process has been stopped** and its database
    sessions have ended (no session of that process left in
    `pg_stat_activity`, or its runtime fenced through the recovery procedure
@@ -286,41 +288,69 @@ Save it leaves behind is covered by the lease. Release check 1 does not find
 a Save whose lease was lost (its lease is set); a downgrade has its own
 procedure (next paragraph).
 
-**Downgrading below migration 162 (#2132).** A version without #2132 ignores
-both lease columns. It reads a pending Save whose lease was lost as in flight
-(no receipt), so its rooms accept edits again, or, once that Save has a
-receipt, as no Save at all, so its pages open for editing. A version without
-#2127 also reconciles such a Save without ending the page's collaborative
-document. So before an older fleet takes collaborative editing back, every
-pending dispatched collaborative Save is settled on this version, and no
-process may start or continue a collaborative Save after the final check.
-Switching editing off is not enough for that: it stops new joins, but a Save
-request that already holds its `collab_request` admission continues, and one
-that is still waiting for its first Confluence read reserves and dispatches
-its intent afterwards, editing off or not. Repeating the check while serving
-processes still run, or waiting a while, does not drain them.
+**Downgrading below migration 162 (#2127, #2132).** The check below is
+derived from what an older version does differently with work that is still
+pending, kind by kind:
+
+- **#2127.** On this version the applied recovery of
+  `collab.commit.confluence`, `collab.commit.confluence.media`,
+  `pages.update.confluence` and `pages.draft.publish.confluence` deletes the
+  page's collaborative document in its publishing transaction. A version
+  without #2127 publishes the recovered body and keeps that document, and the
+  next room of the page persists it over the recovered body. Only an intent
+  whose remote effect started can be recovered as applied.
+- **#2132.** On this version a pending dispatched `collab.commit.confluence`
+  or `.media` carries a lease, and a recorded loss keeps it an unknown outcome,
+  also after its receipt. A version without #2132 ignores both: such a Save
+  whose owner is gone reads as in flight (no receipt), so rooms of the page
+  accept edits, or, with a receipt, as no Save at all, so the page opens for
+  editing.
+- **Every other intent kind**, and an intent of these four kinds that never
+  started its remote effect, is fenced, cancelled, reconciled and read the
+  same way by such a version: #2127 and #2132 change nothing else that an
+  older version reads from pending work. Neither change needs anything more
+  from the work that is already settled.
+
+So a target without #2127 must not inherit any of the four kinds pending
+with a started remote effect, and a target with #2127 but without #2132 must
+not inherit either collaborative Save kind pending with a started remote
+effect. The procedure applies one stricter rule to every target below
+migration 162: when the older fleet starts, no intent of the four kinds is
+pending at all (dispatched or not, with or without a receipt, a loss, a claim
+or a fence), every one was settled on this version, and no process of this
+version can still start or continue one. A target older than the release
+before #2127 and #2132 can differ in more; the downgrade notes of every
+release in between apply too (*One-time152 Notion identity snapshot upgrade*
+forbids rolling an older binary back across that cutover at all).
+
+Switching editing off does not stop new work of these kinds: the
+collaborative Save route and the editor's page save do not depend on the
+switch, and a Save request that already holds its `collab_request`
+admission, still waiting for its first Confluence read, reserves and
+dispatches its intent afterwards. Repeating a check while serving processes
+still run, or waiting a while, does not drain them.
 
 1. On this version, switch collaborative editing off and verify `GET
    /api/collab/config` on each process (gate steps 1 and 2 above).
 2. Take every serving process of this version out of traffic and stop it.
    Each counts as stopped only when its database sessions have ended (no
    session of that process left in `pg_stat_activity`, as in gate step 4). A
-   stopped process can neither start nor continue a Save.
-3. Start one maintenance process of this version that takes no
-   collaboration traffic: not behind the load balancer, editing off, reached
-   by administrators directly. It fences and reconciles below, and it keeps
-   running until the older fleet replaces it.
-4. Confirm the drain with the admission query of gate step 4: no unreleased
-   `collab_room` or `collab_request` admission, and no `collab:active:*` key
-   with members. An admission that a stopped process left is released by
-   fencing that runtime with *Independently verified local termination*
-   (below), never by hand.
-5. **Downgrade check (gate condition).** While only the maintenance process
-   runs, this lists every pending dispatched collaborative Save, every one
-   with a recorded loss included, with or without a receipt:
+   stopped process can neither start nor continue any page write.
+3. Start one maintenance process of this version that takes no user traffic
+   at all: not behind the load balancer, editing off, reached by
+   administrators directly, and used only for the checks, fences and
+   reconciliations below. No page edit, collaborative Save, draft publication
+   or other page write goes through it.
+4. Confirm the drain with the admission query of gate step 4: its count must
+   be 0, and no `collab:active:*` key may have members. An admission that a
+   stopped process left is released by fencing that runtime with
+   *Independently verified local termination* (below), never by hand.
+5. **Downgrade check (gate condition).** Every pending intent of the four
+   kinds:
 
    ```sql
-   SELECT i.id, i.kind, i.page_ids, i.runtime_id, i.remote_effect_started_at,
+   SELECT i.id, i.kind, i.page_ids, i.runtime_id,
+          i.effect_started_at, i.remote_effect_started_at,
           i.remote_terminal_result IS NOT NULL AS has_receipt,
           i.remote_effect_failed_at, i.recovery_started_at,
           i.remote_effect_lease_expires_at, i.remote_effect_lease_lost_at,
@@ -328,29 +358,34 @@ processes still run, or waiting a while, does not drain them.
      FROM page_write_intents i
      JOIN page_writer_runtimes r ON r.runtime_id = i.runtime_id
     WHERE i.status = 'pending'
-      AND i.kind IN ('collab.commit.confluence', 'collab.commit.confluence.media')
-      AND i.remote_effect_started_at IS NOT NULL;
+      AND i.kind IN ('collab.commit.confluence', 'collab.commit.confluence.media',
+                     'pages.update.confluence', 'pages.draft.publish.confluence');
    ```
 
-   It must return no row. Settle each listed intent through the maintenance
-   process: fence the owning runtime with *Independently verified local
-   termination* unless it is fenced already, and reconcile the intent per
+   It must return no rows. Settle each listed intent through the maintenance
+   process. Fence the owning runtime with *Independently verified local
+   termination* unless it is fenced already: that fence cancels the runtime's
+   intents whose effect never started. Reconcile every other row per
    *Reconciling a fenced intent*. A row with `recovery_started_at` set names
    the runtime that claimed it: if that is a stopped serving process, fence it
    the same way and reconcile through the maintenance process; if it is the
-   maintenance process, retry there. Only a verified reconciliation
-   (`reconciled_applied` or `reconciled_not_applied`) settles a row.
+   maintenance process, retry there. Only that fence's cancellation or a
+   verified reconciliation (`reconciled_applied` or `reconciled_not_applied`)
+   settles a row.
 6. If a listed intent cannot be settled safely (the fence answers
-   `runtime_termination_unverified`, or a `.media` commit without a receipt
-   answers `409 intent_outcome_unrecoverable`), the gate stays closed: keep
-   collaborative editing off and do not enable the older fleet. Never set or
-   clear a lease, a loss or a failure marker by hand, and never force a
-   settlement to make the check pass.
-7. Immediately before the older fleet is enabled, while only the maintenance
-   process runs, run the admission query of gate step 4 and the downgrade
-   check once more; both must return nothing. Then replace the maintenance
-   process with the older version and follow that version's runbook to switch
-   collaborative editing on.
+   `runtime_termination_unverified`, or a reconciliation answers
+   `409 intent_outcome_unrecoverable`, for example a `.media` commit without a
+   receipt), the gate stays closed: keep collaborative editing off and do not
+   start the older fleet. Never set or clear a lease, a loss or a failure
+   marker by hand, and never force a settlement to make the check pass.
+7. Stop the maintenance process as well and confirm that its database
+   sessions have ended. With no process of this version running, nothing can
+   change these rows any more. Run the admission query of gate step 4 and the
+   downgrade check directly against the database: the admission count must be
+   0 and the downgrade check must return no rows. If either does not, start
+   the maintenance process again and continue at step 4. Only then start the
+   older fleet, which reads collaborative editing as off, and follow that
+   version's runbook to switch it on.
 
 Upgrading again later runs the release checks above once more.
 
@@ -382,7 +417,8 @@ SELECT i.id, i.kind, i.page_ids, i.settled_at, d.doc_epoch, d.updated_at
   FROM page_write_intents i
   JOIN page_collaborative_docs d ON d.page_id = i.page_ids[1]
  WHERE i.status = 'reconciled_applied'
-   AND i.kind IN ('collab.commit.confluence', 'collab.commit.confluence.media', 'pages.update.confluence')
+   AND i.kind IN ('collab.commit.confluence', 'collab.commit.confluence.media',
+                  'pages.update.confluence', 'pages.draft.publish.confluence')
    AND d.updated_at <= i.settled_at;
 ```
 
@@ -1075,8 +1111,8 @@ accepting edits, because they could not persist them:
   #2132 has no lease: it reads as in flight until its runtime is fenced or
   quiesced (release check 1 above). A downgrade below migration 162 would
   re-open pages whose lease was lost: follow the downgrade procedure above
-  first, which stops every serving process and settles every pending
-  dispatched collaborative Save on this version.
+  first, which stops every serving process and settles every pending intent
+  of the four lineage-ending kinds on this version.
 - *Limits of the failure marker.* A living process that cannot reach
   PostgreSQL keeps retrying the failure marker (from 1 s, doubling to 30 s)
   and meanwhile refuses edits itself, tells the other processes over Redis
