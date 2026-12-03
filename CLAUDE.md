@@ -499,6 +499,29 @@ for reads that never settle. Keep `/api/health/live` free of I/O and exempt
 from rate limiting (`config: { rateLimit: false }`); the other health probes
 do I/O and stay rate limited.
 
+**Observer streams end at shutdown (#2134).** The presence SSE and the
+bulk-progress SSE have no lifetime of their own; each registers an `end` with
+the per-app `app.shutdownStreams` registry (`core/services/shutdown-streams.ts`)
+and `buildApp()` ends them from a `preClose` hook, so `app.close()` is not held
+until `SHUTDOWN_TIMEOUT_MS`. Registration on a closing registry ends the
+stream synchronously: its cleanup must be safe to run before `register`
+returns. Never use `forceCloseConnections` or destroy sockets; request-owned
+streams (LLM SSE, embedding runs, backup download) drain (ADR-024). A
+bulk-progress stream ended this way is server-ended and never cancels its job
+(#2020).
+
+**Presence heartbeat and routine probes (#2133).** The heartbeat limit is 30
+per minute per authenticated user per process (its `keyGenerator`), not per
+address. `GET /llm/usecase-default` answers an unassigned use case with 200
+and an all-null tuple only when the caller sends `unassigned=empty` (a
+resolver failure is then a fixed 503); without the parameter the legacy
+answers are unchanged, so older bundles see no difference. CE serves the
+inactive `GET /api/client-inference/policy` behind `authenticate`; the browser
+fails closed on a malformed policy. `GET /api/admin/license` stays admin-only
+on CE: on a `community` deployment (public `login-page-config` edition) the
+SPA does not send it for logged-out or non-admin callers; an administrator
+and an enterprise or unknown edition request it as before.
+
 **Removed (do not revive): `FTS_LANGUAGE`** — the keyword-index language lives in `admin_settings.fts_language`, edited in Settings → AI Models → Retrieval; the env var was inert on every migrated instance because migration 049 seeds that row before any request, so the fallback it fed was unreachable, and a leftover value is now reported as ignored at startup. The allow-list is `FTS_LANGUAGES` in `packages/contracts` and stays **closed**: PostgreSQL has no bind-parameter form for a `regconfig`, so the chosen name is interpolated into SQL. It is not one of the Retrieval panel's nine cheap knobs — saving it re-indexes every page inside the request — and the mechanism, its transaction and its failure modes are documented where they belong, in `docs/architecture/09-flow-rag-chat.md` and `docs/ADMIN-GUIDE.md`.
 
 OIDC/SSO is EE-only.

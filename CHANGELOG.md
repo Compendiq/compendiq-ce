@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Backend shutdown no longer waits for open page-presence and bulk-progress streams (#2134).** With a page open in any browser tab, a stop or restart waited the whole shutdown deadline (`SHUTDOWN_TIMEOUT_MS`, 50 s by default) and exited with code 1 before the database pools were closed. These streams are now ended when shutdown begins, the browser reconnects by itself, and the process exits 0. A bulk job whose progress stream is ended this way keeps running. AI answer streams, embedding runs and backup downloads are still allowed to finish, as before.
+
+- **The page-presence heartbeat limit is counted per signed-in user instead of per client address (#2133).** Several users behind one address or reverse proxy shared one budget of 30 heartbeats per minute and got `429`, so presence entries could flicker. Each user now has that budget; it is shared by the user's tabs and pages.
+
+- **A default Community install no longer logs browser console errors from routine requests (#2133).** `GET /api/llm/usecase-default` answers an unassigned use case with `200` and null values when asked with `unassigned=empty` (the app does; requests without the parameter are answered as before), the Community backend answers `GET /api/client-inference/policy` with the inactive policy instead of `404`, and the app no longer sends `GET /api/admin/license` for logged-out or non-admin users on the Community edition. The license route itself is unchanged and stays administrator-only.
+
 - A vision check that receives completed inline `<think>` reasoning without a visible answer now leaves image support unconfirmed. Use Re-check to test again. An empty `stop` completion with only a separate `reasoning_content` field still counts as text-only (#2021).
 
 - **SMTP `secure` follows `SMTP_SECURE` when no `smtp_secure` row is stored (#2011).** Previously, once any other `smtp_*` row existed (for example after saving only the host), `secure` was `false` on every load even with `SMTP_SECURE=true`, so a save that did not include `secure` silently dropped implicit TLS. Behaviour change at boot: a deployment that sets `SMTP_SECURE=true`, has at least one stored `smtp_*` row and no `smtp_secure` row now connects with implicit TLS (it connected without it before). A stored `smtp_secure` row still wins in both directions; saving from the admin UI always writes it. Set the row to `false` (save with the TLS toggle off) if the server only offers STARTTLS.
