@@ -274,7 +274,59 @@ old version, switch collaborative editing off and verify `GET
 with editing off, run check 1, and reconcile none of these kinds before the old
 process has stopped (check 2). Then switch editing on. Later restarts of a
 version with #2132 need no check: it leases every Save it dispatches, and a
-Save it leaves behind is covered by the lease.
+Save it leaves behind is covered by the lease. Release check 1 does not find
+a Save whose lease was lost (its lease is set); a downgrade has its own check
+(next paragraph).
+
+**Downgrading below migration 162 (#2132).** A version without #2132 ignores
+both lease columns. It reads a pending Save whose lease was lost as in flight
+(no receipt), so its rooms accept edits again, or, once that Save has a
+receipt, as no Save at all, so its pages open for editing. A version without
+#2127 also reconciles such a Save without ending the page's collaborative
+document. So before an older fleet takes collaborative editing back, every
+pending dispatched collaborative Save is settled on this version:
+
+1. On this version, switch collaborative editing off and verify `GET
+   /api/collab/config` on each process (steps 1 and 2 above). Confirm with the
+   query of step 4 that no `collab_room` admission is left and that no
+   `collab:active:*` key has members, so that no Save can be started.
+2. **Downgrade check (gate condition).** This lists every pending dispatched
+   collaborative Save, every one with a recorded loss included, with or
+   without a receipt:
+
+   ```sql
+   SELECT i.id, i.kind, i.page_ids, i.runtime_id, i.remote_effect_started_at,
+          i.remote_terminal_result IS NOT NULL AS has_receipt,
+          i.remote_effect_failed_at, i.recovery_started_at,
+          i.remote_effect_lease_expires_at, i.remote_effect_lease_lost_at,
+          r.fenced_at IS NOT NULL AS runtime_fenced, r.quiesced_at IS NOT NULL AS runtime_quiesced
+     FROM page_write_intents i
+     JOIN page_writer_runtimes r ON r.runtime_id = i.runtime_id
+    WHERE i.status = 'pending'
+      AND i.kind IN ('collab.commit.confluence', 'collab.commit.confluence.media')
+      AND i.remote_effect_started_at IS NOT NULL;
+   ```
+
+   It must return no row. Settle each listed intent on this version, before
+   any process is replaced: a Save whose owning process still runs may
+   complete by itself; otherwise stop that process, fence its runtime with
+   *Independently verified local termination* (below) and reconcile the
+   intent per *Reconciling a fenced intent*. For a row with
+   `recovery_started_at` set, retry the reconciliation where it was claimed;
+   do not fence a healthy reconciling runtime for it. Only the owner's
+   completion or a verified reconciliation (`reconciled_applied` or
+   `reconciled_not_applied`) settles a row.
+3. If a listed intent cannot be settled safely (the fence answers
+   `runtime_termination_unverified`, or a `.media` commit without a receipt
+   answers `409 intent_outcome_unrecoverable`), the gate stays closed: do not
+   switch collaborative editing on for the older fleet. Never set or clear a
+   lease, a loss or a failure marker by hand, and never force a settlement to
+   make the check pass.
+4. Only when the check returns no row, replace the processes with the older
+   version and follow that version's runbook to switch collaborative editing
+   on.
+
+Upgrading again later runs the release checks above once more.
 
 **Migration 162 and long transactions.** Migration 162 adds two nullable
 columns, two `NOT VALID` checks and a trigger to `page_write_intents`: no
@@ -995,8 +1047,9 @@ accepting edits, because they could not persist them:
   `collab.commit_lease_renewal_failed` is a renewal that missed its 2 s
   deadline; the next one follows. A Save dispatched by a version without
   #2132 has no lease: it reads as in flight until its runtime is fenced or
-  quiesced (release check 1 above). A downgrade below migration 162 re-opens
-  pages whose lease was lost; use the gate.
+  quiesced (release check 1 above). A downgrade below migration 162 would
+  re-open pages whose lease was lost: run the downgrade check above first,
+  which settles every pending dispatched collaborative Save on this version.
 - *Limits of the failure marker.* A living process that cannot reach
   PostgreSQL keeps retrying the failure marker (from 1 s, doubling to 30 s)
   and meanwhile refuses edits itself, tells the other processes over Redis

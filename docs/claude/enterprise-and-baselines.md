@@ -146,7 +146,11 @@ receipt. A Save with neither marker nor loss reads `in_flight`, and one
 dispatched by a process without #2132 (NULL lease) stays so until its runtime
 is fenced or quiesced. The lease and its loss settle, cancel and release
 nothing; reconciliation, fencing, quiescence, admission release and no-start
-cancellation never read them.
+cancellation never read them; never set or clear either by hand. Older code
+ignores a loss, so a downgrade below migration 162 first settles every pending
+dispatched collaborative Save on a version with #2132 (the runbook's
+downgrade check; release check 1 does not see a lost lease), or collaboration
+stays off.
 Recovery requires server-observed fencing evidence, never a caller's assertion,
 a missing heartbeat or a force-clear; the dispatch lease and its loss are not
 recovery evidence. A read-only HTTP fetch needs no durable
