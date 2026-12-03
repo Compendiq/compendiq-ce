@@ -1391,6 +1391,104 @@ describe('unknown collaborative save (#2035)', () => {
     expect(screen.queryByTestId('confluence-modified-alert')).not.toBeInTheDocument();
     expect(screen.queryByText(/session is still open/)).not.toBeInTheDocument();
   });
+
+  it.each([
+    ['the commit_unknown control', (socket: Socket) => {
+      sendControl(socket, { type: 'commit_unknown' });
+      sendControl(socket, { type: 'permission_loss', reason: 'edit_permission_revoked' });
+    }],
+    ['the 1001 commit_unknown close', (socket: Socket) => socket.close(1001, 'commit_unknown')],
+    // A terminal demotion that is not commit_unknown (post-sync `document_changed`).
+    ['a post-sync doc_reset', (socket: Socket) => {
+      sendControl(socket, { type: 'doc_reset' });
+      socket.close(1001, 'doc_reset');
+    }],
+  ])('keeps the read-only draft when its own Save answers 200 after %s, and a newly opened editor is writable', async (_name, arrive) => {
+    const success = vi.spyOn(toast, 'success');
+    const commit = Promise.withResolvers<void>();
+    deferredCommit = commit.promise;
+    renderPage();
+    const socket = await joinWritableSession();
+    await pasteBodyText('Draft typed before the save was demoted');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(
+      fetchMock.mock.calls.filter(([url]) => url === '/api/pages/42/collab/commit'),
+    ).toHaveLength(1));
+
+    act(() => arrive(socket));
+    const title = await screen.findByText('This editing session is now read-only');
+    const bannerText = title.nextElementSibling?.textContent;
+    expect(bannerText).toBeTruthy();
+    expect(Socket.instances).toHaveLength(1);
+
+    // The owner's Save is never stopped: its own answer arrives after the demotion.
+    await act(async () => commit.resolve());
+    await waitFor(() => expect(success).toHaveBeenCalledTimes(1));
+    expect(success).toHaveBeenCalledWith('Page saved.');
+    await act(async () => { await Promise.resolve(); });
+
+    expect(screen.getByText('This editing session is now read-only').nextElementSibling).toHaveTextContent(bannerText!);
+    expect(screen.getByTestId('save-page-btn')).not.toHaveTextContent('Saving…');
+    expect(screen.getByRole('button', { name: 'Download draft' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Open current version' })).toBeInTheDocument();
+    const editor = document.querySelector('.ProseMirror');
+    if (!(editor instanceof HTMLElement)) throw new Error('Editor did not mount');
+    expect(editor).toHaveTextContent('Draft typed before the save was demoted');
+    expect(editor).toHaveAttribute('contenteditable', 'false');
+    expect(screen.getByTestId('save-page-btn')).toBeDisabled();
+    expect(Socket.instances).toHaveLength(1);
+
+    // Leaving the draft is the user's action; a newly opened editor is writable.
+    currentPage = { ...currentPage, title: 'Current server article' };
+    fireEvent.click(screen.getByRole('button', { name: 'Open current version' }));
+    fireEvent.click(await screen.findByTestId('confirm-dialog-confirm'));
+    await screen.findByRole('heading', { level: 1, name: 'Current server article' });
+    fireEvent.click(await screen.findByRole('button', { name: /^Edit/ }));
+    await waitFor(() => expect(Socket.instances).toHaveLength(2));
+    const reopened = Socket.instances[1]!;
+    act(() => {
+      reopened.open();
+      synchronize(reopened);
+      sendControl(reopened, { type: 'writable_admission', lifecycleRevision: '1' });
+    });
+    await waitFor(() => {
+      expect(document.querySelector('.ProseMirror')).toHaveAttribute('contenteditable', 'true');
+    });
+  });
+
+  it('closes the session on 200 after a transient disconnect that set no read-only reason', async () => {
+    const success = vi.spyOn(toast, 'success');
+    const commit = Promise.withResolvers<void>();
+    deferredCommit = commit.promise;
+    renderPage();
+    const socket = await joinWritableSession();
+    fireEvent.change(screen.getByLabelText('Page title'), {
+      target: { value: 'Saved after a connection blip' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(
+      fetchMock.mock.calls.filter(([url]) => url === '/api/pages/42/collab/commit'),
+    ).toHaveLength(1));
+
+    act(() => socket.close(1006, 'offline'));
+    await waitFor(() => expect(Socket.instances).toHaveLength(2));
+    const reconnected = Socket.instances[1]!;
+    act(() => {
+      reconnected.open();
+      synchronize(reconnected);
+      sendControl(reconnected, { type: 'writable_admission', lifecycleRevision: '1' });
+    });
+    expect(screen.queryByText('This editing session is now read-only')).not.toBeInTheDocument();
+
+    await act(async () => commit.resolve());
+    expect(await screen.findByRole('heading', {
+      level: 1,
+      name: 'Saved after a connection blip',
+    })).toBeInTheDocument();
+    expect(success).toHaveBeenCalledTimes(1);
+    expect(success).toHaveBeenCalledWith('Page saved.');
+    expect(screen.queryByLabelText('Page title')).not.toBeInTheDocument();
+  });
 });
 
 describe('Rejoin of the read-only draft after a post-sync rate_limited (#2036)', () => {
