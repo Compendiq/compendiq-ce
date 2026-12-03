@@ -191,6 +191,17 @@ describe('npm advisory floors', () => {
   it('resolves basic-ftp past the MLSD fact parsing flaw (GHSA-5pm8-86m8-9m6r)', () => {
     expect(belowFloor('basic-ftp', '6.2.4')).toEqual([]);
   });
+
+  it('installs no ws inside the unbounded automatic-pong ranges (GHSA-37g9-w4hg-h9qr)', () => {
+    // The Lighthouse CI chain keeps a ws 7 copy; the 7 and 8 lines each have their own patched release.
+    expect(inAffectedRange('ws', '8.0.0', '8.23.0')).toEqual([]);
+    expect(inAffectedRange('ws', '7.0.0', '7.5.14')).toEqual([]);
+  });
+
+  it('resolves cross-spawn past the Windows batch-file argument injection in both lockfiles (GHSA-ghv9-86vm-4v8m)', () => {
+    expect(belowFloor('cross-spawn', '7.1.0')).toEqual([]);
+    expect(belowFloor('cross-spawn', '7.1.0', sidecarLockfile)).toEqual([]);
+  });
 });
 
 /**
