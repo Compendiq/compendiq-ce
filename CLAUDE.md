@@ -54,6 +54,31 @@ own: the page's own collaborative Save failed after dispatch, so the draft is
 kept, nothing reconnects, and `writable_admission` is written only inside the
 fenced final step of the join (#2035).
 
+A dispatched collaborative Save carries a lease on the database clock
+(#2132, migration 162): the owner sets `remote_effect_lease_expires_at`
+(`clock_timestamp()` + 30 s) with the dispatch and later phase starts and
+renews it every 5 s; it never refuses its own phases. A write-authority
+decision that reads an expired lease does not refuse on the time alone: in
+its own bounded transaction it locks and checks its own runtime row, then the
+page lifecycle, then the intent row, and records
+`remote_effect_lease_lost_at` only if the intent is still pending,
+dispatched, without receipt and unrenewed; then it reads again and acts on
+what won (a receipt, settlement or renewal grants, without a cue). Only a
+committed loss establishes the lease-based `unknown`; it is final (trigger)
+and keeps the Save `unknown` while pending, also after its receipt. The lease
+and its loss remove write authority only: reconciliation, fencing,
+quiescence, admission release and no-start cancellation never read them;
+NULL (older process) reads as before. `inTransaction` and
+`inBoundedTransaction` pin READ COMMITTED (`inBoundedTransaction` also sets
+`idle_in_transaction_session_timeout` to its deadline); a transaction a
+caller opens on its own client keeps the database default. A tab whose own
+Save answers 200 after it was demoted keeps its read-only draft
+(`readOnlyReasonOf`). A collaborative Save or editor PUT recovered as applied
+deletes the page's `page_collaborative_docs` row in the publishing
+transaction (lifecycle, then collab-init) and starts `hintCollabDocRetired`
+after COMMIT without awaiting it (#2127); `not_applied` and the Save route
+keep the lineage.
+
 Source-of-truth docs:
 - ADRs → `@docs/ARCHITECTURE-DECISIONS.md`
 - Diagrams → `@docs/architecture/` (Mermaid; see its `README.md` for the code-area → diagram map)
