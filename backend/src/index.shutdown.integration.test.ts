@@ -17,7 +17,6 @@ import { createClient } from 'redis';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isDbAvailable, setupTestDb, truncateAllTables } from './test-db-helper.js';
 import { isRedisAvailable } from './test-redis-helper.js';
-import { workerRedisUrl } from './test-worker-isolation.js';
 import { query } from './core/db/postgres.js';
 import { generateAccessToken } from './core/plugins/auth.js';
 
@@ -28,12 +27,41 @@ const backendDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // fails in seconds. A healthy shutdown never comes near it.
 const CHILD_SHUTDOWN_TIMEOUT_MS = 8_000;
 
-// The real entrypoint starts BullMQ workers and schedulers. Give the child a
-// Redis logical DB of its own (above the 1..MAX_TEST_WORKERS worker slots) so
-// its queue state and embedding leases never leak into whichever test file
-// runs next in this worker's slot; it is flushed after the test.
-const CHILD_REDIS_DB = 15;
-const childRedisUrl = workerRedisUrl(process.env.REDIS_URL ?? 'redis://localhost:6379', CHILD_REDIS_DB);
+// The real entrypoint starts BullMQ workers and schedulers. The child uses this
+// worker's own Redis database (REDIS_URL, already rewritten to the slot the
+// test setup allocated and owns); no other database is touched. Only the keys
+// the child created are removed afterwards, and only once it became ready.
+const childRedisUrl = process.env.REDIS_URL ?? 'redis://localhost:6379';
+
+async function redisKeys(): Promise<Set<string>> {
+  const redis = createClient({ url: childRedisUrl });
+  redis.on('error', () => undefined);
+  await redis.connect();
+  try {
+    const keys = new Set<string>();
+    for await (const batch of redis.scanIterator({ COUNT: 500 })) {
+      for (const key of batch) keys.add(key);
+    }
+    return keys;
+  } finally {
+    await redis.quit();
+  }
+}
+
+async function deleteKeysCreatedSince(before: Set<string>): Promise<void> {
+  const redis = createClient({ url: childRedisUrl });
+  redis.on('error', () => undefined);
+  await redis.connect();
+  try {
+    const created: string[] = [];
+    for await (const batch of redis.scanIterator({ COUNT: 500 })) {
+      for (const key of batch) if (!before.has(key)) created.push(key);
+    }
+    if (created.length > 0) await redis.del(created);
+  } finally {
+    await redis.quit();
+  }
+}
 
 interface ReadyMessage {
   type: 'shutdown-handlers-ready';
@@ -47,6 +75,8 @@ function isReady(message: unknown): message is ReadyMessage {
 
 describe.skipIf(!canRun)('real process: SIGTERM with an open presence stream (#2134)', () => {
   let child: ChildProcess | null = null;
+  let keysBefore: Set<string> | null = null;
+  let childReady = false;
 
   afterEach(async () => {
     if (child && child.exitCode === null && child.signalCode === null) {
@@ -55,11 +85,9 @@ describe.skipIf(!canRun)('real process: SIGTERM with an open presence stream (#2
       await exited;
     }
     child = null;
-    const redis = createClient({ url: childRedisUrl });
-    redis.on('error', () => undefined);
-    await redis.connect();
-    await redis.flushDb();
-    await redis.quit();
+    if (childReady && keysBefore) await deleteKeysCreatedSince(keysBefore);
+    childReady = false;
+    keysBefore = null;
   });
 
   it('ends the stream cleanly and exits 0 after every shutdown step', async () => {
@@ -91,13 +119,13 @@ describe.skipIf(!canRun)('real process: SIGTERM with an open presence stream (#2
     );
     const token = await generateAccessToken({ sub: userId, username: 'sigterm_reader', role: 'user' });
 
+    keysBefore = await redisKeys();
     const spawned = fork(resolve(backendDir, 'src/index.ts'), [], {
       cwd: backendDir,
       execArgv: ['--import', 'tsx'],
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       env: {
         ...process.env,
-        REDIS_URL: childRedisUrl,
         BACKEND_PORT: '0',
         SHUTDOWN_TIMEOUT_MS: String(CHILD_SHUTDOWN_TIMEOUT_MS),
       },
@@ -120,6 +148,7 @@ describe.skipIf(!canRun)('real process: SIGTERM with an open presence stream (#2
       }),
     ]);
 
+    childReady = true;
     const res = await fetch(`http://127.0.0.1:${ready.port}/api/pages/${page.rows[0]!.id}/presence`, {
       headers: { authorization: `Bearer ${token}` },
     });
