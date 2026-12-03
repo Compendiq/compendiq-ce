@@ -817,10 +817,13 @@ delete back. After that COMMIT the recovery logs
 waiting for it: neither the hint's Redis publish nor a room's lifecycle-locked
 recheck holds the recovery. Its answer still waits, as for every recovered
 publication, for the pages/search cache invalidation that the publication
-queued (`flushPageWriteInvalidations` after COMMIT), which goes through Redis:
-a stalled Redis can delay the answer up to that delivery's deadline
-(`SHUTDOWN_TIMEOUT_MS`, 50 s by default). The recovery then answers with its
-committed outcome, and the outbox worker delivers the invalidation later.
+queued (`flushPageWriteInvalidations` after COMMIT), which goes through Redis,
+so a stalled Redis delays that answer. The delivery has a configured
+cancellation deadline (`SHUTDOWN_TIMEOUT_MS`, 50 s by default), but a Redis
+command that was already sent and is waiting for Redis's reply is not
+cancelled by it and can outlast it; no upper bound on the answer is promised.
+When the delivery fails or is cancelled, the recovery answers with its
+committed outcome and the outbox worker delivers the invalidation later.
 Without the hint every room of the old lineage still finds its row gone at
 its next boundary; a room seeded after the COMMIT
 carries the current epoch and is left alone. `reconciled_not_applied`, a Save
@@ -908,7 +911,7 @@ This is what to expect:
 | A pod without #2132 hosts sockets of a page whose Save runs on a pod with #2132 | It reads neither lease column. After the lease, and even after a recorded loss, it keeps granting write authority. If it receives the loss cue, its #2035 cue handling reads its own `in_flight` and latches the room, so it refuses until its durable read shows another intent or none; after a receipt its older reader answers `none` and the latch is cleared. This is why the gate is required |
 | A pod without #2132 or without #2127 reconciles or fences | Recovery and fencing never read the lease columns. Without #2127 the lineage is not ended (row above) |
 | Migration 162 applied while older pods run | Older code names its columns, its inserts leave both lease columns NULL, which satisfies the new checks, and its updates never name `remote_effect_lease_lost_at`, so the trigger never fires for them |
-| Downgrade to a version before migration 162 | Older code ignores a recorded loss: a pending Save whose write authority was withdrawn reads `in_flight` (no receipt) or `none` (receipt) again, and its page opens for editing on the downgraded fleet; code without #2127 also reconciles it without ending the lineage. Release check 1 does not list these Saves. The runbook's downgrade check applies instead: on this version, collaboration off and drained, and every pending dispatched collaborative Save, every one with a recorded loss included (with or without a receipt), settled by its owner's completion or a verified reconciliation before the older fleet switches collaboration on. If one cannot be settled safely, collaboration stays off. A loss or a lease is never cleared by hand |
+| Downgrade to a version before migration 162 | Older code ignores a recorded loss: a pending Save whose write authority was withdrawn reads `in_flight` (no receipt) or `none` (receipt) again, and its page opens for editing on the downgraded fleet; code without #2127 also reconciles it without ending the lineage. Release check 1 does not list these Saves, and switching editing off does not stop a Save request that already holds its `collab_request` admission from dispatching later. The runbook's downgrade procedure applies instead: collaboration off, every serving process of this version out of traffic and stopped with its database sessions ended, no unreleased `collab_room` or `collab_request` admission, and, checked while only a maintenance process of this version that takes no collaboration traffic runs, every pending dispatched collaborative Save (every one with a recorded loss included, with or without a receipt) settled by a verified reconciliation, rechecked immediately before the older fleet switches collaboration on. If one cannot be settled safely, collaboration stays off. A loss or a lease is never cleared by hand |
 | A bundle without #2132 on a pod with #2132 | Wire-compatible: no new control and no contract change, and the withdrawal and the settlement are effective for it. Only the new bundle keeps the submitting tab's demoted draft when that tab's own Save answers 200; an older bundle whose submitted document did not change still closes that draft on the 200 |
 | A pod without #2127 reconciles a collaborative Save or an editor save as applied | It publishes `pages` only and keeps the row. A room on any pod can later write the pre-Save document over the published body. The rolling-upgrade gate keeps older reconcilers idle during the mix |
 | A pod with #2127 reconciles; a room of the page on a pod with #2034 but without #2127 | Fenced by the missing row and retired with `doc_reset`, as after an inbound publication |
@@ -1165,9 +1168,9 @@ removes write authority.
   - Edits accepted before a loss can still replicate to other rooms after it.
   - The loss cue needs Redis.
   - A downgrade below migration 162 would re-open intents whose write
-    authority was withdrawn; the runbook's downgrade check settles every
-    pending dispatched collaborative Save on this version first, or keeps
-    collaboration off.
+    authority was withdrawn; the runbook's downgrade procedure stops every
+    serving process and settles every pending dispatched collaborative Save
+    on this version first, or keeps collaboration off.
   - No session-failure atomicity (*Fences*, above), as for every fence.
   - After its own Save answers 200, the submitting tab's banner still says the
     Save's result is unknown (the existing copy); the success toast says the
