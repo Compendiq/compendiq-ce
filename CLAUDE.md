@@ -155,6 +155,9 @@ Both embedding streams write through one terminal gate (#2039): a back-off of
 `processDirtyPages` (`backoff: lock_unavailable | reembed_all | other_lease`)
 ends with one `error` event carrying `alreadyProcessing: true` and a fixed
 message that names no user or holder; nothing is written after a terminal event.
+The guarantee covers an SSE response whose observer stays connected (not the
+409 pre-check, the `reset: 0` JSON answer or a disconnected observer), and a
+terminal event counts only once its write returned.
 
 The `body_text` backfill (#1965, `core/services/body-text-backfill.ts`) keeps
 the pre-#1940 `he.decode(textContent)` derivation frozen in
