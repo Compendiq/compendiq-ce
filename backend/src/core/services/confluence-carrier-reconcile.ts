@@ -42,6 +42,7 @@ import {
   type ConfluenceLinkTarget,
 } from './confluence-link.js';
 import { readConfluenceStorage, resemblesStorageName, type StorageElement } from './confluence-storage-reader.js';
+import type { StorageDerivationFeatures } from './storage-derivation.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -177,6 +178,11 @@ export interface ReconcileCarrierOptions {
   spaceKey?: string;
   /** Improve only: #1958's witnesses, one per element of `codeBlockElements` of the body of `T`. */
   codeWitnesses?: ReadonlyArray<LexerCodeText | null>;
+  /**
+   * The storage-derivation set the marked conversion derives with (#2147 r2 M4): required, so no caller converts
+   * with an implicit set. The live writers pass every feature.
+   */
+  features: StorageDerivationFeatures;
   /** Tests: another registry. */
   registry?: readonly CarrierKind[];
   /** Tests: small limits. */
@@ -1125,6 +1131,7 @@ export function reconcileConfluenceCarriers(
         tree: read.tree,
         marker: options.marker,
         limits: { marks: budget.marks, passes: budget.passes, html: 2 * budget.length, work: budget.workFactor * storage.length },
+        features: options.features,
       });
     } catch {
       return end('storage_unconvertible');

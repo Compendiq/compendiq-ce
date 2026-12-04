@@ -111,6 +111,8 @@ export function deriveVersionRestoreStorage(
     previousStorage: stored.body_storage,
     legacyTasks: hasOnlyUncarriedTasks(stored.body_html),
     derivationFeatures: features,
+    // #2147: a historical link the live storage no longer holds cannot be verified against it.
+    refuseUnverifiedLinkTargets: true,
   });
 }
 

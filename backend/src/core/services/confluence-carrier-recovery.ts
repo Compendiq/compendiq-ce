@@ -25,6 +25,7 @@ import {
   type CarrierReport,
 } from './confluence-carrier-reconcile.js';
 import { PageWriteError } from './page-write-admission.js';
+import { ALL_STORAGE_DERIVATION_FEATURES } from './storage-derivation.js';
 
 /** The writers that recover carriers (D9), as they appear in the log line. */
 export type CarrierWriter = 'put' | 'draft_publish' | 'ai_apply' | 'collab_seed';
@@ -134,6 +135,7 @@ export function reconcileStoredCarriers(input: {
     confluenceId: row.confluence_id ?? undefined,
     spaceKey: row.space_key ?? undefined,
     codeWitnesses: input.codeWitnesses,
+    features: ALL_STORAGE_DERIVATION_FEATURES,
   });
   return {
     html: result.html,

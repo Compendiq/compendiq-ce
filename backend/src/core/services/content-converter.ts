@@ -24,6 +24,7 @@ import {
   parseConfluenceLinkHref,
   refuseConfluenceStorage,
   storedLinkKeepsTarget,
+  type ConfluenceLinkKind,
 } from './confluence-link.js';
 import {
   ConfluenceStorageRefusedError,
@@ -31,6 +32,7 @@ import {
   isStorageName,
   readConfluenceStorage,
   resemblesStorageName,
+  storageElements,
   STORAGE_READER_LIMITS,
   type StorageElement,
   type StorageReaderLimits,
@@ -68,17 +70,18 @@ function stripCdata(xhtml: string): string {
 // void elements (br, img, hr, etc.) are. That means two adjacent
 // `<ri:user ... />` tags NEST: the second becomes a child of the first, and
 // text between them gets swallowed until the next matching close tag (often
-// end-of-body). See PR #314 finding #1.
+// end-of-body). See PR #314 finding #1. Every forward pass therefore rewrites
+// self-closing tags as a start and an end tag first.
 //
-// Fix: rewrite `<tag ... />` into `<tag ...></tag>` for the Confluence
-// namespaced elements that commonly appear in self-closing form and are NOT
-// meant to contain children (ri:user, ri:page, ri:attachment, ri:url,
-// ac:emoticon). This is narrow and surgical — it does not touch container
-// elements like ac:structured-macro, ac:rich-text-body, etc.
+// With the storage-derivation feature `empty-elements` (#2147) that is
+// {@link expandEmptyElements}: every non-void self-closing tag, lexed as the
+// HTML tokenizer lexes it, so the XML reader and the HTML parser read the
+// same empty elements. Without it (a restore recorded before #2147) it is
+// {@link legacyExpandLinear}, the expansion every release before wrote.
 //
 // `ac:parameter` CAN legitimately hold children (the
 // `<ac:parameter><ri:page/></ac:parameter>` that include / excerpt-include
-// use), and it is in the list anyway (#1222 review) because a *value-less*
+// use), and it is in the legacy list anyway (#1222 review) because a *value-less*
 // parameter is empty, so an XML serializer may normalise it to `<ac:parameter
 // ac:name="subtle"/>`. Unexpanded, that element swallows every following
 // parameter AND the ac:rich-text-body as its own children: the macro's
@@ -93,7 +96,7 @@ function stripCdata(xhtml: string): string {
 // written body-less and self-closing, `<ac:link ac:anchor="x" />`, and
 // unexpanded it swallowed the text after it. A link with a resource or a body
 // has children and is never written self-closing.
-const SELF_CLOSING_XHTML_TAGS = [
+const LEGACY_SELF_CLOSING_TAGS = [
   'ri:user',
   'ri:page',
   'ri:attachment',
@@ -103,18 +106,278 @@ const SELF_CLOSING_XHTML_TAGS = [
   'ac:link',
 ];
 
-function expandSelfClosingXhtmlTags(xhtml: string): string {
-  let out = xhtml;
-  for (const tag of SELF_CLOSING_XHTML_TAGS) {
-    // Match <tag ... /> (with optional whitespace before />) and rewrite into
-    // <tag ...></tag>. The attribute body is captured so attribute values
-    // containing `>` (rare for these tags) don't trip us up — Confluence
-    // attribute values are always quoted.
-    const re = new RegExp(`<${tag}((?:\\s+[^>/]*)?)\\s*/>`, 'g');
-    out = out.replace(re, `<${tag}$1></${tag}>`);
-  }
-  return out;
+/** Characters an expansion examined (#2147 work-bound seam, {@link measureStorageExpansion}). */
+interface ExpansionWork {
+  visited: number;
 }
+
+/** JavaScript's `\s`, which the legacy expression used. */
+const LEGACY_SPACE = /\s/;
+
+/**
+ * The expansion before #2147, made linear (#2147 r2 M9b). For each listed name
+ * in order it rewrites what `/<T((?:\s+[^>/]*)?)\s*\/>/g` matched into
+ * `<T$1></T>`, byte for byte: the match is the first `/` or `>` after `<T`
+ * when that is `/>`, and either nothing or white space follows the name. The
+ * expression backtracked over white space after the name (cubic in its
+ * length); here a pointer to the next `/` or `>` only moves forward, so each
+ * pass reads every character a bounded number of times. Not quote-, comment-
+ * or raw-text-aware: a `/>` inside a value ends the tag, as it always did.
+ */
+function legacyExpandLinear(xhtml: string, work?: ExpansionWork): string {
+  let s = xhtml;
+  for (const tag of LEGACY_SELF_CLOSING_TAGS) {
+    const open = `<${tag}`;
+    let out = '';
+    let copied = 0;
+    // The first `/` or `>` at or after the position last asked for (or s.length); it only moves forward.
+    let next = -1;
+    let from = 0;
+    let at = s.indexOf(open);
+    while (at >= 0) {
+      if (work) work.visited += at + open.length - from;
+      const after = at + open.length;
+      const c = s[after];
+      let end = -1;
+      if (c !== undefined && (c === '/' || LEGACY_SPACE.test(c))) {
+        if (next < after) {
+          next = after;
+          while (next < s.length && s[next] !== '/' && s[next] !== '>') next += 1;
+          if (work) work.visited += next - after + 1;
+        }
+        if (s[next] === '/' && s[next + 1] === '>') end = next;
+      }
+      if (end >= 0) {
+        out += `${s.slice(copied, end)}></${tag}>`;
+        copied = end + 2;
+        from = copied;
+      } else {
+        from = after;
+      }
+      at = s.indexOf(open, from);
+    }
+    if (work) work.visited += s.length - from;
+    s = out + s.slice(copied);
+  }
+  return s;
+}
+
+/** The HTML void elements, and the obsolete names HTML parses the same way: never expanded. */
+const HTML_VOID_ELEMENTS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr',
+  'basefont', 'bgsound', 'frame', 'keygen', 'param',
+]);
+
+/**
+ * Elements whose content the HTML parser reads as text up to their end tag:
+ * raw text and RCDATA. `noscript` is markup (JSDOM runs without scripting);
+ * `plaintext` reads the rest of the document as text and stops the scan.
+ */
+const HTML_TEXT_CONTENT_ELEMENTS = new Set(['script', 'style', 'xmp', 'iframe', 'noembed', 'noframes', 'textarea', 'title']);
+
+/** The HTML tokenizer's states inside a tag, after its name. */
+type TagState = 'beforeName' | 'name' | 'afterName' | 'beforeValue' | 'unquoted' | 'afterQuoted' | 'selfClosing';
+
+function isHtmlSpace(c: number): boolean {
+  return c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+}
+
+function isAsciiAlpha(c: number): boolean {
+  return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+}
+
+/**
+ * A start or end tag from its name (`start`), lexed as the HTML tokenizer lexes
+ * it: quoted values hold `>` and `/>`, an unquoted value holds `/`. `close` is
+ * the index of its `>` and `slash` that of the `/` of a self-closing `/>`
+ * (else -1). Null when the string ends inside the tag.
+ */
+function lexHtmlTag(s: string, start: number, work: ExpansionWork): { nameEnd: number; close: number; slash: number } | null {
+  const n = s.length;
+  let j = start;
+  while (j < n) {
+    const c = s.charCodeAt(j);
+    if (isHtmlSpace(c) || c === 0x2f || c === 0x3e) break;
+    j += 1;
+  }
+  const nameEnd = j;
+  let state: TagState = 'beforeName';
+  while (j < n) {
+    const c = s.charCodeAt(j);
+    work.visited += 1;
+    switch (state) {
+      case 'beforeName':
+      case 'afterName':
+        if (c === 0x3e) return { nameEnd, close: j, slash: -1 };
+        if (c === 0x2f) state = 'selfClosing';
+        else if (c === 0x3d && state === 'afterName') state = 'beforeValue';
+        else if (!isHtmlSpace(c)) state = 'name';
+        j += 1;
+        break;
+      case 'name':
+        if (c === 0x3e) return { nameEnd, close: j, slash: -1 };
+        if (isHtmlSpace(c)) state = 'afterName';
+        else if (c === 0x2f) state = 'selfClosing';
+        else if (c === 0x3d) state = 'beforeValue';
+        j += 1;
+        break;
+      case 'beforeValue':
+        if (c === 0x3e) return { nameEnd, close: j, slash: -1 };
+        if (c === 0x22 || c === 0x27) {
+          const end = s.indexOf(c === 0x22 ? '"' : "'", j + 1);
+          if (end < 0) return null;
+          work.visited += end - j;
+          j = end + 1;
+          state = 'afterQuoted';
+          break;
+        }
+        if (!isHtmlSpace(c)) state = 'unquoted';
+        j += 1;
+        break;
+      case 'unquoted':
+        if (c === 0x3e) return { nameEnd, close: j, slash: -1 };
+        if (isHtmlSpace(c)) state = 'beforeName';
+        j += 1;
+        break;
+      case 'afterQuoted':
+        // Anything but white space, `/` or `>` starts the next attribute (a parse error HTML tolerates).
+        if (c === 0x3e) return { nameEnd, close: j, slash: -1 };
+        if (c === 0x2f) state = 'selfClosing';
+        else state = isHtmlSpace(c) ? 'beforeName' : 'name';
+        j += 1;
+        break;
+      case 'selfClosing':
+        if (c === 0x3e) return { nameEnd, close: j, slash: j - 1 };
+        // A `/` not followed by `>` is ignored: the character is read again before an attribute name.
+        state = 'beforeName';
+        break;
+    }
+  }
+  return null;
+}
+
+/**
+ * #2147 (feature `empty-elements`): every self-closing tag the HTML parser
+ * would leave open, `<x A/>`, becomes `<x A></x>` — the element the XML reader
+ * reads as empty — in one linear pass that follows the HTML tokenizer, whose
+ * reading this feeds. Comments, bogus comments (`<?…>`, `<!…>`), end tags and
+ * the content of raw-text and RCDATA elements are copied as they are; a quoted
+ * value may hold `/>`. A void element is never expanded (`<br/>` stays one
+ * element); a self-closing raw-text or RCDATA tag is expanded and opens no
+ * text content, as XML reads it. `plaintext` is never expanded: HTML reads
+ * everything after its start tag as text, so the scan stops there, as it does
+ * inside an unterminated tag, comment or text content. Bytes outside rewritten
+ * tags are unchanged, and a listed tag the legacy expansion rewrote correctly
+ * is rewritten to the same bytes (the white space before `/` stays). Never
+ * throws. Equal trees with the XML reader are claimed only for the grammar of
+ * docs/architecture/11-content-pipeline.md (no svg/math/plaintext, HTML names
+ * only where their content model allows them); elsewhere it is best effort.
+ */
+function expandEmptyElements(s: string, work: ExpansionWork = { visited: 0 }): string {
+  const n = s.length;
+  let out = '';
+  let copied = 0;
+  let i = 0;
+  const skipTo = (needle: string, from: number): number => {
+    const at = s.indexOf(needle, from);
+    work.visited += (at < 0 ? n : at + needle.length) - from;
+    return at;
+  };
+  while (i < n) {
+    const lt = skipTo('<', i);
+    if (lt < 0) break;
+    i = lt + 1;
+    const c = s.charCodeAt(i);
+    if (c === 0x21 /* ! */ && s.startsWith('--', i + 1)) {
+      // A comment ends at `-->` or `--!>`; `<!-->` and `<!--->` end at once.
+      let p = i + 3;
+      if (s[p] === '>') { i = p + 1; continue; }
+      if (s.startsWith('->', p)) { i = p + 2; continue; }
+      let end = -1;
+      while (end < 0) {
+        const dashes = skipTo('--', p);
+        if (dashes < 0) break;
+        if (s[dashes + 2] === '>') end = dashes + 3;
+        else if (s.startsWith('!>', dashes + 2)) end = dashes + 4;
+        else p = dashes + 1;
+      }
+      if (end < 0) break;
+      i = end;
+      continue;
+    }
+    if (c === 0x21 /* ! */ || c === 0x3f /* ? */) {
+      // A doctype, a CDATA section in HTML content, an instruction: a bogus comment to the next `>`.
+      const end = skipTo('>', i);
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+    if (c === 0x2f /* / */) {
+      const d = s.charCodeAt(i + 1);
+      if (isAsciiAlpha(d)) {
+        const tag = lexHtmlTag(s, i + 1, work);
+        if (!tag) break;
+        i = tag.close + 1;
+      } else if (d === 0x3e) {
+        i += 2;
+      } else if (i + 1 < n) {
+        const end = skipTo('>', i + 1);
+        if (end < 0) break;
+        i = end + 1;
+      }
+      continue;
+    }
+    if (!isAsciiAlpha(c)) continue; // a `<` that opens no tag is text
+    const tag = lexHtmlTag(s, i, work);
+    if (!tag) break;
+    const name = s.slice(i, tag.nameEnd);
+    const lower = name.toLowerCase();
+    if (lower === 'plaintext') break;
+    i = tag.close + 1;
+    if (tag.slash >= 0) {
+      if (!HTML_VOID_ELEMENTS.has(lower)) {
+        out += `${s.slice(copied, tag.slash)}></${name}>`;
+        copied = i;
+      }
+      continue;
+    }
+    if (!HTML_TEXT_CONTENT_ELEMENTS.has(lower)) continue;
+    // Text content to `</name` followed by white space, `/` or `>`, the name in any case.
+    let end = -1;
+    let p = i;
+    while (end < 0) {
+      const candidate = skipTo('</', p);
+      if (candidate < 0) break;
+      const after = candidate + 2 + lower.length;
+      work.visited += lower.length + 1;
+      if (s.slice(candidate + 2, after).toLowerCase() === lower
+        && (after >= n || isHtmlSpace(s.charCodeAt(after)) || s[after] === '/' || s[after] === '>')) {
+        end = candidate;
+      } else {
+        p = candidate + 1;
+      }
+    }
+    if (end < 0) break;
+    i = end;
+  }
+  return copied === 0 ? s : out + s.slice(copied);
+}
+
+/**
+ * Test seam (#2147 r2 M9b): the characters each expansion examines for `s`,
+ * and the code units the divergence check compares. Every count is linear in
+ * the length of `s`; a backtracking expansion would not be.
+ */
+export function measureStorageExpansion(s: string): { newVisited: number; legacyVisited: number; compared: number } {
+  const fresh: ExpansionWork = { visited: 0 };
+  const legacy: ExpansionWork = { visited: 0 };
+  const a = expandEmptyElements(s, fresh);
+  const b = legacyExpandLinear(s, legacy);
+  return { newVisited: fresh.visited, legacyVisited: legacy.visited, compared: Math.min(a.length, b.length) + 1 };
+}
+
+/** Test seam (#2147): the two expansions, so a test can compare them with the expression they replace. */
+export const _storageExpansionsForTest = { expandEmptyElements, legacyExpandLinear } as const;
 
 // JSDOM 28 does not support CSS selectors with escaped colons for namespaced
 // elements (ac:structured-macro, ri:page, etc). getElementsByTagName works.
@@ -210,7 +473,7 @@ function getMacroName(el: Element): string {
  * `ac:parameter` is a direct child of `ac:structured-macro` by storage-format
  * schema, so scoping the lookup loses nothing legitimate — but that guarantee
  * reaches the parsed DOM only because the tag is expanded out of self-closing
- * form first (SELF_CLOSING_XHTML_TAGS above). Unexpanded, one value-less
+ * form first (expandEmptyElements; LEGACY_SELF_CLOSING_TAGS above). Unexpanded, one value-less
  * parameter makes every parameter after it a grandchild, invisible here.
  *
  * A descendant search (what this did before) let a macro read the first match
@@ -427,7 +690,7 @@ export function _confluenceToHtmlWithForTest(
   features: StorageDerivationFeatures,
   maxTaskListNesting = MAX_TASK_LIST_NESTING,
 ): string {
-  return confluenceToHtmlWith(storageXhtml, undefined, undefined, features, undefined, undefined, maxTaskListNesting);
+  return confluenceToHtmlWith(storageXhtml, undefined, undefined, features, undefined, undefined, undefined, maxTaskListNesting);
 }
 
 /**
@@ -450,6 +713,7 @@ function confluenceToHtmlWith(
   features: StorageDerivationFeatures,
   witness?: EmittedLinkWitness,
   carriers?: CarrierMarkState,
+  trace?: ExpansionTrace,
   maxTaskListNesting = MAX_TASK_LIST_NESTING,
 ): string {
   assertStorageDerivationFeatures(features);
@@ -462,7 +726,7 @@ function confluenceToHtmlWith(
       carriers.passes += 1;
     }
     const pass = confluenceToHtmlPass(
-      input, pageId, spaceKey, features, input === storageXhtml, witness, carriers, nestTasks, maxTaskListNesting,
+      input, pageId, spaceKey, features, input === storageXhtml, witness, carriers, trace, nestTasks, maxTaskListNesting,
     );
     nestTasks = pass.nestTasks;
     if (pass.macrosAfter === 0) return pass.html;
@@ -668,6 +932,24 @@ function stampCarrierSources(body: Element, state: CarrierMarkState): void {
 }
 
 /**
+ * #2147 (decision D3-B): with `empty-elements` a page whose two expansions of the first pass's input differ also
+ * recovers nothing when the legacy expansion's HTML reading differs from the storage reader's tree, so the abstain
+ * set stays the one of the release before. Charged like {@link stampCarrierSources}' own comparison.
+ */
+function assertLegacyCarrierReadingAgrees(legacyBody: Element, state: CarrierMarkState): void {
+  const xml = storageCarrierEvents(state.root.children);
+  const html = domCarrierEvents(legacyBody, null);
+  while (true) {
+    const a = xml.next();
+    const b = html.next();
+    if (a.done && b.done) return;
+    if (a.done || b.done) throw new CarrierMarkStop('storage_reading_differs');
+    chargeCarrierWork(state, 1);
+    if (a.value[0] !== b.value[0]) throw new CarrierMarkStop('storage_reading_differs');
+  }
+}
+
+/**
  * #1953 §3.3 item 3: a builder that selected `el` takes its stamp first, before it reads anything else, so no
  * value it builds can hold a stamp. A stamped element is a source only while its subtree is still the one the
  * reader read (unconsumed stamps below it are no attributes); otherwise an earlier step changed a value the
@@ -729,15 +1011,16 @@ function legacyLinkShape(link: Element): { h: string | null; x: string | null; b
 /**
  * The forward conversion of `storage` with carrier marks (#1953 §3.3), for the carrier recovery of pages synced
  * before v0.10.0 only. `tree` is the storage reader's reading of the same string; `marker` the caller's attribute
- * name (`data-cq-` and 32 hexadecimal digits), which `storage` does not spell. With every feature, like
- * {@link confluenceToHtml}, which does none of this and whose output is unchanged. Throws what the ordinary
+ * name (`data-cq-` and 32 hexadecimal digits), which `storage` does not spell. `features` is the derivation set
+ * the caller converts with (#2147 r2 M4: the live writers pass every feature; a replay passes its recorded set);
+ * with every feature the HTML is {@link confluenceToHtml}'s, which does none of this. Throws what the ordinary
  * conversion throws (a conversion that makes no progress).
  */
 export function confluenceToHtmlWithCarrierMarks(
   storage: string,
   pageId: string | undefined,
   spaceKey: string | undefined,
-  options: { tree: StorageTree; marker: string; limits: CarrierConversionLimits },
+  options: { tree: StorageTree; marker: string; limits: CarrierConversionLimits; features: StorageDerivationFeatures },
 ): CarrierMarkedConversion {
   const state: CarrierMarkState = {
     marker: options.marker,
@@ -750,7 +1033,7 @@ export function confluenceToHtmlWithCarrierMarks(
     dropped: 0,
   };
   try {
-    const html = confluenceToHtmlWith(storage, pageId, spaceKey, ALL_STORAGE_DERIVATION_FEATURES, undefined, state);
+    const html = confluenceToHtmlWith(storage, pageId, spaceKey, options.features, undefined, state);
     return {
       ok: true,
       html,
@@ -801,6 +1084,19 @@ export interface HtmlToConfluenceOptions {
    * explicit `null` is no evidence, never a fallback to `previousStorage`.
    */
   linkOrigin?: string | null;
+  /**
+   * #2147 (DESIGN.md §3, writers without a stored storage): an explicit,
+   * conservative opt-in for the writers that re-send existing page HTML a
+   * pre-#2147 reading may have corrupted, with no storage that could prove
+   * it: page relocation, and a version restore (whose live storage may no
+   * longer hold the link). With `empty-elements`, an outgoing link to a page,
+   * an attachment or an anchor whose primary target holds its own element's
+   * closing tag (`></ri:page>`, `></ri:attachment>`, `></ac:link>`, what the
+   * legacy expansion injected) is refused (`unverified-link-target`) unless
+   * today's reading of `linkOrigin` emits that very link. A genuine target
+   * can hold those characters: it is refused too. Never set for creation.
+   */
+  refuseUnverifiedLinkTargets?: boolean;
 }
 
 /**
@@ -1315,7 +1611,7 @@ function convertTaskListsBeforeNesting(doc: Document): void {
  * of DOM calls, not of runtime (see convertTaskLists).
  */
 export function measureTaskListConversion(storageXhtml: string): TaskListConversionWork {
-  const doc = new JSDOM(`<body>${expandSelfClosingXhtmlTags(stripCdata(storageXhtml))}</body>`, {
+  const doc = new JSDOM(`<body>${expandEmptyElements(stripCdata(storageXhtml))}</body>`, {
     contentType: 'text/html',
   }).window.document;
   const work: TaskListConversionWork = { depth: 0, visited: 0, moved: 0 };
@@ -1329,7 +1625,8 @@ export function measureTaskListConversion(storageXhtml: string): TaskListConvers
  * when `undefined` (the first pass), decided here (see confluenceToHtmlWith).
  * The other steps gated on a storage-derivation feature read `derivationHas`
  * on this pass's set (#1953): the link kinds of #1955 are read only with
- * `link-kinds`; `cell-align` (#1956).
+ * `link-kinds`; `cell-align` (#1956); the expansion of self-closing tags is
+ * {@link expandEmptyElements} only with `empty-elements` (#2147).
  */
 function confluenceToHtmlPass(
   storageXhtml: string,
@@ -1339,6 +1636,7 @@ function confluenceToHtmlPass(
   firstPass: boolean,
   witness: EmittedLinkWitness | undefined,
   carriers: CarrierMarkState | undefined,
+  trace: ExpansionTrace | undefined,
   nestTasks: boolean | undefined,
   maxTaskListNesting: number,
 ): ConfluenceConversionPass {
@@ -1348,12 +1646,28 @@ function confluenceToHtmlPass(
   // D21 (review r7, R28): the reader reads the stored string itself, before its CDATA is turned into text.
   const kept = firstPass && derivationHas(features, 'link-kinds') ? keepXmlLinkValues(storageXhtml, witness?.marker) : null;
   if (kept && witness) witness.links = kept.links;
-  const preprocessed = expandSelfClosingXhtmlTags(stripCdata(kept ? kept.storage : storageXhtml));
+  const stripped = stripCdata(kept ? kept.storage : storageXhtml);
+  const emptyElements = derivationHas(features, 'empty-elements');
+  const preprocessed = emptyElements ? expandEmptyElements(stripped) : legacyExpandLinear(stripped);
+  // #2147 r3 §3 (review r4 m4-1): this pass's input, as it is parsed, read with both expansions. JSDOM serialises a
+  // raw `>` in a value, so a later pass's input can spell `/>` where the stored string did not: checked every pass.
+  let legacyExpanded: string | undefined;
+  if (emptyElements && (trace || (carriers && firstPass))) {
+    legacyExpanded = legacyExpandLinear(stripped);
+    if (trace && legacyExpanded !== preprocessed) trace.divergentPasses.push(trace.passes);
+  }
+  if (trace) trace.passes += 1;
   const dom = new JSDOM(`<body>${preprocessed}</body>`, { contentType: 'text/html' });
   const doc = dom.window.document;
   forwardDerivationStepForTest?.(doc, features);
-  // #1953: a marked conversion proves its sources on the first parse, before any step below changes it.
-  if (carriers && firstPass) stampCarrierSources(doc.body, carriers);
+  // #1953: a marked conversion proves its sources on the first parse, before any step below changes it. With
+  // `empty-elements` (#2147 D3-B), also on the legacy expansion's parse when the two expansions differ.
+  if (carriers && firstPass) {
+    if (legacyExpanded !== undefined && legacyExpanded !== preprocessed) {
+      assertLegacyCarrierReadingAgrees(new JSDOM(`<body>${legacyExpanded}</body>`, { contentType: 'text/html' }).window.document.body, carriers);
+    }
+    stampCarrierSources(doc.body, carriers);
+  }
   // #1957 (decisions D13a, D13b): the first pass decides on the tree it just
   // parsed, before anything moves; later passes keep that decision. The count
   // is syntactic (taskListNesting: every editor and raw task list by
@@ -1529,6 +1843,7 @@ function confluenceToHtmlPass(
       : confluenceLinkAnchor(link, features);
     if (replacement) {
       if (witness) witnessEmittedLink(witness, link, replacement[0] as Element);
+      if (trace?.emissions) traceEmittedLink(trace.emissions, link, replacement[0] as Element);
       if (legacy) markCarrier(replacement[0] as Element, carriers!, { k: 'link', n: source!, ...legacy });
       link.replaceWith(...replacement);
       continue;
@@ -2445,14 +2760,32 @@ export function htmlToConfluence(html: string, options: HtmlToConfluenceOptions 
   const storedLinks = (): StoredLinkWitness => (stored ??= witnessStoredLinks(linkOrigin!, features));
   /** The carriers of the outgoing links of the five #1955 kinds, checked at the end (D19). */
   const carriers: string[] = [];
+  // #2147 r3: with `empty-elements`, every outgoing link carrier is checked against the stored storage's readings
+  // (`stale`); with the opt-in `refuseUnverifiedLinkTargets`, a #1748 target that holds its own element's closing
+  // tag is refused unless today's reading of the stored storage emits that very link.
+  const emptyElements = derivationHas(features, 'empty-elements');
+  const outgoing: string[] = [];
+  const signed: string[] = [];
   for (const a of doc.querySelectorAll(linkAnchors)) {
     const acLink = confluenceLinkElement(a, options.derivationFeatures);
     if (!acLink) continue;
     const carrier = linkKinds && linkOrigin ? confluenceLinkCarrierOf(a) : null;
     const kind = carrier === null ? undefined : parseConfluenceLinkHref(carrier)?.kind;
     if (carrier !== null && kind !== undefined && !CONFLUENCE_LINK_KINDS_1748.includes(kind)) carriers.push(carrier);
+    if (emptyElements && (linkOrigin || options.refuseUnverifiedLinkTargets)) {
+      const sent = confluenceLinkCarrierOf(a);
+      if (sent !== null && linkOrigin) outgoing.push(sent);
+      if (sent !== null && options.refuseUnverifiedLinkTargets && holdsClosingTagSignature(sent)) signed.push(sent);
+    }
     a.replaceWith(acLink);
   }
+  const checkLinks = (): void => {
+    for (const carrier of carriers) storedLinks().check(carrier);
+    for (const carrier of outgoing) storedLinks().stale(carrier);
+    for (const carrier of signed) {
+      if (!linkOrigin || !storedLinks().emits(carrier)) refuseConfluenceStorage('unverified-link-target');
+    }
+  };
 
   // #1956: `allocateTaskIds` above already validated `options.derivationFeatures`.
   if (derivationHas(options.derivationFeatures, 'cell-align')) cellAlignToStyle(doc);
@@ -2463,14 +2796,15 @@ export function htmlToConfluence(html: string, options: HtmlToConfluenceOptions 
   try {
     written = finishStorage(doc, linkOrigin, linkKinds, (element) => storedLinks().shown(element));
   } catch (error) {
-    if (!(error instanceof ConfluenceStorageRefusedError)) for (const carrier of carriers) storedLinks().check(carrier);
+    if (!(error instanceof ConfluenceStorageRefusedError)) checkLinks();
     throw error;
   }
   // Owner decision D19, coordinator decision D20 (#1955, reviews r5 R24, r6 R25/R26): a link of a #1955 kind that
   // carries a carrier the forward pass emitted from a stored link is written with that link's XML target, or the
   // write is refused here, before any effect. It runs last so that every cheaper refusal, the work limit of the
-  // `ri:url` judgement first, is decided before the forward pass over the stored storage runs (W5).
-  for (const carrier of carriers) storedLinks().check(carrier);
+  // `ri:url` judgement first, is decided before the forward pass over the stored storage runs (W5). The #2147
+  // checks run at the same points, after D19.
+  checkLinks();
   return written;
 }
 
@@ -2575,12 +2909,151 @@ function witnessEmittedLink(witness: EmittedLinkWitness, acLink: Element, a: Ele
   witness.emissions.push({ carrier: built.carrier, faithful: stored !== undefined && storedLinkKeepsTarget(stored, built), stored });
 }
 
-/** What the forward pass over a page's stored storage tells a write-back about its stored links of the five kinds. */
+/**
+ * #2147 r3: what a forward conversion records about its expansions. Every pass whose two expansions of its own
+ * input differ is listed in `divergentPasses` (counted from 0); this is checked only with `empty-elements`. With
+ * `emissions`, every link the link loop emits is recorded too.
+ */
+interface ExpansionTrace {
+  passes: number;
+  readonly divergentPasses: number[];
+  readonly emissions?: LinkEmissionTrace;
+}
+
+/** The links a forward conversion emitted, of every kind, each with the stored occurrence it was read from. */
+interface LinkEmissionTrace {
+  /** The attribute {@link markLinkOccurrences} put on each stored `ac:link` start tag. */
+  readonly occurrence: string;
+  /** The attribute each emitted `<a>` carries: its index in `tied`, so clones keep their emission. */
+  readonly marker: string;
+  /** Per emission, the index of its stored occurrence, or null when its `ac:link` carried no mark. */
+  readonly tied: Array<number | null>;
+}
+
+function emissionTrace(occurrence: string): ExpansionTrace & { emissions: LinkEmissionTrace } {
+  return { passes: 0, divergentPasses: [], emissions: { occurrence, marker: `data-cq-emitted-link-${randomBytes(8).toString('hex')}`, tied: [] } };
+}
+
+function traceEmittedLink(trace: LinkEmissionTrace, acLink: Element, a: Element): void {
+  const occurrence = acLink.getAttribute(trace.occurrence);
+  a.setAttribute(trace.marker, String(trace.tied.length));
+  trace.tied.push(occurrence !== null && /^\d+$/.test(occurrence) ? Number(occurrence) : null);
+}
+
+/** Each emitted link still in `result` (the D20 survival rule): the carrier it now carries and its occurrence. */
+function survivingLinks(result: Document, trace: LinkEmissionTrace): Array<readonly [carrier: string, occurrence: number | null]> {
+  const found: Array<readonly [string, number | null]> = [];
+  for (const a of result.querySelectorAll(`a[${trace.marker}]`)) {
+    const index = Number(a.getAttribute(trace.marker));
+    const carrier = confluenceLinkCarrierOf(a);
+    if (carrier === null || !Number.isInteger(index) || index < 0 || index >= trace.tied.length) continue;
+    found.push([carrier, trace.tied[index]!]);
+  }
+  return found;
+}
+
+/**
+ * #2147 r3 §1: `storage` with ` marker="k"` right after the name of the start tag of every `ac:link` the storage
+ * reader reads, `k` its index in document order — the mechanism {@link keepXmlLinkValues} marks a #1955 link with.
+ * Marked before either expansion, so the legacy rewrite cannot move a mark. The text holds no `<`, `>`, `/` or
+ * unbalanced quote and follows the name, so neither expansion reads the tag otherwise. Null when the reader cannot
+ * read the string (not well-formed, or past a limit): no occurrence can be told then.
+ */
+function markLinkOccurrences(storage: string, marker: string): string | null {
+  if (!/<ac:link\b/i.test(storage)) return storage;
+  const read = readConfluenceStorage(storage);
+  if (!read.ok) return null;
+  let out = '';
+  let at = 0;
+  let k = 0;
+  for (const element of storageElements(read.tree)) {
+    if (element.name.toLowerCase() !== 'ac:link') continue;
+    const cut = element.tag[0] + 1 + element.name.length;
+    out += `${storage.slice(at, cut)} ${marker}="${k}"`;
+    at = cut;
+    k += 1;
+  }
+  return out + storage.slice(at);
+}
+
+/** Test seam (#2147 r3 §4): {@link markLinkOccurrences}, for the inertness check over a corpus. */
+export const _markLinkOccurrencesForTest = markLinkOccurrences;
+
+/**
+ * #2147 r3 §1, the set U. Run only when some pass of today's reading of `storage` read its input otherwise with the
+ * legacy expansion (review r4 m4-1: otherwise every reading is today's and the guard is skipped). Every `ac:link`
+ * the reader reads is marked, and the marked string is read with `features` and with the same set without
+ * `empty-elements`. A surviving legacy emission is unsafe unless today's reading of its stored occurrence emits
+ * exactly that one carrier; one tied to no occurrence (an `ac:link` HTML reads inside a processing instruction,
+ * every emission of storage the reader cannot read) is unsafe. Clones keep their emission, so they keep their
+ * occurrence; one occurrence's carrier never vouches for another's.
+ */
+function unsafeLegacyCarriers(storage: string, features: StorageDerivationFeatures): Set<string> {
+  const occurrence = `data-cq-link-occurrence-${randomBytes(8).toString('hex')}`;
+  const marked = markLinkOccurrences(storage, occurrence);
+  const read = (input: string, set: StorageDerivationFeatures): Array<readonly [string, number | null]> => {
+    const trace = emissionTrace(occurrence);
+    const html = confluenceToHtmlWith(input, undefined, undefined, set, undefined, undefined, trace);
+    return survivingLinks(new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document, trace.emissions);
+  };
+  const unsafe = new Set<string>();
+  const legacy = read(marked ?? storage, new Set([...features].filter((feature) => feature !== 'empty-elements')));
+  if (marked === null) {
+    for (const [carrier] of legacy) unsafe.add(carrier);
+    return unsafe;
+  }
+  const today = new Map<number, Set<string>>();
+  for (const [carrier, at] of read(marked, features)) {
+    if (at === null) continue;
+    const set = today.get(at) ?? new Set<string>();
+    set.add(carrier);
+    today.set(at, set);
+  }
+  for (const [carrier, at] of legacy) {
+    const emitted = at === null ? undefined : today.get(at);
+    if (emitted?.size !== 1 || !emitted.has(carrier)) unsafe.add(carrier);
+  }
+  return unsafe;
+}
+
+/** The primary target of a #1748 kind that holds its own element's closing tag: what the legacy expansion injected. */
+const CLOSING_TAG_SIGNATURE: Partial<Record<ConfluenceLinkKind, string>> = {
+  page: '></ri:page>',
+  attachment: '></ri:attachment>',
+  anchor: '></ac:link>',
+};
+
+function holdsClosingTagSignature(carrier: string): boolean {
+  const link = parseConfluenceLinkHref(carrier);
+  if (!link) return false;
+  const signature = CLOSING_TAG_SIGNATURE[link.kind];
+  return signature !== undefined && link.value.includes(signature);
+}
+
+/** What the forward pass over a page's stored storage tells a write-back about its stored links. */
 interface StoredLinkWitness {
   /** Refuse the write when an outgoing link carrying `carrier` would change a stored link's XML target (D19). */
   check(carrier: string): void;
   /** Whether the stored link-like element reached the editor as a link (D21 fallback, review r8 R32). */
   shown(element: StorageElement): boolean;
+  /** #2147 r3: refuse the write when an outgoing link carries a carrier in U (`changed-link-target`). */
+  stale(carrier: string): void;
+  /** #2147: whether today's reading of the stored storage emits a link, still in its result, carrying `carrier`. */
+  emits(carrier: string): boolean;
+  /** Test seam: what the #2147 checks read, U computed as `stale` computes it. */
+  inspect(): StoredLinkReadings;
+}
+
+/** What the #2147 checks of a write-back read from its stored storage (test seam). */
+export interface StoredLinkReadings {
+  /** The passes of today's reading whose two expansions differ. */
+  divergentPasses: readonly number[];
+  /** U: the carriers a pre-#2147 reading gives that today's does not vouch for. */
+  unsafe: string[];
+  /** The carriers of the links today's reading emits that survive. */
+  emitted: string[];
+  /** How many times the legacy reading ran (0 or 1). */
+  legacyReadings: number;
 }
 
 /**
@@ -2593,17 +3066,24 @@ interface StoredLinkWitness {
  * and it is refused alike, logged `ambiguous`. Storage the reader knows is not well-formed is not checked. `shown`
  * holds the stored links that have an occurrence (by their tag in the stored string): any other stored link, one
  * a macro discarded with its parameter for instance, never was a link in the editor and is no source.
+ *
+ * #2147 r3: with `empty-elements` the same reading also records whether any pass's two expansions differ and the
+ * carriers it emits, of every kind; the D19 verdicts read neither. `stale` refuses a carrier in U
+ * ({@link unsafeLegacyCarriers}, computed the first time it is asked and only when some pass differed), logged
+ * `ambiguous` when today's reading emits that carrier too.
  */
 function witnessStoredLinks(storage: string, features: StorageDerivationFeatures): StoredLinkWitness {
   const marker = `data-cq-stored-link-${randomBytes(8).toString('hex')}`;
   const witness: EmittedLinkWitness = { marker, links: [], emissions: [] };
-  const html = confluenceToHtmlWith(storage, undefined, undefined, features, witness);
+  const trace = derivationHas(features, 'empty-elements') ? emissionTrace(`data-cq-unmarked-${randomBytes(8).toString('hex')}`) : undefined;
+  const html = confluenceToHtmlWith(storage, undefined, undefined, features, witness, undefined, trace);
   const { links } = witness;
   const occurrences = new Map<string, { faithful: boolean; unfaithful: boolean }>();
   const shown = new Set<number>();
+  let parsed: Document | undefined;
+  const result = (): Document => (parsed ??= new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document);
   if (typeof links !== 'string' || isStorageLimitStop(links)) {
-    const result = new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document;
-    for (const a of result.querySelectorAll(`a[${marker}]`)) {
+    for (const a of result().querySelectorAll(`a[${marker}]`)) {
       const emission = witness.emissions[Number(a.getAttribute(marker))];
       const carrier = confluenceLinkCarrierOf(a);
       if (!emission || carrier === null) continue;
@@ -2614,6 +3094,15 @@ function witnessStoredLinks(storage: string, features: StorageDerivationFeatures
       occurrences.set(carrier, verdict);
     }
   }
+  const emitted = new Set<string>(trace ? survivingLinks(result(), trace.emissions).map(([carrier]) => carrier) : []);
+  let unsafe: Set<string> | undefined;
+  let legacyReadings = 0;
+  const unsafeCarriers = (): Set<string> => {
+    if (unsafe) return unsafe;
+    if (!trace || trace.divergentPasses.length === 0) return (unsafe = new Set());
+    legacyReadings += 1;
+    return (unsafe = unsafeLegacyCarriers(storage, features));
+  };
   const reason = typeof links === 'string' ? links : 'changed-link-target';
   return {
     check: (carrier) => {
@@ -2621,7 +3110,22 @@ function witnessStoredLinks(storage: string, features: StorageDerivationFeatures
       if (verdict?.unfaithful) refuseConfluenceStorage(reason, verdict.faithful ? 'ambiguous' : undefined);
     },
     shown: (element) => shown.has(element.tag[0]),
+    stale: (carrier) => {
+      if (unsafeCarriers().has(carrier)) refuseConfluenceStorage('changed-link-target', emitted.has(carrier) ? 'ambiguous' : undefined);
+    },
+    emits: (carrier) => emitted.has(carrier),
+    inspect: () => ({
+      divergentPasses: trace?.divergentPasses ?? [],
+      unsafe: [...unsafeCarriers()],
+      emitted: [...emitted],
+      legacyReadings,
+    }),
   };
+}
+
+/** Test seam (#2147 r3 §4): what the #2147 checks of a write-back over `storage` with `features` read. */
+export function _storedLinkReadingsForTest(storage: string, features: StorageDerivationFeatures): StoredLinkReadings {
+  return witnessStoredLinks(storage, features).inspect();
 }
 
 /**
