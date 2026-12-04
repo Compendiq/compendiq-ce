@@ -369,8 +369,9 @@ its client's `error` for the whole checkout, discards a client whose
 connection failed or that could not roll back, and rejects with a
 non-connection `DatabaseError` (e.g. `23505`) first, else the captured
 connection error. Refresh answers 401 only for `RefreshTokenRejectedError`
-(a `jose` rejection of the HS256-pinned verifier, malformed `typ`/`sub`/
-`jti`/`family` claims checked before SQL, unknown JTI, missing or deactivated
+(a malformed compact JWS checked before the verifier, a `jose` rejection of
+the HS256-pinned verifier, malformed `typ`/`sub`/`jti`/`family` claims
+checked before SQL, unknown JTI, missing or deactivated
 user, reuse); any other error is the masked 500, with no cookie set and
 nothing revoked by the route. The OIDC exchange handler is not changed.
 In the SPA every request that presents or sets the

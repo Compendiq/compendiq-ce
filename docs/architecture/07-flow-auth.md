@@ -157,15 +157,6 @@ holds the user's row lock (`SELECT … FROM users … FOR NO KEY UPDATE`):
   an exhausted pool in front of a healthy server counts. The deadline codes
   above keep precedence and stay `refresh_busy`; authentication (class `28`)
   and TLS failures and every other error are not in it.
-- **Only the token is a reason for `401` (#2154).** The route answers `401`
-  for `RefreshTokenRejectedError` alone: a `jose` rejection of the verifier
-  (pinned to `HS256`), a `typ` other than `rt+jwt`, a `sub`, `jti` or
-  `family` that is not a UUID (checked before any query), an unknown JTI, a
-  missing or deactivated user, and reuse. Any other error (the secret cannot
-  be obtained, a database error that is not a lost connection) is rethrown
-  and becomes the global handler's masked `500`; the route sets or clears no
-  cookie and revokes nothing (what the failed transaction committed is
-  governed by the unknown-commit caveat below).
 
   This answer is deliberately not `refresh_busy`. That code promises "rolled
   back, safe to retry", and one answer here covers two outcomes the server
@@ -180,6 +171,20 @@ holds the user's row lock (`SELECT … FROM users … FOR NO KEY UPDATE`):
   on this path. The SPA handles it as any unmarked `5xx` (below): it keeps
   the session and does not present the cookie again in the same document; an
   explicit reload once the database is back starts a new attempt.
+- **No cookie (unchanged).** A request without a `kb_refresh` cookie answers
+  `401 No refresh token` before anything else runs.
+- **Only a presented token is a reason for `401 Invalid refresh token`
+  (#2154).** The route answers it for `RefreshTokenRejectedError` alone: a
+  cookie that is not a well-formed compact JWS (three non-empty, unpadded
+  base64url segments; checked before the verifier, which would otherwise throw
+  a plain `TypeError` for non-ASCII input), a `jose` rejection of the verifier
+  (pinned to `HS256`), a `typ` other than `rt+jwt`, a `sub`, `jti` or `family`
+  that is not a UUID (checked before any query), an unknown JTI, a missing or
+  deactivated user, and reuse. Any other error (the secret cannot be obtained,
+  another verifier fault, a database error that is not a lost connection) is
+  rethrown and becomes the global handler's masked `500`; the route sets or
+  clears no cookie and revokes nothing (what the failed transaction committed
+  is governed by the unknown-commit caveat above).
 
 ### Client-side token refresh
 
