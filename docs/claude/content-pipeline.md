@@ -137,8 +137,8 @@ of its resource as XML does (`keepXmlLinkValues`: the storage reader finds the
 tags; `&lang;`/`&rang;`, C1 numeric references and literal TAB/LF/CR are spelled
 so HTML reads XML's value); text and the #1748 kinds keep the HTML values, as
 before #1955. Where the reading of a stored link of the five kinds still differs
-(a literal `/>` in a quoted value, folded attribute names, a panel re-parsing
-its body so CR becomes LF), a write that would publish it with another target
+(folded attribute names, a panel re-parsing its body so CR becomes LF; a
+literal `/>` in a quoted value only without #2147's `empty-elements`), a write that would publish it with another target
 than the stored XML one is refused before any effect (422 `changed-link-target`,
 owner decisions D19/D21, coordinator decision D20). The verdict is the real
 forward pass's: the writer runs it over the stored storage with the tags the
@@ -414,6 +414,41 @@ Every other writer passes no set and derives with all features. The digest
 proves the derived storage and the effective title, not the historical row: the
 route compares the row's id, title and HTML before the provider PUT.
 
+**Self-closing tags are expanded as HTML lexes them (#2147, feature
+`empty-elements`).** Every forward pass rewrites each non-void self-closing
+tag `<x …/>` as `<x …></x>` (`expandEmptyElements`, one linear pass following
+the HTML tokenizer) so the HTML parser reads the empty element the storage
+reader reads: a quoted value may hold `/>`, and a self-closing toc, `<p/>` or
+any other name no longer swallows its siblings. Comments, `<?…>`/`<!…>`, end
+tags and raw-text/RCDATA content are copied as they are; `plaintext` is never
+expanded (the scan stops there). Tree equality is claimed only for the grammar
+of `docs/architecture/11-content-pipeline.md` (no svg/math/plaintext, HTML
+names only where their content model allows them); elsewhere it is best effort
+and the reading comparisons decide. A restore recorded without the feature
+uses `legacyExpandLinear`, the old seven-name expansion made linear with
+identical bytes (the old expression was cubic on white space after a name).
+With the feature and a stored storage (`previousStorage`/`linkOrigin`), every
+outgoing link of all eight kinds is checked against the stored page's two
+readings, per stored `ac:link` occurrence (design r3): only when some pass's
+two expansions of its own input differ is every `ac:link` the reader reads
+marked and the storage read again with the legacy expansion; a legacy carrier
+of an occurrence is unsafe unless today's reading of that occurrence emits
+exactly it, and one tied to no occurrence (a link HTML reads inside a
+processing instruction, storage the reader cannot read or stopped at a limit)
+is unsafe too. An outgoing unsafe carrier is refused with `changed-link-target`
+(logged `ambiguous` when today's reading also emits it). So `body_html` a
+pre-#2147 reading cut is refused until the page is re-synced; a value unsafe
+for one occurrence and faithful for another stays refused (edit the link in
+Confluence). D19 is unchanged and independent of this check. Page relocation
+and version restore also set `refuseUnverifiedLinkTargets`: a page, attachment
+or anchor link whose primary target holds its own element's closing tag
+(`></ri:page>`, `></ri:attachment>`, `></ac:link>`) is refused
+(`unverified-link-target`) unless today's reading of the live storage emits
+that link; a genuine target spelled so is refused too (conservative). Create
+and Enterprise AI review do not set it. Not healed: blocks a pre-fix reading
+already swallowed from `body_html` (after a self-closing toc, say) are still
+missing there, and a save before the next sync deletes them upstream.
+
 **Carrier recovery matcher (#1953).** A page synced
 before #1748/#1749/#1750 has a `body_html` without link targets, macro
 parameters and emoticons while its `body_storage` holds them.
@@ -435,8 +470,9 @@ that ends in another block excepted), with a key unique in each document, and
 the target element holds no carrier of its own. Everything else abstains and
 is counted by kind and reason, names and numbers only; the function logs
 nothing and never throws. What it cannot recover, by design: storage the two
-readings read differently anywhere (a self-closing toc, `<p/>`, a #1955 link
-kind or a page link whose title holds `/` with a body), task lists that are
+readings read differently anywhere (a #1955 link kind with a body; and, kept by
+#2147 decision D3-B, storage whose legacy expansion reads otherwise, such as a
+self-closing toc, `<p/>` or a page link whose title holds `/`), task lists that are
 not flat, a container whose child blocks changed, white space the target
 changed around an emoticon, repeated blocks, emoticon-only blocks outside an
 unchanged table grid, and the #1955 link

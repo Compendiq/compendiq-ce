@@ -132,9 +132,29 @@ any change to the existing conflict policy.
 - `<ri:user/>` is emitted by Confluence in self-closing form. Because we
   parse storage XHTML with JSDOM in `text/html` mode (void-element rules
   apply), adjacent self-closing `<ri:user/>` tags would nest and swallow
-  surrounding text. The forward path pre-expands self-closing
-  `ri:user` / `ri:page` / `ri:attachment` / `ri:url` / `ac:emoticon`
-  tags into explicit close-tag form before parsing.
+  surrounding text. The forward path pre-expands self-closing tags into
+  explicit close-tag form before parsing. With the storage-derivation
+  feature `empty-elements` (#2147) that is every non-void self-closing tag,
+  lexed as the HTML tokenizer lexes it (`expandEmptyElements`, one linear
+  pass): a quoted value may hold `/>` or `>`; comments, `<?…>`/`<!…>`, end
+  tags and the content of `script`, `style`, `xmp`, `iframe`, `noembed`,
+  `noframes`, `textarea` and `title` are copied as they are; a self-closing
+  one of those is expanded and opens no text content; `plaintext` is never
+  expanded and the scan stops there (HTML reads the rest as text). An
+  unterminated quote, tag, comment or text content leaves the rest as it is;
+  nothing throws. Supported grammar, where the HTML tree equals the storage
+  reader's: storage the reader reads `ok`, no `svg`, `math` or `plaintext`,
+  and HTML names only where their content model allows them (no flow element
+  in `p`, no table part outside a table, nothing else directly in
+  `table`/`tbody`/`tr`/`select`, no `html`/`head`/`body`/`frameset`). Outside
+  it the expansion is best effort and the reading comparisons decide (#1953
+  `storage_reading_differs`, D19, the #2147 stale check). A restore recorded
+  without the feature uses `legacyExpandLinear`: the seven names `ri:user`,
+  `ri:page`, `ri:attachment`, `ri:url`, `ac:emoticon`, `ac:parameter`,
+  `ac:link`, with the bytes the old expression `<T((?:\s+[^>/]*)?)\s*/>`
+  wrote (a `/>` in a value ends the tag), made linear: that expression
+  backtracked cubically over white space after a name (14.9 s for 4,000
+  spaces) on every sync conversion.
 - Confluence's canonical on-disk shape for a mention is
   `<ac:link><ri:user .../></ac:link>`. The forward `ac:link` handler
   detects a nested `ri:user` and unwraps the link, delegating to the
@@ -173,10 +193,11 @@ any change to the existing conflict policy.
   byte for byte. The carrier is always written (`{}` for an element without
   attributes); a span without one, or whose carrier is not a JSON object,
   was not made by the forward pass and writes its label as text rather than
-  an emoticon with no identity. An emoticon whose attribute value holds `/` escapes the
-  self-closing expansion above, opens as an element and swallows what follows
-  it; the forward pass moves that content back out behind the placeholder
-  (it used to be deleted with the element). Attribute names are those the
+  an emoticon with no identity. Without `empty-elements` (#2147), an emoticon
+  whose attribute value holds `/` escapes the legacy self-closing expansion
+  above, opens as an element and swallows what follows it; the forward pass
+  moves that content back out behind the placeholder (it used to be deleted
+  with the element). Attribute names are those the
   HTML parser reports, lowercased; every known Confluence attribute is
   lowercase. Only `body_html` converted after #1750 holds the placeholders: a
   page synced earlier gets them when its body is next re-derived from
@@ -243,8 +264,9 @@ any change to the existing conflict policy.
   (it lives in a space that is not synced, say). The incremental `LIKE` scan
   has a pattern for each shape, the encoded one escaped for `%` and `_`. A
   self-closing anchor link (`<ac:link ac:anchor="x" />`) is expanded like
-  `ri:page`; one whose value holds `/` or `>` moves what it swallowed back
-  out. Clicking these links in Compendiq does not navigate (non-goal).
+  `ri:page`, with `empty-elements` also when its value holds `/>` or `>`;
+  under the legacy expansion one whose value holds `/` or `>` moves what it
+  swallowed back out. Clicking these links in Compendiq does not navigate (non-goal).
   A link whose body is an image (#1954) rides on the block image node: `href`,
   and for a navigable `ri:url` the class carrier as `linkClass`, read from the
   enclosing `<a>` under the Link mark's `isAllowedUri` (and
@@ -365,7 +387,8 @@ any change to the existing conflict policy.
   `url`, end of name). After a repair the string is serialised and read again;
   the second reading is the one that counts, and it must show the same text
   as the first. `ConfluenceStorageRefusedError` (`not-well-formed`,
-  `too-large`, `too-deep`, `too-many-nodes`, `unapproved-link`) is thrown:
+  `too-large`, `too-deep`, `too-many-nodes`, `unapproved-link`; the link
+  checks below add `changed-link-target` and `unverified-link-target`) is thrown:
   - when the string may hold a `url` element and cannot be read. It is left
     as it was only when a lexical scan accounts for all of it (comments, CDATA
     sections, processing instructions, end tags, start tags with quoted
@@ -423,9 +446,9 @@ any change to the existing conflict policy.
   space (XML's attribute normalisation). Those are the places where the two
   readings of a well-formed attribute value differ in spelling. They are not
   the only way a target can change: the HTML reading of the whole page can
-  still differ (a literal `/>` inside a quoted value that the self-closing
-  expansion takes for the end of the element, two attribute names HTML folds
-  into one), and so can a later step of the forward pass (a panel serialises
+  still differ (two attribute names HTML folds into one; without #2147's
+  `empty-elements` also a literal `/>` inside a quoted value that the legacy
+  self-closing expansion takes for the end of the element), and so can a later step of the forward pass (a panel serialises
   and re-parses its body before its links are read, so a CR in a title is an
   LF in the carrier). So every writer checks at write time (owner decisions
   D19/D21, coordinator decision D20): it runs the forward pass itself over the
@@ -454,9 +477,8 @@ any change to the existing conflict policy.
   storage stopped at a limit has no XML target to keep and is refused with the
   limit as the reason; storage known not to be well-formed is read and written
   with the HTML values, as before #1955, and is not checked. Text, bodies and the three
-  #1748 kinds keep the HTML values, as the base commit read them
-  (pre-existing; the `/>` case applies to them too and is left to a
-  follow-up).
+  #1748 kinds keep the HTML values, as the base commit read them; the `/>`
+  case is fixed by #2147 (below).
   The whole change is the storage-derivation feature `link-kinds` (#1953): a
   version restore reserved before it, or under a profile without it, derives
   the bytes of the base commit and never meets the judgement. Owner decision
@@ -498,6 +520,50 @@ any change to the existing conflict policy.
   text; they come back only with its next sync from Confluence (a re-sync).
   No Save and no restore turns that text back into a link: #1953 does not
   recover these five kinds.
+- **Stale link carriers (#2147, design r3).** With `empty-elements` and a
+  stored storage (`previousStorage` or `linkOrigin`), every outgoing link of
+  all eight kinds is also checked against the stored page per occurrence. The
+  write-back's own reading of the stored storage (the D19 run) records, for
+  each pass, whether `legacyExpandLinear` and `expandEmptyElements` of that
+  pass's own input differ (JSDOM serialises a raw `>` in a value, so a later
+  pass can spell `/>` where the stored string did not). When none differs the
+  readings are today's and nothing more is done. Otherwise every `ac:link`
+  start tag the storage reader reads in the stored string gets a random
+  occurrence attribute after its name (the `keepXmlLinkValues` mechanism,
+  before either expansion; inert to both, pinned over the corpus), and the
+  marked string is read twice, with the write-back's set and with the same
+  set without `empty-elements`; each emitted `<a>` is tied to the occurrence
+  of its `ac:link` and only those still in the completed result count (the
+  D20 rule, clones keep their emission). The unsafe set U holds every legacy
+  carrier of an occurrence unless today's reading of that occurrence emits
+  exactly that one carrier, and every legacy carrier tied to no occurrence (an
+  `ac:link` HTML reads inside a processing instruction; every emission of
+  storage the reader cannot read or stopped at a limit). An outgoing link
+  carrying a carrier in U is refused (`changed-link-target`, logged
+  `ambiguous` when today's reading also emits it), after D19 and at the same
+  points. Consequences: `body_html` a pre-#2147 reading cut is refused until
+  the page is re-synced, then the faithful target saves; a carrier unsafe for
+  one occurrence and faithful for another stays refused before and after a
+  re-sync (remedy: edit the link in Confluence); unreadable or limit-stopped
+  storage whose expansions differ refuses every such link. D19 verdicts are
+  computed as before and do not read this check. Recorded sets without the
+  feature run none of it.
+- **Unverified link targets (#2147, opt-in).** Page relocation and version
+  restore re-send existing page HTML that a pre-#2147 reading may have cut,
+  and no stored storage can show it (relocation has none; a restored version's
+  link may be gone from the live storage). They set
+  `refuseUnverifiedLinkTargets`: with `empty-elements`, a link to a page, an
+  attachment or an anchor whose primary target (`ri:content-title`,
+  `ri:filename`, `ac:anchor`; never a secondary attribute) holds its own
+  element's closing tag (`></ri:page>`, `></ri:attachment>`, `></ac:link>`,
+  what the legacy expansion injected) is refused with `unverified-link-target`
+  unless today's reading of the live storage emits that link. A genuine target
+  spelled so is refused too: the remedy is a re-sync where that re-derives the
+  page, otherwise editing the link in Confluence. Create, the ordinary
+  writers and Enterprise AI review do not set it. Not healed by any of this:
+  blocks a pre-fix reading already swallowed from `body_html` (after a
+  self-closing toc, say) are missing there, and a save before the page's next
+  sync deletes them upstream.
 - `confluenceToHtml` terminates only when `body_html` contains no raw
   `ac:structured-macro` (#1438). Each pass uses static DOM snapshots, so
   replacing an outer macro can clone a nested macro after that nested macro's
@@ -535,7 +601,8 @@ any change to the existing conflict policy.
   inside `include` / `excerpt-include` is unaffected — it is read by walking
   `ri:page`, not by name. The fix corrects new conversions only; a stolen value
   already baked into stored `body_html` stays until that page is re-synced.
-- **`ac:parameter` is in the self-closing pre-expansion list** (#1222 review),
+- **`ac:parameter` is expanded from self-closing form** (every name with
+  `empty-elements`; in the legacy list since the #1222 review),
   and the rule above depends on it. "Direct child by schema" is only a *DOM*
   guarantee once the tag closes: a value-less parameter is empty, so an XML
   serializer may write `<ac:parameter ac:name="subtle"/>`, and under the HTML
