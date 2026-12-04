@@ -201,7 +201,9 @@ function classifyApplyResponse(status: number, body: unknown, route: ApplyRoute)
 
 function csvCell(raw: string): string {
   const escaped = raw.length > 0 && FORMULA_PREFIXES.includes(raw[0]!) ? `'${raw}` : raw;
-  return /[",\n\r]/.test(escaped) ? `"${escaped.replace(/"/g, '""')}"` : escaped;
+  // `\x22` is `"`: a quote character inside a regex literal desyncs the
+  // quote-aware scanner of flat-components.test.ts for the rest of the file.
+  return /[\x22,\n\r]/.test(escaped) ? '"' + escaped.replace(/\x22/g, '""') + '"' : escaped;
 }
 
 function passwordsCsv(entries: BulkUserImportTemporaryPassword[]): string {
