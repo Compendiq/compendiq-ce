@@ -61,6 +61,8 @@ import {
   BulkUserImportApplyResponseSchema,
   BulkUserImportHandoverResponseSchema,
   BulkUserImportInvitationHandoverSchema,
+  BulkUserImportPreviewResponseSchema,
+  SettingsResponseSchema,
   type BulkUserImportHandoverResponse,
   type BulkUserImportPreviewResponse,
   type BulkUserImportTemporaryPassword,
@@ -79,14 +81,38 @@ const LEGACY_ROUTE = '/admin/users/bulk/import';
 const HANDOVER_ROUTE = '/admin/users/bulk/import/v2';
 type ApplyRoute = typeof LEGACY_ROUTE | typeof HANDOVER_ROUTE;
 
-/** Pre-write 400 codes the overlay documents for the apply routes. */
-const KNOWN_APPLY_REFUSALS: Record<string, true> = {
-  invalid_request: true,
-  invalid_csv: true,
-  too_many_rows: true,
-  too_many_invitations: true,
-  client_reload_required: true,
+/**
+ * The pre-write 400 refusals each apply route really produces, with the
+ * fields its body carries (CE-01, EE-03). A known code on the other route, or
+ * without exactly these fields, is not a refusal this route sends.
+ */
+type RefusalShape = 'detail' | 'detail+message';
+const ROUTE_REFUSALS: Record<ApplyRoute, Record<string, RefusalShape>> = {
+  [LEGACY_ROUTE]: {
+    invalid_request: 'detail',
+    invalid_csv: 'detail',
+    too_many_rows: 'detail',
+    client_reload_required: 'detail+message',
+  },
+  [HANDOVER_ROUTE]: {
+    invalid_request: 'detail',
+    invalid_csv: 'detail',
+    too_many_rows: 'detail',
+    too_many_invitations: 'detail+message',
+  },
 };
+
+/**
+ * The authenticated GET the session preflight sends, and the fields of its
+ * answer that prove it came from that endpoint (a sign-in page, an empty 2xx
+ * or other JSON does not carry them).
+ */
+const SESSION_PREFLIGHT_PATH = '/settings';
+const SessionPreflightSchema = SettingsResponseSchema.pick({
+  hasConfluencePat: true,
+  selectedSpaces: true,
+  confluenceEnabled: true,
+});
 
 /** Fastify's own route-not-found body: an older overlay without `/v2`. */
 const HANDOVER_ROUTE_NOT_FOUND_MESSAGE = `Route POST:/api${HANDOVER_ROUTE} not found`;
@@ -162,24 +188,24 @@ function classifyApplyResponse(status: number, body: unknown, route: ApplyRoute)
       message: 'Bulk user operations require an Enterprise licence with this feature enabled. Nothing was imported.',
     };
   }
-  if (
-    status === 400
-    && envelope !== null
-    && typeof envelope.error === 'string'
-    && KNOWN_APPLY_REFUSALS[envelope.error] === true
-    && (envelope.message === undefined || typeof envelope.message === 'string')
-    && (envelope.detail === undefined || typeof envelope.detail === 'string')
-  ) {
-    if (envelope.error === 'client_reload_required') {
-      return { kind: 'refused', message: 'This page is out of date. Reload the page, then import the file again. Nothing was imported.' };
+  if (status === 400 && envelope !== null && typeof envelope.error === 'string') {
+    const shape = Object.hasOwn(ROUTE_REFUSALS[route], envelope.error)
+      ? ROUTE_REFUSALS[route][envelope.error]
+      : undefined;
+    const keys = Object.keys(envelope).sort().join(',');
+    const matches = (shape === 'detail' && keys === 'detail,error' && typeof envelope.detail === 'string')
+      || (shape === 'detail+message' && keys === 'detail,error,message'
+        && typeof envelope.detail === 'string' && typeof envelope.message === 'string');
+    if (matches) {
+      if (envelope.error === 'client_reload_required') {
+        return { kind: 'refused', message: 'This page is out of date. Reload the page, then import the file again. Nothing was imported.' };
+      }
+      const reason = (shape === 'detail+message' ? envelope.message : envelope.detail) as string;
+      return {
+        kind: 'refused',
+        message: reason ? `Nothing was imported: ${reason}` : 'The server refused the file. Nothing was imported.',
+      };
     }
-    const reason = envelope.message ?? envelope.detail;
-    return {
-      kind: 'refused',
-      message: typeof reason === 'string' && reason
-        ? `Nothing was imported: ${reason}`
-        : 'The server refused the file. Nothing was imported.',
-    };
   }
   if (
     status === 404
@@ -208,13 +234,13 @@ function csvCell(raw: string): string {
 
 function passwordsCsv(entries: BulkUserImportTemporaryPassword[]): string {
   const lines = [
-    'row,username,temporaryPassword',
+    'csvRow,username,temporaryPassword',
     ...entries.map((e) => [String(e.row), csvCell(e.username), csvCell(e.temporaryPassword)].join(',')),
   ];
   return `${lines.join('\r\n')}\r\n`;
 }
 
-/** A valid row the server would invite with a generated password. */
+/** A valid row the server would invite with a generated password (on the contract-parsed preview). */
 function needsHandover(preview: BulkUserImportPreviewResponse): boolean {
   return preview.rows.some((r) => (
     r.row !== null
@@ -259,7 +285,12 @@ type Step =
       csv: string;
       filename: string;
       preview: BulkUserImportPreviewResponse;
-      applying: boolean;
+      /**
+       * `preflight`: the session check runs and nothing has been sent; the
+       * operator may still cancel. `dispatched`: the one apply POST is out and
+       * the dialog may not be dismissed until it settles.
+       */
+      applying: ApplyPhase;
       /** A pre-write refusal or a failed session check: nothing was sent or nothing was written. */
       notice: string | null;
     }
@@ -272,6 +303,8 @@ type Step =
     }
   | { kind: 'result'; result: BulkUserImportHandoverResponse }
   | { kind: 'unknown' };
+
+type ApplyPhase = false | 'preflight' | 'dispatched';
 
 type Mode = 'create-only' | 'upsert';
 
@@ -339,7 +372,7 @@ function BulkUserImportModalInner({
     onClose();
   }, [onClose, reset]);
 
-  const applying = step.kind === 'preview-loaded' && step.applying;
+  const applying = step.kind === 'preview-loaded' && step.applying === 'dispatched';
   const holdsPasswords = step.kind === 'result';
 
   /** Escape, the close button and outside clicks while the dialog may not simply close. */
@@ -370,14 +403,13 @@ function BulkUserImportModalInner({
         return;
       }
       if (op.id !== operationId.current) return;
+      let body: unknown;
       try {
-        const preview = await fetchJson<BulkUserImportPreviewResponse>('/admin/users/bulk/preview', {
+        body = await fetchJson<unknown>('/admin/users/bulk/preview', {
           method: 'POST',
           body: JSON.stringify({ csv }),
           signal: op.signal,
         });
-        if (op.id !== operationId.current) return;
-        setStep({ kind: 'preview-loaded', csv, filename: file.name, preview, applying: false, notice: null });
       } catch (err) {
         if (op.id !== operationId.current) return;
         const isMissingOverlay = err instanceof FetchJsonError && err.status === 404;
@@ -388,7 +420,23 @@ function BulkUserImportModalInner({
             : (err instanceof FetchJsonError && err.message) || 'Preview failed',
           isMissingOverlay,
         });
+        return;
       }
+      if (op.id !== operationId.current) return;
+      // The contract decides the write route (CE-02): an unparsed body would
+      // read an omitted `sendInvitation` default as "not invited".
+      const parsed = BulkUserImportPreviewResponseSchema.safeParse(body);
+      if (!parsed.success || parsed.data.rows.length === 0) {
+        setStep({
+          kind: 'preview-failed',
+          message: parsed.success
+            ? 'The preview contains no rows, so there is nothing to import.'
+            : 'The server answered the preview in a form this page cannot read, so nothing can be imported from it.',
+          isMissingOverlay: false,
+        });
+        return;
+      }
+      setStep({ kind: 'preview-loaded', csv, filename: file.name, preview: parsed.data, applying: false, notice: null });
     },
     [beginOperation],
   );
@@ -405,22 +453,26 @@ function BulkUserImportModalInner({
     const route: ApplyRoute = needsHandover(preview) ? HANDOVER_ROUTE : LEGACY_ROUTE;
     const current = () => op === operationId.current;
     const sameAccount = () => useAuthStore.getState().user?.id === accountId;
-    const setLoaded = (patch: { applying: boolean; notice: string | null }) =>
+    const setLoaded = (patch: { applying: ApplyPhase; notice: string | null }) =>
       setStep((s) => (s.kind === 'preview-loaded' ? { ...s, ...patch } : s));
-    setLoaded({ applying: true, notice: null });
+    setLoaded({ applying: 'preflight', notice: null });
 
     // 1. Freshen the session with a real, uncached, authenticated GET
-    //    through the normal helper (it may refresh the token).
+    //    through the normal helper (it may refresh the token). A redirect is
+    //    an error, and only the endpoint's own JSON proves the session.
+    let preflight: unknown;
     try {
-      await apiFetch('/settings', { cache: 'no-store', signal });
+      preflight = await apiFetch(SESSION_PREFLIGHT_PATH, { cache: 'no-store', signal, redirect: 'error' });
     } catch {
-      if (!current()) return;
+      preflight = undefined;
+    }
+    if (!current()) return;
+    if (!SessionPreflightSchema.safeParse(preflight).success) {
       applyActive.current = false;
       if (!sameAccount()) { reset(); return; }
       setLoaded({ applying: false, notice: 'Your session could not be confirmed, so nothing was sent. Try again.' });
       return;
     }
-    if (!current()) return;
 
     // 2. Same account and operation, read from one live snapshot.
     const live = useAuthStore.getState();
@@ -431,7 +483,9 @@ function BulkUserImportModalInner({
     const headers = withClientProtocol({ 'Content-Type': 'application/json' });
     headers.set('Authorization', `Bearer ${live.accessToken}`);
 
-    // 3. Exactly one POST. Nothing below resends it.
+    // 3. Exactly one POST. Nothing below resends it. From here the dialog
+    //    may not be dismissed until the answer is handled.
+    setLoaded({ applying: 'dispatched', notice: null });
     let outcome: ApplyOutcome;
     try {
       const res = await fetch(`/api${route}`, {
@@ -659,7 +713,7 @@ interface PreviewStepProps {
   onModeChange: (m: Mode) => void;
   onBack: () => void;
   onSubmit: () => void;
-  applying: boolean;
+  applying: ApplyPhase;
   notice: string | null;
 }
 
@@ -678,6 +732,8 @@ function PreviewStep({
   const overLimit = handover.success
     && handover.data.wouldInvite > handover.data.maxInvitationsPerImport;
   const invites = needsHandover(preview);
+  const busy = applying !== false;
+  const upsert = mode === 'upsert';
   return (
     <div className="space-y-4" data-testid="bulk-import-preview">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
@@ -696,11 +752,16 @@ function PreviewStep({
               {summary.invalid} invalid
             </span>
           )}
-          {summary.wouldUpdate > 0 && (
+          {summary.wouldUpdate > 0 && (upsert ? (
             <span className="rounded-full bg-warning/15 px-2 py-0.5 font-medium text-warning">
               {summary.wouldUpdate} will update
             </span>
-          )}
+          ) : (
+            // Create only: a matching row is skipped and reported, not updated.
+            <span className="rounded-full bg-foreground/10 px-2 py-0.5 font-medium text-muted-foreground">
+              {summary.wouldUpdate} will be skipped
+            </span>
+          ))}
           {summary.wouldCreate > 0 && (
             // Neutral: "new" is the expected outcome of an import, not a
             // notice — the coloured chips are the ones that need attention.
@@ -720,7 +781,7 @@ function PreviewStep({
         <table className="w-full text-xs">
           <thead className="bg-foreground/5 text-left uppercase tracking-wide text-muted-foreground">
             <tr>
-              <th className="p-2">#</th>
+              <th className="p-2 whitespace-nowrap" title="CSV row number; the header is row 1">CSV row</th>
               <th className="p-2">Username</th>
               <th className="p-2">Email</th>
               <th className="p-2">Role</th>
@@ -741,7 +802,8 @@ function PreviewStep({
                   )}
                   data-testid={`bulk-import-row-${idx}`}
                 >
-                  <td className="p-2 text-muted-foreground">{idx + 1}</td>
+                  {/* The overlay numbers rows as in the file: header row 1, first record row 2. */}
+                  <td className="p-2 text-muted-foreground tabular-nums">{idx + 2}</td>
                   <td className="p-2 font-medium">{r.row?.username ?? '—'}</td>
                   <td className="p-2 text-muted-foreground">
                     {r.row?.email ?? '—'}
@@ -761,7 +823,7 @@ function PreviewStep({
                         className="text-warning"
                         data-testid={`bulk-import-row-${idx}-dup`}
                       >
-                        existing {r.existing}
+                        existing {r.existing} · {upsert ? 'will update' : 'skipped'}
                       </span>
                     ) : (
                       <span className="flex items-center gap-1 text-success">
@@ -780,7 +842,7 @@ function PreviewStep({
       <fieldset
         className="space-y-2 rounded-lg border border-border p-3"
         data-testid="bulk-import-mode"
-        disabled={applying}
+        disabled={busy}
       >
         <legend className="px-1 text-xs font-medium text-muted-foreground">
           Apply mode
@@ -797,8 +859,9 @@ function PreviewStep({
           <div>
             <div className="font-medium">Create only</div>
             <div className="text-xs text-muted-foreground">
-              Errors out if any row matches an existing username or
-              email. Safest for first-time onboarding batches.
+              A row whose username or email already exists is skipped and
+              reported; the other rows are still created. Safest for
+              first-time onboarding batches.
             </div>
           </div>
         </label>
@@ -814,8 +877,9 @@ function PreviewStep({
           <div>
             <div className="font-medium">Upsert</div>
             <div className="text-xs text-muted-foreground">
-              Updates existing users in place; creates the rest. Useful
-              for periodic full-roster syncs.
+              Existing users matched by username or email are updated in
+              place; the other rows are created. Useful for periodic
+              full-roster syncs.
             </div>
           </div>
         </label>
@@ -857,7 +921,12 @@ function PreviewStep({
       )}
 
       <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-4">
-        {applying && (
+        {applying === 'preflight' && (
+          <p className="mr-auto text-xs text-muted-foreground" data-testid="bulk-import-applying-note">
+            Checking your session. Nothing has been sent yet; Back or Close cancels.
+          </p>
+        )}
+        {applying === 'dispatched' && (
           <p className="mr-auto text-xs text-muted-foreground" data-testid="bulk-import-applying-note">
             Importing. The dialog stays open until the server answers.
           </p>
@@ -866,14 +935,14 @@ function PreviewStep({
           onClick={onBack}
           variant="secondary"
           data-testid="bulk-import-back"
-          disabled={applying}
+          disabled={applying === 'dispatched'}
         >
           Back
         </Button>
         <Button
           onClick={onSubmit}
-          disabled={applying || summary.valid === 0 || overLimit}
-          isLoading={applying}
+          disabled={busy || summary.valid === 0 || overLimit}
+          isLoading={busy}
           variant="primary"
           data-testid="bulk-import-submit"
         >
@@ -953,6 +1022,7 @@ function ResultStep({
   const headingRef = useRef<HTMLHeadingElement>(null);
   const doneRef = useRef<HTMLButtonElement>(null);
   const keepOpenRef = useRef<HTMLButtonElement>(null);
+  const confirmRef = useRef<HTMLDivElement>(null);
   const wasConfirming = useRef(false);
   const count = result.temporaryPasswords.length;
 
@@ -961,8 +1031,14 @@ function ResultStep({
   }, []);
 
   useEffect(() => {
-    if (confirmingDiscard) keepOpenRef.current?.focus();
-    else if (wasConfirming.current) doneRef.current?.focus();
+    if (confirmingDiscard) {
+      // Focus alone can leave the row partly below the dialog's scroll
+      // viewport at narrow widths (O1): bring the whole confirmation in.
+      keepOpenRef.current?.focus();
+      confirmRef.current?.scrollIntoView({ block: 'nearest' });
+    } else if (wasConfirming.current) {
+      doneRef.current?.focus();
+    }
     wasConfirming.current = confirmingDiscard;
   }, [confirmingDiscard]);
 
@@ -1034,6 +1110,7 @@ function ResultStep({
 
       {confirmingDiscard ? (
         <div
+          ref={confirmRef}
           className="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-4"
           data-testid="bulk-import-discard-confirm"
         >

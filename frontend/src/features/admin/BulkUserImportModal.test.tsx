@@ -120,7 +120,7 @@ function mockFetch(handlers: Handlers = {}) {
       return handlers.preview?.() ?? json(200, DEFAULT_PREVIEW);
     }
     if (url === '/api/settings' && method === 'GET') {
-      return handlers.settings?.() ?? json(200, {});
+      return handlers.settings?.() ?? json(200, SETTINGS_OK);
     }
     if (url === LEGACY && method === 'POST') return handlers.legacy?.() ?? json(200, LEGACY_RESULT);
     if (url === V2 && method === 'POST') return handlers.v2?.() ?? json(200, handoverResult([]));
@@ -175,6 +175,24 @@ async function toPreview(csv = SAMPLE_CSV) {
 const submit = () => fireEvent.click(screen.getByTestId('bulk-import-submit'));
 const pressEscape = () => fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
 
+/** The fields of `GET /settings` the session preflight recognises (plus one more, as served). */
+const SETTINGS_OK = { hasConfluencePat: false, selectedSpaces: [], confluenceEnabled: true, theme: 'graphite' };
+
+const TABBABLE = 'a[href],button:not([disabled]),input:not([disabled]),select,textarea,[tabindex]';
+
+/**
+ * One Tab press without user-event: the keydown goes to the focused element
+ * first (so a trap that handles Tab can prevent it), then focus moves to the
+ * next tab stop in document order, as the browser does.
+ */
+function pressTab() {
+  const from = document.activeElement as HTMLElement;
+  if (!fireEvent.keyDown(from, { key: 'Tab' })) return;
+  const stops = [...document.querySelectorAll<HTMLElement>(TABBABLE)]
+    .filter((el) => el.tabIndex >= 0 && !el.closest('[aria-hidden=true]'));
+  stops.find((el) => from.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)?.focus();
+}
+
 function expectNoSuccessOutcome() {
   expect(toastSuccess).not.toHaveBeenCalled();
   expect(screen.queryByTestId('bulk-import-result')).not.toBeInTheDocument();
@@ -214,10 +232,62 @@ describe('BulkUserImportModal', () => {
     const summary = screen.getByTestId('bulk-import-summary');
     expect(summary).toHaveTextContent('2 valid');
     expect(summary).toHaveTextContent('1 invalid');
-    expect(summary).toHaveTextContent('1 will update');
     expect(summary).toHaveTextContent('1 new');
     expect(screen.getByTestId('bulk-import-row-1-invalid')).toHaveTextContent('Invalid email');
-    expect(screen.getByTestId('bulk-import-row-2-dup')).toHaveTextContent('existing username');
+    // Rows carry the CSV row number: the header is row 1.
+    expect(screen.getByTestId('bulk-import-row-0')).toHaveTextContent(/^2alice/);
+    expect(screen.getByTestId('bulk-import-row-2')).toHaveTextContent(/^4bob/);
+  });
+
+  it('the matching-row count and row status follow the selected mode', async () => {
+    mockFetch();
+    renderModal();
+    await toPreview();
+    const summary = screen.getByTestId('bulk-import-summary');
+
+    // Create only (default): a matching row is skipped and reported, never updated.
+    expect(summary).toHaveTextContent('1 will be skipped');
+    expect(summary).not.toHaveTextContent('will update');
+    expect(screen.getByTestId('bulk-import-row-2-dup')).toHaveTextContent('existing username · skipped');
+    expect(screen.getByTestId('bulk-import-mode')).toHaveTextContent('skipped and reported; the other rows are still created');
+
+    fireEvent.click(screen.getByTestId('bulk-import-mode-upsert'));
+    expect(summary).toHaveTextContent('1 will update');
+    expect(summary).not.toHaveTextContent('skipped');
+    expect(screen.getByTestId('bulk-import-row-2-dup')).toHaveTextContent('existing username · will update');
+  });
+
+  it('a preview row with sendInvitation omitted counts as invited: /v2 is the only dispatch', async () => {
+    const withoutFlag = { username: 'frank', email: 'frank@corp.com', role: 'user' };
+    mockFetch({
+      preview: () => json(200, {
+        rows: [{ row: withoutFlag, errors: [], existing: 'none' }],
+        summary: { total: 1, valid: 1, invalid: 0, wouldCreate: 1, wouldUpdate: 0, wouldSkip: 0 },
+      }),
+    });
+    renderModal();
+    await toPreview();
+    submit();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith('Bulk import complete'));
+    expect(applyPosts().map((c) => c.url)).toEqual([V2]);
+  });
+
+  it.each([
+    ['a malformed preview', () => json(200, { rows: 'not-a-list', summary: SUMMARY })],
+    ['a preview row outside the contract', () => json(200, { rows: [{ row: { username: 'x' }, errors: [], existing: 'none' }], summary: SUMMARY })],
+    ['a bodyless preview (204)', () => new Response(null, { status: 204 })],
+    ['an HTML preview', () => new Response('<html>sign in</html>', { status: 200, headers: { 'Content-Type': 'text/html' } })],
+    ['an empty preview', () => json(200, { rows: [], summary: { total: 0, valid: 0, invalid: 0, wouldCreate: 0, wouldUpdate: 0, wouldSkip: 0 } })],
+  ])('%s shows a fixed preview error and allows no apply', async (_label, reply) => {
+    mockFetch({ preview: reply });
+    renderModal();
+    uploadCsv(SAMPLE_CSV);
+    const failed = await screen.findByTestId('bulk-import-error');
+    expect(failed).toHaveTextContent(/cannot read|no rows/);
+    expect(failed).not.toHaveTextContent(/not-a-list|sign in/);
+    expect(screen.queryByTestId('bulk-import-submit')).not.toBeInTheDocument();
+    expect(applyPosts()).toHaveLength(0);
+    expect(settingsGets()).toHaveLength(0);
   });
 
   it('shows inline error on 400 from preview', async () => {
@@ -272,6 +342,7 @@ describe('BulkUserImportModal', () => {
       const preflight = settingsGets();
       expect(preflight).toHaveLength(1);
       expect(preflight[0]!.init?.cache).toBe('no-store');
+      expect(preflight[0]!.init?.redirect).toBe('error');
       expect(new Headers(preflight[0]!.init?.headers).get('Authorization')).toBe('Bearer token-admin-1');
       expect(calls.indexOf(preflight[0]!)).toBeLessThan(calls.indexOf(applyPosts()[0]!));
     });
@@ -334,15 +405,51 @@ describe('BulkUserImportModal', () => {
       ['an expired session (401 envelope)', 401, { error: 'UnauthorizedError', message: 'Invalid or expired token', statusCode: 401 }],
       ['a non-admin (403 envelope)', 403, { error: 'ForbiddenError', message: 'Admin access required', statusCode: 403 }],
       ['the licence gate', 403, { error: 'EnterpriseRequired', message: 'requires an enterprise license', statusCode: 403 }],
-      ['the old-route reload refusal', 400, { error: 'client_reload_required', detail: 'reload', message: 'Reload the page, then import again.' }],
+      ['a validation refusal with its detail', 400, { error: 'invalid_csv', detail: 'Row 3: email is required' }],
     ])('%s is a refusal: one POST, no replay, no unknown step', async (_label, status, body) => {
       mockFetch({ v2: () => json(status, body) });
-      renderModal();
+      const { invalidate } = renderModal();
       await toPreview();
       submit();
       expect(await screen.findByTestId('bulk-import-refused')).toHaveTextContent(/nothing was imported/i);
       expect(applyPosts()).toHaveLength(1);
       expect(settingsGets()).toHaveLength(1);
+      expect(invalidate).not.toHaveBeenCalled();
+    });
+
+    it('the old-route reload refusal on the existing route is a refusal', async () => {
+      mockFetch({
+        preview: () => json(200, PASSWORD_ONLY_PREVIEW),
+        legacy: () => json(400, { error: 'client_reload_required', detail: 'reload', message: 'Reload the page, then import again.' }),
+      });
+      renderModal();
+      await toPreview();
+      submit();
+      expect(await screen.findByTestId('bulk-import-refused')).toHaveTextContent('Reload the page');
+      expect(applyPosts().map((c) => c.url)).toEqual([LEGACY]);
+    });
+
+    it.each([
+      ['/v2', 'the reload refusal, which only the existing route sends', { error: 'client_reload_required', detail: 'reload', message: 'Reload the page.' }],
+      ['/v2', 'a bare validation code', { error: 'invalid_request' }],
+      ['/v2', 'a validation code with only a gateway message', { error: 'invalid_request', message: 'Bad Request' }],
+      ['/v2', 'the limit refusal without its message', { error: 'too_many_invitations', detail: '51 > 50' }],
+      ['/v2', 'a bare limit code', { error: 'too_many_invitations' }],
+      ['the existing route', 'the limit refusal, which only /v2 sends', { error: 'too_many_invitations', detail: '51 > 50', message: 'Split the file.' }],
+      ['the existing route', 'a bare reload code', { error: 'client_reload_required' }],
+    ])('%s answering %s is unknown: list invalidated, no retry control', async (route, _label, body) => {
+      const legacy = route !== '/v2';
+      mockFetch({
+        ...(legacy ? { preview: () => json(200, PASSWORD_ONLY_PREVIEW), legacy: () => json(400, body) } : { v2: () => json(400, body) }),
+      });
+      const { invalidate } = renderModal();
+      await toPreview();
+      submit();
+      expect(await screen.findByTestId('bulk-import-unknown')).toHaveTextContent('accounts may have been created');
+      expect(screen.queryByTestId('bulk-import-refused')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('bulk-import-submit')).not.toBeInTheDocument();
+      expect(applyPosts().map((c) => c.url)).toEqual([legacy ? LEGACY : V2]);
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ['admin', 'users'] });
     });
 
     it.each([
@@ -413,7 +520,7 @@ describe('BulkUserImportModal', () => {
       expect(settingsGets()).toHaveLength(1);
       expect(applyPosts()).toHaveLength(0);
 
-      await act(async () => { preflight.resolve(json(200, {})); });
+      await act(async () => { preflight.resolve(json(200, SETTINGS_OK)); });
       await waitFor(() => expect(toastSuccess).toHaveBeenCalled());
       expect(settingsGets()).toHaveLength(1);
       expect(applyPosts()).toHaveLength(1);
@@ -428,7 +535,7 @@ describe('BulkUserImportModal', () => {
       await waitFor(() => expect(settingsGets()).toHaveLength(1));
 
       act(() => { useAuthStore.getState().setAuth('token-admin-2', OTHER); });
-      await act(async () => { preflight.resolve(json(200, {})); });
+      await act(async () => { preflight.resolve(json(200, SETTINGS_OK)); });
 
       await waitFor(() => expect(screen.getByTestId('bulk-import-pick')).toBeInTheDocument());
       expect(applyPosts()).toHaveLength(0);
@@ -436,15 +543,49 @@ describe('BulkUserImportModal', () => {
       expect(screen.queryByText(/may have been created/)).not.toBeInTheDocument();
     });
 
-    it('a failed preflight sends no POST and says nothing was sent', async () => {
-      mockFetch({ settings: () => json(500, { error: 'InternalServerError', message: 'Internal Server Error', statusCode: 500 }) });
+    it.each([
+      ['a server error', () => json(500, { error: 'InternalServerError', message: 'Internal Server Error', statusCode: 500 })],
+      ['an HTML 200 (a sign-in page)', () => new Response('<html>Sign in</html>', { status: 200, headers: { 'Content-Type': 'text/html' } })],
+      ['an empty response', () => new Response(null, { status: 204 })],
+      ['unexpected JSON', () => json(200, { ok: true })],
+      ['a redirect', () => Promise.reject(new TypeError('Failed to fetch: redirect mode is error'))],
+    ])('a preflight answered by %s sends no POST and says nothing was sent', async (_label, reply) => {
+      mockFetch({ settings: reply });
       renderModal();
       await toPreview();
       submit();
       expect(await screen.findByTestId('bulk-import-refused')).toHaveTextContent('nothing was sent');
       expect(applyPosts()).toHaveLength(0);
       expect(screen.queryByTestId('bulk-import-unknown')).not.toBeInTheDocument();
+      expect(screen.queryByText(/may have been created/)).not.toBeInTheDocument();
       expect(screen.getByTestId('bulk-import-submit')).toBeEnabled();
+    });
+
+    it.each([
+      ['Back', () => fireEvent.click(screen.getByTestId('bulk-import-back'))],
+      ['Close', () => fireEvent.click(screen.getByTestId('bulk-import-close'))],
+      ['Escape', () => pressEscape()],
+    ])('%s during a pending preflight cancels: zero POSTs even when the preflight settles later', async (label, cancel) => {
+      const preflight = deferred<Response>();
+      mockFetch({ settings: () => preflight.promise });
+      const { onClose } = renderModal();
+      await toPreview();
+      submit();
+      await waitFor(() => expect(settingsGets()).toHaveLength(1));
+      expect(screen.getByTestId('bulk-import-applying-note')).toHaveTextContent('Nothing has been sent yet');
+      expect(screen.getByTestId('bulk-import-back')).toBeEnabled();
+      expect(screen.getByTestId('bulk-import-close')).toBeEnabled();
+      const signal = settingsGets()[0]!.init!.signal!;
+
+      cancel();
+      expect(signal.aborted).toBe(true);
+      if (label === 'Back') expect(screen.getByTestId('bulk-import-pick')).toBeInTheDocument();
+      else expect(onClose).toHaveBeenCalled();
+      await act(async () => { preflight.resolve(json(200, SETTINGS_OK)); });
+
+      expect(applyPosts()).toHaveLength(0);
+      expect(screen.queryByTestId('bulk-import-unknown')).not.toBeInTheDocument();
+      expect(toastSuccess).not.toHaveBeenCalled();
     });
 
     it('a delayed 401 while the account changes: exactly one POST, none as the second account, nothing shown', async () => {
@@ -562,6 +703,9 @@ describe('BulkUserImportModal', () => {
       });
       Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: revoke });
       vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+      // jsdom has no layout and no scrollIntoView; the call is asserted, the
+      // resulting scroll position cannot be (it was measured in a browser, O1).
+      Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, writable: true, value: vi.fn() });
     });
 
     async function toResult(passwords = PASSWORDS) {
@@ -605,13 +749,26 @@ describe('BulkUserImportModal', () => {
       expect(blobs).toHaveLength(1);
       const text = await blobs[0]!.text();
       expect(text).toBe(
-        'row,username,temporaryPassword\r\n'
+        'csvRow,username,temporaryPassword\r\n'
         + '2,alice,fake-pass-aaaa\r\n'
         + '4,"\'-dash,user",fake-pass-bbbb\r\n',
       );
       const anchor = vi.mocked(HTMLAnchorElement.prototype.click).mock.contexts[0] as HTMLAnchorElement;
       expect(anchor.download).toBe('compendiq-bulk-import-passwords.csv');
       expect(anchor.download).not.toContain('alice');
+    });
+
+    it('the same user carries the same CSV row number in preview, result and download', async () => {
+      mockFetch({ v2: () => json(200, handoverResult([{ row: 4, username: 'bob', temporaryPassword: 'fake-pass-bob1' }])) });
+      renderModal();
+      await toPreview();
+      expect(screen.getByTestId('bulk-import-row-2')).toHaveTextContent(/^4bob/);
+      submit();
+      await screen.findByTestId('bulk-import-result');
+      const resultRow = screen.getByRole('cell', { name: 'bob' }).closest('tr')!;
+      expect(resultRow.firstElementChild).toHaveTextContent('4');
+      fireEvent.click(screen.getByTestId('bulk-import-download'));
+      expect((await blobs[0]!.text()).split('\r\n')[1]).toBe('4,bob,fake-pass-bob1');
     });
 
     it('a 50-row result is keyboard-reachable and downloads completely', async () => {
@@ -622,7 +779,9 @@ describe('BulkUserImportModal', () => {
       const region = screen.getByRole('region', { name: 'Temporary passwords' });
       expect(region).toHaveAttribute('tabindex', '0');
       expect(region.querySelectorAll('tbody tr')).toHaveLength(50);
-      region.focus();
+      // Focus starts on the step heading; one Tab reaches the table region.
+      expect(document.activeElement).toHaveTextContent('Hand over 50 temporary passwords');
+      pressTab();
       expect(document.activeElement).toBe(region);
 
       fireEvent.click(screen.getByTestId('bulk-import-download'));
@@ -648,8 +807,11 @@ describe('BulkUserImportModal', () => {
 
       // Escape opens the confirmation, focused on the safe default.
       pressEscape();
-      expect(screen.getByTestId('bulk-import-discard-confirm')).toHaveTextContent('cannot be shown again');
+      const confirm = screen.getByTestId('bulk-import-discard-confirm');
+      expect(confirm).toHaveTextContent('cannot be shown again');
       expect(document.activeElement).toBe(screen.getByTestId('bulk-import-discard-cancel'));
+      // The whole confirmation is scrolled into the dialog viewport (O1).
+      expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).toContain(confirm);
       // Escape inside the confirmation cancels it; the step stays.
       pressEscape();
       expect(screen.queryByTestId('bulk-import-discard-confirm')).not.toBeInTheDocument();
