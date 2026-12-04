@@ -654,6 +654,107 @@ describe('BulkUserImportModal', () => {
       expect(applyPosts()).toHaveLength(1);
     });
 
+    describe('a dismissal queued as the apply response settles (CE-09)', () => {
+      beforeEach(() => {
+        // jsdom has no scrollIntoView; the discard confirmation calls it (O1).
+        Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, writable: true, value: vi.fn() });
+      });
+
+      /** A response whose body resolves in microtasks only, so the whole handler runs before React commits. */
+      function settledResponse(status: number, body: unknown): Response {
+        const res = json(status, body);
+        const text = JSON.stringify(body);
+        Object.defineProperty(res, 'text', { value: () => Promise.resolve(text) });
+        return res;
+      }
+
+      const DISMISSALS = [
+        ['Escape', () => pressEscape()],
+        ['an outside click', () => fireEvent.pointerDown(screen.getByTestId('bulk-import-overlay'))],
+        ['Close', () => fireEvent.click(screen.getByTestId('bulk-import-close'))],
+      ] as const;
+
+      /**
+       * Releases the held POST and, after enough microtask hops for the handler
+       * to parse the answer and schedule its outcome but before React's commit
+       * task, delivers the dismissal. Returns whether the importing screen was
+       * still the committed one at that moment.
+       */
+      async function settleWithDismissal(apply: { resolve: (r: Response) => void }, response: Response, dismiss: () => void) {
+        let stillImporting = false;
+        apply.resolve(response);
+        let hop: Promise<void> = Promise.resolve();
+        for (let i = 0; i < 25; i++) hop = hop.then(() => undefined);
+        await hop.then(() => {
+          stillImporting = screen.queryByTestId('bulk-import-applying-note') !== null;
+          dismiss();
+        });
+        return stillImporting;
+      }
+
+      async function toDispatched() {
+        const apply = deferred<Response>();
+        mockFetch({ v2: () => apply.promise });
+        const view = renderModal();
+        await toPreview();
+        submit();
+        await screen.findByText('Importing. The dialog stays open until the server answers.');
+        return { apply, ...view };
+      }
+
+      it.each(DISMISSALS)('%s as a password response settles: the password stays, a later Escape asks first', async (_label, dismiss) => {
+        const { apply, onClose } = await toDispatched();
+        const atBoundary = await settleWithDismissal(
+          apply,
+          settledResponse(200, handoverResult([{ row: 2, username: 'alice', temporaryPassword: 'fake-pass-settle' }])),
+          dismiss,
+        );
+        expect(atBoundary).toBe(true);
+        expect(await screen.findByTestId('bulk-import-result')).toHaveTextContent('fake-pass-settle');
+        expect(onClose).not.toHaveBeenCalled();
+        pressEscape();
+        expect(screen.getByTestId('bulk-import-discard-confirm')).toHaveTextContent('cannot be shown again');
+        expect(onClose).not.toHaveBeenCalled();
+      });
+
+      it.each(DISMISSALS)('%s as an unknown outcome settles: the unknown screen is shown', async (_label, dismiss) => {
+        const { apply, onClose } = await toDispatched();
+        const atBoundary = await settleWithDismissal(
+          apply,
+          settledResponse(500, { error: 'InternalServerError', message: 'Internal Server Error', statusCode: 500 }),
+          dismiss,
+        );
+        expect(atBoundary).toBe(true);
+        expect(await screen.findByTestId('bulk-import-unknown')).toHaveTextContent('accounts may have been created');
+        expect(onClose).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByTestId('bulk-import-unknown-close'));
+        expect(onClose).toHaveBeenCalledTimes(1);
+      });
+
+      it.each(DISMISSALS)('%s as a refusal settles: the refusal is shown', async (_label, dismiss) => {
+        const { apply, onClose } = await toDispatched();
+        const atBoundary = await settleWithDismissal(
+          apply,
+          settledResponse(400, { error: 'too_many_invitations', detail: '51 > 50', message: 'This file has 51 invitations; the limit is 50.' }),
+          dismiss,
+        );
+        expect(atBoundary).toBe(true);
+        expect(await screen.findByTestId('bulk-import-refused')).toHaveTextContent('the limit is 50');
+        expect(onClose).not.toHaveBeenCalled();
+      });
+
+      it.each(DISMISSALS)('%s as an acknowledgment without passwords settles: the success toast, then the dialog closes', async (_label, dismiss) => {
+        const { apply, onClose } = await toDispatched();
+        const atBoundary = await settleWithDismissal(apply, settledResponse(200, handoverResult([])), dismiss);
+        expect(atBoundary).toBe(true);
+        // The test parent keeps the dialog open, so a dismissal arriving after
+        // the import itself closed it may ask to close once more; harmless.
+        await waitFor(() => expect(onClose).toHaveBeenCalled());
+        expect(toastSuccess).toHaveBeenCalledTimes(1);
+        expect(toastSuccess).toHaveBeenCalledWith('Bulk import complete');
+      });
+    });
+
     it('Apply is not dismissable: Escape, outside click and close are inert and say why', async () => {
       const apply = deferred<Response>();
       mockFetch({ v2: () => apply.promise });

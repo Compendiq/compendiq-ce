@@ -40,6 +40,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -306,6 +307,23 @@ type Step =
 
 type ApplyPhase = false | 'preflight' | 'dispatched';
 
+/**
+ * What a user dismissal may do. `free`: Back/Close/Escape act at once (nothing
+ * sent). `cancellable`: the session check runs; dismissing cancels it and
+ * nothing is sent. `inert`: the apply POST is out, or its outcome has not been
+ * committed yet; dismissal does nothing. `confirm`: the committed password
+ * step; Close, Escape and Done open the discard confirmation.
+ */
+type DismissalRule = 'free' | 'cancellable' | 'inert' | 'confirm';
+
+/** The rule the committed step owns. */
+function dismissalRuleFor(step: Step): DismissalRule {
+  if (step.kind === 'result') return 'confirm';
+  if (step.kind === 'preview-loaded' && step.applying === 'dispatched') return 'inert';
+  if (step.kind === 'preview-loaded' && step.applying === 'preflight') return 'cancellable';
+  return 'free';
+}
+
 type Mode = 'create-only' | 'upsert';
 
 interface Operation {
@@ -327,11 +345,15 @@ function BulkUserImportModalInner({
   const operationAbort = useRef<AbortController | null>(null);
   const applyActive = useRef(false);
   /**
-   * Set synchronously right before the apply POST is sent (EE-06). User
-   * dismissal paths read this, not rendered state: until React commits the
-   * dispatched render, the previous one still enables Back, Close and Escape.
+   * The ONE source of truth for what a user dismissal (Back, Close, Escape,
+   * outside click, Done) may do, read synchronously by every such path and
+   * never derived from rendered state (EE-06, CE-09). It is TIGHTENED
+   * synchronously at each transition (`cancellable` when Import starts,
+   * `inert` right before the POST) and RELAXED only by the layout effect
+   * below, once React has committed the step that owns the next rule: a
+   * received outcome stays `inert` until its own screen is on display.
    */
-  const dispatched = useRef(false);
+  const dismissal = useRef<DismissalRule>('free');
   const downloadUrl = useRef<string | null>(null);
 
   const revokeDownload = useCallback(() => {
@@ -345,7 +367,7 @@ function BulkUserImportModalInner({
     operationAbort.current = null;
     operationId.current += 1;
     applyActive.current = false;
-    dispatched.current = false;
+    dismissal.current = 'free';
   }, []);
 
   const beginOperation = useCallback((): Operation => {
@@ -380,23 +402,29 @@ function BulkUserImportModalInner({
   }, [onClose, reset]);
 
   const applying = step.kind === 'preview-loaded' && step.applying === 'dispatched';
-  const holdsPasswords = step.kind === 'result';
+
+  // Relax (or confirm) the dismissal rule only for the step React has
+  // committed. Rendered state mirrors the rule for display, never decides it.
+  useLayoutEffect(() => {
+    dismissal.current = dismissalRuleFor(step);
+  }, [step]);
 
   /** Back: cancels anything not yet sent; inert once the apply POST is out. */
   const goBack = useCallback(() => {
-    if (dispatched.current) return;
-    reset();
+    if (dismissal.current === 'free' || dismissal.current === 'cancellable') reset();
   }, [reset]);
 
-  /** Escape, the close button and outside clicks while the dialog may not simply close. */
+  /** The close button, Escape, outside clicks, Done and the unknown-outcome Close. */
   const requestClose = useCallback(() => {
-    if (dispatched.current) return;
-    if (holdsPasswords) {
-      setConfirmingDiscard(true);
-      return;
-    }
-    handleClose();
-  }, [holdsPasswords, handleClose]);
+    const rule = dismissal.current;
+    if (rule === 'confirm') setConfirmingDiscard(true);
+    else if (rule === 'free' || rule === 'cancellable') handleClose();
+  }, [handleClose]);
+
+  /** Discard and close: only from the committed password step. */
+  const confirmDiscard = useCallback(() => {
+    if (dismissal.current === 'confirm') handleClose();
+  }, [handleClose]);
 
   // ── File → preview ──────────────────────────────────────────────────────
   const onFileChosen = useCallback(
@@ -462,6 +490,7 @@ function BulkUserImportModalInner({
     const accountId = useAuthStore.getState().user?.id;
     if (!signal || !accountId) return;
     applyActive.current = true;
+    dismissal.current = 'cancellable';
     const { csv, preview } = step;
     const route: ApplyRoute = needsHandover(preview) ? HANDOVER_ROUTE : LEGACY_ROUTE;
     const current = () => op === operationId.current;
@@ -499,7 +528,7 @@ function BulkUserImportModalInner({
     // 3. Exactly one POST. Nothing below resends it. From here the dialog
     //    may not be dismissed until the answer is handled; the ref takes
     //    effect at once, the rendered phase on the next commit.
-    dispatched.current = true;
+    dismissal.current = 'inert';
     setLoaded({ applying: 'dispatched', notice: null });
     let outcome: ApplyOutcome;
     try {
@@ -530,7 +559,8 @@ function BulkUserImportModalInner({
       return;
     }
     applyActive.current = false;
-    dispatched.current = false;
+    // The rule stays `inert` here: the outcome is only scheduled, and the
+    // layout effect relaxes it once the outcome's own screen has committed.
 
     if (outcome.kind === 'refused') {
       setLoaded({ applying: false, notice: outcome.message });
@@ -586,13 +616,15 @@ function BulkUserImportModalInner({
               setConfirmingDiscard(false);
               return;
             }
-            if (dispatched.current || holdsPasswords) {
+            const rule = dismissal.current;
+            if (rule === 'inert' || rule === 'confirm') {
               e.preventDefault();
-              if (holdsPasswords) setConfirmingDiscard(true);
+              if (rule === 'confirm') setConfirmingDiscard(true);
             }
           }}
           onInteractOutside={(e) => {
-            if (dispatched.current || holdsPasswords) e.preventDefault();
+            const rule = dismissal.current;
+            if (rule === 'inert' || rule === 'confirm') e.preventDefault();
           }}
           onCloseAutoFocus={(e) => {
             const target = returnFocusRef?.current;
@@ -661,13 +693,13 @@ function BulkUserImportModalInner({
                 result={step.result}
                 confirmingDiscard={confirmingDiscard}
                 onDownload={onDownload}
-                onRequestDone={() => setConfirmingDiscard(true)}
+                onRequestDone={requestClose}
                 onCancelDiscard={() => setConfirmingDiscard(false)}
-                onConfirmDiscard={handleClose}
+                onConfirmDiscard={confirmDiscard}
               />
             )}
 
-            {step.kind === 'unknown' && <UnknownStep onClose={handleClose} />}
+            {step.kind === 'unknown' && <UnknownStep onClose={requestClose} />}
           </div>
         </Dialog.Content>
       </Dialog.Portal>
