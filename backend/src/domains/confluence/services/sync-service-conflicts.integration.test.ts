@@ -533,7 +533,11 @@ describe.skipIf(!dbAvailable)('sync-service conflict policy branch (EE #118 Phas
     // The id sits on another row when the decision reads which lifecycle locks to take.
     await query(`UPDATE pages SET confluence_id = 'c-flip-parked' WHERE id = $1`, [page.id]);
     await query(`UPDATE pages SET confluence_id = 'c-flip' WHERE id = $1`, [other.id]);
-    const args = makeArgs({ confluenceId: 'c-flip', observed: { id: page.id, remote_version: null } });
+    const args = makeArgs({
+      confluenceId: 'c-flip',
+      // As the walk's pre-GET read sees it now (ee#354): moved once, generation 1.
+      observed: { id: page.id, remote_version: null, confluence_binding_generation: '1' },
+    });
 
     const holder = await getPool().connect();
     let applying: Promise<void> | undefined;
@@ -569,8 +573,11 @@ describe.skipIf(!dbAvailable)('sync-service conflict policy branch (EE #118 Phas
     const docs = await query<{ page_id: number }>('SELECT page_id FROM page_collaborative_docs ORDER BY page_id');
     expect(docs.rows.map((row) => row.page_id)).toEqual([page.id, other.id].sort((a, b) => a - b));
 
-    // The next walk holds the row's lock and publishes.
-    await __internal.applyConflictPolicyForExistingPage(args);
+    // The next walk observes the row afresh (it moved back: generation 2),
+    // holds the row's lock and publishes.
+    await __internal.applyConflictPolicyForExistingPage({
+      ...args, observed: { id: page.id, remote_version: null, confluence_binding_generation: '2' },
+    });
     expect((await getPageRow(page.id)).body_html).toBe('INCOMING-HTML');
     expect(args.counts.pagesUpdated).toBe(1);
   });
