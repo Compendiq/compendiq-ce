@@ -55,12 +55,13 @@ describe.skipIf(!available)('migration 163 Confluence binding generation (ee#354
       { table_name: 'pages', data_type: 'bigint', is_nullable: 'NO', column_default: '0' },
       { table_name: 'pending_sync_versions', data_type: 'bigint', is_nullable: 'YES', column_default: null },
     ]);
-    const trigger = await query<{ tgname: string; def: string }>(
-      `SELECT tgname, pg_get_triggerdef(oid) AS def FROM pg_trigger
+    // Its behaviour (which columns it fires on, that it has no condition) is
+    // pinned by the cases below, not by the printed definition.
+    const trigger = await query(
+      `SELECT 1 FROM pg_trigger
         WHERE tgrelid = 'pages'::regclass AND tgname = 'pages_confluence_binding_generation_guard'`,
     );
-    expect(trigger.rows[0]?.def).toContain('BEFORE UPDATE OF source, confluence_id, confluence_binding_generation ON public.pages FOR EACH ROW');
-    expect(trigger.rows[0]?.def).not.toContain('WHEN');
+    expect(trigger.rowCount).toBe(1);
   });
 
   it('seeds 0 on an ordinary insert and keeps an explicit insert value', async () => {

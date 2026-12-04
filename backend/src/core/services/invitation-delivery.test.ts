@@ -97,12 +97,16 @@ describe('deliverAccountInvitation', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     updateSmtpConfig({ enabled: false, host: '' });
   });
 
-  it('uses the shortened bound under Vitest', () => {
-    expect(INVITATION_SEND_TIMEOUT_MS).toBe(150);
-  });
+  /** Starts a delivery and reports whether it has settled, on the controlled clock. */
+  function track(promise: Promise<boolean>) {
+    const state: { settled: boolean; value?: boolean } = { settled: false };
+    void promise.then((value) => { state.settled = true; state.value = value; });
+    return state;
+  }
 
   it('confirmed: true, one mail to the address carrying the password and the inviter', async () => {
     await expect(deliver()).resolves.toBe(true);
@@ -159,23 +163,27 @@ describe('deliverAccountInvitation', () => {
     expect(serialized()).not.toContain(PASSWORD);
   });
 
-  it('never settles: false once the (shortened) bound expires, one fixed warn', async () => {
+  it('never settles: false exactly when the (shortened) bound expires, one fixed warn', async () => {
+    vi.useFakeTimers();
     sendMail.mockReturnValue(new Promise(() => {}));
-    const started = Date.now();
-    await expect(deliver({ timeoutMs: 20 })).resolves.toBe(false);
-    expect(Date.now() - started).toBeLessThan(INVITATION_SEND_TIMEOUT_MS);
+    const outcome = track(deliver({ timeoutMs: 20 }));
+    await vi.advanceTimersByTimeAsync(19);
+    expect(outcome.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(outcome).toEqual({ settled: true, value: false });
     expect(parsed()).toEqual([
       expect.objectContaining({ level: 40, userId: USER.id, msg: 'invitation: invitation email not confirmed in time' }),
     ]);
   });
 
   it('timeoutMs above the bound is capped at INVITATION_SEND_TIMEOUT_MS', async () => {
+    vi.useFakeTimers();
     sendMail.mockReturnValue(new Promise(() => {}));
-    const started = Date.now();
-    await expect(deliver({ timeoutMs: 60_000 })).resolves.toBe(false);
-    const elapsed = Date.now() - started;
-    expect(elapsed).toBeGreaterThanOrEqual(INVITATION_SEND_TIMEOUT_MS - 5);
-    expect(elapsed).toBeLessThan(2_000);
+    const outcome = track(deliver({ timeoutMs: INVITATION_SEND_TIMEOUT_MS + 60_000 }));
+    await vi.advanceTimersByTimeAsync(INVITATION_SEND_TIMEOUT_MS - 1);
+    expect(outcome.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(outcome).toEqual({ settled: true, value: false });
   });
 
   it('a confirmation after the bound is still not confirmed', async () => {
