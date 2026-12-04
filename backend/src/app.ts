@@ -98,6 +98,7 @@ import { registerCollabCommitIntentReconciler } from './domains/confluence/servi
 import { registerKnowledgeRelationshipProducers } from './domains/knowledge/services/relationship-producers.js';
 import { initSsrfAllowlistBus } from './core/services/ssrf-allowlist-bus.js';
 import { initPresenceBus } from './core/services/presence-service.js';
+import { createShutdownStreamRegistry } from './core/services/shutdown-streams.js';
 import { initCollabBus, initCollabLifecycleBus } from './core/services/collab-room-service.js';
 import { initCollabFlag } from './core/services/collab-flag.js';
 import { initCacheBus, close as closeCacheBus } from './core/services/redis-cache-bus.js';
@@ -137,7 +138,9 @@ import { defaultLlmAuditWriter } from './domains/llm/services/llm-audit-default-
 import { ENTERPRISE_FEATURES } from './core/enterprise/features.js';
 import {
   COLLAB_WS_PROTOCOL,
+  ClientInferenceOrgPolicySchema,
   CollabCommitConflictSaveOutcomeSchema,
+  INACTIVE_CLIENT_INFERENCE_ORG_POLICY,
   LOGOUT_BUSY_CODE,
   REFRESH_BUSY_CODE,
   type OidcConfig,
@@ -243,6 +246,17 @@ export async function buildApp() {
     global: true,
     max: async () => (await getRateLimitsForGlobal()).global.max,
     timeWindow: '1 minute',
+  });
+
+  // ── Shutdown stream registry (#2134) ─────────────────────────────
+  // Observer streams (presence SSE, bulk-progress SSE) register an `end`
+  // here; `preClose` ends them before Fastify waits for open responses, so
+  // `app.close()` is not held by an open browser tab. Request-owned streams
+  // (LLM SSE, embedding runs, backup download) never register and drain as
+  // ADR-024 requires. Decorated before the route plugins so they inherit it.
+  app.decorate('shutdownStreams', createShutdownStreamRegistry());
+  app.addHook('preClose', async () => {
+    app.shutdownStreams.endAll();
   });
 
   // Only register Swagger/OpenAPI docs in non-production environments.
@@ -614,6 +628,17 @@ export async function buildApp() {
       valid: true,
       features: [],
     }));
+  }
+
+  // Community-mode client-inference policy fallback (#2133). The EE plugin
+  // registers its own route; CE has no organization policy, so an authenticated
+  // caller gets the inactive one instead of a 404 the browser logs as an error.
+  if (enterprise.version === 'community') {
+    app.get(
+      '/api/client-inference/policy',
+      { onRequest: [app.authenticate] },
+      async () => ClientInferenceOrgPolicySchema.parse(INACTIVE_CLIENT_INFERENCE_ORG_POLICY),
+    );
   }
 
   // Community-mode OIDC config fallback.

@@ -54,6 +54,31 @@ own: the page's own collaborative Save failed after dispatch, so the draft is
 kept, nothing reconnects, and `writable_admission` is written only inside the
 fenced final step of the join (#2035).
 
+A dispatched collaborative Save carries a lease on the database clock
+(#2132, migration 162): the owner sets `remote_effect_lease_expires_at`
+(`clock_timestamp()` + 30 s) with the dispatch and later phase starts and
+renews it every 5 s; it never refuses its own phases. A write-authority
+decision that reads an expired lease does not refuse on the time alone: in
+its own bounded transaction it locks and checks its own runtime row, then the
+page lifecycle, then the intent row, and records
+`remote_effect_lease_lost_at` only if the intent is still pending,
+dispatched, without receipt and unrenewed; then it reads again and acts on
+what won (a receipt, settlement or renewal grants, without a cue). Only a
+committed loss establishes the lease-based `unknown`; it is final (trigger)
+and keeps the Save `unknown` while pending, also after its receipt. The lease
+and its loss remove write authority only: reconciliation, fencing,
+quiescence, admission release and no-start cancellation never read them;
+NULL (older process) reads as before. `inTransaction` and
+`inBoundedTransaction` pin READ COMMITTED (`inBoundedTransaction` also sets
+`idle_in_transaction_session_timeout` to its deadline); a transaction a
+caller opens on its own client keeps the database default. A tab whose own
+Save answers 200 after it was demoted keeps its read-only draft
+(`readOnlyReasonOf`). A collaborative Save or editor PUT recovered as applied
+deletes the page's `page_collaborative_docs` row in the publishing
+transaction (lifecycle, then collab-init) and starts `hintCollabDocRetired`
+after COMMIT without awaiting it (#2127); `not_applied` and the Save route
+keep the lineage.
+
 Source-of-truth docs:
 - ADRs → `@docs/ARCHITECTURE-DECISIONS.md`
 - Diagrams → `@docs/architecture/` (Mermaid; see its `README.md` for the code-area → diagram map)
@@ -498,6 +523,29 @@ defaults (auth floor kept), with one read per retry window and an abandon rule
 for reads that never settle. Keep `/api/health/live` free of I/O and exempt
 from rate limiting (`config: { rateLimit: false }`); the other health probes
 do I/O and stay rate limited.
+
+**Observer streams end at shutdown (#2134).** The presence SSE and the
+bulk-progress SSE have no lifetime of their own; each registers an `end` with
+the per-app `app.shutdownStreams` registry (`core/services/shutdown-streams.ts`)
+and `buildApp()` ends them from a `preClose` hook, so `app.close()` is not held
+until `SHUTDOWN_TIMEOUT_MS`. Registration on a closing registry ends the
+stream synchronously: its cleanup must be safe to run before `register`
+returns. Never use `forceCloseConnections` or destroy sockets; request-owned
+streams (LLM SSE, embedding runs, backup download) drain (ADR-024). A
+bulk-progress stream ended this way is server-ended and never cancels its job
+(#2020).
+
+**Presence heartbeat and routine probes (#2133).** The heartbeat limit is 30
+per minute per authenticated user per process (its `keyGenerator`), not per
+address. `GET /llm/usecase-default` answers an unassigned use case with 200
+and an all-null tuple only when the caller sends `unassigned=empty` (a
+resolver failure is then a fixed 503); without the parameter the legacy
+answers are unchanged, so older bundles see no difference. CE serves the
+inactive `GET /api/client-inference/policy` behind `authenticate`; the browser
+fails closed on a malformed policy. `GET /api/admin/license` stays admin-only
+on CE: on a `community` deployment (public `login-page-config` edition) the
+SPA does not send it for logged-out or non-admin callers; an administrator
+and an enterprise or unknown edition request it as before.
 
 **Removed (do not revive): `FTS_LANGUAGE`** — the keyword-index language lives in `admin_settings.fts_language`, edited in Settings → AI Models → Retrieval; the env var was inert on every migrated instance because migration 049 seeds that row before any request, so the fallback it fed was unreachable, and a leftover value is now reported as ignored at startup. The allow-list is `FTS_LANGUAGES` in `packages/contracts` and stays **closed**: PostgreSQL has no bind-parameter form for a `regconfig`, so the chosen name is interpolated into SQL. It is not one of the Retrieval panel's nine cheap knobs — saving it re-indexes every page inside the request — and the mechanism, its transaction and its failure modes are documented where they belong, in `docs/architecture/09-flow-rag-chat.md` and `docs/ADMIN-GUIDE.md`.
 

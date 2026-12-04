@@ -49,9 +49,19 @@ export async function pagesBulkProgressRoutes(fastify: FastifyInstance) {
     reply.hijack();
     reply.raw.once('close', onClose);
     if (reply.raw.destroyed) onClose();
+    // Shutdown ends this observer as a server-ended stream (#2134): mark it
+    // terminal BEFORE aborting so the close listener cannot cancel a job that
+    // runs in another request, possibly on another process (#2020). A closing
+    // registry runs this synchronously, before the stream starts.
+    const unregisterShutdown = fastify.shutdownStreams.register(() => {
+      terminal = true;
+      controller.abort();
+    });
 
     try {
-      if (controller.signal.aborted) return;
+      // A shutdown-ended stream still gets its headers and a clean end; a
+      // client-aborted one keeps today's early return.
+      if (controller.signal.aborted && !terminal) return;
       reply.raw.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
@@ -74,6 +84,7 @@ export async function pagesBulkProgressRoutes(fastify: FastifyInstance) {
         reply.raw.write(`event: error\ndata: ${JSON.stringify({ message: 'stream error' })}\n\n`);
       }
     } finally {
+      unregisterShutdown();
       reply.raw.removeListener('close', onClose);
       if (!reply.raw.destroyed) reply.raw.end();
     }

@@ -691,18 +691,63 @@ describe('ClientInferenceManager (#1418)', () => {
     expect(worker.messages.some((m) => m.type === 'complete')).toBe(false);
   });
 
-  it('treats an empty policy payload as allowed', async () => {
-    const worker = new FakeWorker();
+  it.each([
+    ['undefined', undefined],
+    ['an empty object', {}],
+    ['a partial policy', { active: false }],
+    ['an unknown mode', { active: false, mode: 'wide_open', allowedModels: [], enforceWebGpuOnly: false }],
+  ])('fails closed when a successful policy answer is invalid: %s (#2133)', async (_name, payload) => {
     const mgr = new ClientInferenceManager({
-      fetchArticlePolicy: async () => ({ authorized: true, pageId: 42, aiPolicy: 'all', aiPolicyRevision: 0 }),
-    createWorker: () => worker as unknown as Worker,
+      createWorker: () => new FakeWorker() as unknown as Worker,
       probe: async () => COMPACT,
       hasCache: async () => true,
-      fetchOrgPolicy: async () => undefined as unknown as ClientInferenceOrgPolicy,
+      fetchOrgPolicy: async () => payload as unknown as ClientInferenceOrgPolicy,
     });
-    expect(() => mgr.setFlags({ adminEnabled: true, userEnabled: true })).not.toThrow();
     await mgr.refreshOrgPolicy();
-    expect(mgr.orgPolicySnapshot()).toEqual(INACTIVE_POLICY);
+    expect(mgr.orgPolicySnapshot()).toEqual({
+      active: true,
+      mode: 'disabled_server_only',
+      allowedModels: [],
+      enforceWebGpuOnly: true,
+    });
+  });
+
+  it('uses a valid policy answer as is, and the inactive one allows local inference (#2133)', async () => {
+    const active = { active: true, mode: 'mandated_offline_only' as const, allowedModels: ['m'], enforceWebGpuOnly: true };
+    const mgr = new ClientInferenceManager({
+      createWorker: () => new FakeWorker() as unknown as Worker,
+      probe: async () => COMPACT,
+      hasCache: async () => true,
+      fetchOrgPolicy: async () => active,
+    });
+    await mgr.refreshOrgPolicy();
+    expect(mgr.orgPolicySnapshot()).toEqual(active);
+
+    const inactive = new ClientInferenceManager({
+      createWorker: () => new FakeWorker() as unknown as Worker,
+      probe: async () => COMPACT,
+      hasCache: async () => true,
+      fetchOrgPolicy: async () => INACTIVE_POLICY,
+    });
+    await inactive.refreshOrgPolicy();
+    expect(inactive.orgPolicySnapshot()).toEqual(INACTIVE_POLICY);
+  });
+
+  it('fails closed on a 500 and treats a 404 (older backend) as inactive (#2133)', async () => {
+    const make = (status: number) => new ClientInferenceManager({
+      createWorker: () => new FakeWorker() as unknown as Worker,
+      probe: async () => COMPACT,
+      hasCache: async () => true,
+      fetchOrgPolicy: async () => {
+        throw new ApiError(status, 'x');
+      },
+    });
+    const failed = make(500);
+    await failed.refreshOrgPolicy();
+    expect(failed.orgPolicySnapshot().mode).toBe('disabled_server_only');
+    const missing = make(404);
+    await missing.refreshOrgPolicy();
+    expect(missing.orgPolicySnapshot()).toEqual(INACTIVE_POLICY);
   });
 });
 

@@ -14,7 +14,7 @@ vi.mock('../../../shared/lib/api', async (importOriginal) => ({
 import { UsecaseAssignmentsSection } from './UsecaseAssignmentsSection';
 
 const providerA: LlmProvider = {
-  id: '11111111-1111-1111-1111-111111111111',
+  id: '11111111-1111-4111-8111-111111111111',
   name: 'Ollama',
   baseUrl: 'http://localhost:11434/v1',
   authType: 'bearer',
@@ -82,7 +82,7 @@ describe('UsecaseAssignmentsSection vision badge (#1154)', () => {
   beforeEach(() => {
     mockApiFetch.mockReset().mockImplementation(async (path: string) => {
       if (path === '/admin/llm-usecases') return makeAssignments();
-      if (path === '/llm/usecase-default?usecase=chat') {
+      if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
         return {
           usecase: 'chat',
           providerId: providerA.id,
@@ -103,6 +103,23 @@ describe('UsecaseAssignmentsSection vision badge (#1154)', () => {
     expect(screen.getByTestId('usecase-row-chat')).toContainElement(screen.getByTestId('vision-badge'));
   });
 
+  it('renders no vision badge for the null tuple of an unassigned chat use case (#2133)', async () => {
+    mockApiFetch.mockImplementation(async (path: string) => {
+      if (path === '/admin/llm-usecases') return makeAssignments();
+      if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
+        return { usecase: 'chat', providerId: null, providerName: null, model: null, vision: null };
+      }
+      if (path.includes('/models')) return [];
+      return {};
+    });
+    renderSection();
+    await waitFor(() =>
+      expect(mockApiFetch).toHaveBeenCalledWith('/llm/usecase-default?usecase=chat&unassigned=empty'),
+    );
+    await waitFor(() => expect(screen.getByTestId('usecase-row-chat')).toBeInTheDocument());
+    expect(screen.queryByTestId('vision-badge')).not.toBeInTheDocument();
+  });
+
   /**
    * Probing costs a chat completion. Reading the resolved chat verdict is one
    * cached lookup; badging the model dropdown would fire one probe per option.
@@ -113,7 +130,7 @@ describe('UsecaseAssignmentsSection vision badge (#1154)', () => {
     // only the call count: a badge rendered on every row is the case above and
     // should not also fail here.
     await waitFor(() =>
-      expect(mockApiFetch).toHaveBeenCalledWith('/llm/usecase-default?usecase=chat'),
+      expect(mockApiFetch).toHaveBeenCalledWith('/llm/usecase-default?usecase=chat&unassigned=empty'),
     );
     const calls = mockApiFetch.mock.calls.filter(([p]) => String(p).includes('usecase-default'));
     expect(calls).toHaveLength(1);

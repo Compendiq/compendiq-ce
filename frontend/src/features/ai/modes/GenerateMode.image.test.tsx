@@ -78,9 +78,9 @@ vi.mock('sonner', () => ({
  */
 function renderGenerateMode({ vision }: { vision: boolean | null }) {
   apiFetchMock.mockImplementation((path: string) => {
-    if (path === '/llm/usecase-default?usecase=chat') {
+    if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
       return Promise.resolve({
-        usecase: 'chat', providerId: 'p1', providerName: 'Local', model: 'llama3', vision,
+        usecase: 'chat', providerId: '11111111-1111-4111-8111-111111111111', providerName: 'Local', model: 'llama3', vision,
       });
     }
     if (path.startsWith('/ollama/models')) return Promise.resolve([{ name: 'llama3' }]);

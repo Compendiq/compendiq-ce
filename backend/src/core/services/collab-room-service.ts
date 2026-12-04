@@ -315,10 +315,11 @@ export interface CollabRuntime {
   refreshLifecycleRooms: () => Promise<void>;
   dropRoom: (pageId: number) => Promise<void>;
   /**
-   * After an inbound publication deleted the page's collaborative row in its
-   * own transaction: prompt the local room and, over Redis, every other pod's
-   * room to re-read the row. A room retires only when its own row is gone or
-   * replaced (#2034).
+   * After a publication deleted the page's collaborative row in its own
+   * transaction (an inbound writer, #2034, or an applied recovery, #2127):
+   * prompt every other pod's room over Redis, then the local room, to re-read
+   * the row. A room retires only when its own row is gone or replaced. The
+   * publish is bounded by the command deadline and never rejects.
    */
   hintDocRetired: (pageId: number) => Promise<void>;
   /**
@@ -2006,8 +2007,11 @@ export async function createCollabRuntime(
                 demoteForUnknownCommit(room, socket, err.intentId);
               }
               // The room's other writers are demoted under the lifecycle lock,
-              // exactly as a cue would; this handler does not wait for it.
-              void handleCommitUnknownCue(room, err.intentId);
+              // exactly as a cue would; this handler does not wait for it. A
+              // loss of the dispatch lease that this frame recorded is cued to
+              // every other process too (#2132); the cue is a prompt only.
+              if (err.leaseLossRecorded) announceCommitUnknown(pageId, err.intentId);
+              else void handleCommitUnknownCue(room, err.intentId);
               return 'dropped';
             }
             // A failed read is not a released token. Keep ownership until
@@ -2181,8 +2185,11 @@ export async function createCollabRuntime(
           if (outcome) return outcome;
           throw error;
         }
-        // No admission was acquired for this join.
+        // No admission was acquired for this join. A loss of the dispatch
+        // lease that this join recorded demotes the room's writers and is
+        // cued to every other process (#2132).
         unknownCommitIntentId = error.intentId;
+        if (error.leaseLossRecorded) announceCommitUnknown(pageId, error.intentId);
       }
       if (writable && room.admission) {
         try {
@@ -2286,8 +2293,10 @@ export async function createCollabRuntime(
           });
           throw error;
         }
-        // The marker committed, or a latch arrived, after this join's admission.
+        // The marker committed, a latch arrived, or this final step recorded
+        // the loss of the dispatch lease (#2132), after this join's admission.
         unknownCommitIntentId = error.intentId;
+        if (error.leaseLossRecorded) announceCommitUnknown(pageId, error.intentId);
       }
       if (!granted && unknownCommitIntentId === null) {
         // The socket left during the join.
@@ -2583,7 +2592,20 @@ export async function createCollabRuntime(
   async function hintDocRetired(pageId: number): Promise<void> {
     // No `collab:active` cleanup here: each room that retires removes its own
     // members, and a room of a newer generation keeps its liveness.
-    await publish(pageId, { origin: podId, kind: 'tombstone', code: 1001, reason: 'doc_reset', hint: true });
+    const hint: CollabBusMessage = { origin: podId, kind: 'tombstone', code: 1001, reason: 'doc_reset', hint: true };
+    // Bounded and cancellable, like the `commit_unknown` cue: a hint Redis
+    // does not take before the deadline is dropped, never left queued. A
+    // missed hint only delays a superseded room's retirement to its next
+    // boundary, where the missing row fences it.
+    try {
+      await withRedisCommandDeadline(
+        main,
+        collabCommitDeadlineMs(),
+        (client) => client.publish(docChannel(pageId), JSON.stringify(hint)),
+      );
+    } catch (err) {
+      logger.warn({ err, pageId }, 'collab.retire_hint_unpublished');
+    }
     const room = rooms.get(pageId);
     if (room) await revalidateRoomLineage(room);
   }
@@ -2759,10 +2781,11 @@ export function getDefaultCollabRuntime(): CollabRuntime | null {
 }
 
 /**
- * After an inbound publication committed, having deleted the page's
- * collaborative row in its own transaction: prompt every room of the page to
- * check its row (#2034). Best effort. A lost hint only delays a superseded
- * room's retirement to its next boundary, where the missing row fences it.
+ * After a publication committed, having deleted the page's collaborative row
+ * in its own transaction (an inbound writer, #2034, or an applied recovery,
+ * #2127): prompt every room of the page to check its row. Best effort. A
+ * lost hint only delays a superseded room's retirement to its next boundary,
+ * where the missing row fences it.
  */
 export async function hintCollabDocRetired(pageId: number): Promise<void> {
   try {

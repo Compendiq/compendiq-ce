@@ -3,12 +3,12 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import {
   type AppEdition,
-  LoginPageConfigResponseSchema,
   OidcConfigSchema,
   RegistrationPolicySchema,
 } from '@compendiq/contracts';
 import { useAuthStore } from '../../stores/auth-store';
 import { apiFetch, ApiError } from '../../shared/lib/api';
+import { loadLoginPageConfig } from '../../shared/lib/login-page-config';
 import { CLIENT_RELOAD_REQUIRED_MESSAGE, isClientReloadRequired } from '../../shared/lib/client-protocol';
 import { AuthPanel, type AuthPanelProps } from './login/AuthPanel';
 import { ChangeDeskLogin } from './login/ChangeDeskLogin';
@@ -160,13 +160,14 @@ export function LoginPage() {
     setSearchParams(nextParams, { replace: true });
   }, [searchError, searchParams, setSearchParams]);
 
-  const fetchLoginPageConfig = useCallback(async () => {
+  // `fresh` is **Check again**: it must reach the server even when an earlier
+  // lookup is still in flight. The initial mount shares the request that
+  // `EnterpriseProvider` makes at the same moment (#2133).
+  const fetchLoginPageConfig = useCallback(async (options?: { fresh?: boolean }) => {
     const generation = ++configGeneration.current;
     setAttributionPending(true);
     try {
-      const config = LoginPageConfigResponseSchema.parse(
-        await apiFetch('/auth/login-page-config'),
-      );
+      const config = await loadLoginPageConfig(options);
       if (generation !== configGeneration.current) return;
       setRuntimeVariant(config.variant);
       setEdition(config.edition ?? null);
@@ -231,7 +232,7 @@ export function LoginPage() {
   const recheckServerState = useCallback(() => {
     setFocusSsoOnRecovery(true);
     void probeOidcConfig();
-    void fetchLoginPageConfig();
+    void fetchLoginPageConfig({ fresh: true });
     void fetchRegistrationPolicy();
   }, [probeOidcConfig, fetchLoginPageConfig, fetchRegistrationPolicy]);
 

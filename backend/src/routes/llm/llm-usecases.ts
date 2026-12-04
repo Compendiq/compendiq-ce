@@ -4,6 +4,7 @@ import {
   LlmUsecaseSchema,
   UpdateUsecaseAssignmentsInputSchema,
   UsecaseDefaultSchema,
+  UsecaseUnassignedSchema,
   UsecaseLocalitySchema,
   VisionCapabilityDetailSchema,
   ImageAnalysisCapabilityDetailSchema,
@@ -18,6 +19,7 @@ import {
   resolveInlineCompletionUsecase,
   resolveImageAnalysisUsecase,
   resolveConfidenceBasisPair,
+  NoProviderConfiguredError,
   type ConfidenceBasisResolution,
 } from '../../domains/llm/services/llm-provider-resolver.js';
 import { VISION_PROBE_TIMEOUT_MS } from '../../domains/llm/services/vision-probe.js';
@@ -70,6 +72,9 @@ function resolveNonInheriting(usecase: LlmUsecase) {
   if (usecase === 'image_analysis') return resolveImageAnalysisUsecase();
   throw new Error(`${usecase} is not a non-inheriting use case`);
 }
+
+/** #2133 — fixed 503 text for `usecase-default?unassigned=empty`; never a driver message. */
+const USECASE_RESOLUTION_UNAVAILABLE = 'The use case could not be resolved right now. Try again shortly.';
 
 /** #1184 — shared by the capability read and the manual re-probe. */
 const NO_CHAT_PROVIDER =
@@ -171,7 +176,13 @@ export async function llmUsecaseRoutes(fastify: FastifyInstance) {
   // selector with the admin-configured chat default (#355). Returns the same
   // shape that resolveUsecase produces, excluding the raw assignment row.
   fastify.get('/llm/usecase-default', async (req, reply) => {
-    const { usecase } = z.object({ usecase: LlmUsecaseSchema }).parse(req.query);
+    const { usecase, unassigned } = z
+      .object({ usecase: LlmUsecaseSchema, unassigned: z.literal('empty').optional() })
+      .parse(req.query);
+    // `unassigned=empty` (#2133) is the caller's opt-in to be told "nothing is
+    // assigned" with a 200 and an all-null tuple instead of a 404 the browser
+    // logs as a console error. Without it the answers are exactly the legacy
+    // ones: 200 resolved, 404 for absence AND for a resolver failure.
     let resolved;
     try {
       // Three specialized use cases never inherit the default provider:
@@ -181,10 +192,24 @@ export async function llmUsecaseRoutes(fastify: FastifyInstance) {
       resolved = NON_INHERITING.has(usecase)
         ? await resolveNonInheriting(usecase)
         : await resolveUsecase(usecase);
-    } catch {
+    } catch (err) {
+      if (unassigned === 'empty' && !(err instanceof NoProviderConfiguredError)) {
+        // A resolver failure is not an absence: never answer it as one.
+        logger.warn({ err, usecase }, 'Could not resolve a use case for the default probe');
+        return reply.code(503).send({ error: USECASE_RESOLUTION_UNAVAILABLE });
+      }
       resolved = null;
     }
     if (!resolved) {
+      if (unassigned === 'empty') {
+        return UsecaseUnassignedSchema.parse({
+          usecase,
+          providerId: null,
+          providerName: null,
+          model: null,
+          vision: null,
+        });
+      }
       return reply.code(404).send({
         error: `No provider resolved for use case "${usecase}". Configure one in Settings → AI Models.`,
       });

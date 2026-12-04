@@ -1176,7 +1176,7 @@ describe('AiAssistantPage', () => {
       // the legacy /settings.ollamaModel value. The pre-fill must come from
       // the use-case default, not /settings.
       apiFetchMock.mockImplementation((path: string) => {
-        if (path === '/llm/usecase-default?usecase=chat') {
+        if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
           return Promise.resolve({
             usecase: 'chat',
             providerId: '11111111-1111-4111-8111-111111111111',
@@ -1217,7 +1217,7 @@ describe('AiAssistantPage', () => {
 
     it('queries /ollama/models with ?usecase=chat (Finding 4 — not ?provider=…)', async () => {
       apiFetchMock.mockImplementation((path: string) => {
-        if (path === '/llm/usecase-default?usecase=chat') {
+        if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
           return Promise.resolve({
             usecase: 'chat',
             providerId: '11111111-1111-4111-8111-111111111111',
@@ -1254,7 +1254,7 @@ describe('AiAssistantPage', () => {
 
     it('falls back to /settings model when chat use-case default is unavailable (404)', async () => {
       apiFetchMock.mockImplementation((path: string) => {
-        if (path === '/llm/usecase-default?usecase=chat') {
+        if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
           // Simulate the 404 the backend returns when no provider is configured.
           return Promise.reject(new Error('No provider resolved for use case "chat"'));
         }
@@ -1293,7 +1293,7 @@ describe('AiAssistantPage', () => {
       let currentModels = [{ name: 'qwen3:8b' }, { name: 'llama3' }];
 
       apiFetchMock.mockImplementation((path: string) => {
-        if (path === '/llm/usecase-default?usecase=chat') {
+        if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
           return Promise.resolve(currentChatDefault);
         }
         if (path.startsWith('/ollama/models')) {
@@ -1666,7 +1666,7 @@ describe('AiAssistantPage', () => {
 
     it("does not paint another thread's in-flight answer onto this one", async () => {
       apiFetchMock.mockImplementation((path: string) => {
-        if (path === '/llm/usecase-default?usecase=chat') {
+        if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
           return Promise.resolve({
             usecase: 'chat', providerId: 'p1', providerName: 'Local', model: 'llama3', vision: false,
           });

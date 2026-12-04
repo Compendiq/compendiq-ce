@@ -14,6 +14,7 @@ import { encryptPat } from '../../core/utils/crypto.js';
 import { isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '../../test-db-helper.js';
 import { isRedisAvailable, refusedRedisEndpoint } from '../../test-redis-helper.js';
 import { pagesBulkProgressRoutes } from '../knowledge/pages-bulk-progress.js';
+import { createShutdownStreamRegistry } from '../../core/services/shutdown-streams.js';
 import { llmEmbeddingRoutes } from './llm-embeddings.js';
 
 const available = await isDbAvailable() && await isRedisAvailable();
@@ -23,6 +24,7 @@ const available = await isDbAvailable() && await isRedisAvailable();
 // Node has observed the client disconnect (not merely client.destroy()).
 describe.skipIf(!available)('progress streams over HTTP (#2020)', () => {
   const app = Fastify();
+  app.decorate('shutdownStreams', createShutdownStreamRegistry());
   const clients = new Set<ClientRequest>();
   let base: string;
   let userId: string;

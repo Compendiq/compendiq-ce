@@ -184,10 +184,11 @@ discards them.
 **Rolling-upgrade gate (several backend processes).** The epoch guarantees
 hold when every collaboration-serving backend process runs this version. The
 default deployment has one backend process, which restarts as a whole, and
-needs no gate. A process older than #2034 ignores the declaration, can still
-overwrite a collaborative row with an unguarded upsert, and resets a document
-in place without changing its epoch, so a deployment with several backend
-processes upgrades in this order:
+needs no gate for the epoch; it still runs the release checks of the dispatch
+lease once (*When the release checks run*, below). A process older than #2034
+ignores the declaration, can still overwrite a collaborative row with an
+unguarded upsert, and resets a document in place without changing its epoch,
+so a deployment with several backend processes upgrades in this order:
 
 1. Switch collaborative editing off in Settings.
 2. The switch is cached per process and reaches other processes through the
@@ -195,7 +196,13 @@ processes upgrades in this order:
    directly, not through the load balancer, and require `enabled: false`. Stop
    a process that cannot be verified.
 3. Replace the processes. New-version processes start with the switch off and
-   accept no join.
+   accept no join. From now until step 4 is complete, reconcile no
+   `collab.commit.confluence`, `collab.commit.confluence.media`,
+   `pages.update.confluence` or `pages.draft.publish.confluence` intent (the
+   kinds whose applied recovery ends the page's collaborative document on this
+   version; the last two share one reconciler): the recovery route does not
+   depend on the editing switch, and an older process would publish the
+   recovered body without ending the page's collaborative document (#2127).
 4. Only after **every old-version process has been stopped** and its database
    sessions have ended (no session of that process left in
    `pg_stat_activity`, or its runtime fenced through the recovery procedure
@@ -204,22 +211,222 @@ processes upgrades in this order:
 
    ```sql
    SELECT count(*) FROM page_runtime_admissions
-    WHERE released_at IS NULL AND purpose = 'collab_room';
+    WHERE released_at IS NULL AND purpose IN ('collab_room', 'collab_request');
    ```
 
-   must return 0, and no `collab:active:*` key may have members. A stopped
-   process cannot finish a join that had already passed its flag check; a
-   config answer or an empty count taken while it still runs does not prove
-   that. An admission left by a stopped process is handled by the existing
-   recovery procedure (fence that runtime) and is never force-cleared. If that
-   procedure answers `runtime_termination_unverified`, the gate stays closed
-   and collaboration stays off.
-5. Verify `GET /api/collab/config` on each new process and switch
+   must return 0, and no `collab:active:*` key may have members. A
+   `collab_room` admission belongs to a room; a `collab_request` admission
+   belongs to a collaborative Save request, which holds it from its snapshot
+   until it answers. One that a stopped process left means that Save was still
+   in progress. A new-version process may hold a `collab_request` admission
+   while it answers a Save; it is released when that request ends, and such a
+   Save carries a lease. A stopped process cannot finish a join that had
+   already passed its flag check, nor a Save request; a config answer or an
+   empty count taken while it still runs does not prove that. An admission
+   left by a stopped process is handled by the existing recovery procedure
+   (fence that runtime: this releases its admissions and cancels a
+   reservation that never dispatched; a dispatched one is listed by step 5)
+   and is never force-cleared. If that procedure answers
+   `runtime_termination_unverified`, the gate stays closed and collaboration
+   stays off.
+5. Run the release checks of the dispatch lease (#2132), with collaborative
+   editing still off. **Check 1 (gate condition): Saves without a lease that
+   still grant write authority.** A dispatched collaborative Save recorded by
+   a version without #2132 has no lease, and as long as it has no failure
+   marker, no recovery claim and an active owning runtime, every room keeps
+   granting write authority on its page:
+
+   ```sql
+   SELECT i.id, i.page_ids, i.runtime_id, i.remote_effect_started_at
+     FROM page_write_intents i
+     JOIN page_writer_runtimes r ON r.runtime_id = i.runtime_id
+    WHERE i.status = 'pending'
+      AND i.kind IN ('collab.commit.confluence', 'collab.commit.confluence.media')
+      AND i.remote_effect_started_at IS NOT NULL
+      AND i.remote_terminal_result IS NULL
+      AND i.remote_effect_lease_expires_at IS NULL
+      AND i.remote_effect_failed_at IS NULL
+      AND i.recovery_started_at IS NULL
+      AND r.fenced_at IS NULL AND r.quiesced_at IS NULL;
+   ```
+
+   It must return no row. Without a recovery claim, `runtime_id` is the
+   original owner, which step 4 has stopped. Fence that runtime with
+   *Independently verified local termination* (below); the row then reads as
+   an unknown outcome and leaves this list. If the fence answers
+   `runtime_termination_unverified`, the gate stays closed and collaboration
+   stays off. Then reconcile the intent per *Reconciling a fenced intent*. A
+   plain commit (`remote_conditional`) can be proven applied or not applied. A
+   `.media` commit without a receipt is `remote_terminal_only` and answers
+   `409 intent_outcome_unrecoverable`: it stays pending and fenced and its page
+   stays read-only. That does not block the gate, and it is not permission to
+   force a settlement. Never set a lease or a loss by hand.
+
+   Listed separately, not a gate condition (they already read as unknown, so
+   no room grants on their page), each following its existing procedure: rows
+   with `remote_effect_failed_at` set; rows with `recovery_started_at` set,
+   whose `runtime_id` is now the reconciling runtime (do not fence a healthy
+   reconciling runtime for them; retry the reconciliation where it was
+   claimed); rows whose runtime is fenced or quiesced.
+
+   **Check 2 (gate condition)** is the rule of step 3: no reconciliation of
+   these kinds until step 4 has confirmed that every older process stopped.
+   The list of collaborative documents left behind an applied recovery
+   (below) is informational.
+6. Verify `GET /api/collab/config` on each new process and switch
    collaborative editing on.
+
+**When the release checks run.** With several processes: in step 5. With a
+single process: once, at the upgrade from a version without #2132, and again
+after a downgrade below migration 162 and a re-upgrade. Before stopping the
+old version, switch collaborative editing off and verify `GET
+/api/collab/config` on it (steps 1 and 2). Start the new version, which starts
+with editing off, run check 1, and reconcile none of these kinds before the old
+process has stopped (check 2). Then switch editing on. Later restarts of a
+version with #2132 need no check: it leases every Save it dispatches, and a
+Save it leaves behind is covered by the lease. Release check 1 does not find
+a Save whose lease was lost (its lease is set); a downgrade has its own
+procedure (next paragraph).
+
+**Downgrading below migration 162 (#2127, #2132).** The check below is
+derived from what an older version does differently with work that is still
+pending, kind by kind:
+
+- **#2127.** On this version the applied recovery of
+  `collab.commit.confluence`, `collab.commit.confluence.media`,
+  `pages.update.confluence` and `pages.draft.publish.confluence` deletes the
+  page's collaborative document in its publishing transaction. A version
+  without #2127 publishes the recovered body and keeps that document, and the
+  next room of the page persists it over the recovered body. Only an intent
+  whose remote effect started can be recovered as applied.
+- **#2132.** On this version a pending dispatched `collab.commit.confluence`
+  or `.media` carries a lease, and a recorded loss keeps it an unknown outcome,
+  also after its receipt. A version without #2132 ignores both. Without a
+  receipt it still reads such a Save as unknown while an independent marker
+  remains (its owning runtime fenced or quiesced, a failure marker, a
+  recovery claim); when the recorded loss is the only one, it reads the Save
+  as in flight, so rooms of the page can accept edits again. With a receipt
+  it reads the Save as no Save at all, whatever else marks it, so the page
+  opens for editing.
+- **Every other intent kind**, and an intent of these four kinds that never
+  started its remote effect, is fenced, cancelled, reconciled and read the
+  same way by such a version: #2127 and #2132 change nothing else that an
+  older version reads from pending work. Neither change needs anything more
+  from the work that is already settled.
+
+So a target without #2127 must not inherit any of the four kinds pending
+with a started remote effect, and a target with #2127 but without #2132 must
+not inherit either collaborative Save kind pending with a started remote
+effect. The procedure applies one stricter rule to every target below
+migration 162: when the older fleet starts, no intent of the four kinds is
+pending at all (dispatched or not, with or without a receipt, a loss, a claim
+or a fence), every one was settled on this version, and no process of this
+version can still start or continue one. A target older than the release
+before #2127 and #2132 can differ in more; the downgrade notes of every
+release in between apply too (*One-time152 Notion identity snapshot upgrade*
+forbids rolling an older binary back across that cutover at all).
+
+Switching editing off does not stop new work of these kinds: the
+collaborative Save route and the editor's page save do not depend on the
+switch, and a Save request that already holds its `collab_request`
+admission, still waiting for its first Confluence read, reserves and
+dispatches its intent afterwards. Repeating a check while serving processes
+still run, or waiting a while, does not drain them.
+
+1. On this version, switch collaborative editing off and verify `GET
+   /api/collab/config` on each process (gate steps 1 and 2 above).
+2. Take every serving process of this version out of traffic and stop it.
+   Each counts as stopped only when its database sessions have ended (no
+   session of that process left in `pg_stat_activity`, as in gate step 4). A
+   stopped process can neither start nor continue any page write.
+3. Start one maintenance process of this version that takes no user traffic
+   at all: not behind the load balancer, editing off, reached by
+   administrators directly, and used only for the checks, fences and
+   reconciliations below. No page edit, collaborative Save, draft publication
+   or other page write goes through it.
+4. Confirm the drain with the admission query of gate step 4: its count must
+   be 0, and no `collab:active:*` key may have members. An admission that a
+   stopped process left is released by fencing that runtime with
+   *Independently verified local termination* (below), never by hand.
+5. **Downgrade check (gate condition).** Every pending intent of the four
+   kinds:
+
+   ```sql
+   SELECT i.id, i.kind, i.page_ids, i.runtime_id,
+          i.effect_started_at, i.remote_effect_started_at,
+          i.remote_terminal_result IS NOT NULL AS has_receipt,
+          i.remote_effect_failed_at, i.recovery_started_at,
+          i.remote_effect_lease_expires_at, i.remote_effect_lease_lost_at,
+          r.fenced_at IS NOT NULL AS runtime_fenced, r.quiesced_at IS NOT NULL AS runtime_quiesced
+     FROM page_write_intents i
+     JOIN page_writer_runtimes r ON r.runtime_id = i.runtime_id
+    WHERE i.status = 'pending'
+      AND i.kind IN ('collab.commit.confluence', 'collab.commit.confluence.media',
+                     'pages.update.confluence', 'pages.draft.publish.confluence');
+   ```
+
+   It must return no rows. Settle each listed intent through the maintenance
+   process. Fence the owning runtime with *Independently verified local
+   termination* unless it is fenced already: that fence cancels the runtime's
+   intents whose effect never started. Reconcile every other row per
+   *Reconciling a fenced intent*. A row with `recovery_started_at` set names
+   the runtime that claimed it: if that is a stopped serving process, fence it
+   the same way and reconcile through the maintenance process; if it is the
+   maintenance process, retry there. Only that fence's cancellation or a
+   verified reconciliation (`reconciled_applied` or `reconciled_not_applied`)
+   settles a row.
+6. If a listed intent cannot be settled safely (the fence answers
+   `runtime_termination_unverified`, or a reconciliation answers
+   `409 intent_outcome_unrecoverable`, for example a `.media` commit without a
+   receipt), the gate stays closed: keep collaborative editing off and do not
+   start the older fleet. Never set or clear a lease, a loss or a failure
+   marker by hand, and never force a settlement to make the check pass.
+7. Stop the maintenance process as well and confirm that its database
+   sessions have ended. With no process of this version running, nothing can
+   change these rows any more. Run the admission query of gate step 4 and the
+   downgrade check directly against the database: the admission count must be
+   0 and the downgrade check must return no rows. If either does not, start
+   the maintenance process again and continue at step 4. Only then start the
+   older fleet, which reads collaborative editing as off, and follow that
+   version's runbook to switch it on.
+
+Upgrading again later runs the release checks above once more.
+
+**Migration 162 and long transactions.** Migration 162 adds two nullable
+columns, two `NOT VALID` checks and a trigger to `page_write_intents`: no
+rewrite and no scan, and `ACCESS EXCLUSIVE` only for that catalog change. The
+migration runner sets no lock or statement timeout, so the migration waits for
+every open transaction that touched the table, for example a reconciliation
+that reads Confluence inside its verification, and while it waits every later
+statement on the table queues behind it, protected page writes of older
+processes included. Start the upgrade with no reconciliation running, check
+`pg_stat_activity` for transactions older than a few seconds that touch
+`page_write_intents`, and let them finish first. Validating the checks
+(`ALTER TABLE page_write_intents VALIDATE CONSTRAINT …`) is optional and does
+not block writes.
 
 During an ungated mix no guarantee is given; the mixed-version table in
 [`12-realtime-collaboration.md`](../architecture/12-realtime-collaboration.md)
 describes what to expect.
+
+**Collaborative documents left behind an applied recovery (#2127,
+informational).** A recovery that an older version applied published the
+recovered body and kept the page's collaborative document. The next writable
+join on such a page loads that older document, and its persist can overwrite
+the published body. This lists them:
+
+```sql
+SELECT i.id, i.kind, i.page_ids, i.settled_at, d.doc_epoch, d.updated_at
+  FROM page_write_intents i
+  JOIN page_collaborative_docs d ON d.page_id = i.page_ids[1]
+ WHERE i.status = 'reconciled_applied'
+   AND i.kind IN ('collab.commit.confluence', 'collab.commit.confluence.media',
+                  'pages.update.confluence', 'pages.draft.publish.confluence')
+   AND d.updated_at <= i.settled_at;
+```
+
+Such rows exist before and after the upgrade alike, so this is not a gate
+condition. Record the listed pages; do not delete collaborative rows by hand.
 
 ## Trust and retention boundary
 
@@ -836,11 +1043,13 @@ otherwise on a retry that starts at 1 s and doubles to 30 s, so a successful
 Save does not leave the page answering `409 collab_session_active` (#1763).
 While such an intent stays pending the admission stays active.
 
-**A collaborative Save that failed after dispatch (#2035).** A Save whose
-Confluence write (an attachment upload or the page update) ended without a
-terminal result leaves its intent pending as an unknown outcome until it is
-reconciled. The page's rooms then stop accepting edits, because they could not
-persist them:
+**A collaborative Save that failed after dispatch, or whose process stopped
+renewing it (#2035, #2132).** A Save whose Confluence write (an attachment
+upload or the page update) ended without a terminal result leaves its intent
+pending as an unknown outcome until it is reconciled. So does a Save whose
+backend process died, lost its database connection or stalled while the Save
+was dispatched: it stops renewing the Save's lease. The page's rooms then stop
+accepting edits, because they could not persist them:
 
 - *What editors see.* Every tab that could edit the page shows "This editing
   session is now read-only" with "A collaborative save of this page did not
@@ -852,43 +1061,77 @@ persist them:
   persisted and not merged later; **Download draft** is how a user keeps them.
   Tell users to download the draft before they open the current version. The
   tab whose Save was answered 409 at that point goes to the same read-only
-  draft on that answer, without waiting for the room to tell it.
-- *What ends it.* Only the intent leaving `pending`: reconcile it (below).
-  Nothing else clears the state and no timer does. After settlement a newly
-  opened editor is writable again; tabs already on the read-only draft stay
-  there until the user opens the current version.
+  draft on that answer, without waiting for the room to tell it. When the
+  process running the Save stopped renewing it, the same read-only draft
+  appears, and it stays after that Save succeeds, also in the tab that
+  started the Save (whose success message appears as usual). A browser tab
+  that still runs an older build of the editor may close that tab's draft on
+  the success; do not advise reloading a tab that holds unsaved edits.
+- *What ends it.* Only the intent leaving `pending`: reconcile it (below), or,
+  for a Save whose process lost only its lease, that Save completing. Nothing
+  else clears the state and no timer does. After settlement a newly opened
+  editor is writable again if the user may still edit; tabs already on the
+  read-only draft stay there until the user opens the current version. A
+  reconciliation that finds the Save applied also ends the page's
+  collaborative document (#2127): the next editor starts from the recovered
+  page.
 - *How to see it.* The intent carries the failure marker
-  (`remote_effect_failed_at`, migration 160):
+  (`remote_effect_failed_at`, migration 160) or a recorded loss of its lease
+  (`remote_effect_lease_lost_at`, migration 162). This also lists a pending
+  intent with a receipt and a recorded loss, which stays an unknown outcome:
 
   ```sql
-  SELECT id, kind, page_ids, runtime_id, remote_effect_started_at, remote_effect_failed_at
+  SELECT id, kind, page_ids, runtime_id, remote_effect_started_at, remote_effect_failed_at,
+         remote_terminal_result IS NOT NULL AS has_receipt,
+         remote_effect_lease_expires_at, remote_effect_lease_lost_at,
+         remote_effect_lease_expires_at <= clock_timestamp() AS lease_expired
     FROM page_write_intents
    WHERE status = 'pending'
      AND kind IN ('collab.commit.confluence', 'collab.commit.confluence.media')
      AND remote_effect_started_at IS NOT NULL
-     AND remote_terminal_result IS NULL;
+     AND (remote_terminal_result IS NULL OR remote_effect_lease_lost_at IS NOT NULL);
   ```
 
-  The failure marker never settles, cancels or releases anything, and
-  reconciliation does not read it. Do not set or clear it by hand.
-- *Limits of the failure marker.* A row without the failure marker is not
-  proof of a healthy Save. A process that died mid-Save recorded none: its
-  rooms on other processes keep accepting edits until that runtime is fenced
-  or quiesced, which makes the state hold everywhere. A living process that
-  cannot reach PostgreSQL keeps retrying the failure marker (from 1 s,
-  doubling to 30 s) and meanwhile refuses edits itself, tells the other
-  processes over Redis (its intent id in the set
-  `collab:commit-unknown:<pageId>`, and a bus cue), and logs
-  `collab.commit_unknown_marker_failed`. The set is written after the first
-  three failure marker attempts failed, which can take up to 30 s, and the cue
-  after the Save's request cleanup was attempted. Both Redis commands give up
-  at a 5 s deadline instead of waiting for a stalled connection
+  The failure marker, the lease and its loss never settle, cancel or release
+  anything, and reconciliation, fencing and quiescence do not read them. They
+  are not evidence for a recovery. Do not set or clear any of them by hand; a
+  database trigger refuses a change of a recorded loss.
+- *The lease and its limits (#2132).* The process running a dispatched Save
+  renews its lease every 5 s on the database clock; the lease runs 30 s past
+  its last committed renewal. When it has run out, the next edit, join or
+  periodic sync of an open editor on any process records the loss
+  (`collab.commit_lease_lost` on that process) and is refused, unless the Save
+  meanwhile recorded its receipt, settled or renewed. For a process that died
+  or lost PostgreSQL that is at most 30 s after its last committed renewal.
+  Editors that do nothing are told by the bus cue of the process that
+  recorded the loss, or at their next edit. `collab.commit_lease_renewal_refused`
+  on a living process means its lease was already lost while it was alive (a
+  stall, an exhausted pool, a slow database): a false positive. Its Save
+  continues and can still succeed; the page's editors then stay on their
+  drafts, and newly opened editors are writable once it settles.
+  `collab.commit_lease_renewal_failed` is a renewal that missed its 2 s
+  deadline; the next one follows. A Save dispatched by a version without
+  #2132 has no lease: it reads as in flight until its runtime is fenced or
+  quiesced (release check 1 above). A downgrade below migration 162 can
+  re-open a page whose Save lost its lease, once that Save has a receipt or
+  when no independent marker remains: follow the downgrade procedure above
+  first, which stops every serving process and settles every pending intent
+  of the four lineage-ending kinds on this version.
+- *Limits of the failure marker.* A living process that cannot reach
+  PostgreSQL keeps retrying the failure marker (from 1 s, doubling to 30 s)
+  and meanwhile refuses edits itself, tells the other processes over Redis
+  (its intent id in the set `collab:commit-unknown:<pageId>`, and a bus cue),
+  and logs `collab.commit_unknown_marker_failed`. The set is written after the
+  first three failure marker attempts failed, which can take up to 30 s, and
+  the cue after the Save's request cleanup was attempted. Both Redis commands
+  give up at a 5 s deadline instead of waiting for a stalled connection
   (`collab.commit_unknown_latch_failed`,
   `collab.commit_unknown_cue_unpublished`) and are repeated by the next
   retry. A process that got neither the cue nor the key keeps accepting edits
-  for that page until the failure marker commits. A backend process older
-  than this change knows neither the failure marker nor the control: follow
-  the rolling-upgrade gate above.
+  for that page until the failure marker commits or the Save's lease is lost,
+  which the failed Save no longer renews. A backend process older than this
+  change knows neither the failure marker nor the control: follow the
+  rolling-upgrade gate above.
 - *Leftover members of the Redis set.* `collab:commit-unknown:<pageId>` can
   keep the id of a Save that is long settled, when its process stopped
   before removing it. That is harmless: a member is only ever compared with
@@ -911,8 +1154,15 @@ persist them:
   marker is not recorded, a Save that failed between its phases keeps holding
   the drain as before.
 
-After reconciliation, rooms of the page on other runtimes persist on their
-next edit, last-writer flush or release retry. The runtime that ran the Save
+After reconciliation the outcome decides what happens to the page's open rooms
+(#2127). **Applied:** the recovery deleted the page's collaborative document in
+its publishing transaction, so every room of the page, on any runtime, is
+retired with `doc_reset` at the retire hint or at its next edit, last-writer
+flush or release retry, and never writes the old document over the recovered
+body. Readers move to a read-only draft; writers already on the
+`commit_unknown` draft keep it and get no second close. **Not applied:** rooms
+of the page on other runtimes persist on their next edit, last-writer flush or
+release retry, as before. The runtime that ran the Save
 cannot get there while it hosts a room of that page. Reconciliation needs that
 runtime fenced, and the room admission it holds behind the pending intent
 keeps it from draining. When that is all that is left on that runtime (no
@@ -1269,6 +1519,22 @@ rolled back still follows the original owner's verified-fence path. Every retry
 rechecks durable ownership and current administration. Connection loss before
 acknowledged completion fails the request and discards the broken connection,
 rather than escaping as an unhandled client-error event.
+
+A lost **settlement** acknowledgment is different: the connection drops at the
+COMMIT that settles the intent, so the request fails although the settlement,
+the local publication and, for a collaborative Save or an editor save, the end
+of the page's collaborative document can all be durable. Nothing has to be
+republished: rooms of the page find the ended document at their next boundary.
+Read the intent row instead of inferring the outcome from a retry's answer:
+
+```sql
+SELECT status, settled_at, runtime_id FROM page_write_intents WHERE id = '<intentId>';
+```
+
+A retry on the same process answers `409 intent_not_pending`, on another
+process `409 runtime_not_safely_fenced` (the claim moved the intent to the
+first process), and during a running attempt `409 intent_recovery_running`;
+none of these says whether the settlement committed.
 
 ### `local_verified`
 

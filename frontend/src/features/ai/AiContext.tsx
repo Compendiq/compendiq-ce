@@ -4,6 +4,7 @@ import { useSearchParams, useNavigate, useLocation } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { usecaseAdmitsLocalOnly, type AiPolicy, type ConversationDetail, type UsecaseDefault, type UsecaseLocality } from '@compendiq/contracts';
 import { apiFetch, ApiError } from '../../shared/lib/api';
+import { fetchUsecaseDefault } from '../../shared/lib/usecase-default';
 import { inlineArticlePolicy } from '../../shared/lib/article-ai-policy';
 import { streamSSE } from '../../shared/lib/sse';
 import { AI_HOME_PATH, isAiRoute, conversationIdFromPath, conversationPath } from '../../shared/lib/ai-routes';
@@ -1064,12 +1065,12 @@ export function AiProvider({ children }: { children: ReactNode }) {
   // the chat use-case assignment propagate to the chat UI without a hard
   // reload. LlmTab's save handler invalidates ['llm', 'usecase-default'] and
   // ['llm', 'models'], which causes these queries to refetch automatically.
-  const chatDefaultQuery = useQuery<UsecaseDefault>({
+  const chatDefaultQuery = useQuery<UsecaseDefault | null>({
     queryKey: ['llm', 'usecase-default', 'chat'],
-    queryFn: () => apiFetch<UsecaseDefault>('/llm/usecase-default?usecase=chat'),
-    // Returns 404 when no provider is configured for chat — that's a legitimate
-    // "no default" signal that we should fall through to the models list; do
-    // not retry it as an error.
+    queryFn: () => fetchUsecaseDefault('chat'),
+    // `null` (or a 404 from an older backend) when no provider is configured
+    // for chat — a legitimate "no default" signal that we should fall through
+    // to the models list; do not retry it as an error.
     retry: false,
     staleTime: 30_000,
     enabled: hasConsumers,

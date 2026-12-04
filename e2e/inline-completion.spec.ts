@@ -67,18 +67,24 @@ test.describe('AI inline completion (#1417)', () => {
         }),
       });
     });
-    await page.route('**/api/llm/usecase-default?usecase=inline_completion', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          usecase: 'inline_completion',
-          providerId: '00000000-0000-4000-8000-000000000141',
-          providerName: 'E2E provider',
-          model: 'e2e-inline',
-          vision: null,
+    // The SPA asks with the opt-in `&unassigned=empty` (#2133); an older
+    // request without it is matched too.
+    await page.route(
+      (url) => url.pathname === '/api/llm/usecase-default'
+        && url.searchParams.get('usecase') === 'inline_completion',
+      (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            usecase: 'inline_completion',
+            providerId: '00000000-0000-4000-8000-000000000141',
+            providerName: 'E2E provider',
+            model: 'e2e-inline',
+            vision: null,
+          }),
         }),
-      }));
+    );
   });
 
   /**

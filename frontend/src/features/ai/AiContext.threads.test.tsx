@@ -777,7 +777,7 @@ describe('AiContext conversation state machine (#1361)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     apiFetchMock.mockImplementation((path: string) => {
-      if (path === '/llm/usecase-default?usecase=chat') {
+      if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
         return Promise.resolve({ model: 'llama3', vision: null });
       }
       if (path.startsWith('/ollama/models')) return Promise.resolve([{ name: 'llama3' }]);
@@ -1156,7 +1156,7 @@ describe('AiContext conversation state machine (#1361)', () => {
   /** Route `/llm/conversations/:id` to `detail`, leaving the model queries alone. */
   function withConversations(detail: (id: string) => unknown) {
     apiFetchMock.mockImplementation((path: string) => {
-      if (path === '/llm/usecase-default?usecase=chat') {
+      if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
         return Promise.resolve({ model: 'llama3', vision: null });
       }
       if (path.startsWith('/ollama/models')) return Promise.resolve([{ name: 'llama3' }]);

@@ -22,6 +22,8 @@ const mockRequalityPage = vi.fn();
 let resyncIsPending = false;
 let reembedIsPending = false;
 let requalityIsPending = false;
+// What the stubbed `usecase-default?usecase=auto_tag` answers (#2133).
+let autoTagAnswer: 'assigned' | 'unassigned' | 'not-found' | 'unavailable' = 'assigned';
 
 vi.mock('react-router-dom', async () => {
   const actual = await vi.importActual('react-router-dom');
@@ -119,7 +121,20 @@ vi.mock('../../hooks/use-settings', () => ({
 // `accessChange.from`.
 vi.mock('../../lib/api', () => ({
   apiFetch: vi.fn(async (url: string) => {
-    if (url.includes('usecase-default')) return { provider: 'p1', model: 'bge-x' };
+    if (url.includes('usecase-default')) {
+      if (autoTagAnswer === 'not-found') throw Object.assign(new Error('Not found'), { statusCode: 404 });
+      if (autoTagAnswer === 'unavailable') throw Object.assign(new Error('Unavailable'), { statusCode: 503 });
+      if (autoTagAnswer === 'unassigned') {
+        return { usecase: 'auto_tag', providerId: null, providerName: null, model: null, vision: null };
+      }
+      return {
+        usecase: 'auto_tag',
+        providerId: '11111111-1111-4111-8111-111111111111',
+        providerName: 'Local',
+        model: 'bge-x',
+        vision: null,
+      };
+    }
     if (url.includes('/relocate/preview')) {
       return {
         pageId: 1,
@@ -450,6 +465,39 @@ describe('ArticleRightPane', () => {
     const autoTagger = screen.getByTestId('auto-tagger');
     expect(autoTagger).toBeInTheDocument();
     expect(autoTagger).toHaveAttribute('data-page-id', 'page-1');
+  });
+
+  describe('AI-Tagging availability from usecase-default (#2133)', () => {
+    afterEach(() => {
+      autoTagAnswer = 'assigned';
+    });
+
+    it('asks with unassigned=empty and keeps AI-Tagging for an assigned use case', async () => {
+      useArticleViewStore.setState({ editing: true });
+      vi.mocked(apiFetch).mockClear();
+
+      render(<ArticleRightPane />, { wrapper: createWrapper() });
+
+      await waitFor(() =>
+        expect(apiFetch).toHaveBeenCalledWith('/llm/usecase-default?usecase=auto_tag&unassigned=empty'),
+      );
+      // Let the answer settle: the tagger stays.
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.getByTestId('auto-tagger')).toBeInTheDocument();
+    });
+
+    it.each([
+      ['a null tuple (200, nothing assigned)', 'unassigned'],
+      ['a 404 (older backend)', 'not-found'],
+      ['a 503 (resolver failure)', 'unavailable'],
+    ] as const)('hides AI-Tagging for %s', async (_name, answer) => {
+      autoTagAnswer = answer;
+      useArticleViewStore.setState({ editing: true });
+
+      render(<ArticleRightPane />, { wrapper: createWrapper() });
+
+      await waitFor(() => expect(screen.queryByTestId('auto-tagger')).not.toBeInTheDocument());
+    });
   });
 
   it('hides the Version history trigger while editing (#709)', () => {

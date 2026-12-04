@@ -28,8 +28,8 @@ function wrapper({ children }: { children: ReactNode }) {
 
 beforeEach(() => {
   mockApiFetch.mockReset().mockImplementation(async (path: string) => {
-    if (path === '/llm/usecase-default?usecase=chat') {
-      return { usecase: 'chat', providerId: 'p1', providerName: 'X', model: 'qwen2.5vl', vision: true };
+    if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
+      return { usecase: 'chat', providerId: '11111111-1111-4111-8111-111111111111', providerName: 'X', model: 'qwen2.5vl', vision: true };
     }
     if (path.startsWith('/ollama/models')) return [{ name: 'qwen2.5vl' }];
     return {};
@@ -44,8 +44,8 @@ describe('AiContext chatVision (#1154)', () => {
 
   it.each([[false], [null]] as const)('passes through a %s verdict unchanged', async (vision) => {
     mockApiFetch.mockImplementation(async (path: string) => {
-      if (path === '/llm/usecase-default?usecase=chat') {
-        return { usecase: 'chat', providerId: 'p1', providerName: 'X', model: 'llama3.1', vision };
+      if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') {
+        return { usecase: 'chat', providerId: '11111111-1111-4111-8111-111111111111', providerName: 'X', model: 'llama3.1', vision };
       }
       if (path.startsWith('/ollama/models')) return [{ name: 'llama3.1' }];
       return {};
@@ -55,10 +55,25 @@ describe('AiContext chatVision (#1154)', () => {
     expect(result.current.chatVision).toBe(vision);
   });
 
+  /** #2133: the null tuple is "nothing assigned" exactly as the 404 is. */
+  it.each([
+    ['a null tuple', async () => ({ usecase: 'chat', providerId: null, providerName: null, model: null, vision: null })],
+    ['a 503', async () => { throw Object.assign(new Error('Unavailable'), { statusCode: 503 }); }],
+  ])('falls through to the models list with %s', async (_n, answer) => {
+    mockApiFetch.mockImplementation(async (path: string) => {
+      if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') return answer();
+      if (path.startsWith('/ollama/models')) return [{ name: 'llama3.1' }];
+      return {};
+    });
+    const { result } = renderHook(() => useAiContext(), { wrapper });
+    await waitFor(() => expect(result.current.model).toBe('llama3.1'));
+    expect(result.current.chatVision).toBeNull();
+  });
+
   /** No default configured (the 404 path) must not read as "no vision". */
   it('is null when no chat default resolves', async () => {
     mockApiFetch.mockImplementation(async (path: string) => {
-      if (path === '/llm/usecase-default?usecase=chat') throw new Error('404');
+      if (path === '/llm/usecase-default?usecase=chat&unassigned=empty') throw new Error('404');
       if (path.startsWith('/ollama/models')) return [{ name: 'llama3.1' }];
       return {};
     });

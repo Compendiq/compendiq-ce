@@ -109,7 +109,7 @@ function renderDock({ chatVision }: { chatVision: boolean | null }) {
     if (path === '/pages/page-2') return Promise.resolve(pageFixture('page-2', 'Runbook'));
     if (path.startsWith('/llm/usecase-default')) {
       return Promise.resolve({
-        usecase: 'chat', providerId: 'p1', providerName: 'Local', model: 'llama3',
+        usecase: 'chat', providerId: '11111111-1111-4111-8111-111111111111', providerName: 'Local', model: 'llama3',
         vision: chatVision,
       });
     }
