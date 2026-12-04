@@ -365,7 +365,7 @@ export async function applyLabelChanges(
         pageId: page.id,
         targetLabels: mergeLabels(page.labels ?? [], changes.add, changes.remove ?? []),
       });
-    });
+    }, { mayPurgeDerivedAiState: true });
         return committed.labels;
   }
 
@@ -553,7 +553,7 @@ export async function applyLabelChanges(
     }
     await enqueuePageWriteInvalidation(client, intent.id);
     return applied;
-  });
+  }, { mayPurgeDerivedAiState: true });
     return committed.labels;
 }
 
