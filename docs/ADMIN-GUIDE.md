@@ -245,6 +245,20 @@ closed while it is off. Every transition records actor and time
 Details, failure handling and the bulk runtime-retirement loop:
 [`docs/architecture/article-ai-policy-activation.md`](architecture/article-ai-policy-activation.md).
 
+**Writes that can remove derived AI state wait for an embedding-model
+migration step.** A write that can delete a page's vectors and other derived
+AI state (a policy change to `none`, a page save that requests `none`, label
+writes, Confluence sync and re-sync, Notion import, and the recovery of such a
+write) locks the vectors table first, before it touches anything else (#2153).
+While a shadow re-embed start, swap, abort, rollback or cleanup holds or waits
+for its exclusive lock on the vectors, such a write waits at that first step.
+The migration step's five-second timeout applies per lock acquisition
+attempt; once the step obtains the lock, the write can wait until the step's
+transaction ends. Ordinary page saves (without an AI policy, or with `all` or
+`local_only`) and policy changes to `all` or `local_only` do not take this
+lock, and a running index build does not hold up a write that removes
+nothing.
+
 ### Client inference (on-device editor model)
 
 Optional WebGPU SLM for ghost text and Improve, plus Hunspell EN/DE spell

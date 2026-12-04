@@ -127,6 +127,7 @@ import {
   runPageWriteIntentEffect,
   withPageWriteTransaction,
 } from '../../core/services/page-write-admission.js';
+import { lockDerivedAiPurgeGuard } from '../../core/services/ai-policy-purge-guard.js';
 import { enqueuePageWriteInvalidation } from '../../core/services/page-write-invalidation.js';
 import {
   AiPolicyRefusalError,
@@ -2540,6 +2541,8 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
         await enqueuePageWriteInvalidation(writeClient, admittedCreateIntent.id);
         return published;
       },
+      // `publishCreatedConfluencePage` applies the admitted initial policy (#2153).
+      { mayPurgeDerivedAiState: true },
     );
     // The publication has COMMITTED (a thrown publication never reaches
     // here), so a sync-first tighten is now a durable transition.
@@ -2645,6 +2648,11 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       let committedSpaceKey = existingPage.space_key;
       try {
         await writeClient.query('BEGIN');
+        // Only a request for `none` can purge on this path: the requested
+        // value is the one the primitive applies, and no other target purges.
+        // The guard is the transaction's first lock (#2153); every other save
+        // takes no lock on `page_embeddings`.
+        if (body.aiPolicy === 'none') await lockDerivedAiPurgeGuard(writeClient);
         await lockPageWriterRuntime(writeClient, runtimeId);
         await lockPageLifecycle(writeClient, [existingPage.id]);
         const actor = await writeClient.query(
@@ -3066,7 +3074,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
         throw err;
       }
       return version;
-    });
+    }, { mayPurgeDerivedAiState: body.aiPolicy === 'none' });
 
     // Post-commit work, exactly once, on every settled path.
     await invalidateCollabDocAfterBodyWrite(existingPage.id);
@@ -4322,7 +4330,10 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
         bulkLimit(async () => {
           const numericPageId = numericIdsByConfluenceId.get(id);
           if (numericPageId === undefined) throw new Error(`Missing local page identity for ${id}`);
-          const withResyncTransaction = <T>(operation: (writeClient: PoolClient) => Promise<T>) =>
+          const withResyncTransaction = <T>(
+            operation: (writeClient: PoolClient) => Promise<T>,
+            options: { mayPurgeDerivedAiState?: boolean } = {},
+          ) =>
             withPageWriteTransaction([], async (writeClient) => {
               await lockPageLifecycle(writeClient, [numericPageId]);
               const { rows } = await writeClient.query<{ baseline_id: string | null }>(
@@ -4330,7 +4341,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
               );
               if (rows[0]?.baseline_id == null) await lockPageWrites(writeClient, [numericPageId]);
               return operation(writeClient);
-            });
+            }, options);
           const observed = await withResyncTransaction(async (writeClient) => {
             const state = await loadAuthorizedContentWriteState(writeClient, numericPageId, userId, null);
             if (state.source !== 'confluence' || state.confluenceId !== id) {
@@ -4421,7 +4432,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
               await invalidateCollabDocAfterBodyWrite(numericPageId, writeClient);
             }
             return decided;
-          });
+          }, { mayPurgeDerivedAiState: true });
           // After commit, never inside it: the audit first (logAuditEvent never
           // throws), then the retire hint. Rooms of the previous generation are
           // already fenced by the missing row; the hint only retires them now.
@@ -4793,7 +4804,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
               assertPublishedLabelsMirrored(applied.labels, targetLabels);
               await enqueuePageWriteInvalidation(writeClient, tagIntent.id);
               return applied;
-            });
+            }, { mayPurgeDerivedAiState: true });
             
           } else {
             await withPageWriteTransaction([numericPageId], async (writeClient) => {
@@ -4803,7 +4814,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
                 lifecycleRevision: pageInfo.lifecycleRevision,
               });
               return applyPageLabelsOnClient(writeClient, { userId, pageId: numericPageId, targetLabels: labels });
-            });
+            }, { mayPurgeDerivedAiState: true });
             
           }
 
@@ -5005,7 +5016,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
                 assertPublishedLabelsMirrored(applied.labels, targetLabels);
                 await enqueuePageWriteInvalidation(writeClient, tagIntent.id);
                 return applied;
-              });
+              }, { mayPurgeDerivedAiState: true });
               
             } else {
               await withPageWriteTransaction([page.id], async (writeClient) => {
@@ -5015,7 +5026,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
                   lifecycleRevision: page.lifecycleRevision,
                 });
                 return applyPageLabelsOnClient(writeClient, { userId, pageId: page.id, targetLabels: normTags });
-              });
+              }, { mayPurgeDerivedAiState: true });
               
             }
             return page.id;

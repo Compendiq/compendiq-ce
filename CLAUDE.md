@@ -138,6 +138,13 @@ revision only rejects the result when the embedded title or `body_html` differs
 from the locked row; a stale result rolls back without clearing the new page's
 dirty flag. Keep the separate image-analysis revision and schema-epoch fences.
 
+A transaction that can reach `purgeDerivedAiState` takes `page_embeddings` as
+its first lock, before the runtime row, every advisory lock and every read
+(#1981, #2153): the direct policy write to `none` takes `page_embeddings,
+pages` ROW EXCLUSIVE, every other owner opts in with `mayPurgeDerivedAiState`
+(or `lockDerivedAiPurgeGuard` after its own BEGIN) for ACCESS SHARE. Saves and
+policy writes that cannot purge take no lock on `page_embeddings`.
+
 Embedding progress streams do not own the global dirty scan (#2020): once
 started, or once Retry has reset failed rows, finish it even if the observer
 disconnects. Force-tree stops between discovery calls and pages. Closing a

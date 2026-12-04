@@ -196,6 +196,9 @@ export { initialPolicyFromEffect };
  * terminal, never `intent_recovery_metadata_invalid`); the same recovery
  * succeeds once that runtime is fenced. The sync walker defers the snapshot
  * on it (`sync-service.ts`), HTTP maps it centrally to 409.
+ *
+ * A restrictive initial policy can purge, so every caller's transaction takes
+ * the `page_embeddings` guard as its first lock (#2153).
  */
 export async function publishCreatedConfluencePage(
   client: PoolClient,
@@ -1504,11 +1507,16 @@ let registered = false;
 
 export function registerOrdinaryPageWriteReconcilers(): void {
   if (registered) return;
-  for (const kind of LABEL_KINDS) registerPageWriteIntentReconciler(kind, reconcileLabels);
+  // Both verifiers reach the AI-policy primitive (label recovery through
+  // `applyPageLabelsOnClient`, creation through `publishCreatedConfluencePage`):
+  // their settlement transaction takes the `page_embeddings` guard first (#2153).
+  for (const kind of LABEL_KINDS) {
+    registerPageWriteIntentReconciler(kind, reconcileLabels, undefined, { mayPurgeDerivedAiState: true });
+  }
   registerGeneratedLabelCompensator(compensateGeneratedLabels);
   registerCanonicalLabelRepairer(repairCanonicalLabels);
   registerCommittedPolicyLabelDispatcher(dispatchCommittedPolicyLabels);
-  registerPageWriteIntentReconciler('pages.create.confluence', reconcilePageCreate);
+  registerPageWriteIntentReconciler('pages.create.confluence', reconcilePageCreate, undefined, { mayPurgeDerivedAiState: true });
   registerPageWriteIntentReconciler('pages.update.confluence', reconcilePagePut);
   registerPageWriteIntentReconciler('pages.draft.publish.confluence', reconcilePagePut);
   registerPageWriteIntentReconciler('pages.delete.confluence', reconcileDelete);
