@@ -62,8 +62,10 @@ async function streamDirtyPages(reply: FastifyReply, userId: string, reset?: num
       }
       return;
     }
-    if (event.type === 'complete' || event.type === 'error') terminal = true;
     progress.write(event);
+    // Recorded only after the write returned: a terminal whose write threw has
+    // not reached the wire, so the catch path may still write its own.
+    if (event.type === 'complete' || event.type === 'error') terminal = true;
   };
   try {
     if (reset === undefined && progress.closed) return;
