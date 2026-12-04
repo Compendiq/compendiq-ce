@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi, beforeEach } from 'vitest';
 import Fastify from 'fastify';
 import sensible from '@fastify/sensible';
+import { ServerResponse } from 'node:http';
 
 // --- Mock: embedding-service ---
 const mockGetEmbeddingStatus = vi.fn();
@@ -243,6 +244,26 @@ describe('embedding SSE terminal gate (#2039)', () => {
     const list = events((await app.inject({ method: 'POST', url: '/api/embeddings/process' })).body);
     expect(terminals(list)).toHaveLength(1);
     expect(list.at(-1)!.type).toBe('complete');
+  });
+
+  it('a complete whose write throws leaves the gate open: exactly one error reaches the wire', async () => {
+    mockProcessDirtyPages.mockImplementation(async (_u: string, onProgress: (e: object) => void) => {
+      onProgress({ type: 'complete', total: 1, completed: 1, failed: 0, percentage: 100 });
+      return { processed: 1, errors: 0 };
+    });
+    const realWrite = ServerResponse.prototype.write;
+    const spy = vi.spyOn(ServerResponse.prototype, 'write').mockImplementation(function (this: ServerResponse, ...args: unknown[]) {
+      if (String(args[0]).includes('"type":"complete"')) throw new Error('write failed');
+      return (realWrite as (...a: unknown[]) => boolean).apply(this, args);
+    } as typeof ServerResponse.prototype.write);
+    try {
+      const res = await app.inject({ method: 'POST', url: '/api/embeddings/process' });
+      const list = events(res.body);
+      expect(list.map((e) => e.type)).toEqual(['started', 'error']);
+      expect(list[1]).toEqual({ type: 'error', error: 'Embedding processing failed', done: true });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('writes after a terminal event are dropped, progress included', async () => {
