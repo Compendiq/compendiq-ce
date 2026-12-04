@@ -18,6 +18,7 @@ import {
 import { STORAGE_DERIVATION_BASE_CORPUS } from '../../core/services/__fixtures__/storage-derivation-base-corpus.js';
 import { LEGACY_CARRIER_FIXTURES } from '../../core/services/__fixtures__/confluence-carrier-legacy.js';
 import { encryptPat } from '../../core/utils/crypto.js';
+import { confluenceToHtml } from '../../core/services/content-converter.js';
 import { oracleUrlLinks } from '../../core/services/__fixtures__/storage-oracle.js';
 import {
   confluencePagePutDigest,
@@ -1398,6 +1399,70 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
       expect(confluenceRequests.filter((request) => request.method === 'PUT')).toEqual([]);
       expect((await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::integer[]', [pageId])).rowCount).toBe(0);
       expect((await query('SELECT title, body_html, body_storage, version FROM pages WHERE id = $1', [pageId])).rows).toEqual(before.rows);
+    });
+  });
+
+  describe('stale and unverified link targets of a restored version (#2147)', () => {
+    const anchorLink = (value: string): string =>
+      `<p><ac:link ac:anchor="${value}"><ac:plain-text-link-body><![CDATA[jump]]></ac:plain-text-link-body></ac:link></p>`;
+    const anchorHtml = (encoded: string): string => `<p><a href="#confluence-anchor:${encoded}" data-confluence-link="anchor">jump</a></p>`;
+    // The B3-1 chain: the first anchor's raw `/>` cut it to the second anchor's genuine value C2.
+    const CHAIN = `${anchorLink('x /> y /> z')}${anchorLink('x &gt;&lt;&#47;ac:link&gt; y /> z')}`;
+    /** C2 as confluenceToHtml wrote it at 9bb4b1d9 for the first anchor of CHAIN. */
+    const C2_HTML = anchorHtml('x%20%3E%3C%2Fac%3Alink%3E%20y%20%2F%3E%20z');
+    const GENUINE = anchorLink('See &gt;&lt;/ac:link&gt; here');
+    const GENUINE_HTML = anchorHtml('See%20%3E%3C%2Fac%3Alink%3E%20here');
+
+    async function seedStale(storage: string, historicalHtml: string): Promise<number> {
+      await configureConfluence('OPS');
+      const pageId = await seedPage({
+        source: 'confluence',
+        confluenceId: 'restore-stale-links',
+        spaceKey: 'OPS',
+        visibility: 'shared',
+        ownerId: null,
+        version: 3,
+        title: 'Live stale title',
+        bodyHtml: confluenceToHtml(storage),
+        bodyText: 'live',
+      });
+      await query('UPDATE pages SET body_storage = $2, remote_version = 3 WHERE id = $1', [pageId, storage]);
+      await seedVersion(pageId, 1, 'Stale historical', historicalHtml, 'historical');
+      return pageId;
+    }
+
+    const restore = (pageId: number) => app.inject({
+      method: 'POST',
+      url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
+      headers: { 'x-test-user': userId },
+      payload: { version: 3 },
+    });
+
+    it.each([
+      ['a historical row holding the chain\'s C2', CHAIN, C2_HTML, 'changed-link-target'],
+      ['a cut anchor the live storage no longer holds', '<p>other</p>', anchorHtml('See%20%3E%3C%2Fac%3Alink%3E%20here'), 'unverified-link-target'],
+      ['a genuine escaped anchor the live storage no longer holds', '<p>other</p>', GENUINE_HTML, 'unverified-link-target'],
+    ])('refuses %s at reservation, before the intent and the PUT', async (_name, storage, historicalHtml, reason) => {
+      const pageId = await seedStale(storage, historicalHtml);
+      const before = await query('SELECT title, body_html, body_storage, version FROM pages WHERE id = $1', [pageId]);
+
+      const response = await restore(pageId);
+
+      expect(response.statusCode, response.body).toBe(422);
+      expect(response.json()).toMatchObject({ reason });
+      expect(confluenceRequests.filter((request) => request.method === 'PUT')).toEqual([]);
+      expect((await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::integer[]', [pageId])).rowCount).toBe(0);
+      expect((await query('SELECT title, body_html, body_storage, version FROM pages WHERE id = $1', [pageId])).rows).toEqual(before.rows);
+    });
+
+    it('restores a genuine escaped anchor the live storage holds, byte for byte', async () => {
+      const pageId = await seedStale(GENUINE, GENUINE_HTML);
+
+      const response = await restore(pageId);
+
+      expect(response.statusCode, response.body).toBe(200);
+      const puts = confluenceRequests.filter((request) => request.method === 'PUT');
+      expect(puts.map((put) => put.body!.body.storage.value)).toEqual([GENUINE]);
     });
   });
 

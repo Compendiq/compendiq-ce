@@ -29,7 +29,7 @@ import {
 import { lockPageLifecycle } from '../../core/services/page-write-admission.js';
 import { encryptPat } from '../../core/utils/crypto.js';
 import { oracleUrlLinks } from '../../core/services/__fixtures__/storage-oracle.js';
-import { confluenceToHtml, htmlToText } from '../../core/services/content-converter.js';
+import { htmlToText } from '../../core/services/content-converter.js';
 import { LEGACY_CARRIER_FIXTURES } from '../../core/services/__fixtures__/confluence-carrier-legacy.js';
 import {
   buildKnowledgeTestApp,
@@ -613,10 +613,22 @@ describe.skipIf(!dbAvailable || !redisAvailable)('Draft-while-published routes â
       });
 
       // Owner decision D19 (review r5, R24): a draft that would publish a stored #1955 link with another target.
-      it('refuses a draft that would change a stored blog link\'s section and leaves it a draft, twice (D19)', async () => {
+      // #2147 r3: a draft edited from body_html a pre-#2147 reading wrote carries the cut target, of any link kind.
+      // The drafts are what confluenceToHtml wrote at 9bb4b1d9 for the stored storage.
+      it.each([
+        [
+          'a stored blog link\'s section (D19)',
+          '<p>see <ac:link ac:anchor="See /> here"><ri:blog-post ri:content-title="Authors" ri:space-key="OPS" /></ac:link> now</p>',
+          '<p>see <a href="#confluence-blog-post:Authors?ac:anchor=See%20%3E%3C%2Fac%3Alink%3E%20here&amp;ri:space-key=OPS" data-confluence-link="blog-post">Authors</a> now</p>',
+        ],
+        [
+          'a stored anchor cut at a raw `/>` (#2147)',
+          '<p>Jump <ac:link ac:anchor="See /> here"><ac:plain-text-link-body><![CDATA[there]]></ac:plain-text-link-body></ac:link> now.</p>',
+          '<p>Jump <a href="#confluence-anchor:See%20%3E%3C%2Fac%3Alink%3E%20here" data-confluence-link="anchor">there</a> now.</p>',
+        ],
+      ])('refuses a draft that would change %s and leaves it a draft, twice', async (_name, stored, draft) => {
         const pageId = await seedConfluencePage();
-        const stored = '<p>see <ac:link ac:anchor="See /> here"><ri:blog-post ri:content-title="Authors" ri:space-key="OPS" /></ac:link> now</p>';
-        await query('UPDATE pages SET body_storage = $2, draft_body_html = $3 WHERE id = $1', [pageId, stored, confluenceToHtml(stored)]);
+        await query('UPDATE pages SET body_storage = $2, draft_body_html = $3 WHERE id = $1', [pageId, stored, `${draft}<p>edit</p>`]);
         const before = await storedPage(pageId);
         for (let publish = 0; publish < 2; publish += 1) {
           const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });

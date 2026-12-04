@@ -16,6 +16,7 @@ import {
 } from './confluence-carrier-reconcile.js';
 import {
   _setForwardDerivationStepForTest,
+  _storageExpansionsForTest,
   beginCodeMetaAccept,
   codeBlockElements,
   confluenceToHtml,
@@ -31,6 +32,7 @@ import {
 import { htmlToYDoc, yDocToHtml } from './collab-schema.js';
 import { confluenceLinkCarrierOf, parseConfluenceLinkHref } from './confluence-link.js';
 import { readConfluenceStorage } from './confluence-storage-reader.js';
+import { ALL_STORAGE_DERIVATION_FEATURES as ALL } from './storage-derivation.js';
 import { LEGACY_CARRIER_FIXTURES as F, type LegacyCarrierFixture } from './__fixtures__/confluence-carrier-legacy.js';
 import { oracleElements } from './__fixtures__/storage-oracle.js';
 import { STORAGE_DERIVATION_BASE_CORPUS } from './__fixtures__/storage-derivation-base-corpus.js';
@@ -44,7 +46,7 @@ function reconcile(
   target: string = fixture.legacyHtml,
   options: Partial<ReconcileCarrierOptions> = {},
 ): { html: string; report: CarrierReport } {
-  return reconcileConfluenceCarriers(fixture.legacyHtml, fixture.storage, target, { marker: MARKER, ...options });
+  return reconcileConfluenceCarriers(fixture.legacyHtml, fixture.storage, target, { marker: MARKER, features: ALL, ...options });
 }
 
 /** The backend editor schema's projection: what a non-collaborative editor save sends, before TrailingNode. */
@@ -133,7 +135,7 @@ describe('reconcileConfluenceCarriers: general', () => {
 
   it('is the identity on a carried page', () => {
     const carried = confluenceToHtml(F.ac1.storage);
-    const result = reconcileConfluenceCarriers(carried, F.ac1.storage, carried, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(carried, F.ac1.storage, carried, { marker: MARKER, features: ALL });
     expect(result.report.outcome).toBe('none');
     expect(result.html).toBe(carried);
   });
@@ -143,7 +145,7 @@ describe('reconcileConfluenceCarriers: general', () => {
     const second = reconcile(F.ac1, first);
     expect(second.html).toBe(first);
     expect(second.report.recovered).toEqual({});
-    const afterSave = reconcileConfluenceCarriers(first, F.ac1.storage, first, { marker: MARKER });
+    const afterSave = reconcileConfluenceCarriers(first, F.ac1.storage, first, { marker: MARKER, features: ALL });
     expect(afterSave.report.outcome).toBe('none');
     expect(afterSave.html).toBe(first);
   });
@@ -151,7 +153,7 @@ describe('reconcileConfluenceCarriers: general', () => {
   it('returns the target unchanged without body_storage or body_html', () => {
     const target = F.emoticonRun.legacyHtml;
     for (const [stored, storage] of [[target, null], [target, ''], [null, F.emoticonRun.storage], [undefined, F.emoticonRun.storage]] as const) {
-      const result = reconcileConfluenceCarriers(stored, storage, target, { marker: MARKER });
+      const result = reconcileConfluenceCarriers(stored, storage, target, { marker: MARKER, features: ALL });
       expect(result.report.outcome).toBe('none');
       expect(result.html).toBe(target);
     }
@@ -170,14 +172,14 @@ describe('reconcileConfluenceCarriers: general', () => {
   it('a v0.10.0 body with carried page links recovers no link and leaves a legacy blog-post link as it is', () => {
     const storage = '<p>See <ac:link><ri:page ri:content-title="P" ri:space-key="S" /></ac:link> and <ac:link><ri:blog-post ri:content-title="News" ri:posting-day="2026/01/02" /></ac:link></p>';
     const stored = '<p>See <a href="#confluence-page:P?ri:space-key=S" data-confluence-link="page">P</a> and <a></a></p>';
-    const result = reconcileConfluenceCarriers(stored, storage, stored, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(stored, storage, stored, { marker: MARKER, features: ALL });
     expect(result.report.outcome).toBe('none');
     expect(result.html).toBe(stored);
   });
 
   it('recovers each kind only where the stored body is legacy for it', () => {
     const stored = F.statusToc.legacyHtml.replace('data-maxlevel="3"', 'data-maxlevel="3" data-macro-params="{&quot;exclude&quot;:&quot;Old&quot;}"');
-    const result = reconcileConfluenceCarriers(stored, F.statusToc.storage, F.statusToc.legacyHtml, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(stored, F.statusToc.storage, F.statusToc.legacyHtml, { marker: MARKER, features: ALL });
     expect(result.report.recovered).toEqual({ 'macro.status': 1 });
     expect(result.report.skipped).toEqual({});
     expect(result.html).toContain('<div class="confluence-toc" data-maxlevel="3">');
@@ -214,7 +216,7 @@ describe('B5: never resurrect, never override', () => {
 
   it('needs the stored body to hold the legacy shape', () => {
     const stored = '<p>Done  later</p><p>Other text</p>';
-    const result = reconcileConfluenceCarriers(stored, F.emoticonRun.storage, stored, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(stored, F.emoticonRun.storage, stored, { marker: MARKER, features: ALL });
     expect(result).toMatchObject({ html: stored, report: { skipped: { emoticon: { changed: 1 } } } });
   });
 
@@ -417,6 +419,7 @@ describe('Y5 / Z1: sources are elements both readings agree on, over the whole b
         tree: read.tree,
         marker: MARKER,
         limits: { marks: 10_000, passes: 34, html: 4_194_304, work: 4 * storage.length + 1_000 },
+        features: ALL,
       });
       if (!marked.ok) return false;
       expect(marked.html.replace(new RegExp(` ${MARKER}="[^"]*"`, 'g'), '')).toBe(ordinary);
@@ -466,6 +469,30 @@ describe('Y5 / Z1: sources are elements both readings agree on, over the whole b
       expect(reconcile(page)).toMatchObject({ html: page.legacyHtml, report: { outcome: 'storage_reading_differs' } });
       expect(reconcile(control).report.outcome).toBe('recovered');
     }
+  });
+
+  // #2147 decision D3-B: today's expansion reads these pages as the storage reader does, and the recovery still
+  // abstains because the legacy expansion did not, under every derivation set.
+  it.each([
+    ['a self-closing toc', F.selfClosingToc],
+    ['a self-closing paragraph', F.selfClosingParagraph],
+    ['an emoticon whose tag holds a `/`', F.endEventDiffers],
+  ])('keeps abstaining on %s, which the converter now reads as XML does (#2147 D3-B)', (_name, page) => {
+    const previous = new Set([...ALL].filter((feature) => feature !== 'empty-elements'));
+    const marks = (storage: string, features: typeof ALL) => {
+      const read = readConfluenceStorage(storage);
+      if (!read.ok) throw new Error(read.reason);
+      return confluenceToHtmlWithCarrierMarks(storage, undefined, undefined, {
+        tree: read.tree,
+        marker: MARKER,
+        limits: { marks: 1_000, passes: 34, html: 4_194_304, work: 1_000_000 },
+        features,
+      });
+    };
+    // Expanded the new way beforehand, the legacy expansion has nothing left to do: today's reading agrees.
+    expect(marks(_storageExpansionsForTest.expandEmptyElements(page.storage), previous)).toMatchObject({ ok: true });
+    expect(marks(page.storage, ALL)).toMatchObject({ ok: false, reason: 'storage_reading_differs' });
+    expect(reconcile(page, page.legacyHtml, { features: previous }).report.outcome).toBe('storage_reading_differs');
   });
 
   it('compares end events and text ownership, not only starts', () => {
@@ -610,7 +637,7 @@ describe('Y4 / Z2: positional identity under unchanged child sequences', () => {
 
   it('does not insert an emoticon when the projected run and the stored run differ only in whitespace', () => {
     const stored = '<p>Done   now</p><p>Other text</p>';
-    const result = reconcileConfluenceCarriers(stored, F.emoticonRun.storage, stored, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(stored, F.emoticonRun.storage, stored, { marker: MARKER, features: ALL });
     expect(result).toMatchObject({ html: stored, report: { skipped: { emoticon: { boundary: 1 } } } });
   });
 
@@ -735,7 +762,7 @@ describe('macros', () => {
   it('takes carried values from the marked projection only', () => {
     const otherStored = F.statusToc.legacyHtml.replace('data-color="green">', 'data-color="green" title="x">');
     const target = F.statusToc.legacyHtml.replace('data-color="green">', 'data-color="green" data-macro-params="{&quot;subtle&quot;:&quot;false&quot;}">');
-    const result = reconcileConfluenceCarriers(otherStored, F.statusToc.storage, target, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(otherStored, F.statusToc.storage, target, { marker: MARKER, features: ALL });
     expect(result.html).not.toContain('{&quot;subtle&quot;:&quot;true&quot;}');
     expect(result.report.skipped['macro.status']).toEqual({ changed: 1 });
   });
@@ -1007,7 +1034,7 @@ describe('C7 / M7 / Y6 / Z4: bounds before the work they bound', () => {
     expect(JSON.stringify(report)).not.toMatch(/confluence-page|tail/);
     // The kind gate still applies: a stored body that already carries a link leaves the kind out entirely.
     const carried = `${F.linkRejectedOnly.legacyHtml}<p><a href="#confluence-anchor:x" data-confluence-link="anchor">x</a></p>`;
-    expect(reconcileConfluenceCarriers(carried, F.linkRejectedOnly.storage, carried, { marker: MARKER }).report.outcome).toBe('none');
+    expect(reconcileConfluenceCarriers(carried, F.linkRejectedOnly.storage, carried, { marker: MARKER, features: ALL }).report.outcome).toBe('none');
   });
 
   it('AA3: one kind recovered and another rejected reports both, with the exact skip count', () => {
@@ -1208,7 +1235,7 @@ describe('review r2', () => {
       expect(reconcile(fixture)).toMatchObject({ html: fixture.legacyHtml, report: { outcome: 'none', recovered: {}, skipped: {} } });
       const current = confluenceToHtml(fixture.storage);
       const next = writeBack(current, fixture);
-      expect(reconcileConfluenceCarriers(current, next, current, { marker: MARKER })).toMatchObject({ html: current, report: { outcome: 'none', recovered: {} } });
+      expect(reconcileConfluenceCarriers(current, next, current, { marker: MARKER, features: ALL })).toMatchObject({ html: current, report: { outcome: 'none', recovered: {} } });
     }
   });
 
@@ -1225,7 +1252,7 @@ describe('review r2', () => {
     const first = reconcile(fixture);
     const storage = writeBack(first.html, fixture);
     for (const stored of [first.html, confluenceToHtml(storage)]) {
-      const next = reconcileConfluenceCarriers(stored, storage, stored, { marker: MARKER });
+      const next = reconcileConfluenceCarriers(stored, storage, stored, { marker: MARKER, features: ALL });
       expect({ name, recovered: next.report.recovered }).toEqual({ name, recovered: {} });
       expect(next.html).toBe(stored);
     }
