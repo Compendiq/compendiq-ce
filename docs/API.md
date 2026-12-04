@@ -251,18 +251,22 @@ curl -X POST http://localhost:3051/api/auth/refresh \
   }'
 ```
 
-#### Login and refresh statuses
+#### Session, logout and setup statuses
 
-The refresh token travels in the HttpOnly `kb_refresh` cookie. Besides `200`:
+The refresh token travels in the HttpOnly `kb_refresh` cookie. Besides `200`
+(`201` for register and setup-admin):
 
 | Status | Route | Meaning |
 |--------|-------|---------|
 | `401` | login | Wrong credentials or a deactivated account. |
-| `401` | refresh | The session is gone (invalid, unknown, reused or revoked token; missing or deactivated user). Sign in again. |
-| `429` | login | Rate limited. |
+| `401` | refresh | The presented token is the reason: it fails verification (signature, expiry, issuer, algorithm other than HS256, not a refresh token, malformed `sub`/`jti`/`family`), or names an unknown, reused or revoked token, or a missing or deactivated user. Sign in again. |
+| `403` `registration_disabled` | register | Self-registration is closed. A read that lost its database connection never produces this answer. |
+| `409` | register, setup-admin | The username or email is taken, or (setup-admin) an administrator already exists. |
+| `429` | login, register, setup-admin, setup-status | Rate limited. |
 | `503` with `"code": "refresh_busy"` | refresh | The rotation timed out and was rolled back. The same cookie is still valid; retrying is safe. |
-| `503` without `code` | login, refresh | The request could not be served right now. When the login or refresh handler itself had no database connection, the body is `{"error":"ServiceUnavailableError","message":"Service temporarily unavailable","statusCode":503}` and no cookie is set. Other layers answer an unmarked `503` on these URLs with a different body, for example the client-version check (`"error": "ai_policy_unavailable"`) or a proxy. |
-| `500` | login | Any other server error. |
+| `503` with `"code": "logout_busy"` | logout | Sign-out is not confirmed and the cookie was kept: the revocation hit its deadline (nothing was revoked), or a database connection failure prevented the cookie lookup or the revocation. If the connection was lost while the revocation committed, the session may already be revoked; a later refresh then answers `401`. Retry manually; the web app offers **Retry** and keeps the user signed in. |
+| `503` without `code` | login, refresh, register, setup-admin, setup-status | The request could not be served right now. When the handler itself had no database connection, the body is `{"error":"ServiceUnavailableError","message":"Service temporarily unavailable","statusCode":503}` and no cookie is set. Other layers answer an unmarked `503` on these URLs with a different body, for example the client-version check (`"error": "ai_policy_unavailable"`) or a proxy. |
+| `500` | login, refresh, register, setup-admin, setup-status | Any other server error (masked body). From refresh, the route sets or clears no cookie and revokes nothing. |
 
 Do not rely on a particular body for an unmarked `503`, and do not read the
 missing `code` as "safe to retry": only `refresh_busy` promises a rollback.
@@ -272,6 +276,18 @@ rotation commits, the server cannot know the outcome. Keep the session and do
 not retry automatically with the same cookie. A later attempt (the web app
 makes one on reload) either succeeds, or answers `401` if the earlier rotation
 had committed.
+
+The same caveat applies to register and setup-admin: their unmarked `503` can
+follow a committed account (connection lost at COMMIT or at the refresh-token
+insert). The account may exist; try signing in. A retry answers `409`, or
+`403 registration_disabled` once the first administrator exists on a closed
+deployment. `GET /api/auth/registration-policy` keeps answering `200` during a
+database outage (registration reported as closed).
+
+Logout answers the marked `503` when a connection failure prevented the lookup
+or the revocation. Other faults there (a non-connection database error, a
+configuration fault) keep the legacy best-effort `200` with the cookie
+cleared, so a `200` is not proof that every token was revoked.
 
 ### Download an article PDF
 

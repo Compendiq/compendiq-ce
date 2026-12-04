@@ -99,6 +99,27 @@ export class RefreshSessionBusyError extends Error {
   }
 }
 
+/**
+ * The presented refresh token itself is why the request fails (#2154): it
+ * failed verification, carries malformed claims, names an unknown JTI or a
+ * missing or deactivated user, or was replayed. The refresh route answers
+ * this, and only this, with 401. A verifier or configuration fault and every
+ * database error are other errors and are never turned into it.
+ */
+export class RefreshTokenRejectedError extends Error {
+  constructor(reason: string, options?: ErrorOptions) {
+    super(reason, options);
+    this.name = 'RefreshTokenRejectedError';
+  }
+}
+
+/**
+ * Every refresh token's `sub` is a `users.id` and every `jti` and `family` a
+ * `randomUUID()`, since refresh tokens carried them (#2154). A claim of any
+ * other shape is refused before it reaches a query.
+ */
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 // Session-row lock holders only run a few indexed statements plus one JWT
 // signature, so these deadlines are only reached when the database is stuck.
 // They keep a request from waiting indefinitely behind the new lock. The idle
@@ -251,24 +272,41 @@ export async function verifyToken(token: string): Promise<JwtPayload> {
   };
 }
 
+/**
+ * Verifies the presented refresh token without touching the database. Only
+ * the verification call is translated into RefreshTokenRejectedError: a
+ * `jose` rejection is about the token, while a failure to obtain the secret
+ * is a server fault and propagates as it is.
+ */
 async function decodeRefreshToken(token: string): Promise<RefreshTokenPayload> {
-  const { payload, protectedHeader } = await jose.jwtVerify(token, getJwtSecret(), {
-    issuer: JWT_ISSUER,
-  });
-
-  const jti = payload.jti as string;
-  const family = payload.family as string;
-
-  if (!jti || !family) {
-    throw new Error('Refresh token missing JTI or family');
+  const secret = getJwtSecret();
+  let verified: jose.JWTVerifyResult;
+  try {
+    // Pinned to the one algorithm this server signs with, so a token
+    // declaring another one is a `jose` rejection, not a key-type TypeError.
+    verified = await jose.jwtVerify(token, secret, { issuer: JWT_ISSUER, algorithms: ['HS256'] });
+  } catch (error) {
+    if (error instanceof jose.errors.JOSEError) {
+      throw new RefreshTokenRejectedError('Refresh token failed verification', { cause: error });
+    }
+    throw error;
   }
+  const { payload, protectedHeader } = verified;
 
   if (protectedHeader.typ !== REFRESH_TOKEN_TYPE) {
-    throw new Error('Token is not a refresh token');
+    throw new RefreshTokenRejectedError('Token is not a refresh token');
+  }
+
+  const { sub, jti, family } = payload;
+  if (typeof sub !== 'string' || !UUID_PATTERN.test(sub)) {
+    throw new RefreshTokenRejectedError('Refresh token subject is not a user id');
+  }
+  if (typeof jti !== 'string' || !UUID_PATTERN.test(jti) || typeof family !== 'string' || !UUID_PATTERN.test(family)) {
+    throw new RefreshTokenRejectedError('Refresh token missing JTI or family');
   }
 
   return {
-    sub: payload.sub as string,
+    sub,
     username: payload.username as string,
     role: payload.role as 'user' | 'admin',
     jti,
@@ -342,7 +380,8 @@ async function withUserSessionLock<T>(
  * Verifies a refresh token and checks JTI validity against the database.
  * Returns the full payload including JTI and family. A read-only check for
  * logout; rotation must use rotateRefreshToken(), never verify + revoke +
- * generate.
+ * generate. Rejects with RefreshTokenRejectedError only for outcomes
+ * attributable to the token; database and configuration errors propagate.
  */
 export async function verifyRefreshToken(token: string): Promise<RefreshTokenPayload> {
   const payload = await decodeRefreshToken(token);
@@ -354,7 +393,7 @@ export async function verifyRefreshToken(token: string): Promise<RefreshTokenPay
   );
 
   if (result.rows.length === 0) {
-    throw new Error('Refresh token JTI not found');
+    throw new RefreshTokenRejectedError('Refresh token JTI not found');
   }
 
   if (result.rows[0]!.revoked) {
@@ -362,7 +401,7 @@ export async function verifyRefreshToken(token: string): Promise<RefreshTokenPay
     // Revoke the entire token family
     await revokeTokenFamily(payload.family);
     await reportRefreshTokenReuse(payload);
-    throw new Error('Refresh token reuse detected - family revoked');
+    throw new RefreshTokenRejectedError('Refresh token reuse detected - family revoked');
   }
 
   return payload;
@@ -445,9 +484,9 @@ export async function rotateRefreshToken(token: string): Promise<RotatedRefreshS
   if (outcome.kind === 'rotated') return outcome.session;
   if (outcome.kind === 'reuse') {
     await reportRefreshTokenReuse(payload);
-    throw new Error('Refresh token reuse detected - family revoked');
+    throw new RefreshTokenRejectedError('Refresh token reuse detected - family revoked');
   }
-  throw new Error(outcome.reason);
+  throw new RefreshTokenRejectedError(outcome.reason);
 }
 
 /**

@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import pg from 'pg';
 import {
   setupTestDb,
   truncateAllTables,
@@ -6,6 +8,7 @@ import {
   isDbAvailable,
 } from '../../test-db-helper.js';
 import { query } from '../db/postgres.js';
+import { isDatabaseConnectionUnavailableError } from '../db/database-connection-errors.js';
 import {
   getRegistrationMode,
   getEffectiveRegistrationPolicy,
@@ -121,6 +124,77 @@ describe.skipIf(!dbAvailable)('registration-policy-service (#1051)', () => {
       await setMode('closed');
       const policy = await getEffectiveRegistrationPolicy();
       expect(policy.allowRegistration).toBe(true);
+    });
+  });
+
+  // #2154: the register path asks for connection errors; every other read
+  // failure keeps its fallback. Each fault is a real connection: a role
+  // without one table's privilege (42501), or a terminated backend.
+  describe('read failures with propagateConnectionErrors (#2154)', () => {
+    /** A client connected as a fresh role that may only SELECT from `table`; the role is dropped afterwards. */
+    async function withClientReading<T>(
+      table: 'users' | 'admin_settings',
+      operation: (client: pg.Client) => Promise<T>,
+    ): Promise<T> {
+      const role = `${process.env.TEST_DATABASE_NAMESPACE ?? 'kbtest'}_policy_${randomBytes(6).toString('hex')}`;
+      const password = randomBytes(12).toString('hex');
+      await query(`CREATE ROLE ${role} LOGIN PASSWORD '${password}'`);
+      await query(`GRANT SELECT ON ${table} TO ${role}`);
+      const url = new URL(process.env.POSTGRES_URL!);
+      url.username = role;
+      url.password = password;
+      const client = new pg.Client({ connectionString: url.toString() });
+      try {
+        await client.connect();
+        return await operation(client);
+      } finally {
+        await client.end().catch(() => {});
+        await query(`REVOKE ALL ON ${table} FROM ${role}`);
+        await query(`DROP ROLE IF EXISTS ${role}`);
+      }
+    }
+
+    it('a mode read refused by the server (42501) still counts as closed', async () => {
+      await insertRealAdmin();
+      await setMode('open');
+
+      const policy = await withClientReading('users', (client) =>
+        getEffectiveRegistrationPolicy(client, { propagateConnectionErrors: true }));
+
+      expect(policy).toEqual({ mode: 'closed', bootstrap: false, allowRegistration: false });
+    });
+
+    it('an admin-count read refused by the server (42501) still counts as "an admin exists"', async () => {
+      await setMode('closed');
+
+      const policy = await withClientReading('admin_settings', (client) =>
+        getEffectiveRegistrationPolicy(client, { propagateConnectionErrors: true }));
+
+      expect(policy).toEqual({ mode: 'closed', bootstrap: false, allowRegistration: false });
+    });
+
+    it('a read on a terminated connection rejects with the connection error only when asked; otherwise both fallbacks apply', async () => {
+      const client = new pg.Client({ connectionString: process.env.POSTGRES_URL! });
+      client.on('error', () => {});
+      await client.connect();
+      try {
+        const ended = Promise.withResolvers<void>();
+        client.once('end', ended.resolve);
+        const pid = (await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await query('SELECT pg_terminate_backend($1)', [pid]);
+        await ended.promise;
+
+        const rejected = await getEffectiveRegistrationPolicy(client, { propagateConnectionErrors: true })
+          .then(() => null, (error: unknown) => error);
+        expect(isDatabaseConnectionUnavailableError(rejected)).toBe(true);
+        expect(await getEffectiveRegistrationPolicy(client)).toEqual({
+          mode: 'closed',
+          bootstrap: false,
+          allowRegistration: false,
+        });
+      } finally {
+        await client.end().catch(() => {});
+      }
     });
   });
 });

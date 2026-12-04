@@ -41,6 +41,7 @@ import {
   SsrfError,
 } from '../../core/utils/ssrf-guard.js';
 import { logger } from '../../core/utils/logger.js';
+import { databaseUnavailableAnswers } from './database-unavailable.js';
 
 const SALT_ROUNDS = 12;
 const REFRESH_COOKIE = 'kb_refresh';
@@ -68,6 +69,8 @@ const LlmTestSchema = z.object({
 // ─── Routes ───────────────────────────────────────────────────────────────
 
 export async function setupRoutes(fastify: FastifyInstance) {
+  const { orDatabaseUnavailable } = databaseUnavailableAnswers(fastify);
+
   /**
    * GET /api/health/setup-status
    *
@@ -76,9 +79,12 @@ export async function setupRoutes(fastify: FastifyInstance) {
    * decide whether to show the setup wizard or the normal UI.
    */
   fastify.get('/health/setup-status', SETUP_STATUS_RATE_LIMIT, async () => {
+    // The two required reads answer the unmarked 503 when they get or keep no
+    // connection (#2154); the LLM probe below stays best effort.
     const [adminExists, confluenceResult] = await Promise.all([
-      realAdminExists(),
-      query<{ count: string }>('SELECT COUNT(*) AS count FROM pages WHERE source = $1 LIMIT 1', ['confluence']),
+      orDatabaseUnavailable('setup status admin read', () => realAdminExists()),
+      orDatabaseUnavailable('setup status pages read', () =>
+        query<{ count: string }>('SELECT COUNT(*) AS count FROM pages WHERE source = $1 LIMIT 1', ['confluence'])),
     ]);
 
     // Fail-open for the unauthenticated setup status endpoint: if the pages
@@ -141,7 +147,10 @@ export async function setupRoutes(fastify: FastifyInstance) {
     const passwordHash = await bcrypt.hash(body.password, SALT_ROUNDS);
 
     try {
-      const user = await createSetupAdministrator(body.username, passwordHash);
+      // A connection failure (including one lost at COMMIT, when the
+      // administrator may exist) is the unmarked 503 (#2154).
+      const user = await orDatabaseUnavailable('setup administrator insert', () =>
+        createSetupAdministrator(body.username, passwordHash));
       if (!user) {
         throw fastify.httpErrors.conflict('Admin account already exists');
       }
@@ -151,11 +160,12 @@ export async function setupRoutes(fastify: FastifyInstance) {
         username: user.username,
         role: 'admin',
       });
-      const { token: refreshToken } = await generateRefreshToken({
-        sub: user.id,
-        username: user.username,
-        role: 'admin',
-      });
+      const { token: refreshToken } = await orDatabaseUnavailable('setup refresh-token insert', () =>
+        generateRefreshToken({
+          sub: user.id,
+          username: user.username,
+          role: 'admin',
+        }));
 
       await logAuditEvent(user.id, 'REGISTER', 'user', user.id, {
         username: user.username,

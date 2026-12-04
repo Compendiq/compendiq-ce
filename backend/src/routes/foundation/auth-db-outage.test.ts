@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { once } from 'node:events';
 import { createServer, type Server, type Socket } from 'node:net';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import * as jose from 'jose';
 import bcrypt from 'bcrypt';
 import pg from 'pg';
 import type { FastifyInstance } from 'fastify';
@@ -17,7 +18,7 @@ import {
   isDbAvailable,
   waitForDatabaseCondition,
 } from '../../test-db-helper.js';
-import { closePool } from '../../core/db/postgres.js';
+import { closePool, getPool } from '../../core/db/postgres.js';
 import { isDatabaseConnectionUnavailableError } from '../../core/db/database-connection-errors.js';
 import { generateAccessToken, generateRefreshToken } from '../../core/plugins/auth.js';
 import { withPostgresWireFault } from '../../test-pg-wire-fault.js';
@@ -25,14 +26,19 @@ import { withPostgresWireFault } from '../../test-pg-wire-fault.js';
 /**
  * #2013: a refresh or login that cannot get, or loses, its database
  * connection answers an unmarked 503 instead of 401 (refresh) or 500 (login).
+ * #2154: the same for register, setup-admin and setup-status; logout answers
+ * the marked `logout_busy` 503 and keeps the cookie; the bootstrap
+ * transaction survives a connection lost on its checked-out client; refresh
+ * answers 401 only for outcomes attributable to the presented token.
  *
- * The refresh and login cases run through the production app (`buildApp()`:
- * production error serializer, rate-limit plugin and legacy-client guard)
- * against real PostgreSQL. Every fault is produced by the real driver: the
- * app's own pool is re-pointed (closed port, a role at its connection limit,
- * a role without privileges, a wire proxy that cuts the connection) or a real
- * backend is terminated. No query result is fabricated. The last group does
- * not go through the app: it checks the driver's own error messages.
+ * The route cases run through the production app (`buildApp()`: production
+ * error serializer, rate-limit plugin and legacy-client guard) against real
+ * PostgreSQL. Every fault is produced by the real driver: the app's own pool
+ * is re-pointed (closed port, a role at its connection limit, a role without
+ * privileges, a wire proxy that cuts the connection or drops an
+ * acknowledgment), a real backend is terminated, or a real trigger raises.
+ * No query result is fabricated. The last group does not go through the app:
+ * it checks the driver's own error messages.
  */
 
 const dbAvailable = await isDbAvailable();
@@ -50,6 +56,21 @@ const INVALID_LOGIN = {
   status: 401,
   body: { error: 'UnauthorizedError', message: 'Invalid username or password', statusCode: 401 },
 };
+const MASKED_500 = {
+  status: 500,
+  body: { error: 'InternalServerError', message: 'Internal Server Error', statusCode: 500 },
+};
+/** Logout's marked 503: sign-out is not confirmed and the cookie was kept. */
+const LOGOUT_INCOMPLETE = {
+  status: 503,
+  body: {
+    error: 'ServiceUnavailableError',
+    message: 'Sign-out did not complete. Please try again.',
+    statusCode: 503,
+    code: 'logout_busy',
+  },
+};
+const LOGGED_OUT = { status: 200, body: { message: 'Logged out' } };
 
 /**
  * What the SPA's own fetch carries: a browser request (`Sec-Fetch-Mode`) with
@@ -71,7 +92,10 @@ interface Reply {
 
 const outcome = (reply: Reply) => ({ status: reply.statusCode, body: reply.json() });
 
-describe.skipIf(!dbAvailable)('refresh and login when the database connection is unavailable (#2013)', () => {
+/** Whether the reply clears the refresh cookie (`clearCookie` sets it empty). */
+const clearsRefreshCookie = (reply: Reply) => /^kb_refresh=;/.test(String(reply.headers['set-cookie']));
+
+describe.skipIf(!dbAvailable)('auth and setup routes when the database connection is unavailable (#2013, #2154)', () => {
   let app: FastifyInstance;
   /** The worker database, reached directly. */
   let directUrl: string;
@@ -159,6 +183,103 @@ describe.skipIf(!dbAvailable)('refresh and login when the database connection is
     } finally {
       await observer.query(`DROP ROLE IF EXISTS ${role}`);
     }
+  }
+
+  const logout = (credentials: { cookie?: string; bearer?: string }) =>
+    app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: credentials.bearer ? { ...SPA_HEADERS, authorization: `Bearer ${credentials.bearer}` } : SPA_HEADERS,
+      ...(credentials.cookie ? { cookies: { kb_refresh: credentials.cookie } } : {}),
+    });
+
+  const register = (username: string, remoteAddress = clientAddress()) =>
+    app.inject({
+      method: 'POST',
+      url: '/api/auth/register',
+      headers: SPA_HEADERS,
+      remoteAddress,
+      payload: { username, password: PASSWORD },
+    });
+
+  const setupAdmin = (username: string, remoteAddress = clientAddress()) =>
+    app.inject({
+      method: 'POST',
+      url: '/api/setup/admin',
+      headers: SPA_HEADERS,
+      remoteAddress,
+      payload: { username, password: PASSWORD },
+    });
+
+  const setupStatus = () =>
+    app.inject({ method: 'GET', url: '/api/health/setup-status', headers: SPA_HEADERS, remoteAddress: clientAddress() });
+
+  const registrationPolicy = () =>
+    app.inject({ method: 'GET', url: '/api/auth/registration-policy', headers: SPA_HEADERS, remoteAddress: clientAddress() });
+
+  async function roleOf(username: string): Promise<string | null> {
+    const result = await observer.query<{ role: string }>('SELECT role FROM users WHERE username = $1', [username]);
+    return result.rows[0]?.role ?? null;
+  }
+
+  async function setRegistrationMode(mode: 'open' | 'closed'): Promise<void> {
+    await observer.query(
+      `INSERT INTO admin_settings (setting_key, setting_value, updated_at)
+       VALUES ('registration_mode', $1, NOW())
+       ON CONFLICT (setting_key) DO UPDATE SET setting_value = $1, updated_at = NOW()`,
+      [mode],
+    );
+  }
+
+  /**
+   * Runs `operation` while a row trigger on `table` raises P0001 before every
+   * `event`: a definitive server error that is not a connection failure.
+   */
+  async function withRefusingTrigger<T>(
+    table: 'refresh_tokens' | 'audit_log',
+    event: 'INSERT' | 'UPDATE',
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const name = `e2154_refuse_${table}_${event.toLowerCase()}`;
+    await observer.query(
+      `CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused by test trigger'; END $$`,
+    );
+    await observer.query(`CREATE TRIGGER ${name} BEFORE ${event} ON ${table} FOR EACH ROW EXECUTE FUNCTION ${name}()`);
+    try {
+      return await operation();
+    } finally {
+      await observer.query(`DROP TRIGGER IF EXISTS ${name} ON ${table}`);
+      await observer.query(`DROP FUNCTION IF EXISTS ${name}()`);
+    }
+  }
+
+  /**
+   * The uncaught exceptions this process saw while `operation` ran. An
+   * `error` event pg emits on a client with no listener ends up here.
+   */
+  async function uncaughtDuring(operation: () => Promise<void>): Promise<unknown[]> {
+    const uncaught: unknown[] = [];
+    const record = (error: unknown) => { uncaught.push(error); };
+    process.on('uncaughtException', record);
+    try {
+      await operation();
+    } finally {
+      process.off('uncaughtException', record);
+    }
+    return uncaught;
+  }
+
+  /** A refresh token signed like the server's, with the claims and header options given. */
+  async function signedRefreshToken(
+    claims: { sub: string; jti: string; family: string },
+    options: { alg?: 'HS256' | 'HS512'; secret?: string; issuer?: string; expiresAt?: number } = {},
+  ): Promise<string> {
+    return new jose.SignJWT({ username: 'outage_user', role: 'user', jti: claims.jti, family: claims.family })
+      .setProtectedHeader({ alg: options.alg ?? 'HS256', typ: 'rt+jwt' })
+      .setSubject(claims.sub)
+      .setIssuer(options.issuer ?? 'compendiq')
+      .setExpirationTime(options.expiresAt ?? '7d')
+      .sign(new TextEncoder().encode(options.secret ?? process.env.JWT_SECRET!));
   }
 
   beforeAll(async () => {
@@ -425,6 +546,532 @@ describe.skipIf(!dbAvailable)('refresh and login when the database connection is
       expect(replies.length).toBeGreaterThanOrEqual(5);
       expect(replies.map((reply) => reply.statusCode)).toEqual(replies.map(() => 503));
       expect(overLimit.statusCode).toBe(429);
+    });
+  });
+
+  /** Backends of this database waiting for a lock while running a statement LIKE `pattern`. */
+  async function lockWaiters(pattern: string): Promise<number[]> {
+    const result = await observer.query<{ pid: number }>(
+      `SELECT pid FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND pid <> pg_backend_pid()
+          AND wait_event_type = 'Lock'
+          AND query LIKE $1`,
+      [pattern],
+    );
+    return result.rows.map((row) => row.pid);
+  }
+
+  /** Sends `send` from one address until the limiter answers; resolves the replies before it and the 429. */
+  async function untilRateLimited(send: (address: string) => Promise<Reply>): Promise<{ before: Reply[]; limited: Reply }> {
+    const address = clientAddress();
+    const first = await send(address);
+    const limit = Number(first.headers['x-ratelimit-limit']);
+    const before: Reply[] = [first];
+    for (let request = 1; request < limit; request += 1) before.push(await send(address));
+    return { before, limited: await send(address) };
+  }
+
+  describe('POST /api/auth/logout (#2154)', () => {
+    it('cookie lookup without a connection (no bearer, connection refused): marked 503, cookie kept, nothing revoked; the same cookie signs out once the database is back', async () => {
+      const initial = await generateRefreshToken(claims());
+
+      const during = await withAppPoolAt(await refusedUrl(), () => logout({ cookie: initial.token }));
+
+      expect(outcome(during)).toEqual(LOGOUT_INCOMPLETE);
+      expect(during.headers['set-cookie']).toBeUndefined();
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: false }]);
+
+      const after = await logout({ cookie: initial.token });
+      expect(outcome(after)).toEqual(LOGGED_OUT);
+      expect(clearsRefreshCookie(after)).toBe(true);
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: true }]);
+    });
+
+    it('primary revocation without a connection (bearer, connection refused): marked 503, cookie kept, nothing revoked; the same request signs out once the database is back', async () => {
+      const initial = await generateRefreshToken(claims());
+      const bearer = await generateAccessToken(claims());
+
+      const during = await withAppPoolAt(await refusedUrl(), () => logout({ bearer, cookie: initial.token }));
+
+      expect(outcome(during)).toEqual(LOGOUT_INCOMPLETE);
+      expect(during.headers['set-cookie']).toBeUndefined();
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: false }]);
+
+      const after = await logout({ bearer, cookie: initial.token });
+      expect(outcome(after)).toEqual(LOGGED_OUT);
+      expect(clearsRefreshCookie(after)).toBe(true);
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: true }]);
+    });
+
+    it('primary revocation loses its connection (cookie only, cut before its UPDATE): marked 503, cookie kept, and no secondary attempt revokes the presented JTI', async () => {
+      const initial = await generateRefreshToken(claims());
+      const sibling = await generateRefreshToken(claims());
+      let during!: Reply;
+
+      const cut = await withPostgresWireFault(
+        { kind: 'cut-before-statement', containing: 'SET revoked = TRUE WHERE user_id' },
+        async () => { during = await logout({ cookie: initial.token }); },
+      );
+
+      expect(cut).toBe(true);
+      expect(outcome(during)).toEqual(LOGOUT_INCOMPLETE);
+      expect(during.headers['set-cookie']).toBeUndefined();
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: false }]);
+      expect(await familyRows(sibling.family)).toEqual([{ jti: sibling.jti, revoked: false }]);
+
+      expect(outcome(await logout({ cookie: initial.token }))).toEqual(LOGGED_OUT);
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: true }]);
+      expect(await familyRows(sibling.family)).toEqual([{ jti: sibling.jti, revoked: true }]);
+    });
+
+    it('mixed: the primary revocation fails with a server error (P0001) and the secondary loses its connection: marked 503, cookie kept', async () => {
+      const initial = await generateRefreshToken(claims());
+      let during!: Reply;
+
+      const cut = await withRefusingTrigger('refresh_tokens', 'UPDATE', () => withPostgresWireFault(
+        { kind: 'cut-before-statement', containing: 'SET revoked = TRUE WHERE jti = $1' },
+        async () => { during = await logout({ cookie: initial.token }); },
+      ));
+
+      expect(cut).toBe(true);
+      expect(outcome(during)).toEqual(LOGOUT_INCOMPLETE);
+      expect(during.headers['set-cookie']).toBeUndefined();
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: false }]);
+    });
+
+    // Indeterminate: the revocation committed, but the route cannot know it.
+    it('the revocation commits but its acknowledgment is lost: marked 503, cookie kept, the revocation did commit, and a manual retry converges to 200', async () => {
+      const initial = await generateRefreshToken(claims());
+      let during!: Reply;
+
+      const lost = await withPostgresWireFault(
+        { kind: 'lose-commit-acknowledgment', onConnectionCarrying: 'SET revoked = TRUE WHERE user_id' },
+        async () => { during = await logout({ cookie: initial.token }); },
+      );
+
+      expect(lost).toBe(true);
+      expect(outcome(during)).toEqual(LOGOUT_INCOMPLETE);
+      expect(during.headers['set-cookie']).toBeUndefined();
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: true }]);
+
+      const retry = await logout({ cookie: initial.token });
+      expect(outcome(retry)).toEqual(LOGGED_OUT);
+      expect(clearsRefreshCookie(retry)).toBe(true);
+    });
+
+    it('no cookie and no bearer still answers 200 and clears the cookie', async () => {
+      const reply = await logout({});
+
+      expect(outcome(reply)).toEqual(LOGGED_OUT);
+      expect(clearsRefreshCookie(reply)).toBe(true);
+    });
+
+    it('a failed audit insert after a successful revocation still answers 200', async () => {
+      const initial = await generateRefreshToken(claims());
+
+      const reply = await withRefusingTrigger('audit_log', 'INSERT', () => logout({ cookie: initial.token }));
+
+      expect(outcome(reply)).toEqual(LOGGED_OUT);
+      expect(clearsRefreshCookie(reply)).toBe(true);
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: true }]);
+    });
+
+    it('a cookie lookup fault that is not a connection failure (42501) keeps the legacy answer: 200, cookie cleared', async () => {
+      const initial = await generateRefreshToken(claims());
+
+      const reply = await withLoginRole('', (url) => withAppPoolAt(url, () => logout({ cookie: initial.token })));
+
+      expect(outcome(reply)).toEqual(LOGGED_OUT);
+      expect(clearsRefreshCookie(reply)).toBe(true);
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: false }]);
+    });
+  });
+
+  describe('POST /api/auth/register (#2154)', () => {
+    describe.each([
+      { deployment: 'bootstrap (no real administrator)', prepare: async () => {} },
+      {
+        deployment: 'post-bootstrap (an administrator exists, registration open)',
+        prepare: async () => {
+          await observer.query("INSERT INTO users (username, password_hash, role) VALUES ('seed_admin', 'x', 'admin')");
+          await setRegistrationMode('open');
+        },
+      },
+    ])('$deployment', ({ prepare }) => {
+      beforeEach(prepare);
+
+      it('connection refused (the preflight, before any bcrypt work): unmarked 503, no cookie, no user', async () => {
+        const during = await withAppPoolAt(await refusedUrl(), () => register('refused_user'));
+
+        expect(outcome(during)).toEqual(UNAVAILABLE);
+        expect(during.headers['set-cookie']).toBeUndefined();
+        expect(await roleOf('refused_user')).toBeNull();
+      });
+
+      it('connection lost on the registration-mode read alone: unmarked 503, no cookie, no user', async () => {
+        let during!: Reply;
+
+        const cut = await withPostgresWireFault(
+          { kind: 'cut-before-statement', containing: "setting_key = 'registration_mode'" },
+          async () => { during = await register('mode_read_user'); },
+        );
+
+        expect(cut).toBe(true);
+        expect(outcome(during)).toEqual(UNAVAILABLE);
+        expect(during.headers['set-cookie']).toBeUndefined();
+        expect(await roleOf('mode_read_user')).toBeNull();
+      });
+
+      it('connection lost on the admin-count read alone: unmarked 503, no cookie, no user', async () => {
+        let during!: Reply;
+
+        const cut = await withPostgresWireFault(
+          { kind: 'cut-before-statement', containing: "role = 'admin' AND id != $1" },
+          async () => { during = await register('count_read_user'); },
+        );
+
+        expect(cut).toBe(true);
+        expect(outcome(during)).toEqual(UNAVAILABLE);
+        expect(during.headers['set-cookie']).toBeUndefined();
+        expect(await roleOf('count_read_user')).toBeNull();
+      });
+
+      it('connection lost on the locked read inside the bootstrap transaction (its backend terminated while it waits): unmarked 503, never registration_disabled, no user, no uncaught error', async () => {
+        const usersHolder = new pg.Client({ connectionString: directUrl });
+        const settingsHolder = new pg.Client({ connectionString: directUrl });
+        await usersHolder.connect();
+        await settingsHolder.connect();
+        let during!: Reply;
+        let uncaught: unknown[] = [];
+        try {
+          // ACCESS SHARE (the preflight's reads) passes this lock; the
+          // bootstrap transaction's own LOCK TABLE queues behind it.
+          await usersHolder.query('BEGIN');
+          await usersHolder.query('LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE');
+          const pending = register('locked_read_user');
+          expect(await waitForDatabaseCondition(async () => (await lockWaiters('LOCK TABLE users%')).length > 0)).toBe(true);
+          // Once it holds the users lock, its policy read waits for admin_settings.
+          await settingsHolder.query('BEGIN');
+          await settingsHolder.query('LOCK TABLE admin_settings IN ACCESS EXCLUSIVE MODE');
+          await usersHolder.query('ROLLBACK');
+          let readerPid = 0;
+          expect(await waitForDatabaseCondition(async () => {
+            readerPid = (await lockWaiters('%registration_mode%'))[0] ?? 0;
+            return readerPid > 0;
+          })).toBe(true);
+          uncaught = await uncaughtDuring(async () => {
+            await observer.query('SELECT pg_terminate_backend($1)', [readerPid]);
+            during = await pending;
+          });
+        } finally {
+          await settingsHolder.query('ROLLBACK').catch(() => {});
+          await usersHolder.query('ROLLBACK').catch(() => {});
+          await settingsHolder.end();
+          await usersHolder.end();
+        }
+
+        expect(uncaught).toEqual([]);
+        expect(outcome(during)).toEqual(UNAVAILABLE);
+        expect(during.headers['set-cookie']).toBeUndefined();
+        expect(await roleOf('locked_read_user')).toBeNull();
+      }, 20_000);
+
+      it('connection lost on the refresh-token insert: unmarked 503, no cookie, no stored token; the account was committed', async () => {
+        let during!: Reply;
+
+        const cut = await withPostgresWireFault(
+          { kind: 'cut-before-statement', containing: 'INSERT INTO refresh_tokens' },
+          async () => { during = await register('token_insert_user'); },
+        );
+
+        expect(cut).toBe(true);
+        expect(outcome(during)).toEqual(UNAVAILABLE);
+        expect(during.headers['set-cookie']).toBeUndefined();
+        expect(await roleOf('token_insert_user')).not.toBeNull();
+        const stored = await observer.query(
+          'SELECT 1 FROM refresh_tokens t JOIN users u ON u.id = t.user_id WHERE u.username = $1',
+          ['token_insert_user'],
+        );
+        expect(stored.rows).toEqual([]);
+      });
+    });
+
+    describe('a connection lost on the checked-out bootstrap client (process survival)', () => {
+      it('cut mid-transaction (before the user insert): the same process answers the unmarked 503 with no uncaught error, the rollback left no user, and a later request is served', async () => {
+        let during!: Reply;
+        let later!: Reply;
+        let cut = false;
+
+        const uncaught = await uncaughtDuring(async () => {
+          cut = await withPostgresWireFault(
+            { kind: 'cut-before-statement', containing: 'INSERT INTO users (' },
+            async () => {
+              during = await register('cut_user');
+              later = await register('later_user');
+            },
+          );
+        });
+
+        expect(cut).toBe(true);
+        expect(uncaught).toEqual([]);
+        expect(outcome(during)).toEqual(UNAVAILABLE);
+        expect(during.headers['set-cookie']).toBeUndefined();
+        expect(await roleOf('cut_user')).toBeNull();
+        expect(later.statusCode, later.body).toBe(201);
+      });
+
+      it('COMMIT acknowledgment lost: the same process answers the unmarked 503 with no uncaught error and no cookie; the account may exist (here it does), and a later request is served', async () => {
+        let during!: Reply;
+        let later!: Reply;
+        let lost = false;
+
+        const uncaught = await uncaughtDuring(async () => {
+          lost = await withPostgresWireFault(
+            { kind: 'lose-commit-acknowledgment', onConnectionCarrying: 'commit_lost_user' },
+            async () => {
+              during = await register('commit_lost_user');
+              later = await registrationPolicy();
+            },
+          );
+        });
+
+        expect(lost).toBe(true);
+        expect(uncaught).toEqual([]);
+        expect(outcome(during)).toEqual(UNAVAILABLE);
+        expect(during.headers['set-cookie']).toBeUndefined();
+        expect(await roleOf('commit_lost_user')).toBe('admin');
+        expect(later.statusCode).toBe(200);
+      });
+
+      it('mixed: a real 23505 is delivered, then the rollback is never acknowledged (backend terminated): 409 as before, no cookie, no uncaught error, the broken client is discarded and a later request is served', async () => {
+        let during!: Reply;
+        let later!: Reply;
+        let terminated: Promise<unknown> | undefined;
+        /** Each release's discard reason; pg-pool passes null or undefined for a healthy client. */
+        const released: Array<Error | null | undefined> = [];
+        let held = false;
+        let releasedBeforeAnswer = 0;
+
+        const uncaught = await uncaughtDuring(async () => {
+          held = await withPostgresWireFault(
+            {
+              kind: 'hold-after-statement',
+              containing: 'INSERT INTO users (username',
+              onHeld: ({ backendPid }) => {
+                terminated = observer.query('SELECT pg_terminate_backend($1)', [backendPid]);
+              },
+            },
+            async () => {
+              getPool().on('release', (err: Error | null | undefined) => { released.push(err); });
+              during = await register('outage_user');
+              releasedBeforeAnswer = released.length;
+              await terminated;
+              later = await register('later_user');
+            },
+          );
+        });
+
+        expect(held).toBe(true);
+        expect(uncaught).toEqual([]);
+        expect(outcome(during)).toEqual({
+          status: 409,
+          body: { error: 'ConflictError', message: 'Username already taken', statusCode: 409 },
+        });
+        expect(during.headers['set-cookie']).toBeUndefined();
+        // The bootstrap client was discarded with a reason before the answer,
+        // and no later query of the pool ran into that broken connection.
+        expect(released.slice(0, releasedBeforeAnswer).filter((err) => err instanceof Error)).toHaveLength(1);
+        expect(released.slice(releasedBeforeAnswer).filter((err) => err instanceof Error)).toEqual([]);
+        expect(later.statusCode, later.body).toBe(201);
+      });
+    });
+
+    it('GET /registration-policy stays 200 during the outage (its fallbacks are unchanged)', async () => {
+      const during = await withAppPoolAt(await refusedUrl(), () => registrationPolicy());
+
+      expect(outcome(during)).toEqual({ status: 200, body: { allowRegistration: false } });
+    });
+
+    it('a duplicate username still answers 409', async () => {
+      expect(outcome(await register('outage_user'))).toEqual({
+        status: 409,
+        body: { error: 'ConflictError', message: 'Username already taken', statusCode: 409 },
+      });
+    });
+
+    it('the production rate limiter still answers 429 while the database rejects', async () => {
+      const { before, limited } = await withAppPoolAt(await refusedUrl(), () =>
+        untilRateLimited((address) => register('limited_user', address)));
+
+      expect(before.length).toBeGreaterThanOrEqual(5);
+      expect(before.map((reply) => reply.statusCode)).toEqual(before.map(() => 503));
+      expect(limited.statusCode).toBe(429);
+    });
+  });
+
+  describe('POST /api/setup/admin and GET /api/health/setup-status (#2154)', () => {
+    it('setup-admin, connection refused: unmarked 503, no cookie, no administrator', async () => {
+      const during = await withAppPoolAt(await refusedUrl(), () => setupAdmin('refused_admin'));
+
+      expect(outcome(during)).toEqual(UNAVAILABLE);
+      expect(during.headers['set-cookie']).toBeUndefined();
+      expect(await roleOf('refused_admin')).toBeNull();
+    });
+
+    it('setup-admin, cut mid-transaction on the checked-out bootstrap client: unmarked 503, no uncaught error, no administrator, a later request is served', async () => {
+      let during!: Reply;
+      let later!: Reply;
+      let cut = false;
+
+      const uncaught = await uncaughtDuring(async () => {
+        cut = await withPostgresWireFault(
+          { kind: 'cut-before-statement', containing: 'INSERT INTO users (' },
+          async () => {
+            during = await setupAdmin('cut_admin');
+            later = await setupAdmin('later_admin');
+          },
+        );
+      });
+
+      expect(cut).toBe(true);
+      expect(uncaught).toEqual([]);
+      expect(outcome(during)).toEqual(UNAVAILABLE);
+      expect(during.headers['set-cookie']).toBeUndefined();
+      expect(await roleOf('cut_admin')).toBeNull();
+      expect(later.statusCode, later.body).toBe(201);
+    });
+
+    it('setup-admin, COMMIT acknowledgment lost: unmarked 503, no uncaught error, no cookie; the administrator may exist (here it does)', async () => {
+      let during!: Reply;
+      let later!: Reply;
+      let lost = false;
+
+      const uncaught = await uncaughtDuring(async () => {
+        lost = await withPostgresWireFault(
+          { kind: 'lose-commit-acknowledgment', onConnectionCarrying: 'commit_lost_admin' },
+          async () => {
+            during = await setupAdmin('commit_lost_admin');
+            later = await setupStatus();
+          },
+        );
+      });
+
+      expect(lost).toBe(true);
+      expect(uncaught).toEqual([]);
+      expect(outcome(during)).toEqual(UNAVAILABLE);
+      expect(during.headers['set-cookie']).toBeUndefined();
+      expect(await roleOf('commit_lost_admin')).toBe('admin');
+      expect(later.statusCode).toBe(200);
+    });
+
+    it('setup-status, connection refused: unmarked 503', async () => {
+      const during = await withAppPoolAt(await refusedUrl(), () => setupStatus());
+
+      expect(outcome(during)).toEqual(UNAVAILABLE);
+    });
+
+    it('setup-status, capacity refusal (53300): unmarked 503', async () => {
+      const during = await withLoginRole('CONNECTION LIMIT 0', (url) => withAppPoolAt(url, () => setupStatus()));
+
+      expect(outcome(during)).toEqual(UNAVAILABLE);
+    });
+
+    it('setup-admin: the production rate limiter still answers 429 while the database rejects', async () => {
+      const { before, limited } = await withAppPoolAt(await refusedUrl(), () =>
+        untilRateLimited((address) => setupAdmin('limited_admin', address)));
+
+      expect(before.length).toBeGreaterThanOrEqual(5);
+      expect(before.map((reply) => reply.statusCode)).toEqual(before.map(() => 503));
+      expect(limited.statusCode).toBe(429);
+    }, 20_000);
+  });
+
+  describe('POST /api/auth/refresh: only token-attributable outcomes answer 401 (#2154)', () => {
+    it('a verifier/configuration fault (the secret cannot be obtained) answers the masked 500; no cookie, nothing revoked', async () => {
+      const initial = await generateRefreshToken(claims());
+      const secret = process.env.JWT_SECRET;
+      let during!: Reply;
+      process.env.JWT_SECRET = 'too-short';
+      try {
+        during = await refresh(initial.token);
+      } finally {
+        process.env.JWT_SECRET = secret;
+      }
+
+      expect(outcome(during)).toEqual(MASKED_500);
+      expect(during.headers['set-cookie']).toBeUndefined();
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: false }]);
+    });
+
+    it('a database error after the claim that is not a connection failure (P0001 on the successor insert) answers the masked 500, and the claim rolled back', async () => {
+      const initial = await generateRefreshToken(claims());
+
+      const during = await withRefusingTrigger('refresh_tokens', 'INSERT', () => refresh(initial.token));
+
+      expect(outcome(during)).toEqual(MASKED_500);
+      expect(during.headers['set-cookie']).toBeUndefined();
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: false }]);
+      expect((await refresh(initial.token)).statusCode).toBe(200);
+    });
+
+    it('signed tokens with malformed claims answer 401 before any database access, also while the database is unreachable', async () => {
+      const valid = { sub: userId, jti: randomUUID(), family: randomUUID() };
+      const tokens = await Promise.all([
+        signedRefreshToken({ ...valid, sub: 'not-a-user-id' }),
+        signedRefreshToken({ ...valid, jti: 'not-a-uuid' }),
+        signedRefreshToken({ ...valid, jti: `${randomUUID()}\u0000` }),
+        signedRefreshToken({ ...valid, family: 'not-a-uuid' }),
+        signedRefreshToken({ ...valid, family: `${randomUUID()}\u0000` }),
+      ]);
+
+      const replies = await withAppPoolAt(await refusedUrl(), async () => {
+        const collected: Reply[] = [];
+        for (const token of tokens) collected.push(await refresh(token));
+        return collected;
+      });
+
+      expect(replies.map(outcome)).toEqual(tokens.map(() => INVALID_REFRESH));
+    });
+
+    it('a token signed with the server secret under another HMAC algorithm (HS512) is rejected: the verifier is pinned to HS256', async () => {
+      const claimsOf = { sub: userId, jti: randomUUID(), family: randomUUID() };
+      await observer.query(
+        "INSERT INTO refresh_tokens (user_id, jti, family, expires_at) VALUES ($1, $2, $3, NOW() + interval '1 day')",
+        [claimsOf.sub, claimsOf.jti, claimsOf.family],
+      );
+
+      const reply = await refresh(await signedRefreshToken(claimsOf, { alg: 'HS512' }));
+
+      expect(outcome(reply)).toEqual(INVALID_REFRESH);
+      expect(await familyRows(claimsOf.family)).toEqual([{ jti: claimsOf.jti, revoked: false }]);
+    });
+
+    it('token-attributable rejections still answer 401: no cookie, expired, bad signature, wrong issuer, another key type (RS256)', async () => {
+      const stored = await generateRefreshToken(claims());
+      const valid = { sub: userId, jti: stored.jti, family: stored.family };
+      const { privateKey } = await jose.generateKeyPair('RS256');
+      const rs256 = await new jose.SignJWT({ username: 'outage_user', role: 'user', jti: stored.jti, family: stored.family })
+        .setProtectedHeader({ alg: 'RS256', typ: 'rt+jwt' })
+        .setSubject(userId)
+        .setIssuer('compendiq')
+        .setExpirationTime('7d')
+        .sign(privateKey);
+
+      const noCookie = await app.inject({ method: 'POST', url: '/api/auth/refresh', headers: SPA_HEADERS });
+      const replies = [
+        await refresh(await signedRefreshToken(valid, { expiresAt: Math.floor(Date.now() / 1000) - 60 })),
+        await refresh(await signedRefreshToken(valid, { secret: randomBytes(32).toString('hex') })),
+        await refresh(await signedRefreshToken(valid, { issuer: 'someone-else' })),
+        await refresh(rs256),
+      ];
+
+      expect(outcome(noCookie)).toEqual({
+        status: 401,
+        body: { error: 'UnauthorizedError', message: 'No refresh token', statusCode: 401 },
+      });
+      expect(replies.map(outcome)).toEqual(replies.map(() => INVALID_REFRESH));
+      expect(await familyRows(stored.family)).toEqual([{ jti: stored.jti, revoked: false }]);
     });
   });
 
