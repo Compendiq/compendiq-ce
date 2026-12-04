@@ -256,8 +256,14 @@ The migration step's five-second timeout applies per lock acquisition
 attempt; once the step obtains the lock, the write can wait until the step's
 transaction ends. Ordinary page saves (without an AI policy, or with `all` or
 `local_only`) and policy changes to `all` or `local_only` do not take this
-lock, and a running index build does not hold up a write that removes
-nothing.
+lock. An index build on the vectors (`CREATE INDEX`) does not block the first
+lock of a page save that requests `none`, a label write, sync, Notion import or
+recovery; such a write waits for the build only if it then deletes vectors.
+Two cases still wait for a running build: a policy change to `none` takes a
+stronger first lock and waits for the build before it checks the page or the
+user's authority, even when it is refused afterwards; and any of these writes
+that starts after a migration step has queued behind the build waits behind
+that step.
 
 ### Client inference (on-device editor model)
 
