@@ -584,6 +584,7 @@ describe('embedding-service', () => {
 
       const result = await processDirtyPages('concurrent-user');
       expect(result.alreadyProcessing).toBe(true);
+      expect(result.backoff).toBe('lock_unavailable');
       expect(result.processed).toBe(0);
       expect(result.errors).toBe(0);
 
@@ -598,7 +599,7 @@ describe('embedding-service', () => {
 
       const result = await processDirtyPages('sync-user');
 
-      expect(result).toEqual({ processed: 0, errors: 0, alreadyProcessing: true });
+      expect(result).toEqual({ processed: 0, errors: 0, alreadyProcessing: true, backoff: 'reembed_all' });
       // It consulted the reembed-all system lock.
       expect(mocks.isEmbeddingLocked).toHaveBeenCalledWith('__reembed_all__');
       // The just-acquired per-user lock must be released again so it is not leaked.
@@ -622,7 +623,7 @@ describe('embedding-service', () => {
 
       const result = await processDirtyPages('sync-user');
 
-      expect(result).toEqual({ processed: 0, errors: 0, alreadyProcessing: true });
+      expect(result).toEqual({ processed: 0, errors: 0, alreadyProcessing: true, backoff: 'other_lease' });
       // The just-acquired per-user lock must be released again so it is not leaked.
       expect(mocks.releaseEmbeddingLock).toHaveBeenCalledWith('sync-user', FAKE_LOCK_ID);
       // No dirty-page scan should have run: only the lock checks happened, no

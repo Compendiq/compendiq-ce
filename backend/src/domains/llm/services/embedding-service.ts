@@ -1234,6 +1234,17 @@ interface ProcessDirtyPagesOpts {
   lockAlreadyHeld?: boolean;
 }
 
+/** Why `processDirtyPages` skipped the scan; the holder stays in the server log only. */
+export type ProcessDirtyPagesBackoff = 'lock_unavailable' | 'reembed_all' | 'other_lease';
+
+export interface ProcessDirtyPagesResult {
+  processed: number;
+  errors: number;
+  alreadyProcessing?: boolean;
+  /** Present exactly when `alreadyProcessing` is true. */
+  backoff?: ProcessDirtyPagesBackoff;
+}
+
 /**
  * Process all dirty pages in batches with circuit breaker resilience.
  *
@@ -1254,7 +1265,7 @@ export async function processDirtyPages(
   userId: string,
   onProgress?: (event: EmbeddingProgressEvent) => void,
   opts: ProcessDirtyPagesOpts = {},
-): Promise<{ processed: number; errors: number; alreadyProcessing?: boolean }> {
+): Promise<ProcessDirtyPagesResult> {
   // When the caller already holds the lock (e.g. runReembedAllJob for the
   // `__reembed_all__` system lock), skip re-acquire / release. The inner
   // SET NX EX would fail and we'd short-circuit without doing any work.
@@ -1270,7 +1281,7 @@ export async function processDirtyPages(
     lockId = await acquireEmbeddingLock(userId);
     if (!lockId) {
       logger.warn({ userId }, 'Embedding processing already in progress for user');
-      return { processed: 0, errors: 0, alreadyProcessing: true };
+      return { processed: 0, errors: 0, alreadyProcessing: true, backoff: 'lock_unavailable' };
     }
     // Issue #823 — reembed-all interlock: the per-user lock says nothing about
     // the global `__reembed_all__` system lock. A running reembed-all marks
@@ -1284,7 +1295,7 @@ export async function processDirtyPages(
     if (userId !== REEMBED_ALL_LOCK_USER && (await isEmbeddingLocked(REEMBED_ALL_LOCK_USER))) {
       await releaseEmbeddingLock(userId, lockId);
       logger.info({ userId }, 'Reembed-all in progress — skipping competing dirty-page scan');
-      return { processed: 0, errors: 0, alreadyProcessing: true };
+      return { processed: 0, errors: 0, alreadyProcessing: true, backoff: 'reembed_all' };
     }
     // Issue #914 — cross-user interlock: the per-user lock only protects a
     // single user's key, but the dirty-page scan below is GLOBAL (it selects
@@ -1304,7 +1315,7 @@ export async function processDirtyPages(
           { userId, otherHolders: otherHolders.map((l) => l.userId) },
           'Another user is already embedding — skipping competing global dirty-page scan',
         );
-        return { processed: 0, errors: 0, alreadyProcessing: true };
+        return { processed: 0, errors: 0, alreadyProcessing: true, backoff: 'other_lease' };
       }
     }
   }

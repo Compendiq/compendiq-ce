@@ -144,6 +144,10 @@ disconnects. Force-tree stops between discovery calls and pages. Closing a
 live bulk progress GET requests cancellation; a server-ended stream does not.
 A Redis subscriber gap ends that observer with a stream error, even during
 history replay. A new GET can replay the stored progress; the job continues.
+Both embedding streams write through one terminal gate (#2039): a back-off of
+`processDirtyPages` (`backoff: lock_unavailable | reembed_all | other_lease`)
+ends with one `error` event carrying `alreadyProcessing: true` and a fixed
+message that names no user or holder; nothing is written after a terminal event.
 
 The `body_text` backfill (#1965, `core/services/body-text-backfill.ts`) keeps
 the pre-#1940 `he.decode(textContent)` derivation frozen in
