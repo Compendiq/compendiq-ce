@@ -82,11 +82,19 @@ so independently committed migration 120 does not break legacy writes.
 Writer lock order is runtime epoch, sorted lifecycle locks, then subsystem and
 page locks, then, for restrictive policy writes, activation-state `FOR SHARE`
 (taken by the migration-151 tightening trigger after the writer's page
-locks). A purging policy write (target `none`, `withAiPolicyWriteTransaction`
-with `purgesDerivedAiState`) takes `page_embeddings` then `pages` in ROW
-EXCLUSIVE mode after the lifecycle locks and before the subsystem and page
-locks: the #1116 DDL order, so it never holds `pages` while queueing behind
-that DDL (#1981). Other policy writes skip it. A durable intent precedes
+locks). A transaction that can purge derived AI state takes `page_embeddings`
+as its first lock, before the runtime epoch, every advisory lock and every
+read (#1981, #2153): a direct policy write to `none`
+(`withAiPolicyWriteTransaction` with `purgesDerivedAiState`) takes
+`page_embeddings, pages` in ROW EXCLUSIVE mode; every other owner that can
+reach the primitive (label writers, ingestion, sync, create publication and
+recovery, deferred reconciliation, a page save requesting `none`) takes
+`page_embeddings` in ACCESS SHARE mode, and a purge takes ROW EXCLUSIVE through
+its `DELETE`. The helpers that own BEGIN opt in with `mayPurgeDerivedAiState`
+(`core/services/ai-policy-purge-guard.ts`); the default is off, so the
+Enterprise cascade on `withPageHierarchyWriteTransaction` keeps its order
+until EE passes the option. Other policy writes and ordinary saves take no
+lock on `page_embeddings`. A durable intent precedes
 external mutation; its effect gate must finish before settlement. Unknown
 outcomes stay pending without TTL expiry; the collaborative dispatch lease
 expires write authority, never the intent (#2132).

@@ -123,10 +123,18 @@ runs on the transaction it already holds:
 - **Lock order**: runtime epoch → hierarchy → per-page lifecycle →
   `lockAiPolicyForPages` (advisory `AI_POLICY_LOCK_NAMESPACE`, ids ascending)
   → `pages` row `FOR UPDATE`. Callers that lock the row themselves
-  (`loadAuthorizedContentWriteState`) take the policy lock first. A purging
-  policy write (`updatePageAiPolicies` to `none`) takes `LOCK TABLE
-  page_embeddings, pages IN ROW EXCLUSIVE MODE` right after the lifecycle
-  locks, before its first `pages` access: the #1116 DDL order (#1981).
+  (`loadAuthorizedContentWriteState`) take the policy lock first. A
+  transaction that can purge derived AI state locks `page_embeddings` as its
+  first statement, before the runtime epoch, every advisory lock and every
+  read: the #1116 DDL order (#1981, #2153). `updatePageAiPolicies` to `none`
+  takes `LOCK TABLE page_embeddings, pages IN ROW EXCLUSIVE MODE`; the other
+  owners (label writers, ingestion and sync, create publication, purging
+  recovery reconcilers, deferred reconciliation, a page save requesting
+  `none`) take `LOCK TABLE page_embeddings IN ACCESS SHARE MODE` through
+  `mayPurgeDerivedAiState` on the BEGIN-owning helper or
+  `lockDerivedAiPurgeGuard`, and the purge's `DELETE` takes ROW EXCLUSIVE.
+  Non-purging policy writes and ordinary saves take no `page_embeddings`
+  lock; the Enterprise cascade keeps its order until it opts in.
 - **Events** (`policy_changed`) are returned as `changes` and emitted only
   after COMMIT. A reconciler's applied/not-applied result may carry an
   `afterCommit` side effect; `reconcilePageWriteIntent` awaits it strictly

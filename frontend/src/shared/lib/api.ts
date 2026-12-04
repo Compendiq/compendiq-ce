@@ -58,7 +58,11 @@ export class RefreshUnavailableError extends ApiError {
 /** Pauses before the second and third attempt after a retry-safe busy 503. */
 const REFRESH_RETRY_DELAYS_MS = [1_000, 3_000];
 
-/** A 503 whose body carries `code`: the backend rolled back, so a retry is safe. */
+/**
+ * A 503 whose body carries the backend's own `code`, as opposed to a proxy's
+ * 503. `refresh_busy` promises a rollback, so a retry is safe;
+ * `logout_busy` only says sign-out is not confirmed and the cookie was kept.
+ */
 async function isMarkedBusy(res: Response, code: string): Promise<boolean> {
   if (res.status !== 503) return false;
   const body: unknown = await res.json().catch(() => null);
@@ -352,37 +356,69 @@ function messageFromErrorBody(
   return reason ? `${reason} (HTTP ${res.status})` : `Request failed (HTTP ${res.status})`;
 }
 
+/** What a sign-out attempt did. */
+export type LogoutOutcome =
+  /** Signed out of the account that asked (or the backend call failed); local state cleared. */
+  | 'signed_out'
+  /** The tab shows another account now; nothing was sent or cleared for it. */
+  | 'account_changed';
+
+const ACCOUNT_CHANGED = Symbol('account changed');
+
 /**
  * Call the backend logout endpoint to revoke tokens and clear the refresh cookie,
  * then clear frontend auth state. Frontend state is cleared even if the backend
  * call fails (e.g. network error, proxy error or expired token), except on the
- * backend's marked busy 503: the server could not revoke anything and kept the
- * cookie, so the session stays and this rejects with an ApiError the caller
- * shows, leaving a retry possible.
+ * backend's marked `logout_busy` 503: sign-out is not confirmed (a deadline
+ * revoked nothing; a connection lost at COMMIT may have revoked the session)
+ * and the server kept the cookie, so the session stays and this rejects with
+ * an ApiError the caller shows, leaving a retry possible.
+ *
+ * The attempt acts only while this tab still shows `expectedUserId`, the
+ * account that asked for it (#2154; defaults to the account shown when
+ * called). It compares inside the cookie lock before sending, so the bearer
+ * token it sends is the one read then, and again after the response body is
+ * parsed, with no `await` between that comparison and the cleanup or the
+ * rejection. If the account changed, it sends or clears nothing for the
+ * account now shown and resolves `account_changed`. This does not make the
+ * refresh cookie and the tab's account one identity: a cookie another account
+ * already replaced is still presented, and a `Set-Cookie` that was already
+ * applied cannot be undone.
  *
  * A completed sign-out also discards the user's local editor drafts and
  * command-palette recent searches, so the next account in this browser cannot
  * be offered them. Other session loss (plain `clearAuth()`) keeps them for the
  * same user's next sign-in.
  */
-export async function logoutApi(): Promise<void> {
-  const { accessToken, user } = useAuthStore.getState();
-  let res: Response | null = null;
+export async function logoutApi(
+  expectedUserId: string | null = useAuthStore.getState().user?.id ?? null,
+): Promise<LogoutOutcome> {
+  let res: Response | typeof ACCOUNT_CHANGED | null = null;
   try {
     // Logout clears the refresh cookie; keep it from overlapping another
     // tab's refresh of the same cookie.
-    res = await withAuthCookieLock(() => fetch(`${API_BASE}/auth/logout`, {
-      method: 'POST',
-      headers: withClientProtocol(accessToken ? { Authorization: `Bearer ${accessToken}` } : undefined),
-      credentials: 'include',
-    }));
+    res = await withAuthCookieLock(async () => {
+      const { accessToken, user } = useAuthStore.getState();
+      if ((user?.id ?? null) !== expectedUserId) return ACCOUNT_CHANGED;
+      return fetch(`${API_BASE}/auth/logout`, {
+        method: 'POST',
+        headers: withClientProtocol(accessToken ? { Authorization: `Bearer ${accessToken}` } : undefined),
+        credentials: 'include',
+      });
+    });
   } catch {
     // Best effort — always clear frontend state below
   }
-  if (res && await isMarkedBusy(res, LOGOUT_BUSY_CODE)) {
+  if (res === ACCOUNT_CHANGED) return 'account_changed';
+  const notConfirmed = res !== null && await isMarkedBusy(res, LOGOUT_BUSY_CODE);
+  // Synchronous from here on: no other account can arrive between this
+  // comparison and the cleanup or the rejection.
+  if ((useAuthStore.getState().user?.id ?? null) !== expectedUserId) return 'account_changed';
+  if (notConfirmed) {
     throw new ApiError(503, 'Sign-out did not complete. Please try again.', LOGOUT_BUSY_CODE);
   }
-  discardDraftsOnSignOut(user?.id ?? null);
-  discardRecentSearchesOnSignOut(user?.id ?? null);
+  discardDraftsOnSignOut(expectedUserId);
+  discardRecentSearchesOnSignOut(expectedUserId);
   useAuthStore.getState().clearAuth();
+  return 'signed_out';
 }

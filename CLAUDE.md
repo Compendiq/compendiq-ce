@@ -138,12 +138,26 @@ revision only rejects the result when the embedded title or `body_html` differs
 from the locked row; a stale result rolls back without clearing the new page's
 dirty flag. Keep the separate image-analysis revision and schema-epoch fences.
 
+A transaction that can reach `purgeDerivedAiState` takes `page_embeddings` as
+its first lock, before the runtime row, every advisory lock and every read
+(#1981, #2153): the direct policy write to `none` takes `page_embeddings,
+pages` ROW EXCLUSIVE, every other owner opts in with `mayPurgeDerivedAiState`
+(or `lockDerivedAiPurgeGuard` after its own BEGIN) for ACCESS SHARE. Saves and
+policy writes that cannot purge take no lock on `page_embeddings`.
+
 Embedding progress streams do not own the global dirty scan (#2020): once
 started, or once Retry has reset failed rows, finish it even if the observer
 disconnects. Force-tree stops between discovery calls and pages. Closing a
 live bulk progress GET requests cancellation; a server-ended stream does not.
 A Redis subscriber gap ends that observer with a stream error, even during
 history replay. A new GET can replay the stored progress; the job continues.
+Both embedding streams write through one terminal gate (#2039): a back-off of
+`processDirtyPages` (`backoff: lock_unavailable | reembed_all | other_lease`)
+ends with one `error` event carrying `alreadyProcessing: true` and a fixed
+message that names no user or holder; nothing is written after a terminal event.
+The guarantee covers an SSE response whose observer stays connected (not the
+409 pre-check, the `reset: 0` JSON answer or a disconnected observer), and a
+terminal event counts only once its write returned.
 
 The `body_text` backfill (#1965, `core/services/body-text-backfill.ts`) keeps
 the pre-#1940 `he.decode(textContent)` derivation frozen in
@@ -320,7 +334,20 @@ conflict with it by updating the users row. When both the locked revocation
 and its fallback time out (`RefreshSessionBusyError`), nothing was revoked:
 logout answers 503 with `code: "logout_busy"` and keeps the cookie, and
 `logoutApi()` keeps client auth and rejects on that marked 503 only (an
-unmarked proxy 503 still clears auth) so the user menu can offer a retry. Never
+unmarked proxy 503 still clears auth) so the user menu can offer a retry.
+Since #2154 `logout_busy` means "sign-out is not confirmed": logout also
+answers it, cookie kept, when a connection failure hits the cookie lookup
+(including its reuse-driven family revocation), the primary revocation (then
+no secondary attempt) or the secondary `revokeToken`; a revocation lost at
+COMMIT may have committed. A non-connection fault there keeps the legacy
+best-effort 200; never document every 200 as a confirmed revocation. A
+sign-out attempt acts only while the tab shows the account that asked:
+`logoutApi(expectedUserId)` compares inside the cookie lock before sending and
+again after parsing the response, with no `await` before cleanup or the
+rejection, and resolves `account_changed` without touching the other account;
+`UserMenu` binds the confirmation and the toast's Retry to that id. This does
+not make the refresh cookie and the tab's account one identity (a separate
+defect, not changed). Never
 rebuild rotation from `verifyRefreshToken` + `revokeToken` +
 `generateRefreshToken`. A rotation that cannot get, or loses, its database
 connection (`isDatabaseConnectionUnavailableError`, the closed allow-list in
@@ -336,8 +363,21 @@ Login answers the same 503 for a connection-class failure of its own user
 lookup or refresh-token insert; every other database error stays 500. The
 message is fixed: a 503 body is sent unmasked, so never put driver text in
 it. Deadline codes, class 28 and TLS errors are deliberately not in the
-list; widening it or adding a public `code` is a design change. Register,
-setup-admin, OIDC exchange and logout are not covered.
+list; widening it or adding a public `code` is a design change. Register
+(both policy reads, the bootstrap transaction, the refresh-token insert),
+setup-admin and setup-status answer the same unmarked 503 (#2154); the
+never-throwing policy reads keep their fallbacks for every other caller and
+error. The bootstrap transaction (`withSerializedUserBootstrap`) listens for
+its client's `error` for the whole checkout, discards a client whose
+connection failed or that could not roll back, and rejects with a
+non-connection `DatabaseError` (e.g. `23505`) first, else the captured
+connection error. A missing refresh cookie answers 401 `No refresh token`;
+for a presented cookie, refresh answers 401 only for `RefreshTokenRejectedError`
+(a malformed compact JWS checked before the verifier, a `jose` rejection of
+the HS256-pinned verifier, malformed `typ`/`sub`/`jti`/`family` claims
+checked before SQL, unknown JTI, missing or deactivated
+user, reuse); any other error is the masked 500, with no cookie set and
+nothing revoked by the route. The OIDC exchange handler is not changed.
 In the SPA every request that presents or sets the
 refresh cookie (refresh, login, register, setup-admin, OIDC exchange, logout)
 goes through `withAuthCookieLock` (Web Locks, IndexedDB lease on plain HTTP);

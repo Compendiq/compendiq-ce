@@ -59,6 +59,7 @@ import {
   admitAutomaticIngestionPolicy,
 } from '../../../core/services/ai-policy-ingestion.js';
 import { lockAiPolicyForPages, applyCanonicalAiPolicyLabel, policyFromLabels, purgeDerivedAiState, type AiPolicy } from '../../../core/services/ai-policy-service.js';
+import { lockDerivedAiPurgeGuard } from '../../../core/services/ai-policy-purge-guard.js';
 import { isAiPolicyRuntimeGuardError } from '../../../core/services/ai-policy-runtime-guard.js';
 
 type AncestorRestrictionCache = Map<string, Promise<ConfluenceRestriction[]>>;
@@ -993,6 +994,9 @@ async function syncPage(
   try {
     if (txClient) {
       await txClient.query('BEGIN');
+      // The upsert publishes the AI policy and purges a `none` row: the
+      // `page_embeddings` guard is this transaction's first lock (#2153).
+      await lockDerivedAiPurgeGuard(txClient);
       const target = await txClient.query<{ id: number }>(
         'SELECT id FROM pages WHERE confluence_id = $1', [page.id],
       );
@@ -1566,6 +1570,9 @@ async function applyConflictPolicyForExistingPage(
   const conn = await pool.connect();
   try {
     await conn.query('BEGIN');
+    // Every outcome but 'missing' publishes the AI policy, which can purge;
+    // the `page_embeddings` guard is this transaction's first lock (#2153).
+    await lockDerivedAiPurgeGuard(conn);
 
     const decision = await decideConflictPolicyOnClient(conn, args);
     if (decision.kind === 'missing') {
@@ -1734,6 +1741,8 @@ async function gateVersionJumpByConflictPolicy(
   let gate: VersionJumpGate;
   try {
     await conn.query('BEGIN');
+    // A held outcome publishes the AI policy, which can purge (#2153).
+    await lockDerivedAiPurgeGuard(conn);
     decision = await decideConflictPolicyOnClient(conn, input);
     const behind = decision.kind !== 'missing'
       && (decision.row.remote_version ?? decision.row.version) < input.confluenceVersion;

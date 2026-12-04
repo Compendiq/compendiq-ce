@@ -67,6 +67,7 @@ repaired by this new-creation fix.
 ### Closing a progress stream
 
 - `POST /api/embeddings/process` and `POST /api/embeddings/retry-failed` report on a shared backlog. Once the scan starts (or failed pages are reset), closing the stream stops progress delivery, not indexing.
+- An SSE response whose observer stays connected ends with exactly one terminal event, `complete` or `error`, and nothing after it. The 409 pre-check, the `retry-failed` JSON answer for `reset: 0` and an observer that has disconnected are outside that guarantee. When the scan is skipped because another embedding lease is active (or the caller's own lock could not be acquired, or a global re-embed is running), the stream is `started` followed by `{ "type": "error", "error": <fixed message>, "alreadyProcessing": true, "done": true }`; no counts are sent and no user or lease holder is named. A return without any result ends with the generic `error` `Embedding processing ended without a result`. For `POST /api/embeddings/retry-failed` the reset was already committed, but this request did not start a scan; the rows are not reserved, so another active scanner may already be processing them.
 - `POST /api/embeddings/force-embed-tree` is request-scoped. Closing its stream lets the current Confluence request or admitted embedding finish, but does not fetch another child listing or continuation page.
 - `GET /api/pages/bulk/:jobId/progress` doubles as the bulk cancellation control. Closing a live stream requests cancellation at the next chunk boundary, even if its POST has not started yet. A server-ended stream (done, already cancelled, a backend shutdown, or stream error) does **not** request cancellation. If the observer loses its Redis subscription, the stream ends with `event: error`. Open a new GET with the same job ID to replay stored progress; do not restart the POST.
 
@@ -250,18 +251,22 @@ curl -X POST http://localhost:3051/api/auth/refresh \
   }'
 ```
 
-#### Login and refresh statuses
+#### Session, logout and setup statuses
 
-The refresh token travels in the HttpOnly `kb_refresh` cookie. Besides `200`:
+The refresh token travels in the HttpOnly `kb_refresh` cookie. Besides `200`
+(`201` for register and setup-admin):
 
 | Status | Route | Meaning |
 |--------|-------|---------|
 | `401` | login | Wrong credentials or a deactivated account. |
-| `401` | refresh | The session is gone (invalid, unknown, reused or revoked token; missing or deactivated user). Sign in again. |
-| `429` | login | Rate limited. |
+| `401` | refresh | No cookie (`No refresh token`), or the presented token is the reason (`Invalid refresh token`): it is not a well-formed compact JWT, fails verification (signature, expiry, issuer, algorithm other than HS256, not a refresh token, malformed `sub`/`jti`/`family`), or names an unknown, reused or revoked token, or a missing or deactivated user. Sign in again. |
+| `403` `registration_disabled` | register | Self-registration is closed. A read that lost its database connection never produces this answer. |
+| `409` | register, setup-admin | The username or email is taken, or (setup-admin) an administrator already exists. |
+| `429` | login, register, setup-admin, setup-status | Rate limited. |
 | `503` with `"code": "refresh_busy"` | refresh | The rotation timed out and was rolled back. The same cookie is still valid; retrying is safe. |
-| `503` without `code` | login, refresh | The request could not be served right now. When the login or refresh handler itself had no database connection, the body is `{"error":"ServiceUnavailableError","message":"Service temporarily unavailable","statusCode":503}` and no cookie is set. Other layers answer an unmarked `503` on these URLs with a different body, for example the client-version check (`"error": "ai_policy_unavailable"`) or a proxy. |
-| `500` | login | Any other server error. |
+| `503` with `"code": "logout_busy"` | logout | Sign-out is not confirmed and the cookie was kept: the revocation hit its deadline (nothing was revoked), or a database connection failure prevented the cookie lookup or the revocation. If the connection was lost while the revocation committed, the session may already be revoked; a later refresh then answers `401`. Retry manually; the web app offers **Retry** and keeps the user signed in. |
+| `503` without `code` | login, refresh, register, setup-admin, setup-status | The request could not be served right now. When the handler itself had no database connection, the body is `{"error":"ServiceUnavailableError","message":"Service temporarily unavailable","statusCode":503}` and no cookie is set. Other layers answer an unmarked `503` on these URLs with a different body, for example the client-version check (`"error": "ai_policy_unavailable"`) or a proxy. |
+| `500` | login, refresh, register, setup-admin, setup-status | Any other server error (masked body). From refresh, the route sets or clears no cookie and revokes nothing. |
 
 Do not rely on a particular body for an unmarked `503`, and do not read the
 missing `code` as "safe to retry": only `refresh_busy` promises a rollback.
@@ -271,6 +276,32 @@ rotation commits, the server cannot know the outcome. Keep the session and do
 not retry automatically with the same cookie. A later attempt (the web app
 makes one on reload) either succeeds, or answers `401` if the earlier rotation
 had committed.
+
+The same caveat applies to register and setup-admin: their unmarked `503`
+does not say whether the account was created. What matters is whether
+PostgreSQL committed the account, not when the connection was lost:
+
+- **Committed**: the account exists. Try signing in. Registering again answers
+  `409`, or `403 registration_disabled` once the first administrator exists on
+  a closed deployment; setup-admin answers `409`. A connection failure at the
+  refresh-token insert, after the account creation committed, is always this
+  case.
+- **Not committed** (for example the connection was refused, or lost before
+  COMMIT was sent): no account exists. Once the database is reachable again,
+  and if the request is still allowed (registration open or still in
+  bootstrap, no administrator yet for setup-admin), the same request creates
+  the account.
+
+A connection lost while waiting for the answer to COMMIT does not tell which
+of the two happened, so try signing in first.
+
+`GET /api/auth/registration-policy` keeps answering `200` during a database
+outage (registration reported as closed).
+
+Logout answers the marked `503` when a connection failure prevented the lookup
+or the revocation. Other faults there (a non-connection database error, a
+configuration fault) keep the legacy best-effort `200` with the cookie
+cleared, so a `200` is not proof that every token was revoked.
 
 ### Download an article PDF
 

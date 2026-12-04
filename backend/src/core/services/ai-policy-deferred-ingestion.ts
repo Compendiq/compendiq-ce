@@ -76,7 +76,9 @@ type IngestionTarget = {
  * before any target row lock. Fresh rows must be inserted at all with only
  * ordinary labels first, on this same transaction. The shared primitive owns
  * authority, revision, purge and evidence; a sink failure rolls back both the
- * article and observation consumption. No network work belongs here.
+ * article and observation consumption. No network work belongs here. It can
+ * purge, so the caller's transaction takes the `page_embeddings` guard as its
+ * first lock (#2153, `ai-policy-purge-guard.ts`).
  *
  * A tightening the migration-151 guard refuses leaves here as the raw 55000
  * error (`isAiPolicyRuntimeGuardError`) so each caller classifies it on its
@@ -143,7 +145,7 @@ export async function reconcileDeferredIngestionPolicy(input: IngestionTarget): 
     return await withPageWriteTransaction([input.pageId], async (client) => {
       if (!isAiPolicyEnforcementAvailable()) return 0;
       return (await publishIngestionPolicyOnClient(client, input)).consumed;
-    });
+    }, { mayPurgeDerivedAiState: true });
   } catch (err) {
     if (isAiPolicyRuntimeGuardError(err)) return 0;
     throw err;

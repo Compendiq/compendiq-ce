@@ -7,6 +7,7 @@ import { isSystemAdmin, userCanAccessPage, userHasPermission } from './rbac-serv
 import { getEnterprisePlugin } from '../enterprise/loader.js';
 import { isAiPolicyEnforcementEnabledCached } from './ai-policy-activation.js';
 import { PageWriteError, withAiPolicyWriteTransaction } from './page-write-admission.js';
+import { lockDerivedAiPurgeGuard } from './ai-policy-purge-guard.js';
 
 /**
  * Article AI policy (SPEC-CORE-001/003). `pages.ai_policy` is the single
@@ -306,7 +307,9 @@ export type AiPolicyChangeRecord = {
  *
  * Takes the AI-policy advisory lock (see `lockAiPolicyForPages`) and then
  * the row lock. A caller that locked the row earlier in the same transaction
- * must have taken the policy lock first.
+ * must have taken the policy lock first. A move to `none` purges, so the
+ * caller's transaction takes `page_embeddings` as its first lock (#2153,
+ * `ai-policy-purge-guard.ts`).
  *
  * Authority: every actual policy move requires live visibility and
  * `canMutateAiPolicy`, in both directions. An unchanged ordinary label save
@@ -631,9 +634,10 @@ export async function updatePageAiPolicies(
 
   // #281 review (direct-setter authority): the explicit policy endpoints run
   // under the SAME page-write fence as every other label writer
-  // (`withAiPolicyWriteTransaction`: runtime epoch → hierarchy SHARE → lifecycle
-  // locks → for `none`, `page_embeddings` then `pages` ROW EXCLUSIVE (#1981)
-  // → frozen check → no pending external intent on the row) BEFORE the
+  // (`withAiPolicyWriteTransaction`: for `none`, `page_embeddings` then
+  // `pages` ROW EXCLUSIVE as the first lock (#1981, #2153) → runtime epoch →
+  // hierarchy SHARE → lifecycle locks → frozen check → no pending external
+  // intent on the row) BEFORE the
   // AI-policy lock, so a row with an unresolved Confluence write answers 409
   // `page_write_busy` and a frozen row 423 `page_is_frozen`, instead of a
   // label mirror settling later that contradicts the new policy. The
@@ -746,14 +750,17 @@ export async function purgeDerivedAiState(client: PoolClient, ids: number[]): Pr
 /**
  * `purgeDerivedAiState` in its own transaction, for an ingestion path whose
  * label-driven tighten landed a page on `none` outside `updatePageAiPolicies`
- * (Confluence sync's upsert). Takes the same exclusive per-page lock the
- * policy write takes, so a worker's shared admission read cannot interleave.
+ * (Confluence sync's upsert). Takes the `page_embeddings` guard first (#2153),
+ * then the same exclusive per-page lock the policy write takes, so a worker's
+ * shared admission read cannot interleave and the wait behind the #1116 DDL
+ * holds no AI-policy key.
  */
 export async function purgeDerivedAiStateForPages(ids: number[]): Promise<void> {
   if (ids.length === 0) return;
   const client = await getPool().connect();
   try {
     await client.query('BEGIN');
+    await lockDerivedAiPurgeGuard(client);
     await lockAiPolicyForPages(client, ids);
     await purgeDerivedAiState(client, ids);
     await client.query('COMMIT');
