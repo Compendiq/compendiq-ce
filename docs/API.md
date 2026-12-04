@@ -259,7 +259,7 @@ The refresh token travels in the HttpOnly `kb_refresh` cookie. Besides `200`
 | Status | Route | Meaning |
 |--------|-------|---------|
 | `401` | login | Wrong credentials or a deactivated account. |
-| `401` | refresh | The presented token is the reason: it fails verification (signature, expiry, issuer, algorithm other than HS256, not a refresh token, malformed `sub`/`jti`/`family`), or names an unknown, reused or revoked token, or a missing or deactivated user. Sign in again. |
+| `401` | refresh | No cookie (`No refresh token`), or the presented token is the reason (`Invalid refresh token`): it is not a well-formed compact JWT, fails verification (signature, expiry, issuer, algorithm other than HS256, not a refresh token, malformed `sub`/`jti`/`family`), or names an unknown, reused or revoked token, or a missing or deactivated user. Sign in again. |
 | `403` `registration_disabled` | register | Self-registration is closed. A read that lost its database connection never produces this answer. |
 | `409` | register, setup-admin | The username or email is taken, or (setup-admin) an administrator already exists. |
 | `429` | login, register, setup-admin, setup-status | Rate limited. |
@@ -277,12 +277,21 @@ not retry automatically with the same cookie. A later attempt (the web app
 makes one on reload) either succeeds, or answers `401` if the earlier rotation
 had committed.
 
-The same caveat applies to register and setup-admin: their unmarked `503` can
-follow a committed account (connection lost at COMMIT or at the refresh-token
-insert). The account may exist; try signing in. A retry answers `409`, or
-`403 registration_disabled` once the first administrator exists on a closed
-deployment. `GET /api/auth/registration-policy` keeps answering `200` during a
-database outage (registration reported as closed).
+The same caveat applies to register and setup-admin: their unmarked `503`
+does not say whether the account was created. Two outcomes give the same
+answer:
+
+- **Committed** (the connection was lost at COMMIT or at the refresh-token
+  insert): the account exists. Try signing in. Registering again answers
+  `409`, or `403 registration_disabled` once the first administrator exists on
+  a closed deployment; setup-admin answers `409`.
+- **Rolled back** (the connection was refused or lost before COMMIT): no
+  account exists. Once the database is reachable again, and if the request is
+  still allowed (registration open or still in bootstrap, no administrator yet
+  for setup-admin), the same request creates the account.
+
+`GET /api/auth/registration-policy` keeps answering `200` during a database
+outage (registration reported as closed).
 
 Logout answers the marked `503` when a connection failure prevented the lookup
 or the revocation. Other faults there (a non-connection database error, a

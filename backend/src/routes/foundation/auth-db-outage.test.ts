@@ -1015,6 +1015,67 @@ describe.skipIf(!dbAvailable)('auth and setup routes when the database connectio
       expect((await refresh(initial.token)).statusCode).toBe(200);
     });
 
+    /**
+     * Malformed compact JWS shapes, written as raw `Cookie` header values: the
+     * cookie parser percent-decodes them, so `%C3%A9` arrives as a non-ASCII
+     * `é`. Built around a real, stored token so only the shape is wrong.
+     */
+    async function malformedRefreshCookies() {
+      const stored = await generateRefreshToken(claims());
+      const [header, payload, signature] = stored.token.split('.') as [string, string, string];
+      return {
+        stored,
+        cookies: [
+          `${header}.${payload}%C3%A9.${signature}`,
+          `${header}.%E2%9C%93.${signature}`,
+          `${header}.${payload}.${signature}%C3%A9`,
+          `${header}.${payload}`,
+          `${header}.${payload}.${signature}.${signature}`,
+          `${header}..${signature}`,
+          `${header}.${payload}+/.${signature}`,
+          `${header}.${payload}.${signature}=`,
+        ],
+      };
+    }
+
+    const withRawRefreshCookie = (url: '/api/auth/refresh' | '/api/auth/logout', value: string) =>
+      app.inject({ method: 'POST', url, headers: { ...SPA_HEADERS, cookie: `kb_refresh=${value}` } });
+
+    it('a cookie that is not a well-formed compact JWS (non-ASCII after percent-decoding, wrong segment count, characters outside base64url) answers 401, also while the database is unreachable', async () => {
+      const { stored, cookies } = await malformedRefreshCookies();
+
+      const reachable: Reply[] = [];
+      for (const value of cookies) reachable.push(await withRawRefreshCookie('/api/auth/refresh', value));
+      const unreachable = await withAppPoolAt(await refusedUrl(), async () => {
+        const collected: Reply[] = [];
+        for (const value of cookies) collected.push(await withRawRefreshCookie('/api/auth/refresh', value));
+        return collected;
+      });
+
+      expect(reachable.map(outcome)).toEqual(cookies.map(() => INVALID_REFRESH));
+      expect(unreachable.map(outcome)).toEqual(cookies.map(() => INVALID_REFRESH));
+      expect([...reachable, ...unreachable].map((reply) => reply.headers['set-cookie'])).toEqual(
+        [...cookies, ...cookies].map(() => undefined),
+      );
+      expect(await familyRows(stored.family)).toEqual([{ jti: stored.jti, revoked: false }]);
+    });
+
+    it('logout with such a cookie keeps its answer: 200 and the cookie cleared, also while the database is unreachable', async () => {
+      const { stored, cookies } = await malformedRefreshCookies();
+
+      const reachable: Reply[] = [];
+      for (const value of cookies) reachable.push(await withRawRefreshCookie('/api/auth/logout', value));
+      const unreachable = await withAppPoolAt(await refusedUrl(), async () => {
+        const collected: Reply[] = [];
+        for (const value of cookies) collected.push(await withRawRefreshCookie('/api/auth/logout', value));
+        return collected;
+      });
+
+      expect([...reachable, ...unreachable].map(outcome)).toEqual([...cookies, ...cookies].map(() => LOGGED_OUT));
+      expect([...reachable, ...unreachable].every(clearsRefreshCookie)).toBe(true);
+      expect(await familyRows(stored.family)).toEqual([{ jti: stored.jti, revoked: false }]);
+    });
+
     it('signed tokens with malformed claims answer 401 before any database access, also while the database is unreachable', async () => {
       const valid = { sub: userId, jti: randomUUID(), family: randomUUID() };
       const tokens = await Promise.all([

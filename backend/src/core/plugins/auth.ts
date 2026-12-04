@@ -120,6 +120,16 @@ export class RefreshTokenRejectedError extends Error {
  */
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/**
+ * The compact JWS shape every refresh token this server signs has: three
+ * non-empty, unpadded base64url segments (RFC 7515 §7.1). jose hands the
+ * segments to an ASCII-only encoder before it verifies anything and throws a
+ * plain TypeError for other characters, which the cookie parser's
+ * percent-decoding can deliver; such a token is refused here as malformed
+ * instead of reaching the verifier.
+ */
+const COMPACT_JWS_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
 // Session-row lock holders only run a few indexed statements plus one JWT
 // signature, so these deadlines are only reached when the database is stuck.
 // They keep a request from waiting indefinitely behind the new lock. The idle
@@ -273,12 +283,17 @@ export async function verifyToken(token: string): Promise<JwtPayload> {
 }
 
 /**
- * Verifies the presented refresh token without touching the database. Only
- * the verification call is translated into RefreshTokenRejectedError: a
- * `jose` rejection is about the token, while a failure to obtain the secret
- * is a server fault and propagates as it is.
+ * Verifies the presented refresh token without touching the database. A
+ * token that is not a well-formed compact JWS is rejected before the
+ * verifier runs, and only the verification call is translated into
+ * RefreshTokenRejectedError: a `jose` rejection is about the token, while a
+ * failure to obtain the secret or any other verifier error is a server fault
+ * and propagates as it is.
  */
 async function decodeRefreshToken(token: string): Promise<RefreshTokenPayload> {
+  if (!COMPACT_JWS_PATTERN.test(token)) {
+    throw new RefreshTokenRejectedError('Refresh token is not a compact JWS');
+  }
   const secret = getJwtSecret();
   let verified: jose.JWTVerifyResult;
   try {
