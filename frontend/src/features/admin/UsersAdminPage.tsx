@@ -6,7 +6,7 @@
  * deactivate / reactivate, delete.
  */
 
-import { useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -41,6 +41,7 @@ export function UsersAdminPage() {
   const [showCreate, setShowCreate] = useState(false);
   const [lastTempPassword, setLastTempPassword] = useState<{ username: string; password: string } | null>(null);
   const [showBulkImport, setShowBulkImport] = useState(false);
+  const bulkImportButtonRef = useRef<HTMLButtonElement>(null);
   const [showBulkAction, setShowBulkAction] = useState(false);
   const [selectedUserIds, setSelectedUserIds] = useState<Set<string>>(new Set());
   // User awaiting delete confirmation (ConfirmDialog replaces native confirm()).
@@ -187,6 +188,7 @@ export function UsersAdminPage() {
           )}
           {bulkEnabled && (
             <Button
+              ref={bulkImportButtonRef}
               onClick={() => setShowBulkImport(true)}
               variant="secondary"
               data-testid="users-bulk-import-btn"
@@ -371,6 +373,7 @@ export function UsersAdminPage() {
       <BulkUserImportModal
         open={showBulkImport}
         onClose={() => setShowBulkImport(false)}
+        returnFocusRef={bulkImportButtonRef}
       />
       <UserBulkActionDialog
         open={showBulkAction}
