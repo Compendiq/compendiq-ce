@@ -172,11 +172,36 @@ async function page(options: {
   return result.rows[0]!.id;
 }
 
+// The binding generation is read as canonical text: generations are compared
+// losslessly, never through a JavaScript number (migration 163, ee#354).
 async function row(id: number) {
   return (await query<{ value: Record<string, unknown> }>(
-    `SELECT to_jsonb(p) - 'content_revision' - 'lifecycle_revision' - 'updated_at' AS value
+    `SELECT to_jsonb(p) - 'content_revision' - 'lifecycle_revision' - 'updated_at'
+         || jsonb_build_object('confluence_binding_generation', p.confluence_binding_generation::text) AS value
        FROM pages p WHERE id = $1`, [id],
   )).rows[0]!.value;
+}
+
+function bindingGeneration(value: Record<string, unknown>): bigint {
+  const generation = value.confluence_binding_generation;
+  expect(generation).toMatch(/^\d+$/);
+  return BigInt(generation as string);
+}
+
+/**
+ * A rollback that moved `source`/`confluence_id` away and back restores every
+ * other column exactly, while the database-owned binding generation advances
+ * on both changes: nothing ever restores an older generation (migration 163).
+ */
+function expectRestoredWithAdvancedBinding(actual: Record<string, unknown>, original: Record<string, unknown>) {
+  const { confluence_binding_generation: ignoredActual, ...actualFields } = actual;
+  const { confluence_binding_generation: ignoredOriginal, ...originalFields } = original;
+  void ignoredActual;
+  void ignoredOriginal;
+  expect(actualFields).toEqual(originalFields);
+  expect(bindingGeneration(actual) > bindingGeneration(original),
+    `binding generation ${String(actual.confluence_binding_generation)} must advance past ${String(original.confluence_binding_generation)}`)
+    .toBe(true);
 }
 
 async function aces(id: number) {
@@ -511,7 +536,7 @@ describe('1774 consumer regressions — real PostgreSQL relocation', () => {
     const response = await toLocal(id, '710002');
     expect(response.statusCode).toBe(500);
     expect(response.body).toContain('controlled original deletion failure');
-    expect(await row(id)).toEqual(original);
+    expectRestoredWithAdvancedBinding(await row(id), original);
     expect(await row(child)).toEqual(originalChild);
     expect(await aces(id)).toEqual(originalAces);
     expect(await capacity()).toEqual(originalCapacity);
@@ -535,7 +560,7 @@ describe('1774 consumer regressions — real PostgreSQL relocation', () => {
       await query('UPDATE user_settings SET confluence_enabled = TRUE WHERE user_id = $1', [ownerA]);
       await retired(held.id);
       expect(await recover(held.id)).toEqual({ intentId: held.id, status: 'reconciled_not_applied' });
-      expect(await row(id)).toEqual(original);
+      expectRestoredWithAdvancedBinding(await row(id), original);
       expect(await preparation(held.id)).toBeUndefined();
     } finally {
       await closeHolder(lock.client);
@@ -565,7 +590,7 @@ describe('1774 consumer regressions — real PostgreSQL relocation', () => {
     expect(await aces(id)).toHaveLength(1);
     await query("DELETE FROM access_control_entries WHERE resource_type='page' AND resource_id=$1 AND principal_id=$2", [id, ownerB]);
     expect(await recover(held.id)).toEqual({ intentId: held.id, status: 'reconciled_not_applied' });
-    expect(await row(id)).toEqual(original);
+    expectRestoredWithAdvancedBinding(await row(id), original);
     expect(await capacity()).toEqual(originalCapacity);
   });
 
@@ -618,7 +643,7 @@ describe('1774 consumer regressions — real PostgreSQL relocation', () => {
       } else {
         expect((await edit(id, ownerB)).statusCode).toBe(200);
       }
-      expect(rollback).toEqual(original);
+      expectRestoredWithAdvancedBinding(rollback, original);
       expect(await row(child)).toEqual(originalChild);
       expect(await aces(id)).toEqual(originalAces);
       expect(await row(imported)).toEqual(importedBody);

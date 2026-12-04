@@ -124,6 +124,8 @@ const PageSchema = z.object({
   embedding_status: z.string().nullable(), embedded_at: z.string().nullable(),
   notion_page_id: z.string().nullable(), ai_policy: z.enum(['all', 'local_only', 'none']),
   ai_policy_revision: z.number().int(),
+  // Canonical text: generations are compared losslessly, never as a JS number (migration 163).
+  confluence_binding_generation: z.string().regex(/^\d+$/),
 }).passthrough();
 type PageSnapshot = z.infer<typeof PageSchema>;
 
@@ -165,7 +167,10 @@ function digest(value: string) {
 }
 
 async function snapshot(id: number) {
-  const result = await query<{ value: unknown }>('SELECT to_jsonb(p) AS value FROM pages p WHERE id=$1', [id]);
+  const result = await query<{ value: unknown }>(
+    `SELECT to_jsonb(p) || jsonb_build_object('confluence_binding_generation', p.confluence_binding_generation::text) AS value
+       FROM pages p WHERE id=$1`, [id],
+  );
   return PageSchema.parse(result.rows[0]!.value);
 }
 
@@ -176,14 +181,39 @@ function authored(value: PageSnapshot) {
   void updated_at;
   return fields;
 }
-async function rollbackExpected(fixture: RetainedFixture) {
-  const expected: Record<string, unknown> = authored(await snapshot(fixture.pageId));
+interface RollbackExpectation {
+  expected: Record<string, unknown>;
+  /** Pre-recovery generation, canonical text. */
+  generation: string;
+  bindingRestored: boolean;
+}
+
+/**
+ * The page a compensation must produce, captured before recovery runs. The
+ * binding generation is database-owned (migration 163): a rollback that moves
+ * `source`/`confluence_id` back advances it past the pre-recovery value, and
+ * one that leaves the binding alone keeps it. Nothing restores an older one.
+ */
+async function rollbackExpected(fixture: RetainedFixture, bindingRestored: boolean): Promise<RollbackExpectation> {
+  const { confluence_binding_generation: generation, ...expected }: Record<string, unknown> =
+    authored(await snapshot(fixture.pageId));
   // Only these historical page fields and the token are rollback-authored.
   // Current derived caches, policy/revision and root parent are NOT guessed
   // historical snapshots and must survive compensation as they stand.
   for (const field of ORIGINAL_FIELDS) expected[field] = fixture.original[field];
   expected.notion_page_id = fixture.original.notion_page_id;
-  return expected;
+  return { expected, generation: z.string().parse(generation), bindingRestored };
+}
+
+function expectRolledBack(actual: PageSnapshot, rollback: RollbackExpectation) {
+  const { confluence_binding_generation: generation, ...fields } = authored(actual);
+  expect(fields).toEqual(rollback.expected);
+  if (rollback.bindingRestored) {
+    expect(BigInt(generation) > BigInt(rollback.generation),
+      `binding generation ${generation} must advance past ${rollback.generation}`).toBe(true);
+  } else {
+    expect(generation).toBe(rollback.generation);
+  }
 }
 
 
@@ -595,11 +625,12 @@ describe('1774 actual old-row upgrade and independent consumer controls', () => 
     'no-start-null', 'no-start-exact', 'live-null', 'live-exact', 'compensated-null', 'compensated-exact']) {
     it(`[PASS C02-C05] ${name} recovers exact original state/NULL/spelling and current-authority ACL`, async () => {
       const fixture = fixtures.get(name)!;
-      const expected = await rollbackExpected(fixture);
+      // Fixtures cut over to local hold the moved binding; recovery moves it back.
+      const expected = await rollbackExpected(fixture, name.startsWith('no-start-') || name.startsWith('live-'));
       const expectedAces = name.startsWith('original-') || name.startsWith('compensated-')
         ? fixture.currentAces : [{ principal_type: 'user', principal_id: ownerA, permission: 'read' }];
       expect(await recover(fixture)).toEqual({ intentId: fixture.intentId, status: 'reconciled_not_applied' });
-      expect(authored(await snapshot(fixture.pageId))).toEqual(expected);
+      expectRolledBack(await snapshot(fixture.pageId), expected);
       expect(await aceRows(fixture.pageId)).toEqual(expectedAces);
       for (let index = 0; index < fixture.childIds.length; index++) {
         const current = await snapshot(fixture.childIds[index]!);
@@ -660,7 +691,7 @@ describe('1774 actual old-row upgrade and independent consumer controls', () => 
       const item = await importId(oracle === 'status' ? 'notes' : 'recoveryedit');
       expect(item.status).toBe('success'); // reachable on BOTH heads: root currently belongs to B.
       const imported = await snapshot(item.localPageId!);
-      const expected = await rollbackExpected(fixture);
+      const expected = await rollbackExpected(fixture, true);
       const result: unknown = await recover(fixture).catch((error: unknown) => error);
       const rollback = await snapshot(fixture.pageId);
       if (oracle === 'status') {
@@ -668,7 +699,7 @@ describe('1774 actual old-row upgrade and independent consumer controls', () => 
       } else {
         expect((await ordinaryEdit(fixture.pageId, ownerB)).statusCode).toBe(200);
       }
-      expect(authored(rollback)).toEqual(expected);
+      expectRolledBack(rollback, expected);
       expect(await snapshot(item.localPageId!)).toEqual(imported);
       for (let index = 0; index < fixture.childIds.length; index++) {
         expect(authored(await snapshot(fixture.childIds[index]!))).toEqual(authored(fixture.originalChildren[index]!));

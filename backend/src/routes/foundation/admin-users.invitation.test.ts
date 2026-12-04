@@ -13,7 +13,7 @@ import sensible from '@fastify/sensible';
 import bcrypt from 'bcrypt';
 import { ZodError } from 'zod';
 
-// Read when the route module loads (vitestIntOr), so set it before the import.
+// Read when the invitation-delivery module loads (vitestIntOr), so set it before the import.
 vi.hoisted(() => {
   process.env.INVITATION_SEND_TIMEOUT_MS = '200';
 });
@@ -55,7 +55,8 @@ import { setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable } from '.
 import { query } from '../../core/db/postgres.js';
 import { logger } from '../../core/utils/logger.js';
 import { getSmtpConfig, updateSmtpConfig } from '../../core/services/email-service.js';
-import { adminUsersRoutes, INVITATION_SEND_TIMEOUT_MS } from './admin-users.js';
+import { INVITATION_SEND_TIMEOUT_MS } from '../../core/services/invitation-delivery.js';
+import { adminUsersRoutes } from './admin-users.js';
 
 const dbAvailable = await isDbAvailable();
 
@@ -194,7 +195,9 @@ describe.skipIf(!dbAvailable)('POST /api/admin/users — invitation delivery (#1
 
     expect(res.statusCode).toBe(201);
     expect(sendMail).toHaveBeenCalledTimes(1);
-    expect(logger.error).toHaveBeenCalled();
+    // The fixed diagnostic only: no error object reaches the log.
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(Object.keys(vi.mocked(logger.error).mock.calls[0]![0] as object)).not.toContain('err');
     expect(body.temporaryPassword).toMatch(/^[0-9a-f]{20}$/);
     const { password_hash } = await userRow(body.user.id);
     expect(await bcrypt.compare(body.temporaryPassword!, password_hash)).toBe(true);
@@ -212,10 +215,9 @@ describe.skipIf(!dbAvailable)('POST /api/admin/users — invitation delivery (#1
     expect(res.statusCode).toBe(201);
     expect(body.temporaryPassword).toMatch(/^[0-9a-f]{20}$/);
     expect(sendMail).not.toHaveBeenCalled();
-    expect(logger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ userId: body.user.id, err: expect.any(Error) }),
-      expect.any(String),
-    );
+    // The fixed diagnostic, not the rejection: no error object reaches the log.
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith({ userId: body.user.id }, expect.any(String));
     const audit = await auditRow(body.user.id);
     expect(audit).toMatchObject({ invited: true, invitationSent: false });
     expect(JSON.stringify(audit)).not.toContain(body.temporaryPassword);

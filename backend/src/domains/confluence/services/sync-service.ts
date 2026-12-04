@@ -786,15 +786,19 @@ async function syncPage(
   // swallowed; any other fetch error (401/403/5xx/network) is a genuine failure
   // and is re-thrown so a transient problem is never mistaken for a deletion.
   // Capture the provider counter before the GET so a concurrent receipt or
-  // sync can invalidate this observation, even when healing moves down.
+  // sync can invalidate this observation, even when healing moves down. The
+  // binding generation (ee#354) fences the enqueue to the binding this GET was
+  // made for: a move away and back during the GET moves it, an edit does not.
   const existing = await query<{
     id: number;
     source: string;
     version: number;
     remote_version: number | null;
+    confluence_binding_generation: string;
     ai_policy: AiPolicy;
   }>(
-    `SELECT id, source, version, remote_version, ai_policy
+    `SELECT id, source, version, remote_version,
+            confluence_binding_generation::text AS confluence_binding_generation, ai_policy
        FROM pages
       WHERE confluence_id = $1`,
     [pageSummary.id],
@@ -1248,8 +1252,9 @@ export interface ConflictPolicyInput {
   labels: string[];
   /** Stamped on a queued `pending_sync_versions` row and in the audit metadata. */
   syncRunId: string;
-  /** Provider counter read before the fetch by the scheduled walk. */
-  observed?: { id: number; remote_version: number | null };
+  /** Provider counter and binding generation (canonical text of the BIGINT)
+   *  read before the fetch by the scheduled walk. */
+  observed?: { id: number; remote_version: number | null; confluence_binding_generation: string };
 }
 
 /** The target row as read under `FOR UPDATE`, before any write by this transaction. */
@@ -1264,6 +1269,8 @@ export interface ConflictPolicyRow {
   local_modified_at: Date | null;
   last_synced: Date | null;
   ai_policy: AiPolicy;
+  /** `pages.confluence_binding_generation` as canonical text (lossless BIGINT). */
+  confluence_binding_generation: string;
 }
 
 export type ConflictPolicyOutcome =
@@ -1333,21 +1340,28 @@ async function pendingConfluencePublication(client: PoolClient, pageId: number):
   return intentId;
 }
 
-/** Each observation stacks a snapshot until an administrator resolves the conflict. */
+/**
+ * Each observation stacks a snapshot until an administrator resolves the
+ * conflict. The row records the locked page's binding generation (ee#354), so a
+ * resolver can tell whether the page is still bound as it was when queued.
+ */
 async function queueIncomingVersionOnClient(
   client: PoolClient,
-  pageId: number,
+  row: Pick<ConflictPolicyRow, 'id' | 'confluence_binding_generation'>,
   input: ConflictPolicyInput,
 ): Promise<void> {
   await client.query(
     `INSERT INTO pending_sync_versions
-       (page_id, confluence_version, title, body_storage, body_html, body_text, sync_run_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [pageId, input.confluenceVersion, input.title, input.bodyStorage, input.bodyHtml, input.bodyText, input.syncRunId],
+       (page_id, confluence_version, title, body_storage, body_html, body_text, sync_run_id, binding_generation)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint)`,
+    [
+      row.id, input.confluenceVersion, input.title, input.bodyStorage, input.bodyHtml, input.bodyText,
+      input.syncRunId, row.confluence_binding_generation,
+    ],
   );
   await client.query(
     `UPDATE pages SET conflict_pending = TRUE, conflict_detected_at = NOW() WHERE id = $1`,
-    [pageId],
+    [row.id],
   );
 }
 
@@ -1371,8 +1385,9 @@ async function queueIncomingVersionOnClient(
  *
  * Outcomes, first match wins:
  *   - 'missing': no `source = 'confluence'` row any more.
- *   - 'stale_observation': the provider counter changed after the fetch
- *     began or a pending Confluence publication owns it.
+ *   - 'stale_observation': the provider counter or the binding generation
+ *     changed after the fetch began, or a pending Confluence publication owns
+ *     the counter. Nothing is queued and no flag is set.
  *   - 'frozen_hold': only an observation at or below the local number can land.
  *   - 'unchanged': the stored body already equals the incoming one.
  *   - 'live_collab_hold': a live collab room and the remote version did not
@@ -1416,7 +1431,8 @@ export async function decideConflictPolicyOnClient(
   // Locking only when we've established htmlChanged keeps the lock
   // window tight: we hold it for one SELECT + one UPDATE / INSERT.
   const locked = await client.query<ConflictPolicyRow>(
-    `SELECT id, version, remote_version, baseline_id, title, body_html, body_text, local_modified_at, last_synced, ai_policy
+    `SELECT id, version, remote_version, baseline_id, title, body_html, body_text, local_modified_at, last_synced, ai_policy,
+            confluence_binding_generation::text AS confluence_binding_generation
        FROM pages
       WHERE confluence_id = $1 AND source = 'confluence'
       FOR UPDATE`,
@@ -1442,8 +1458,13 @@ export async function decideConflictPolicyOnClient(
     kind, row, policy, hasLocalEdits, admittedPolicy, admittedLabels,
   });
 
+  // Before both queue-producing branches (the body branch below and the
+  // version-jump title-only branch, which acts only on this function's
+  // 'unchanged'). Generations compare as canonical BIGINT text.
   if (input.observed && (
-    row.id !== input.observed.id || row.remote_version !== input.observed.remote_version
+    row.id !== input.observed.id
+    || row.remote_version !== input.observed.remote_version
+    || row.confluence_binding_generation !== input.observed.confluence_binding_generation
   )) return decided('stale_observation');
   if (await pendingConfluencePublication(client, row.id)) return decided('stale_observation');
   if (row.baseline_id != null) return decided('frozen_hold');
@@ -1464,7 +1485,7 @@ export async function decideConflictPolicyOnClient(
 
   // Three-way branch on policy.
   if (policy === 'manual-review' && hasLocalEdits) {
-    await queueIncomingVersionOnClient(client, row.id, input);
+    await queueIncomingVersionOnClient(client, row, input);
     return decided('queued_for_review');
   }
 
@@ -1719,7 +1740,7 @@ async function gateVersionJumpByConflictPolicy(
     if (behind && decision.kind === 'unchanged' && decision.hasLocalEdits && decision.row.title !== input.title) {
       decision = { ...decision, kind: LOCAL_EDIT_OUTCOME[decision.policy] };
       if (decision.kind === 'queued_for_review') {
-        await queueIncomingVersionOnClient(conn, decision.row.id, input);
+        await queueIncomingVersionOnClient(conn, decision.row, input);
       }
     }
     if (decision.kind === 'missing') {

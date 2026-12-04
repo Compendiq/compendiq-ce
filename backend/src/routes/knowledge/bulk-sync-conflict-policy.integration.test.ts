@@ -168,11 +168,18 @@ describe.skipIf(!dbAvailable)('POST /pages/bulk/sync conflict policy (#1779)', (
   }
 
   async function pendingOf(id: number) {
-    return (await query<{ title: string | null; confluence_version: number; body_storage: string; body_html: string; sync_run_id: string }>(
-      `SELECT title, confluence_version, body_storage, body_html, sync_run_id FROM pending_sync_versions
+    return (await query<{ title: string | null; confluence_version: number; body_storage: string; body_html: string; sync_run_id: string; binding_generation: string | null }>(
+      `SELECT title, confluence_version, body_storage, body_html, sync_run_id, binding_generation::text FROM pending_sync_versions
         WHERE page_id = $1 ORDER BY detected_at, id`,
       [id],
     )).rows;
+  }
+
+  /** `pages.confluence_binding_generation` as canonical text (ee#354). */
+  async function bindingGenerationOf(id: number) {
+    return (await query<{ generation: string }>(
+      'SELECT confluence_binding_generation::text AS generation FROM pages WHERE id = $1', [id],
+    )).rows[0]!.generation;
   }
 
   async function syncAuditsOf(id: number) {
@@ -299,6 +306,9 @@ describe.skipIf(!dbAvailable)('POST /pages/bulk/sync conflict policy (#1779)', (
     // the route reproduces that decision rather than inventing a second rule.
     expect(xQueue).toEqual([expect.objectContaining({ title: X.title, confluence_version: 5, body_storage: X.base, body_html: X.base })]);
     expect(yQueue).toEqual([expect.objectContaining({ title: Y.title, confluence_version: 7, body_storage: Y.upstream, body_html: Y.upstream })]);
+    // Bulk Re-sync records the locked binding generation as well (ee#354).
+    expect(xQueue[0]!.binding_generation).toBe(await bindingGenerationOf(xId));
+    expect(yQueue[0]!.binding_generation).toBe(await bindingGenerationOf(yId));
     const runId = xQueue[0]!.sync_run_id;
     expect(yQueue[0]!.sync_run_id).toBe(runId);
     for (const id of [xId, yId]) {

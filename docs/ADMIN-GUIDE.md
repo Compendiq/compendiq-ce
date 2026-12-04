@@ -1273,7 +1273,7 @@ Confluence is the system of record for synced pages, but Compendiq supports loca
 
 **Upstream version jumps (#1772)**: the policy also applies when the Confluence version moved since the last sync. On such a version jump a local rename counts as a local edit even when the body still matches Confluence; a local save that left title and body equal to Confluence's new version does not. When the version moved and the policy keeps or queues the local edit, sync also leaves the page's cached attachments alone and downloads nothing. The local edit stays in place and its counter advances only if needed to record the Confluence number. While bodies differ, later runs that fetch the page record the conflict again: one `SYNC_CONFLICT_DETECTED` per run under `Compendiq wins`, one more queued version per run under `Manual review`. Incremental runs re-fetch pages edited in Confluence during the last 24 hours. Pages with draw.io diagrams are also re-walked by the missing-attachment retry on every incremental run, so they can record the conflict twice per run and keep recording it, beyond those 24 hours, until it is resolved. Under `Confluence wins`, sync overwrites a local edit only if its version can be preserved in Version History. Sync saves the edit in Local history and advances the live revision past it. It can reuse a body-less Local placeholder if no baseline references it, or accept an identical Local snapshot already stored. A history collision or storage error leaves the local edit in place and counts as a per-page failure. To resolve a history collision, save the page with the Confluence integration off to give the edit a new version number. Sync re-evaluates the page the next time it is fetched.
 
-**Rename-only conflicts under Manual review** have an empty body diff because the bodies match. New queue entries record the incoming Confluence title. The review dialog shows both titles when they differ and the deployed Enterprise API supplies the queued title. **Take Confluence** applies the queued body and version and clears the local-edit markers. Applying the queued title in the same write requires the updated Enterprise resolver (Compendiq/compendiq-ee#315). Older resolvers preserve the local title, as does resolving an entry queued before migration 155. **Keep local** keeps the local title.
+**Rename-only conflicts under Manual review** have an empty body diff because the bodies match. New queue entries record the incoming Confluence title. The review dialog shows both titles when they differ and the deployed Enterprise API supplies the queued title. **Take Confluence** applies the queued body, version and title in one write. An entry with no queued title that Take Confluence accepts keeps the local title. An entry queued before migration 155 also predates migration 163, so its binding is unknown and Take Confluence refuses it without touching the page (see the upgrade note below). **Keep local** keeps the local title.
 
 **Re-sync specifics**. Under **Confluence wins**, a re-sync commits the overwritten edit and its Confluence replacement together. The local revision advances past the saved edit, even when Confluence's version is equal or lower. The saved edit appears immediately as **Local** in **Version history** with its original title and body. Restore publishes it to Confluence when the integration is on and restores it locally when the integration is off. A collision with different content in Local history leaves the edit in place and counts as a per-page failure. To give the edit a new version number, save it with the integration off. Kept and queued pages count as re-synced, and the audit records who triggered the re-sync.
 
@@ -1286,9 +1286,33 @@ Confluence is the system of record for synced pages, but Compendiq supports loca
 3. The dialog shows a side-by-side / unified diff of the local body against the queued Confluence body.
 4. Admin picks one of three actions:
    - **Keep local** — drop the queued Confluence version, keep the local row. Audit emits `SYNC_CONFLICT_RESOLVED_LOCAL`.
-   - **Take Confluence** — apply the queued version to the live row, clear `local_modified_at`. Audit emits `SYNC_CONFLICT_RESOLVED_REMOTE`.
+   - **Take Confluence** — apply the queued version to the live row, clear `local_modified_at`. Audit emits `SYNC_CONFLICT_RESOLVED_REMOTE`. See *Take Confluence* below for what it records and when it refuses.
    - **Cancel** — close the dialog without resolving; the queue row remains.
 5. The row clears from the conflicts list; if the page had multiple queued versions, the flag stays on until all are resolved.
+
+**Take Confluence (Compendiq/compendiq-ee#354)**
+
+Each queued version records the Confluence binding the page had when the version was fetched. Moving a page to a local space and back, re-binding it to another Confluence page, or re-binding it to the same Confluence page ID gives the page a new binding, even when its ID and version numbers look the same.
+
+Take Confluence applies a queued version only to the binding it was queued for. It refuses, and changes nothing, when:
+
+- the page is in the trash (restore the page first if this version should still be applied);
+- the page is no longer a Confluence page;
+- the page's binding changed since the version was queued;
+- the binding cannot be verified because the version was queued before this upgrade.
+
+Each refusal message names its reason. **Keep local** (or `DELETE /api/admin/sync-conflicts/:id`) removes only that queue entry and applies none of its content; it stays available for every refused entry. If the queue lists a newer entry for the same page, that one may still be applicable. To reconcile by hand, compare the title and text shown in the dialog and check the Confluence page if needed: the dialog compares text, so differences only in markup do not show.
+
+When Take Confluence applies a version:
+
+- A local edit (the page was edited after its last sync) is first saved as a **Local** entry in **Version history**, and the local revision advances past it. A page without a local edit gets no new history entry.
+- The page's last recorded Confluence version becomes the queued version, and the local revision never goes down. The next publish sends the version after the queued one.
+- After you take an older entry while a newer one is still queued (for example 5 while 7 is listed), the page stays blocked for publishing until the remaining entries are resolved. A publish based on the older version is then refused by Confluence, because Confluence is already further ahead. The page can lag Confluence until the next sync.
+- If **Version history** already holds a different Local entry with the same version number, Take Confluence refuses (`local_edit_snapshot_conflict`) and changes nothing. Use Keep local, or save the page with the Confluence integration off (which gives the edit a new version number) and take the entry again.
+
+**Upgrade note.** Conflicts queued before this upgrade cannot be applied with Take Confluence: their binding is unknown, and the page is left untouched. Their text stays visible in the dialog for manual reconciliation; an entry queued before migration 155 has no recorded incoming title, so there is no title to compare. Keep local removes them. Nothing re-queues them automatically.
+
+**Rolling updates.** A backend replica still running the previous Enterprise overlay applies none of these refusals and does not record the queued Confluence version. During a rolling backend update, hold Take Confluence until the old replicas have drained.
 
 **Retention**
 
@@ -2302,10 +2326,12 @@ Both flows share the same audit semantics as the per-user CRUD: a wrapper `BULK_
 | `email` | yes | RFC-5321 mailbox; max 254 chars. Lower-cased before comparison. Unique. |
 | `displayName` | no | 1–100 chars. Free text. |
 | `role` | yes | `admin` or `user` (lower-case). Per-space role assignment lives in RBAC and is **not** writeable through this CSV. |
-| `initialPassword` | no | When set, the imported user can log in immediately with this password. When blank, the server falls back to the invitation flow if `sendInvitation=true`. |
-| `sendInvitation` | no (default `true`) | When true and SMTP is configured, the new user is emailed a temporary password with a forced reset prompt. When SMTP is not configured the temp password is shown in the import response so the admin can hand it over out-of-band. |
+| `initialPassword` | no | When set, the imported user can sign in immediately with this password. No email is sent and nothing is returned. When blank, the row needs `sendInvitation=true`. |
+| `sendInvitation` | no | `true` or `false` (any letter case). When the column is left out of the file, every row counts as `true`. An empty cell in this column is invalid and the preview rejects the row. With a blank `initialPassword` and `true`, a new user gets a generated temporary password, and the server tries to email it to the user. If the email is not confirmed as sent, the password is shown to you once the import finishes (see *Invitations and password hand-over*). A row with neither a password nor `sendInvitation=true` fails and creates nothing. |
 
 A header row is required and must match the column names verbatim — the parser is column-name driven, not positional.
+
+Rows are numbered as in the file: the header is row 1, so the first record is row 2. The preview, the hand-over table, its CSV download and the per-row errors all use this **CSV row** number. Completely empty records are skipped and not counted, so after an empty line the number is lower than the line number in a text editor.
 
 #### Example CSV
 
@@ -2324,10 +2350,29 @@ A starter template ships with the repository: [`docs/assets/bulk-users-template.
 
 The confirm step asks which mode to apply:
 
-- **Create only** — the safe default. The server errors out as soon as any row collides with an existing username or email. Use this for first-time onboarding batches where you are sure none of the rows overlap with the live roster.
-- **Upsert** — duplicates are updated in place (display name, role, optionally password); new rows are created. Useful for periodic full-roster syncs from an HRIS export.
+- **Create only** — the safe default. A row whose username or email already exists is skipped and reported in the result's errors; the other rows are created. Use this for first-time onboarding batches.
+- **Upsert** — existing users matched by username or email get their email, display name and role updated in place; new rows are created. Passwords of existing users are not changed. Useful for periodic full-roster syncs from an HRIS export.
 
-Both modes apply atomically against the database — either every row in the batch lands or none of them do (the EE overlay wraps the apply in a single transaction). The preview step is read-only; nothing is written until you press the apply button.
+Rows are applied one at a time, not in one transaction: a row that fails is reported with its CSV row number and the other rows still apply. Updated and skipped rows are never emailed. The preview step is read-only; nothing is written until you press the apply button.
+
+#### Invitations and password hand-over
+
+An *invited row* is a valid new user without `initialPassword` and with `sendInvitation=true`. For each invited row the server creates the account with a generated temporary password and tries to send the invitation email, waiting at most 15 seconds per email. Emails are attempted five at a time, so waiting for 50 invitations takes at most about two and a half minutes.
+
+- **One import invites at most 50 users.** A file with more invited rows is refused as a whole before any account is written; the preview says so and Import stays disabled. Split the file, or set `initialPassword` for some rows. The 50 000-row limit for other rows is unchanged.
+- **Delivery confirmed:** the email carries the password; the dialog shows nothing more and closes as usual.
+- **Delivery not confirmed** (SMTP not configured, the server refused the email, or it did not answer within 15 seconds): the dialog shows a table with the CSV row, the exact username and the temporary password for each such user. Hand each password over through a secure channel. The table is shown only in that dialog: closing it asks for confirmation, and the passwords cannot be shown again. **Download CSV** saves the table as a plaintext file (`compendiq-bulk-import-passwords.csv`); delete it once the passwords are handed over.
+- In the downloaded file a username that starts with `=`, `+`, `-` or `@` gets a leading `'` so spreadsheets do not run it as a formula. The table shows the exact username. In a spreadsheet, import both columns as text.
+- Each user's audit entry records `invited: true` and `invitationSent` (whether delivery was confirmed). Passwords never appear in the audit log or the server log.
+
+What the 15-second limit does and does not cover:
+
+- It limits how long the import waits for each email, not the email itself. An email that did not answer in time is not cancelled and may still arrive later, so a password shown to you can also reach the user by email.
+- Creating, updating and auditing the rows takes additional time that the limit does not cover.
+- If the browser reports a network failure after the request was sent (a proxy cut the request, the server stopped, or the connection dropped), the dialog shows **The import result is unknown**: accounts may have been created and unconfirmed passwords are lost. Check the user list before importing again. Delete each invited user whose email did not arrive and create them again. The import and its emails are never retried automatically.
+- If the request stays pending, the dialog keeps waiting and cannot be closed, because a late answer may still carry passwords. Reloading or leaving the page discards that answer: check the user list afterwards, as above. Before the request is sent (while the dialog checks your session), Back, Close and Escape cancel the import and nothing is sent.
+
+A browser tab that loaded Compendiq before this version cannot import a file with invited rows: the server refuses it before writing anything. Reload the page and import again.
 
 #### Bulk-action catalogue
 

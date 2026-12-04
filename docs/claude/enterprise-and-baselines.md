@@ -218,8 +218,17 @@ and credentials are re-read at each admitted remote phase.
 Publishing intents carry expected local and provider versions. Recovery
 accepts the legacy single-counter form. On a frozen Confluence page, a fetch
 may heal `remote_version` at or below the local revision without advancing
-`content_revision`. The Enterprise resolver must maintain `remote_version`
-(Compendiq/compendiq-ee#315) before deploying the new CE publishers.
+`content_revision`. The Enterprise **Take Confluence** resolver (ee#354) sets
+`remote_version` to the queued number and keeps `version` monotonic
+(`GREATEST(version + snapshot increment, incoming)`), storing a local edit
+first with `snapshotLocalVersionBeforeOverwrite`. It applies a queue row only
+to the binding it was queued for: it refuses with 409 and writes nothing for
+a trashed page, a page no longer sourced from Confluence, or a queued
+`binding_generation` that is NULL or differs from
+`pages.confluence_binding_generation` (migration 163, whose trigger advances
+it on every `source`/`confluence_id` change). Compare generations as text or
+in SQL, never as JavaScript numbers. Keep local and discard stay unchanged.
+See `docs/architecture/08-flow-sync.md`.
 Version restore checks its optional optimistic version against the live page row
 held by `FOR UPDATE`, before adding the superseded snapshot or mutating content.
 Omitting the version remains an unconditional restore; protected-page admission

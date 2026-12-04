@@ -282,11 +282,19 @@ filter SQL. Keep raw strings, inclusive bounds and date-only `dateTo` at session
 midnight, not end-of-day. Exact formats and compatibility restrictions:
 `docs/API.md#page-date-filters`.
 
-**Invitation password hand-over (#1737).** `POST /api/admin/users` awaits the
-invitation email, bounded by `INVITATION_SEND_TIMEOUT_MS` (15 s, not
-configurable), and returns the generated `temporaryPassword` exactly when
-delivery is not confirmed; the `user_created` audit row is written after the
-attempt with `invitationSent`. The password never reaches a log or audit row.
+**Invitation password hand-over (#1737, ee#313).** `POST /api/admin/users`
+and the Enterprise bulk import send invitations through
+`deliverAccountInvitation` (`core/services/invitation-delivery.ts`): one
+awaited, never-rejecting decision bounded by `INVITATION_SEND_TIMEOUT_MS`
+(15 s, not configurable), sent with `sendEmail(…, { sensitive: true })`, which
+logs a fixed message and at most a known `transportCode` and an in-range
+`smtpStatus` on failure, never the error. The generated `temporaryPassword` is
+returned exactly when delivery is not confirmed; the `user_created` audit row
+is written after the attempt with `invitationSent`. The password never reaches
+a log or audit row. The bulk dialog sends the apply POST exactly once after a
+session preflight, picks `/admin/users/bulk/import/v2` from the file, never
+falls back, treats unrecognised answers as unknown, and keeps passwords in
+component state only (no query or mutation cache).
 
 **First-administrator bootstrap (#1661).** Migration 032's `__system__` admin
 owns built-in templates but is never a real operator. Registration policy,

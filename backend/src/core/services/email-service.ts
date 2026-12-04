@@ -5,9 +5,10 @@
  * When SMTP is not configured, silently logs a warning and skips.
  *
  * `sendEmail` never throws and resolves `false` when it did not send. Most callers
- * ignore the result; the invitation route awaits it, bounded, to decide whether to
- * return the generated password to the admin (#1737). Failures are logged here at
- * `error` level.
+ * ignore the result; the invitation delivery helper (`invitation-delivery.ts`)
+ * awaits it, bounded, to decide whether to return the generated password to the
+ * admin (#1737, ee#313). Failures are logged here at `error` level; a `sensitive`
+ * send logs none of the error's content (see `SendEmailOptions`).
  */
 
 import nodemailer, { type Transporter } from 'nodemailer';
@@ -123,12 +124,55 @@ export function getSmtpConfig(): Omit<SmtpConfig, 'pass'> & { pass: string } {
 }
 
 /**
+ * Codes a transport failure may carry that are safe to name in a log: the
+ * Nodemailer error constants and the Node socket/DNS codes it passes through.
+ * A `sensitive` failure logs the member of this map, never `err.code` itself.
+ */
+const KNOWN_TRANSPORT_CODES: ReadonlyMap<string, string> = new Map(
+  [
+    // Nodemailer (`nodemailer/lib/errors`)
+    'ECONNECTION', 'ETIMEDOUT', 'ESOCKET', 'EDNS', 'ETLS', 'EREQUIRETLS', 'EPROTOCOL',
+    'EENVELOPE', 'EMESSAGE', 'ESTREAM', 'EAUTH', 'ENOAUTH', 'EOAUTH2', 'EMAXLIMIT',
+    'EMAXRECIPIENTS', 'ESENDMAIL', 'ESES', 'ECONFIG', 'EPROXY', 'EFILEACCESS',
+    'EURLACCESS', 'EFETCH',
+    // Node net / dns
+    'ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'EHOSTUNREACH', 'ENETUNREACH',
+    'ENOTFOUND', 'EAI_AGAIN', 'EPIPE',
+  ].map((code) => [code, code]),
+);
+
+export interface SendEmailOptions {
+  /**
+   * The message carries a secret (an invitation's temporary password). A
+   * transport failure is then logged with a fixed message and, at most,
+   * `transportCode` (a member of `KNOWN_TRANSPORT_CODES`) and `smtpStatus` (an
+   * integer in 200-599): never the error object, its message, stack, cause,
+   * server response, SMTP command or the mail options, any of which may echo
+   * the message body.
+   */
+  sensitive?: boolean;
+}
+
+function sensitiveFailureDiagnostic(err: unknown): { transportCode?: string; smtpStatus?: number } {
+  if (typeof err !== 'object' || err === null) return {};
+  const { code, responseCode } = err as { code?: unknown; responseCode?: unknown };
+  const diagnostic: { transportCode?: string; smtpStatus?: number } = {};
+  const transportCode = typeof code === 'string' ? KNOWN_TRANSPORT_CODES.get(code) : undefined;
+  if (transportCode !== undefined) diagnostic.transportCode = transportCode;
+  if (typeof responseCode === 'number' && Number.isInteger(responseCode) && responseCode >= 200 && responseCode <= 599) {
+    diagnostic.smtpStatus = responseCode;
+  }
+  return diagnostic;
+}
+
+/**
  * Send an email. Fire-and-forget — errors are logged, not thrown.
  */
 export async function sendEmail(
   to: string | string[],
   subject: string,
   html: string,
+  opts?: SendEmailOptions,
 ): Promise<boolean> {
   const transporter = getTransporter();
   if (!transporter) {
@@ -147,7 +191,11 @@ export async function sendEmail(
     logger.info({ to: recipients, subject }, 'Email sent');
     return true;
   } catch (err) {
-    logger.error({ err, to, subject }, 'Failed to send email');
+    if (opts?.sensitive) {
+      logger.error({ to, subject, ...sensitiveFailureDiagnostic(err) }, 'Failed to send email (error details withheld)');
+    } else {
+      logger.error({ err, to, subject }, 'Failed to send email');
+    }
     return false;
   }
 }
