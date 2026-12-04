@@ -503,5 +503,96 @@ describe.skipIf(!dbAvailable)('AI-policy purge owners take page_embeddings first
         await server.close();
       }
     }, 30_000);
+
+    /** A completed import of `sourceId` owned by `actor`, embedded at `all`. */
+    async function importedPage(actor: string, sourceId: string): Promise<number> {
+      const page = await query<{ id: number }>(
+        `INSERT INTO pages (title, source, visibility, created_by_user_id, notion_page_id, body_html, body_text, version)
+         VALUES ('Original', 'standalone', 'private', $1, $2, '<p>Original</p>', 'Original', 1) RETURNING id`,
+        [actor, sourceId],
+      );
+      await seedEmbedding(page.rows[0]!.id);
+      return page.rows[0]!.id;
+    }
+
+    /** The Notion page now carries `no-ai`; the import admits `none` for it. */
+    async function restrictedNotionServer(sourceId: string) {
+      return startFakeNotionServer({
+        validToken: 'test-token',
+        pages: { [sourceId]: { object: 'page', id: sourceId, last_edited_time: '2026-12-02T00:00:00Z',
+          properties: { Tags: { type: 'multi_select', multi_select: [{ name: 'no-ai' }] } } } },
+        blockChildren: { [sourceId]: [{ object: 'block', id: 'p1', type: 'paragraph', paragraph: {
+          rich_text: [{ type: 'text', plain_text: 'Imported body', text: { content: 'Imported body' } }],
+        } }] },
+      });
+    }
+
+    async function pageState(pageId: number) {
+      return (await query<{ body_text: string; intents: Array<{ kind: string; status: string }> | null; owned: number }>(
+        `SELECT p.body_text,
+                (SELECT json_agg(json_build_object('kind', i.kind, 'status', i.status))
+                   FROM page_write_intents i WHERE $1 = ANY(i.page_ids)) AS intents,
+                (SELECT COUNT(*)::int FROM pages o WHERE o.created_by_user_id = p.created_by_user_id) AS owned
+           FROM pages p WHERE p.id = $1`, [pageId],
+      )).rows[0]!;
+    }
+
+    it('re-import of a completed page without overwrite: the policy-only publisher takes the guard first, then purged', async () => {
+      const actor = await user();
+      const sourceId = randomUUID();
+      const pageId = await importedPage(actor, sourceId);
+      const server = await restrictedNotionServer(sourceId);
+      try {
+        const client = new NotionClient('test-token', { baseUrl: server.baseUrl });
+        const items = await expectFirstLockWitness(
+          () => runNotionImport({ userId: actor, client, pageIds: [sourceId], visibility: 'private' }),
+          DYNAMIC_FIRST_LOCK,
+          async () => {
+            // The waiter is the completed-page publisher: an already-imported
+            // page reserves no body intent, and nothing has moved yet.
+            expect(await pageState(pageId)).toEqual({ body_text: 'Original', intents: null, owned: 1 });
+            // (page_embeddings itself is not readable here: the DDL holds it.)
+            expect((await query('SELECT ai_policy, embedding_status FROM pages WHERE id = $1', [pageId])).rows[0])
+              .toEqual({ ai_policy: 'all', embedding_status: 'embedded' });
+          },
+        );
+        expect(items).toEqual([expect.objectContaining({ notionPageId: sourceId, status: 'already_imported', localPageId: pageId })]);
+        expect(await derivedState(pageId)).toEqual(PURGED);
+        expect(await pageState(pageId)).toEqual({ body_text: 'Original', intents: null, owned: 1 });
+      } finally {
+        await server.close();
+      }
+    }, 30_000);
+
+    it('overwriting an existing page: the final intent completion takes the guard first, then purged', async () => {
+      const actor = await user();
+      const sourceId = randomUUID();
+      const pageId = await importedPage(actor, sourceId);
+      const server = await restrictedNotionServer(sourceId);
+      try {
+        const client = new NotionClient('test-token', { baseUrl: server.baseUrl });
+        const items = await expectFirstLockWitness(
+          () => runNotionImport({ userId: actor, client, pageIds: [sourceId], visibility: 'private', overwriteExisting: true }),
+          DYNAMIC_FIRST_LOCK,
+          async () => {
+            // The waiter is the completion: the existing page was reused (no
+            // placeholder), its body intent is reserved, and nothing has moved yet.
+            expect(await pageState(pageId)).toEqual({
+              body_text: 'Original', intents: [{ kind: 'import.notion.overwrite', status: 'pending' }], owned: 1,
+            });
+            // (page_embeddings itself is not readable here: the DDL holds it.)
+            expect((await query('SELECT ai_policy, embedding_status FROM pages WHERE id = $1', [pageId])).rows[0])
+              .toEqual({ ai_policy: 'all', embedding_status: 'embedded' });
+          },
+        );
+        expect(items).toEqual([expect.objectContaining({ notionPageId: sourceId, status: 'success', localPageId: pageId })]);
+        expect(await derivedState(pageId)).toEqual(PURGED);
+        expect(await pageState(pageId)).toEqual({
+          body_text: expect.stringContaining('Imported body'), intents: [{ kind: 'import.notion.overwrite', status: 'completed' }], owned: 1,
+        });
+      } finally {
+        await server.close();
+      }
+    }, 30_000);
   });
 });

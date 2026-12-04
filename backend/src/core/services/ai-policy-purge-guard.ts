@@ -14,9 +14,10 @@ import type { PoolClient } from 'pg';
 
 /**
  * Dynamic owners (whether the transaction purges is decided inside it): the
- * weakest table lock. It conflicts only with ACCESS EXCLUSIVE, so a running
- * `CREATE INDEX` (SHARE) does not make a non-purging owner wait; a purge takes
- * ROW EXCLUSIVE through its own `DELETE`.
+ * weakest table lock. It conflicts only with ACCESS EXCLUSIVE, so the guard is
+ * granted while a `CREATE INDEX` (SHARE) runs; a purge takes ROW EXCLUSIVE
+ * through its own `DELETE` and waits for the build there. A guard requested
+ * after a #1116 DDL has queued (behind the build) waits behind that DDL.
  */
 export const PURGE_GUARD_LOCK = 'LOCK TABLE page_embeddings IN ACCESS SHARE MODE';
 

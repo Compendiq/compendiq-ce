@@ -81,7 +81,12 @@ export const KNOWN_TARGET_FIRST_LOCK: FirstLock = { mode: 'RowExclusiveLock', st
  * holds no `pages` lock; see `takePagesNowait`) and commits, and the write's
  * own outcome is returned.
  */
-export async function expectFirstLockWitness<T>(start: () => Promise<T>, expected: FirstLock): Promise<T> {
+export async function expectFirstLockWitness<T>(
+  start: () => Promise<T>,
+  expected: FirstLock,
+  /** Asserts which transaction of the operation is the one waiting, while it still waits. */
+  onWaiter?: (waiter: VectorWaiter) => Promise<void>,
+): Promise<T> {
   const ddl = await getPool().connect();
   let running: Promise<T> | undefined;
   try {
@@ -98,6 +103,7 @@ export async function expectFirstLockWitness<T>(start: () => Promise<T>, expecte
     const seen = waiter as unknown as VectorWaiter;
     expect({ mode: seen.mode, statement: seen.statement, held: seen.held })
       .toEqual({ mode: expected.mode, statement: expected.statement, held: [] });
+    await onWaiter?.(seen);
     await takePagesNowait(ddl, ddlPid, seen.pid);
     await ddl.query('COMMIT');
   } catch (err) {
