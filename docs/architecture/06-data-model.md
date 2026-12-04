@@ -112,6 +112,7 @@ erDiagram
         text body_text
         int version "local revision counter, advances past a replaced snapshot"
         int remote_version "last observed Confluence version; null for standalone"
+        bigint confluence_binding_generation "migration 163 (ee#354): DEFAULT 0; +1 on any source or confluence_id change, else kept (trigger pages_confluence_binding_generation_guard); not protected"
         text parent_id "source-aware parent key; deliberately no FK"
         text source "confluence | standalone"
         text notion_page_id "live standalone import binding; successful relocation clears; legacy CF compensation metadata is ignored"
@@ -169,6 +170,7 @@ erDiagram
         text body_html
         text body_text
         uuid sync_run_id
+        bigint binding_generation "migration 163: locked page generation at enqueue; NULL = binding unknown (older rows)"
         timestamptz detected_at
     }
 
@@ -1526,6 +1528,19 @@ together, which matters most for #1114's query-side prefix.
   both before the write and under the page fence. Retention
   keeps the last `RETENTION_VERSIONS_MAX` (default 50) snapshots per page
   (`data-retention-service.ts`).
+- **Confluence binding generation (migration 163, ee#354).**
+  `pages.confluence_binding_generation` identifies the binding incarnation:
+  a page keeps its primary key through relocation and rebinds, so equal ids do
+  not prove a queued version still belongs to it. The `BEFORE UPDATE OF
+  source, confluence_id, confluence_binding_generation` trigger
+  `pages_confluence_binding_generation_guard` sets the old value plus one when
+  `source` or `confluence_id` changes and otherwise keeps the old value, so a
+  supplied value is ignored and no older generation is ever restored. It is
+  row-local and outside the protected columns (it never moves
+  `content_revision` by itself). `pending_sync_versions.binding_generation`
+  stores the generation the enqueueing transaction locked and matched; the
+  Enterprise **Take Confluence** resolver refuses NULL or different values.
+  Flow: [`08-flow-sync.md`](./08-flow-sync.md).
 - **Cached asset expectations** (`pages.expected_image_files` /
   `expected_drawio_files`, migration 081, #887). The sync-overview dashboard
   needs each page's expected image/draw.io filenames; deriving them from raw

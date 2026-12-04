@@ -54,10 +54,10 @@ sequenceDiagram
             S->>CC: confluenceToHtml(XHTML)
             CC-->>S: body_html + body_text
             opt incoming number exceeds pages.remote_version (#35;1772)
-                S->>DB: BEGIN#59; lifecycle + AI-policy locks + SELECT … FOR UPDATE (source = 'confluence')<br/>conflict policy + local_modified_at > last_synced
+                S->>DB: BEGIN#59; lifecycle + AI-policy locks + SELECT … FOR UPDATE (source = 'confluence')<br/>stale if counter or binding generation moved since the pre-GET read (ee#35;354)<br/>conflict policy + local_modified_at > last_synced
                 alt local edit under compendiq-wins / manual-review
                     opt manual-review
-                        S->>DB: INSERT pending_sync_versions (title and bodies), SET conflict_pending
+                        S->>DB: INSERT pending_sync_versions (title, bodies, binding_generation), SET conflict_pending
                     end
                     S->>DB: Set remote_version and advance local counter if needed#59; COMMIT
                     S->>DB: audit SYNC_CONFLICT_DETECTED (kept_local / queued_for_review)
@@ -218,12 +218,12 @@ sequenceDiagram
   Confluence's new version is routine. With a local edit, `compendiq-wins` keeps
   the row (`SYNC_CONFLICT_DETECTED`, `kept_local`) and `manual-review` queues
   the incoming version (`pending_sync_versions`, `conflict_pending`,
-  `queued_for_review`). Each queued row records the incoming title and bodies. A
-  rename-only conflict has an empty body diff. Showing the title difference
-  requires the Enterprise API to return the queued title. Applying it with
-  *Take Confluence* requires the Enterprise resolver to write the title in the
-  admitted page-write transaction (Compendiq/compendiq-ee#315). Older resolvers
-  and rows with a NULL title preserve the local title. Neither policy
+  `queued_for_review`). Each queued row records the incoming title and bodies
+  and the page's binding generation (ee#354, below). A rename-only conflict
+  has an empty body diff. Showing the title difference requires the
+  Enterprise API to return the queued title; *Take Confluence* writes it in
+  the admitted page-write transaction, and a row with a NULL title keeps the
+  local title. Neither policy
   cleans, downloads, snapshots, upserts or resets collaborative state, and
   restriction sync still runs. Otherwise (`confluence-wins`, or no local edit,
   which is a routine update with no audit) the cache is cleaned and
@@ -328,7 +328,7 @@ match wins:
 
 | Outcome | When | What happens |
 |---|---|---|
-| `stale_observation` | another writer advanced or healed the provider counter, or a Confluence PUT intent is pending | publish observed AI policy and defer content and version |
+| `stale_observation` | another writer advanced or healed the provider counter, the page's binding generation moved since the pre-GET observation, or a Confluence PUT intent is pending | publish observed AI policy and defer content and version; nothing is queued and no flag is set |
 | `frozen_hold` | live baseline attached | record an observation at or below the local version |
 | `unchanged` | stored `body_html` and `body_text` equal the incoming ones | nothing to resolve |
 | `live_collab_hold` | live collab room, upstream number at or below `remote_version` | counter-only observation for snapshot-HTML drift |
@@ -393,6 +393,47 @@ Callers:
     retire hint; counts change only after a committed upsert. A failed delete
     of the collaborative row rolls the whole publication back.
 
+**Binding generation fence (ee#354, migration 163).** A page keeps its
+primary key through relocation, trash is a soft delete, and the same textual
+Confluence id can recur after a rebind, so equal ids do not prove which
+binding a queued version belongs to. `pages.confluence_binding_generation`
+(`BIGINT`, insert seed 0) is owned by the row-local trigger
+`pages_confluence_binding_generation_guard`: any UPDATE that changes
+`source` or `confluence_id` sets it to the old value plus one; any other
+UPDATE naming it keeps the old value. It is not a protected column, so it
+never moves `content_revision` by itself. Every enqueue is fenced to the
+fetch it came from:
+
+- The scheduled sync's pre-GET observation in `syncPage` reads the generation
+  as text beside the provider counter. `decideConflictPolicyOnClient`
+  compares it with the locked row before both queue-producing branches (the
+  body branch and the version-jump title-only branch); a mismatch is
+  `stale_observation`. Ordinary edits do not move the generation.
+- Bulk refresh passes no observation: its `loadAuthorizedContentWriteState`
+  recheck of `content_revision` and `lifecycle_revision` already fails when
+  `source` or `confluence_id` changed during its GET.
+- `queueIncomingVersionOnClient` stores the locked, matched generation in
+  `pending_sync_versions.binding_generation`. NULL means the binding is
+  unknown (queued before migration 163 or by an older process).
+
+Generations are compared as canonical text or in SQL, never as JavaScript
+numbers.
+
+**Take Confluence (Enterprise resolver, ee#354).** Inside its admitted
+page-write transaction the resolver locks the queue row and the live page row,
+then refuses with 409 and writes nothing when the page is trashed
+(`page_in_trash`), no longer a Confluence page (`page_source_changed`), the
+queued generation is NULL (`conflict_binding_unknown`) or differs from the
+live one (`conflict_binding_changed`). Otherwise, if the page has a local edit
+(`local_modified_at > last_synced`), it stores that edit with
+`snapshotLocalVersionBeforeOverwrite` (a collision answers
+`local_edit_snapshot_conflict` and rolls everything back), then sets
+`remote_version = incoming` and
+`version = GREATEST(version + snapshot increment, incoming)` together with the
+body and title. **Keep local** and discard are unchanged and remain the way to
+drain refused rows. Conflicts queued before migration 163 stay refused for
+Take Confluence.
+
 **Local edit snapshots.** Bulk refresh and scheduled version jumps use
 the same transactional snapshot helper (#2037, #1918). A baseline-linked
 placeholder is ineligible for reuse. Local edits saved by this helper appear
@@ -419,8 +460,10 @@ body when the revision changed.
 
 A frozen page records observations at or below its local counter without
 moving its content revision. It defers an ahead observation until the next
-fetch after thaw. The Enterprise resolver must apply the same remote-counter
-rule and keep the local counter monotonic (Compendiq/compendiq-ee#315).
+fetch after thaw. The Enterprise resolver keeps the same remote-counter rule
+for **Take Confluence** (ee#354, above): frozen pages stay refused by
+admission, and an applied entry records its queued number while the local
+counter stays monotonic.
 
 ### Publish and recovery (#1918)
 
