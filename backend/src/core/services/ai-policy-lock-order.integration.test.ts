@@ -55,6 +55,7 @@ import {
   PURGED,
   runUnderHeldLock,
   seedEmbedding,
+  takePagesNowait,
   vectorWaiterBlockedBy,
 } from './ai-policy-lock-order.test-helpers.js';
 import { captureEmbeddingArticle, settleEmbeddingArticle } from '../../domains/llm/services/embedding-article-stage.js';
@@ -148,7 +149,7 @@ describe.skipIf(!dbAvailable)('AI-policy purge lock order against the #1116 DDL 
         );
         expect(key.rows[0]!.acquired).toBe(true);
         await other.query('COMMIT');
-        await ddl.query('LOCK TABLE pages IN ACCESS EXCLUSIVE MODE NOWAIT');
+        await takePagesNowait(ddl, ddlPid, waiter.pid);
         await ddl.query('COMMIT');
       } catch (err) {
         await other.query('ROLLBACK').catch(() => undefined);

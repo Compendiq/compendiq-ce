@@ -78,7 +78,8 @@ export const KNOWN_TARGET_FIRST_LOCK: FirstLock = { mode: 'RowExclusiveLock', st
  * `page_embeddings` behind the DDL must wait in `expected.mode` at
  * `expected.statement` and hold nothing but its virtual transaction id. Then
  * the DDL takes `pages` ACCESS EXCLUSIVE NOWAIT (granted only if the writer
- * holds no `pages` lock) and commits, and the write's own outcome is returned.
+ * holds no `pages` lock; see `takePagesNowait`) and commits, and the write's
+ * own outcome is returned.
  */
 export async function expectFirstLockWitness<T>(start: () => Promise<T>, expected: FirstLock): Promise<T> {
   const ddl = await getPool().connect();
@@ -97,7 +98,7 @@ export async function expectFirstLockWitness<T>(start: () => Promise<T>, expecte
     const seen = waiter as unknown as VectorWaiter;
     expect({ mode: seen.mode, statement: seen.statement, held: seen.held })
       .toEqual({ mode: expected.mode, statement: expected.statement, held: [] });
-    await ddl.query('LOCK TABLE pages IN ACCESS EXCLUSIVE MODE NOWAIT');
+    await takePagesNowait(ddl, ddlPid, seen.pid);
     await ddl.query('COMMIT');
   } catch (err) {
     await ddl.query('ROLLBACK').catch(() => undefined);
@@ -108,6 +109,34 @@ export async function expectFirstLockWitness<T>(start: () => Promise<T>, expecte
     await running?.catch(() => undefined);
   }
   return running!;
+}
+
+/**
+ * The DDL's second lock, never waiting. A refusal caused by the writer (it
+ * holds a `pages` lock) fails at once; one caused by another session (an
+ * autovacuum or autoanalyze of `pages` holds SHARE UPDATE EXCLUSIVE) is
+ * retried for up to two seconds from a savepoint, so the DDL keeps
+ * `page_embeddings` throughout and the writer stays queued behind it.
+ */
+export async function takePagesNowait(ddl: PoolClient, ddlPid: number, writerPid: number): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    await ddl.query('SAVEPOINT take_pages');
+    try {
+      await ddl.query('LOCK TABLE pages IN ACCESS EXCLUSIVE MODE NOWAIT');
+      return;
+    } catch (err) {
+      await ddl.query('ROLLBACK TO SAVEPOINT take_pages');
+      const holders = await query<{ pid: number; backend_type: string; mode: string }>(
+        `SELECT l.pid, a.backend_type, l.mode FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+          WHERE l.locktype = 'relation' AND l.relation = 'pages'::regclass AND l.granted AND l.pid <> $1`,
+        [ddlPid],
+      );
+      if (attempt >= 40 || holders.rows.some((holder) => holder.pid === writerPid)) {
+        throw new Error(`pages lock refused; holders ${JSON.stringify(holders.rows)}`, { cause: err });
+      }
+      await delay(50);
+    }
+  }
 }
 
 /**
