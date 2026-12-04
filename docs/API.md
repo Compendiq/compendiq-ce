@@ -278,17 +278,22 @@ makes one on reload) either succeeds, or answers `401` if the earlier rotation
 had committed.
 
 The same caveat applies to register and setup-admin: their unmarked `503`
-does not say whether the account was created. Two outcomes give the same
-answer:
+does not say whether the account was created. What matters is whether
+PostgreSQL committed the account, not when the connection was lost:
 
-- **Committed** (the connection was lost at COMMIT or at the refresh-token
-  insert): the account exists. Try signing in. Registering again answers
+- **Committed**: the account exists. Try signing in. Registering again answers
   `409`, or `403 registration_disabled` once the first administrator exists on
-  a closed deployment; setup-admin answers `409`.
-- **Rolled back** (the connection was refused or lost before COMMIT): no
-  account exists. Once the database is reachable again, and if the request is
-  still allowed (registration open or still in bootstrap, no administrator yet
-  for setup-admin), the same request creates the account.
+  a closed deployment; setup-admin answers `409`. A connection failure at the
+  refresh-token insert, after the account creation committed, is always this
+  case.
+- **Not committed** (for example the connection was refused, or lost before
+  COMMIT was sent): no account exists. Once the database is reachable again,
+  and if the request is still allowed (registration open or still in
+  bootstrap, no administrator yet for setup-admin), the same request creates
+  the account.
+
+A connection lost while waiting for the answer to COMMIT does not tell which
+of the two happened, so try signing in first.
 
 `GET /api/auth/registration-policy` keeps answering `200` during a database
 outage (registration reported as closed).

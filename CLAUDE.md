@@ -371,7 +371,8 @@ error. The bootstrap transaction (`withSerializedUserBootstrap`) listens for
 its client's `error` for the whole checkout, discards a client whose
 connection failed or that could not roll back, and rejects with a
 non-connection `DatabaseError` (e.g. `23505`) first, else the captured
-connection error. Refresh answers 401 only for `RefreshTokenRejectedError`
+connection error. A missing refresh cookie answers 401 `No refresh token`;
+for a presented cookie, refresh answers 401 only for `RefreshTokenRejectedError`
 (a malformed compact JWS checked before the verifier, a `jose` rejection of
 the HS256-pinned verifier, malformed `typ`/`sub`/`jti`/`family` claims
 checked before SQL, unknown JTI, missing or deactivated

@@ -171,8 +171,10 @@ holds the user's row lock (`SELECT … FROM users … FOR NO KEY UPDATE`):
   on this path. The SPA handles it as any unmarked `5xx` (below): it keeps
   the session and does not present the cookie again in the same document; an
   explicit reload once the database is back starts a new attempt.
-- **No cookie (unchanged).** A request without a `kb_refresh` cookie answers
-  `401 No refresh token` before anything else runs.
+- **No cookie (unchanged).** Once the request reaches the refresh handler, a
+  request without a `kb_refresh` cookie answers `401 No refresh token` before
+  rotation. (The client-version guard's `onRequest` hook runs earlier and can
+  answer `409` or `503` without reaching the handler.)
 - **Only a presented token is a reason for `401 Invalid refresh token`
   (#2154).** The route answers it for `RefreshTokenRejectedError` alone: a
   cookie that is not a well-formed compact JWS (three non-empty, unpadded
