@@ -202,6 +202,80 @@ describe('POST /api/embeddings/process - conflict', () => {
 });
 
 // =============================================================================
+// #2039 — the terminal gate of the embedding SSE streams
+// =============================================================================
+
+describe('embedding SSE terminal gate (#2039)', () => {
+  let app: ReturnType<typeof Fastify>;
+
+  beforeAll(async () => {
+    app = Fastify({ logger: false });
+    await app.register(sensible);
+    app.decorate('authenticate', async (request: { userId: string }) => {
+      request.userId = 'gate-user';
+    });
+    app.decorate('requireAdmin', async () => {});
+    app.decorate('redis', {});
+    app.decorateRequest('userId', '');
+    await app.register(llmEmbeddingRoutes, { prefix: '/api' });
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockIsProcessingUser.mockResolvedValue(false);
+  });
+
+  const events = (body: string) =>
+    body.split('\n').filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6)) as { type: string });
+  const terminals = (list: Array<{ type: string }>) => list.filter((e) => e.type === 'complete' || e.type === 'error');
+
+  it('a callback complete followed by a rejection still ends with one terminal event', async () => {
+    mockProcessDirtyPages.mockImplementation(async (_u: string, onProgress: (e: object) => void) => {
+      onProgress({ type: 'progress', total: 1, completed: 0, failed: 0, percentage: 0 });
+      onProgress({ type: 'complete', total: 1, completed: 1, failed: 0, percentage: 100 });
+      throw new Error('late failure');
+    });
+    const list = events((await app.inject({ method: 'POST', url: '/api/embeddings/process' })).body);
+    expect(terminals(list)).toHaveLength(1);
+    expect(list.at(-1)!.type).toBe('complete');
+  });
+
+  it('writes after a terminal event are dropped, progress included', async () => {
+    mockProcessDirtyPages.mockImplementation(async (_u: string, onProgress: (e: object) => void) => {
+      onProgress({ type: 'complete', total: 0, completed: 0, failed: 0, percentage: 100 });
+      onProgress({ type: 'progress', total: 1, completed: 0, failed: 0, percentage: 0 });
+      return { processed: 0, errors: 0 };
+    });
+    const list = events((await app.inject({ method: 'POST', url: '/api/embeddings/process' })).body);
+    expect(list.map((e) => e.type)).toEqual(['started', 'complete']);
+  });
+
+  it.each(['/api/embeddings/process', '/api/embeddings/retry-failed'])(
+    '%s: a silent return ends with the generic error and no fabricated counts',
+    async (url) => {
+      mockResetFailedEmbeddings.mockResolvedValue(2);
+      mockProcessDirtyPages.mockResolvedValue({ processed: 0, errors: 0 });
+      const list = events((await app.inject({ method: 'POST', url })).body);
+      expect(list).toHaveLength(2);
+      expect(list[1]).toEqual({ type: 'error', error: 'Embedding processing ended without a result', done: true });
+    },
+  );
+
+  it('a rejection without a callback ends with exactly one error (control)', async () => {
+    mockProcessDirtyPages.mockRejectedValue(new Error('driver detail'));
+    const res = await app.inject({ method: 'POST', url: '/api/embeddings/process' });
+    const list = events(res.body);
+    expect(terminals(list)).toEqual([{ type: 'error', error: 'Embedding processing failed', done: true }]);
+    expect(res.body).not.toContain('driver detail');
+  });
+});
+
+// =============================================================================
 // Test Suite 4: POST /api/admin/re-embed - admin only
 // =============================================================================
 
