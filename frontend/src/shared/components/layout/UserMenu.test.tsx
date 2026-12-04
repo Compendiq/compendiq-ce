@@ -18,7 +18,7 @@ vi.mock('react-router-dom', async () => {
 });
 
 // Mutable across tests so we can flip role between non-admin and admin.
-let mockUser: { username: string; role?: 'user' | 'admin' } | null = {
+let mockUser: { id?: string; username: string; role?: 'user' | 'admin' } | null = {
   username: 'testuser',
 };
 vi.mock('../../../stores/auth-store', () => ({
@@ -51,13 +51,37 @@ function renderUserMenu() {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  return render(
+  const tree = () => (
     <QueryClientProvider client={queryClient}>
       <MemoryRouter>
         <UserMenu />
       </MemoryRouter>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const result = render(tree());
+  /** Re-renders with the current `mockUser`, as a store change would. */
+  return { ...result, rerenderMenu: () => result.rerender(tree()) };
+}
+
+/** Opens the menu, chooses Sign out and confirms it. */
+async function confirmSignOut() {
+  const trigger = screen.getByRole('button');
+  fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+  await vi.waitFor(() => {
+    expect(trigger).toHaveAttribute('data-state', 'open');
+  });
+  fireEvent.click(screen.getByText('Sign out'));
+  await screen.findByTestId('confirm-dialog');
+  fireEvent.click(screen.getByTestId('confirm-dialog-confirm'));
+}
+
+/** Clicks the Retry action of the first error toast. */
+function clickToastRetry() {
+  const action = vi.mocked(toast.error).mock.calls[0]![1]?.action;
+  if (!action || typeof action !== 'object' || !('onClick' in action)) throw new Error('toast offers no retry');
+  // The handler ignores its click event.
+  const click = new MouseEvent('click') as unknown as Parameters<typeof action.onClick>[0];
+  action.onClick(click);
 }
 
 describe('UserMenu', () => {
@@ -210,20 +234,14 @@ describe('UserMenu', () => {
     });
   });
 
-  it('tells the user sign-out did not complete and retries from the toast', async () => {
+  it('tells the user sign-out did not complete and retries from the toast for the same account', async () => {
     vi.mocked(toast.error).mockClear();
+    mockUser = { id: 'user-a', username: 'testuser' };
     mockLogoutApi
       .mockRejectedValueOnce(new Error('Sign-out did not complete. Please try again.'))
-      .mockResolvedValueOnce(undefined);
+      .mockResolvedValueOnce('signed_out');
     renderUserMenu();
-    const trigger = screen.getByRole('button');
-    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
-    await vi.waitFor(() => {
-      expect(trigger).toHaveAttribute('data-state', 'open');
-    });
-    fireEvent.click(screen.getByText('Sign out'));
-    await screen.findByTestId('confirm-dialog');
-    fireEvent.click(screen.getByTestId('confirm-dialog-confirm'));
+    await confirmSignOut();
 
     await vi.waitFor(() => {
       expect(toast.error).toHaveBeenCalledWith(
@@ -231,15 +249,40 @@ describe('UserMenu', () => {
         expect.objectContaining({ action: expect.objectContaining({ label: 'Retry' }) }),
       );
     });
-    const action = vi.mocked(toast.error).mock.calls[0]![1]?.action;
-    if (!action || typeof action !== 'object' || !('onClick' in action)) throw new Error('toast offers no retry');
-    // The handler ignores its click event.
-    const click = new MouseEvent('click') as unknown as Parameters<typeof action.onClick>[0];
-    action.onClick(click);
+    clickToastRetry();
 
     await vi.waitFor(() => {
       expect(mockLogoutApi).toHaveBeenCalledTimes(2);
     });
+    expect(mockLogoutApi.mock.calls).toEqual([['user-a'], ['user-a']]);
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  // #2154: the refusal's Retry stays bound to the account that confirmed. If
+  // another account reached the tab meanwhile, the Retry still names the
+  // first one, so logoutApi sends and clears nothing for the account shown.
+  it("binds the toast's Retry to the account that confirmed, not to an account that reached the tab later", async () => {
+    vi.mocked(toast.error).mockClear();
+    mockUser = { id: 'user-a', username: 'alice' };
+    mockLogoutApi
+      .mockRejectedValueOnce(new Error('Sign-out did not complete. Please try again.'))
+      .mockResolvedValueOnce('account_changed');
+    const { rerenderMenu } = renderUserMenu();
+    await confirmSignOut();
+    await vi.waitFor(() => {
+      expect(toast.error).toHaveBeenCalledTimes(1);
+    });
+
+    mockUser = { id: 'user-b', username: 'bob' };
+    rerenderMenu();
+    expect(screen.getByRole('button', { name: 'bob menu' })).toBeInTheDocument();
+    clickToastRetry();
+
+    await vi.waitFor(() => {
+      expect(mockLogoutApi).toHaveBeenCalledTimes(2);
+    });
+    expect(mockLogoutApi.mock.calls).toEqual([['user-a'], ['user-a']]);
+    // A void attempt is not a failure: no second toast.
     expect(toast.error).toHaveBeenCalledTimes(1);
   });
 

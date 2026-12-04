@@ -41,6 +41,7 @@ vi.mock('../../core/plugins/auth.js', () => ({
   verifyRefreshToken: (...a: unknown[]) => mockVerifyRefreshToken(...a),
   rotateRefreshToken: (...a: unknown[]) => mockRotateRefreshToken(...a),
   RefreshSessionBusyError: class extends Error {},
+  RefreshTokenRejectedError: class extends Error {},
   revokeToken: (...a: unknown[]) => mockRevokeToken(...a),
   revokeAllUserTokens: (...a: unknown[]) => mockRevokeAllUserTokens(...a),
   cleanupExpiredTokens: (...a: unknown[]) => mockCleanupExpiredTokens(...a),
@@ -69,6 +70,7 @@ vi.mock('../../core/services/registration-policy-service.js', () => ({
 }));
 
 import { authRoutes } from './auth.js';
+import { RefreshTokenRejectedError } from '../../core/plugins/auth.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -495,7 +497,7 @@ describe('Auth routes', () => {
     });
 
     it('should return 401 without a cookie when rotation rejects the token', async () => {
-      mockRotateRefreshToken.mockRejectedValue(new Error('Refresh token reuse detected - family revoked'));
+      mockRotateRefreshToken.mockRejectedValue(new RefreshTokenRejectedError('Refresh token reuse detected - family revoked'));
 
       const response = await app.inject({
         method: 'POST',
