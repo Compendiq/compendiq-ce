@@ -421,7 +421,7 @@ sequenceDiagram
         alt tab shows another account now
             FE-->>UM: account_changed (no cleanup)
         else logout_busy
-            FE-->>UM: reject; toast with Retry bound to the same id
+            FE-->>UM: reject, toast with Retry bound to the same id
         else 200 or any other answer
             FE->>FE: discard drafts + recent searches, clearAuth
         end
