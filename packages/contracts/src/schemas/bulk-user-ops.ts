@@ -112,9 +112,27 @@ export type BulkUserImportPreviewSummary = z.infer<
   typeof BulkUserImportPreviewSummarySchema
 >;
 
+/**
+ * Invitation hand-over facts for the import dialog (ee#313): the server's
+ * per-import limit on generated-password invitations and how many rows of
+ * this file would be one. Information for the dialog, not a safety
+ * mechanism: apply re-counts against the live user table and refuses an
+ * over-limit file before any write. Absent from older servers.
+ */
+export const BulkUserImportInvitationHandoverSchema = z.object({
+  version: z.literal(1),
+  maxInvitationsPerImport: z.number().int().nonnegative(),
+  wouldInvite: z.number().int().nonnegative(),
+});
+
+export type BulkUserImportInvitationHandover = z.infer<
+  typeof BulkUserImportInvitationHandoverSchema
+>;
+
 export const BulkUserImportPreviewResponseSchema = z.object({
   rows: z.array(BulkUserImportPreviewRowSchema),
   summary: BulkUserImportPreviewSummarySchema,
+  invitationHandover: BulkUserImportInvitationHandoverSchema.optional(),
 });
 
 export type BulkUserImportPreviewResponse = z.infer<
@@ -137,6 +155,57 @@ export const BulkUserImportApplyRequestSchema = z.object({
 
 export type BulkUserImportApplyRequest = z.infer<
   typeof BulkUserImportApplyRequestSchema
+>;
+
+/**
+ * Result of the existing apply route (`POST …/bulk/import`), as it has always
+ * been answered. `row` is the 1-based CSV data row. A 200 from that route
+ * that matches this schema is an acknowledged ordinary import with nothing
+ * to hand over.
+ */
+export const BulkUserImportApplyResponseSchema = z.object({
+  created: z.number().int().nonnegative(),
+  updated: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+  errors: z.array(z.object({
+    row: z.number().int().positive(),
+    message: z.string(),
+  })),
+});
+
+export type BulkUserImportApplyResponse = z.infer<
+  typeof BulkUserImportApplyResponseSchema
+>;
+
+/**
+ * A generated password whose invitation was not confirmed delivered: the
+ * importing administrator must hand it over. `row` is the CSV data row and
+ * `username` the exact account name created for it.
+ */
+export const BulkUserImportTemporaryPasswordSchema = z.object({
+  row: z.number().int().positive(),
+  username: z.string().min(1),
+  temporaryPassword: z.string().min(1),
+});
+
+export type BulkUserImportTemporaryPassword = z.infer<
+  typeof BulkUserImportTemporaryPasswordSchema
+>;
+
+/**
+ * Result of the hand-over apply route (`POST …/bulk/import/v2`, ee#313): the
+ * legacy result plus the required `handoverVersion` and `temporaryPasswords`
+ * (`[]` when every invitation was confirmed delivered). Validate a `/v2` 200
+ * against this schema only; a body without these fields is never an
+ * acknowledgment from `/v2`.
+ */
+export const BulkUserImportHandoverResponseSchema = BulkUserImportApplyResponseSchema.extend({
+  handoverVersion: z.literal(1),
+  temporaryPasswords: z.array(BulkUserImportTemporaryPasswordSchema),
+});
+
+export type BulkUserImportHandoverResponse = z.infer<
+  typeof BulkUserImportHandoverResponseSchema
 >;
 
 // ── Bulk action (multi-select on the user list) ──────────────────────────
