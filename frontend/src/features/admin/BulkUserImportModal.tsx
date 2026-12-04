@@ -326,6 +326,12 @@ function BulkUserImportModalInner({
   const operationId = useRef(0);
   const operationAbort = useRef<AbortController | null>(null);
   const applyActive = useRef(false);
+  /**
+   * Set synchronously right before the apply POST is sent (EE-06). User
+   * dismissal paths read this, not rendered state: until React commits the
+   * dispatched render, the previous one still enables Back, Close and Escape.
+   */
+  const dispatched = useRef(false);
   const downloadUrl = useRef<string | null>(null);
 
   const revokeDownload = useCallback(() => {
@@ -339,6 +345,7 @@ function BulkUserImportModalInner({
     operationAbort.current = null;
     operationId.current += 1;
     applyActive.current = false;
+    dispatched.current = false;
   }, []);
 
   const beginOperation = useCallback((): Operation => {
@@ -375,15 +382,21 @@ function BulkUserImportModalInner({
   const applying = step.kind === 'preview-loaded' && step.applying === 'dispatched';
   const holdsPasswords = step.kind === 'result';
 
+  /** Back: cancels anything not yet sent; inert once the apply POST is out. */
+  const goBack = useCallback(() => {
+    if (dispatched.current) return;
+    reset();
+  }, [reset]);
+
   /** Escape, the close button and outside clicks while the dialog may not simply close. */
   const requestClose = useCallback(() => {
-    if (applying) return;
+    if (dispatched.current) return;
     if (holdsPasswords) {
       setConfirmingDiscard(true);
       return;
     }
     handleClose();
-  }, [applying, holdsPasswords, handleClose]);
+  }, [holdsPasswords, handleClose]);
 
   // ── File → preview ──────────────────────────────────────────────────────
   const onFileChosen = useCallback(
@@ -484,7 +497,9 @@ function BulkUserImportModalInner({
     headers.set('Authorization', `Bearer ${live.accessToken}`);
 
     // 3. Exactly one POST. Nothing below resends it. From here the dialog
-    //    may not be dismissed until the answer is handled.
+    //    may not be dismissed until the answer is handled; the ref takes
+    //    effect at once, the rendered phase on the next commit.
+    dispatched.current = true;
     setLoaded({ applying: 'dispatched', notice: null });
     let outcome: ApplyOutcome;
     try {
@@ -515,6 +530,7 @@ function BulkUserImportModalInner({
       return;
     }
     applyActive.current = false;
+    dispatched.current = false;
 
     if (outcome.kind === 'refused') {
       setLoaded({ applying: false, notice: outcome.message });
@@ -570,13 +586,13 @@ function BulkUserImportModalInner({
               setConfirmingDiscard(false);
               return;
             }
-            if (applying || holdsPasswords) {
+            if (dispatched.current || holdsPasswords) {
               e.preventDefault();
               if (holdsPasswords) setConfirmingDiscard(true);
             }
           }}
           onInteractOutside={(e) => {
-            if (applying || holdsPasswords) e.preventDefault();
+            if (dispatched.current || holdsPasswords) e.preventDefault();
           }}
           onCloseAutoFocus={(e) => {
             const target = returnFocusRef?.current;
@@ -625,7 +641,7 @@ function BulkUserImportModalInner({
                 filename={step.filename}
                 mode={mode}
                 onModeChange={setMode}
-                onBack={reset}
+                onBack={goBack}
                 onSubmit={() => void onApply()}
                 applying={step.applying}
                 notice={step.notice}
@@ -636,7 +652,7 @@ function BulkUserImportModalInner({
               <PreviewFailedStep
                 message={step.message}
                 isMissingOverlay={step.isMissingOverlay}
-                onBack={reset}
+                onBack={goBack}
               />
             )}
 

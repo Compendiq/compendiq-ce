@@ -612,6 +612,48 @@ describe('BulkUserImportModal', () => {
       expect(toastError).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['Back', () => screen.getByTestId('bulk-import-back')],
+      ['Close', () => screen.getByTestId('bulk-import-close')],
+      ['Escape', null],
+    ] as const)('%s queued at the dispatch boundary cannot abort the sent POST (EE-06)', async (_label, target) => {
+      const preflight = deferred<Response>();
+      const apply = deferred<Response>();
+      let fired = false;
+      // The dismissal lands right after the handler has sent the POST and
+      // before React commits the dispatched controls: a microtask queued from
+      // inside the fetch call, while the preflight render (Back, Close and
+      // Escape enabled) is still the committed one.
+      const dismiss = () => {
+        const control = target?.();
+        expect(control?.hasAttribute('disabled') ?? false).toBe(false);
+        if (control) fireEvent.click(control);
+        else pressEscape();
+        fired = true;
+      };
+      mockFetch({
+        settings: () => preflight.promise,
+        v2: () => { queueMicrotask(dismiss); return apply.promise; },
+      });
+      const { onClose } = renderModal();
+      await toPreview();
+      submit();
+      await waitFor(() => expect(settingsGets()).toHaveLength(1));
+
+      preflight.resolve(json(200, SETTINGS_OK));
+      await waitFor(() => expect(fired).toBe(true));
+
+      expect(applyPosts()).toHaveLength(1);
+      expect(applyPosts()[0]!.init!.signal!.aborted).toBe(false);
+      expect(onClose).not.toHaveBeenCalled();
+
+      await act(async () => {
+        apply.resolve(json(200, handoverResult([{ row: 2, username: 'alice', temporaryPassword: 'fake-pass-race' }])));
+      });
+      expect(await screen.findByTestId('bulk-import-result')).toHaveTextContent('fake-pass-race');
+      expect(applyPosts()).toHaveLength(1);
+    });
+
     it('Apply is not dismissable: Escape, outside click and close are inert and say why', async () => {
       const apply = deferred<Response>();
       mockFetch({ v2: () => apply.promise });
