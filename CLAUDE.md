@@ -30,13 +30,17 @@ Local space settings distinguish unresolved and failed list reads from an
 authoritative missing key. A failed refetch retains the cached form and its
 unsaved edits; keep form seeding once per space key, not per query result.
 
-Scheduled version jumps and bulk Re-sync use the same history snapshot
-helper before overwriting local edits (#2037, #1918). Store the edit in the
+Scheduled version jumps, scheduled version-unchanged overwrites and bulk
+Re-sync use the same history snapshot helper before overwriting local edits
+(#2037, #1918, #2091). Store the edit in the
 Local namespace under the page row lock in the caller's transaction. If a
 snapshot is preserved, use `GREATEST(version + 1, incoming)` for the live
 revision. Refuse collisions with different history and preserve baseline-linked
 placeholders. A version jump whose title and body already match upstream
-saves history on a best-effort basis.
+saves history on a best-effort basis. A refused version-unchanged overwrite
+rolls back only its savepoint, holds the page, still commits the observation
+and AI policy, runs restriction sync and then fails the page; log only the
+fixed reason and SQLSTATE, never the database error.
 
 A collaborative join that never synced is not a read-only draft (#1895):
 until the first sync the editor shows one message per close reason (4403

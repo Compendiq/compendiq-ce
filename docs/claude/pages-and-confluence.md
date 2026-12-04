@@ -443,10 +443,15 @@ upstream edit brings it into the incremental walk or during a full walk.
 A queued manual-review conflict blocks all Confluence content publication and
 leaves local-mode saves available.
 
-Bulk Re-sync and scheduled version jumps save overwritten edits in Local
-history under the same transaction and page row lock. Advance the live
-revision past a stored snapshot even when the provider version is lower.
-Scheduled version-unchanged sync retains its existing overwrite behavior.
+Bulk Re-sync, scheduled version jumps and scheduled version-unchanged
+overwrites save overwritten edits in Local history under the same transaction
+and page row lock. Advance the live revision past a stored snapshot even when
+the provider version is lower. The version-unchanged path takes a savepoint
+after the decision's locks; a refused snapshot (also a SQL failure) rolls back
+only the snapshot, holds the page like `kept_local`, still commits the
+observation and AI policy, runs restriction sync, then fails the page with a
+fixed, content-free error (#2091). Without a local edit it stays a routine
+refresh with no history and a level version.
 
 The three inbound publications that replace the body of an existing page
 (scheduled version-jump upsert, scheduled conflict-policy update, bulk Re-sync

@@ -67,10 +67,11 @@ credentials to do it.
 Turning the switch back on restores the credential form with your saved values
 and resumes sync with the space selection you already had; edits you made while
 standalone are reconciled by the normal sync conflict handling, exactly as a
-local edit between two syncs always was. A page's **Re-sync** follows the same
-conflict policy: depending on your administrator's setting it keeps your edit,
-queues the Confluence version for review, or replaces your edit after storing a
-copy of it. That copy appears immediately as **Local** in **Version history**,
+local edit between two syncs always was. The scheduled sync and a page's
+**Re-sync** follow the same conflict policy: depending on your administrator's
+setting they keep your edit, queue the Confluence version for review, or
+replace your edit after storing a copy of it. That copy appears immediately as
+**Local** in **Version history**,
 even when Confluence's version number is equal or lower. Restore it locally
 with the integration off, or publish the restore with the integration on.
 Entering credentials in the setup wizard turns the integration back on for you.

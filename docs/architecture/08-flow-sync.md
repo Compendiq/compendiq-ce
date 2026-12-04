@@ -352,7 +352,19 @@ Callers:
 
 - **Scheduled sync, version-unchanged branch**
   (`applyConflictPolicyForExistingPage`, its own transaction): `apply_incoming`
-  overwrites without a `page_versions` snapshot and heals `remote_version`. The local number stays level.
+  with a local edit first stores the locked local version in the Local
+  namespace through the shared helper (a `SAVEPOINT` taken after the decision's
+  lifecycle, AI-policy and row locks), then sets `remote_version = incoming` and
+  `version = GREATEST(version + 1, incoming)`; local 6, remote 5, incoming 5
+  ends at version 7 with `local:6` in history. Without a local edit it keeps
+  `GREATEST(version, incoming)` and writes no history.
+  - A refusal (collision with different content, baseline-linked placeholder,
+    or a SQL failure of the snapshot while the connection lives) rolls back
+    only the savepoint. The page is held like `kept_local`: content, title,
+    version, markers and history stay, the observation and tighten-only AI
+    policy are committed, no audit is written, restriction sync still runs,
+    and then the page counts as failed. The log carries a fixed `reason` and
+    at most a SQLSTATE, never the database error.
 - **Bulk refresh** (`POST /api/pages/bulk/sync`: a page's **Re-sync** and
   **Force re-sync**): inside `withPageWriteTransaction`, after
   `lockAiPolicyForPages` and `loadAuthorizedContentWriteState` re-checked the
@@ -434,12 +446,13 @@ body and title. **Keep local** and discard are unchanged and remain the way to
 drain refused rows. Conflicts queued before migration 163 stay refused for
 Take Confluence.
 
-**Local edit snapshots.** Bulk refresh and scheduled version jumps use
+**Local edit snapshots.** Bulk refresh, scheduled version jumps and scheduled version-unchanged overwrites use
 the same transactional snapshot helper (#2037, #1918). A baseline-linked
 placeholder is ineligible for reuse. Local edits saved by this helper appear
 as non-current Local history immediately, even when Confluence is at or below
-the edit's version number. The scheduled version-unchanged branch can still
-overwrite a local edit without saving history.
+the edit's version number. The scheduled version-unchanged branch uses it too
+(#2091), with the hold-and-fail refusal described above; a refused version jump
+rolls back instead.
 
 ### Counter-only observations for held and frozen pages (#1918)
 
