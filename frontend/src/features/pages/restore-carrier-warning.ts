@@ -1,7 +1,6 @@
 /**
  * The words of the Version History restore toast when a version restored to Confluence may lack
- * details Confluence held for it (#2146): macro options, emoticons and link targets that a version
- * saved by a sync before v0.10.0 does not carry.
+ * details Confluence held for it (#2146).
  */
 import type { RestoreCarrierWarning } from '@compendiq/contracts';
 
@@ -25,11 +24,17 @@ const UNVERIFIED_REASONS: Partial<Record<RestoreCarrierWarning['reason'], string
   unsupported_content: 'A version with a draw.io diagram cannot be checked against Confluence.',
 };
 
-/** Important, because the toast's rich-colour rule sets the description's colour with four attribute selectors. */
-export const RESTORE_WARNING_DESCRIPTION_CLASS = 'text-foreground!';
+/**
+ * Body ink for the toast's headline and its description: the headline is the only line that says the
+ * restore succeeded and which versions it concerns, and the description is running text. The toast's
+ * own warning hue is 3.1:1 in Paper, which its icon can carry and text of this size cannot. Important,
+ * because the toast's rules set both colours with attribute selectors.
+ */
+export const RESTORE_WARNING_INK_CLASS = 'text-foreground!';
 
+// Names no kind and no count: nothing is known about what, if anything, the version lacks.
 const UNVERIFIED_CONSEQUENCE =
-  'It was restored exactly as saved. If an older sync left out macro options, emoticons or link targets, they are missing; compare the page in Confluence.';
+  'It was restored exactly as saved. If an older sync did not store some details of this version, they are not in it; compare the page in Confluence.';
 
 /**
  * The second line of the restore toast when the restored version may lack details Confluence

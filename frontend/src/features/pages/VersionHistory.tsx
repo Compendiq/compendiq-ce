@@ -22,7 +22,7 @@ import { cn } from '../../shared/lib/cn';
 import { useSettings } from '../../shared/hooks/use-settings';
 import { SETTINGS_PANELS } from '../settings/settings-nav';
 import { markFormattedVersionDiff, versionContentAsHtml } from './version-formatted-diff';
-import { RESTORE_WARNING_DESCRIPTION_CLASS, restoreCarrierWarningText } from './restore-carrier-warning';
+import { RESTORE_WARNING_INK_CLASS, restoreCarrierWarningText } from './restore-carrier-warning';
 
 // Response/type shapes are the single source of truth in @compendiq/contracts
 // (PageVersionsResponseSchema / PageVersionDetailSchema). Don't re-declare them.
@@ -214,9 +214,9 @@ export function VersionHistory({
           description: restoreCarrierWarningText(result.carrierWarning),
           duration: 20_000,
           closeButton: true,
-          // Sentences, not a label: body ink. The toast's own warning hue measures 3.1:1 in Paper,
-          // which the headline's icon can carry and running text cannot.
-          classNames: { description: RESTORE_WARNING_DESCRIPTION_CLASS },
+          // Headline and sentences in body ink: the toast's own warning hue measures 3.1:1 in
+          // Paper, which the icon can carry and text of this size cannot.
+          classNames: { title: RESTORE_WARNING_INK_CLASS, description: RESTORE_WARNING_INK_CLASS },
         });
       } else {
         toast.success(restored);

@@ -1333,7 +1333,8 @@ describe('VersionHistory restore warning (#2146)', () => {
         + 'link targets (2), code block titles and options (1). Check them in Confluence.',
       duration: 20_000,
       closeButton: true,
-      classNames: { description: 'text-foreground!' },
+      // Both lines in body ink; the icon keeps the warning hue.
+      classNames: { title: 'text-foreground!', description: 'text-foreground!' },
     }]]);
   });
 
@@ -1346,8 +1347,8 @@ describe('VersionHistory restore warning (#2146)', () => {
     const description = String((options as { description: string }).description);
     expect(description).toBe(
       'This version was saved without a record of its Confluence source, so it could not be checked. '
-      + 'It was restored exactly as saved. If an older sync left out macro options, emoticons or link targets, '
-      + 'they are missing; compare the page in Confluence.',
+      + 'It was restored exactly as saved. If an older sync did not store some details of this version, '
+      + 'they are not in it; compare the page in Confluence.',
     );
     expect(description).not.toMatch(/\d/);
   });
@@ -1367,11 +1368,13 @@ describe('restoreCarrierWarningText (#2146)', () => {
     ['evidence_unreadable', 'could not be used to check it'],
     ['too_large', 'too large to check'],
     ['unsupported_content', 'draw.io diagram'],
-  ] as const)('gives %s its own first sentence and the same consequence, without a number', (reason, phrase) => {
+  ] as const)('gives %s its own first sentence and the same consequence, naming no kind and no number', (reason, phrase) => {
     const text = restoreCarrierWarningText({ status: 'unverified', reason, details: [] });
     expect(text).toContain(phrase);
     expect(text).toContain('It was restored exactly as saved.');
     expect(text).not.toMatch(/\d/);
+    // Nothing is known about what an unchecked version lacks (journey D2).
+    expect(text).not.toMatch(/macro|option|emoticon|link|code block|status|table of contents/i);
   });
 
   it('names every kind in the user’s words, in the order given', () => {
