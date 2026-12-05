@@ -310,6 +310,43 @@ describe.skipIf(!dbAvailable)('PUT /pages/:id edit-base fence (#2175)', () => {
     });
   });
 
+  // #2091 and #2175 together: an overwrite that replaces a local edit stores
+  // it and moves the local number, so the version fence alone refuses the
+  // editor that still holds the edit, whether or not its client sends a base.
+  it.each([
+    ['a client that predates the edit base', false],
+    ['a client that sends its edit base', true],
+  ] as const)('refuses %s after a scheduled overwrite stored its local edit', async (_client, sendsBase) => {
+    const localEdit = '<p>Edited while the integration was off</p>';
+    await query(
+      `UPDATE pages SET body_html = $2, body_text = $3, version = 14, local_modified_at = NOW()
+        WHERE id = $1`,
+      [pId, localEdit, htmlToText(localEdit)],
+    );
+    const opened = await openEditor(pId);
+    expect(opened).toMatchObject({ bodyHtml: localEdit, version: 14 });
+
+    // Confluence did not move (still v8): the version-unchanged branch.
+    await scheduledSync();
+
+    expect(await pageRow(pId)).toMatchObject({
+      body_html: P.base, version: 15, remote_version: 8, local_modified_at: null,
+    });
+    expect(await versionsOf(pId)).toEqual([{ source: 'local', version_number: 14, body_html: localEdit }]);
+    const before = await observable(pId);
+
+    const refused = await put(pId, {
+      title: opened.title, bodyHtml: STALE_EDIT, version: opened.version,
+      ...(sendsBase ? { editBase: opened.editBase } : {}),
+    });
+
+    expect(refused.statusCode, refused.body).toBe(409);
+    expect(refused.json()).toEqual(CONFLICT);
+    expect(await observable(pId)).toEqual(before);
+    expect(before.providerPuts).toEqual([]);
+    expect(before.intents).toEqual([]);
+  });
+
   it('saves after an inbound refresh that moved the revision and left the title and body as they were', async () => {
     const opened = await openEditor(pId);
     // Confluence's v9 changed nothing the editor shows (a label or a property).
