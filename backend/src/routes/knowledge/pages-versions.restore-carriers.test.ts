@@ -39,11 +39,11 @@ import { loadOrInitCollabDoc, persistAndSnapshot } from '../../core/services/col
 import { htmlToYDoc } from '../../core/services/collab-schema.js';
 import type * as CollabGuard from '../../core/services/collab-guard.js';
 import { ConfluenceClient } from '../../domains/confluence/services/confluence-client.js';
+import type * as ConfluenceRateLimiter from '../../domains/confluence/services/confluence-rate-limiter.js';
 import {
   getRateLimit,
   resetRateLimiter,
   setRateLimit,
-  tryAcquireToken,
 } from '../../domains/confluence/services/confluence-rate-limiter.js';
 import {
   confluencePagePutDigest,
@@ -54,13 +54,27 @@ import { __internal as syncInternal } from '../../domains/confluence/services/sy
 import { buildKnowledgeTestApp } from './pages.test-helpers.js';
 import { ConfluenceHistoryFixture, type HistoryFixtureRequest } from './confluence-history-fixture.test-helpers.js';
 
-// Deterministic points inside a request: both run the real function afterwards.
+// Deterministic points inside a request: each runs the real function afterwards, or in its place where it says so.
 const hooks = vi.hoisted(() => ({
   /** After a restore decided its mode and before it reads anything further. */
   beforeCollabRoomCheck: null as (() => Promise<void>) | null,
   /** After a writer committed its publication and before its separate invalidation of the collaborative document. */
   beforeDetachedInvalidation: null as ((pageId: number) => Promise<void>) | null,
+  /**
+   * The answer of the non-waiting token request an evidence read makes, in place of the token bucket. The bucket
+   * refills with the wall clock, so a drained one is free again by the time a request reaches its evidence read.
+   */
+  evidenceAdmission: null as (() => boolean) | null,
 }));
+
+vi.mock('../../domains/confluence/services/confluence-rate-limiter.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof ConfluenceRateLimiter>();
+  return {
+    ...actual,
+    // Only the non-waiting request: every provider call that waits for a token uses the real bucket.
+    tryAcquireToken: () => (hooks.evidenceAdmission ? hooks.evidenceAdmission() : actual.tryAcquireToken()),
+  };
+});
 
 vi.mock('../../core/services/collab-guard.js', async (importOriginal) => {
   const actual = await importOriginal<typeof CollabGuard>();
@@ -167,6 +181,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
     other.reset();
     hooks.beforeCollabRoomCheck = null;
     hooks.beforeDetachedInvalidation = null;
+    hooks.evidenceAdmission = null;
     setRateLimit(600);
     resetRateLimiter();
     sequence += 1;
@@ -645,11 +660,19 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
 
     it('evidence_unavailable without a request when no rate limit token is free', async () => {
       const pageId = await seedLegacyHistory('no-quota');
-      while (tryAcquireToken()) { /* take every token */ }
+      // No token is free at the evidence read, whenever the request reaches it. The token bucket itself is
+      // exercised on a controlled clock in `confluence-rate-limiter.test.ts`.
+      let asked = 0;
+      hooks.evidenceAdmission = () => {
+        asked += 1;
+        return false;
+      };
 
       const response = await restore(pageId, 3, 'confluence', 4);
 
+      // The version is sent as saved: the PUT waited for its token on the real bucket.
       await expectAsSaved(pageId, response, 'evidence_unavailable', 'quota_exhausted');
+      expect(asked).toBe(1);
       expect(confluence.sent('GET')).toEqual([]);
       expect(getRateLimit().queueDepth).toBe(0);
     });
