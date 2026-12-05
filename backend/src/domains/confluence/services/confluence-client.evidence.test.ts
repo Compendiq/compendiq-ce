@@ -217,14 +217,24 @@ describe('ConfluenceClient.readStorageEvidence (#2146)', () => {
 
   it('sends nothing and queues nothing when no rate limit token is free', async () => {
     handler = json(200, page());
-    while (tryAcquireToken()) { /* take every token */ }
-    await expect(read()).resolves.toEqual({ class: 'quota_exhausted' });
-    expect(requests).toHaveLength(0);
-    expect(getRateLimit().queueDepth).toBe(0);
-    // One token interval at 600 rpm is 100 ms: nothing was parked to be sent later.
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    expect(requests).toHaveLength(0);
-    expect(getRateLimit().queueDepth).toBe(0);
+    // Only the clock the token bucket refills by is held; timers stay real. On the wall clock a drained bucket
+    // keeps a fraction of a token and holds a whole one again within 100 ms at 600 rpm.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      while (tryAcquireToken()) { /* take every token */ }
+      await expect(read()).resolves.toEqual({ class: 'quota_exhausted' });
+      expect(requests).toHaveLength(0);
+      expect(getRateLimit().queueDepth).toBe(0);
+      // Ten token intervals later tokens are free again, and a request parked for one would be sent by the
+      // limiter's own timer within 100 ms: nothing was parked.
+      vi.setSystemTime(Date.now() + 1_000);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(requests).toHaveLength(0);
+      expect(getRateLimit().queueDepth).toBe(0);
+      expect(tryAcquireToken()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not overtake a request that is already waiting for a token', async () => {
