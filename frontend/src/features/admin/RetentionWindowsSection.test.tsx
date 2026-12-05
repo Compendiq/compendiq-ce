@@ -31,22 +31,29 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); useAuthStore.getState().clearAuth(); });
 
 describe('page version retention row (#2118)', () => {
-  it.each([
-    ['active', undefined, 'Age deletion is eligible on this Community process.'],
-    ['inactive', 'enterprise', 'Age deletion is inactive on this Enterprise process.'],
-    ['inactive', 'enterprise_load_failed', 'Age deletion is inactive because the Enterprise package failed to load.'],
-    ['inactive', 'edition_unknown', 'Age deletion is inactive because this process has not confirmed its edition.'],
-  ])('discloses %s / %s without claiming sweep success', async (rule, reason, copy) => {
-    settings = { ...settings, pageVersionsAgeRule: rule, pageVersionsAgeRuleReason: reason };
+  it('does not render a note when age-based removal is active', async () => {
     show();
-    await screen.findByLabelText('Page version history retention (days)');
-    expect(screen.getByText(copy, { exact: false })).toBeInTheDocument();
-    expect(screen.getByText(/Local versions expire too and cannot be recovered/)).toBeInTheDocument();
-    if (rule === 'active') expect(screen.getByText(/does not confirm that the last sweep succeeded/)).toBeInTheDocument();
+    const input = await screen.findByLabelText('Page version history retention (days)');
+    expect(document.getElementById('page-versions-retention-note')).toBeNull();
+    expect(input.getAttribute('aria-describedby')?.split(' ')).not.toContain('page-versions-retention-note');
+    expect(screen.getByText(/Local versions are included and cannot be recovered once removed/)).toBeInTheDocument();
+  });
+  it.each([
+    ['enterprise', 'Not applied on Enterprise: age-based removal is switched off there, so only the per-page limit removes versions. The value is saved but has no effect.'],
+    ['enterprise_load_failed', 'Not applied: the Enterprise package failed to load on this server, so age-based removal is switched off. Check the backend log. Only the per-page limit removes versions until this is fixed.'],
+    ['edition_unknown', 'Not applied yet: this server has not finished starting, so age-based removal is switched off for now.'],
+  ])('describes the input with its inactive %s note', async (reason, copy) => {
+    settings = { ...settings, pageVersionsAgeRule: 'inactive', pageVersionsAgeRuleReason: reason };
+    show();
+    const input = await screen.findByLabelText('Page version history retention (days)');
+    const note = screen.getByText(copy);
+    expect(note.id).toBe('page-versions-retention-note');
+    expect(input.getAttribute('aria-describedby')?.split(' ')).toContain(note.id);
+    expect(screen.getByText(/Local versions are included and cannot be recovered once removed/)).toBeInTheDocument();
   });
   it.each(['pageVersionsRetentionDays', 'pageVersionsAgeRule'])('missing %s means unavailable, never a default or inactive', async missing => {
     delete settings[missing]; show();
-    await screen.findByText('Unavailable: this backend does not support page version age retention.');
+    await screen.findByText('Not available: this server version does not support age-based removal of page versions.');
     expect(screen.queryByLabelText('Page version history retention (days)')).not.toBeInTheDocument();
   });
   it.each(['0', '6', '3651', '1.5', ''])('rejects %j on blur without sending a PUT', async value => {

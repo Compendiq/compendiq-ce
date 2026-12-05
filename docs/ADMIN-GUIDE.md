@@ -444,7 +444,7 @@ Compendiq uses BullMQ (Redis-backed) for reliable background job processing. Six
 - `webhook_deliveries_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Webhook delivery attempts retention** under Retention windows (below), or as `webhookDeliveriesRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_WEBHOOK_DELIVERIES_DAYS` when the row is absent): the daily `maintenance` retention sweep prunes `webhook_deliveries` attempt rows older than this, in batches of 10 000, and always emits a `RETENTION_PRUNED` heartbeat (zero-row runs included). Only attempts of finished deliveries (`webhook_outbox.status` `done`/`dead`) are pruned, because the delivery worker counts a pending item's ledger rows to pick its next attempt number. `webhook_outbox` rows are never deleted by this sweep.
 - `job_history_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Job history retention** under Retention windows (below), or as `jobHistoryRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_JOB_HISTORY_DAYS` only while the row is absent): the daily `maintenance` retention sweep deletes `job_history` rows older than this, in batches of 10 000, and always emits a `RETENTION_PRUNED` heartbeat (zero-row runs included). Every `job_history` row records a finished job (`completed` or `failed`), so age alone decides; no other table is touched. If the setting cannot be read, the sweep is skipped and logged instead of running with a default. **Upgrading deletes `job_history` rows older than 90 days at the first sweep unless you set the window first (see the upgrade paragraph below).**
 - `notifications_read_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Read notifications retention** under Retention windows (below), or as `notificationsReadRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_NOTIFICATIONS_READ_DAYS` only while the row is absent): the same sweep deletes notifications that have been read (`is_read = TRUE`) and are older than this, in batches of 10 000, with its own `RETENTION_PRUNED` heartbeat (zero-row runs included). **Unread notifications are never deleted, whatever their age**, and `notification_preferences` is untouched. If the setting cannot be read, the sweep is skipped and logged instead of running with a default. **Upgrading deletes read notifications older than 90 days at the first sweep unless you set the window first (see the upgrade paragraph below).**
-- `page_versions_retention_days` (default 90, whole days [7, 3650], env fallback `RETENTION_PAGE_VERSIONS_DAYS`): **Page version history retention** / `pageVersionsRetentionDays` in `GET`/`PUT /api/admin/settings`. Age is the later of when Compendiq stored the row (`synced_at`) and its provider edit time (`edited_at`), not time since its body was filled. Local overwrite snapshots expire irreversibly too; reusing an identical snapshot does not restart its clock. There is **no age floor**, even for a standalone page's only snapshot. Body-less Confluence list entries are age-exempt. The existing per-page count cap (`RETENTION_VERSIONS_MAX`, default 50, minimum 1) also applies; passing either limit is enough. Both rules protect baseline-linked snapshots and pages with any pending write intent. Batches lock up to 10 000 available rows per page, skipping busy pages/rows without waiting. Each run emits one `RETENTION_PRUNED` with committed totals, disjoint age/count counts (count takes precedence on overlap), busy-page count, window and cap; a later failure adds `partial: true` without losing earlier committed counts. An unreadable setting skips age only. Invalid, zero or empty stored values fall back to the environment, then 90; they do not turn age deletion off.
+- `page_versions_retention_days` (default 90, whole days [7, 3650], env fallback `RETENTION_PAGE_VERSIONS_DAYS`): **Page version history retention** / `pageVersionsRetentionDays` in `GET`/`PUT /api/admin/settings`. Automated purge of stored page versions older than the window. Age counts from when Compendiq stored a version, or from its Confluence edit time if that is later; downloading its content later does not restart that time. Local versions are included and cannot be recovered once removed, and a page's only stored version can expire. Reusing an identical Local snapshot does not restart its retention period. Versions a frozen baseline refers to and all versions of a page with an unfinished write are protected from both limits. Confluence history entries whose content was never downloaded are kept whatever their age, but the per-page limit still applies. That limit (`RETENTION_VERSIONS_MAX`, default 50, minimum 1) removes excess versions even when they are younger than the window. Batches remove up to 10 000 available versions per page, skipping busy pages and versions without waiting. Each run emits one `RETENTION_PRUNED` with committed totals, separate age/per-page-limit counts (the per-page limit takes precedence on overlap), busy-page count, window and limit; a later failure adds `partial: true` without losing earlier committed counts. An unreadable setting switches off age-based removal for that run, not the per-page limit. Invalid, zero or empty stored values fall back to the environment, then 90; they do not switch off age-based removal.
 
 **Upgrading to page-version age retention (#2118).** Before starting this
 release, stop **every previous-release backend process**, including its timers
@@ -476,8 +476,8 @@ Set `RETENTION_PAGE_VERSIONS_DAYS` **before the first upgraded sweep** if 90
 days is too short (a stored row wins; no migration seeds it). The first sweep
 can delete many snapshots and removed Local versions cannot be recovered.
 Confluence bodies can be fetched again only if Confluence still has them.
-Run the **same edition on every replica sharing a database**: package absence
-is a fact about one process, not the fleet.
+Run the **same edition on every replica sharing a database**: a missing
+Enterprise package on one server does not establish the edition of the fleet.
 
 **Rolling updates — page-version history.** This release requires the offline
 producer-stop **and** database-session-end boundary above, not merely draining
@@ -519,15 +519,18 @@ setting. A failed save keeps the typed value and shows the server's reason.
 If the settings cannot be read, the section says so and offers **Retry**
 instead of showing defaults. The section sits above, and is independent of,
 the Enterprise per-table policy matrix, and is available in Community mode too.
-The page-version row reports process eligibility: `pageVersionsAgeRule` is
-`active` only on a confirmed Community process, not proof the last sweep
-succeeded. `inactive` names Enterprise, a failed Enterprise load, or an unknown
-edition (`pageVersionsAgeRuleReason`); the value is stored but not applied
-here. A missing field on an older backend means unsupported, not inactive or
-a default 90. Saving is confirmed only when PUT echoes the submitted value in
-`applied.pageVersionsRetentionDays`; an older pod's “No changes” is not success.
-Enterprise age archival has no coordination protocol with this CE deletion,
-so age deletion stays inactive there; the existing count cap still runs.
+Age-based removal is applied only on a Community server. The API reports this
+as `pageVersionsAgeRule: "active"`; it does not report whether the last sweep
+succeeded. An inactive note explains when the saved value has no effect:
+Enterprise switches off age-based removal, a failed Enterprise package load
+requires checking the backend log, or the server has not finished starting.
+Only the per-page limit removes versions while age-based removal is switched
+off. The API supplies the reason as `pageVersionsAgeRuleReason`. An older
+server without these fields is shown as not supporting age-based removal,
+not as a default 90. Saving is confirmed only when PUT echoes the submitted
+value in `applied.pageVersionsRetentionDays`; an older server's “No changes”
+is not success. Enterprise age archival is separate from this Community
+removal rule; the existing per-page limit still runs there.
 
 ### LLM Request Queue
 
