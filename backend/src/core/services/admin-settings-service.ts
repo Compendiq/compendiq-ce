@@ -1097,11 +1097,17 @@ export async function getWebhookDeliveriesRetentionDays(): Promise<number> {
   return 90;
 }
 
+/** Page-version expiry accepts only complete whole-day values, never numeric prefixes. */
+function parseWholeRetentionDays(raw: string): number {
+  const trimmed = raw.trim();
+  return /^[0-9]+$/.test(trimmed) ? Number(trimmed) : NaN;
+}
+
 /** Env fallback (when set and in [7, 3650]) then the hard default 90. */
-function retentionFallbackDays(envVar: string): number {
+function retentionFallbackDays(envVar: string, parse = parseInt): number {
   const env = process.env[envVar];
   if (env) {
-    const n = parseInt(env, 10);
+    const n = parse(env, 10);
     if (Number.isFinite(n) && n >= 7 && n <= 3650) return n;
   }
   return 90;
@@ -1114,25 +1120,25 @@ function retentionFallbackDays(envVar: string): number {
  * read failure can never run a delete with a window the administrator did
  * not choose (for example 3650 days read as 90).
  */
-async function readRetentionDaysStrict(settingKey: string, envVar: string): Promise<number> {
+async function readRetentionDaysStrict(settingKey: string, envVar: string, parse = parseInt): Promise<number> {
   const r = await query<{ setting_value: string }>(
     `SELECT setting_value FROM admin_settings WHERE setting_key = $1`,
     [settingKey],
   );
   const raw = r.rows[0]?.setting_value;
   if (raw) {
-    const n = parseInt(raw, 10);
+    const n = parse(raw, 10);
     if (Number.isFinite(n) && n >= 7 && n <= 3650) return n;
   }
-  return retentionFallbackDays(envVar);
+  return retentionFallbackDays(envVar, parse);
 }
 
 /** Non-throwing read for the admin settings surface: a failed read shows the fallback. */
-async function readRetentionDays(settingKey: string, envVar: string): Promise<number> {
+async function readRetentionDays(settingKey: string, envVar: string, parse = parseInt): Promise<number> {
   try {
-    return await readRetentionDaysStrict(settingKey, envVar);
+    return await readRetentionDaysStrict(settingKey, envVar, parse);
   } catch {
-    return retentionFallbackDays(envVar);
+    return retentionFallbackDays(envVar, parse);
   }
 }
 
@@ -1190,12 +1196,12 @@ export function getNotificationsReadRetentionDaysStrict(): Promise<number> {
 }
 
 export function getPageVersionsRetentionDays(): Promise<number> {
-  return readRetentionDays('page_versions_retention_days', 'RETENTION_PAGE_VERSIONS_DAYS');
+  return readRetentionDays('page_versions_retention_days', 'RETENTION_PAGE_VERSIONS_DAYS', parseWholeRetentionDays);
 }
 
 /** A failed read disables only age pruning; the independent count cap remains. */
 export function getPageVersionsRetentionDaysStrict(): Promise<number> {
-  return readRetentionDaysStrict('page_versions_retention_days', 'RETENTION_PAGE_VERSIONS_DAYS');
+  return readRetentionDaysStrict('page_versions_retention_days', 'RETENTION_PAGE_VERSIONS_DAYS', parseWholeRetentionDays);
 }
 
 /**

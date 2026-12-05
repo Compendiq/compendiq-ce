@@ -171,6 +171,34 @@ describe.skipIf(!available)('page version age retention (#2118)', () => {
     vi.unstubAllEnvs();
   });
 
+  it.each([
+    { row: '7days', env: '365', days: 365 },
+    { row: '7.5', env: '365', days: 365 },
+    { row: null, env: '7days', days: 90 },
+    { row: null, env: '7.5', days: 90 },
+  ])('keeps history inside the fallback window for row=$row env=$env', async ({ row, env, days }) => {
+    vi.stubEnv('RETENTION_PAGE_VERSIONS_DAYS', env);
+    if (row !== null) {
+      await query(
+        `INSERT INTO admin_settings (setting_key, setting_value)
+        VALUES ('page_versions_retention_days', $1)
+        ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value`,
+        [row],
+      );
+    }
+    const p = await page();
+    const kept = await version(p, 1, days - 1);
+    await version(p, 2, days + 1);
+
+    expect(await runPageVersionsRetention()).toBe(1);
+    expect(await ids(p)).toEqual([kept]);
+    expect(await heartbeat()).toMatchObject({
+      rows_pruned_by_age: 1,
+      rows_pruned_by_count: 0,
+      retention_days: days,
+    });
+  });
+
   it('expires every old body row including the only Local snapshot; preserves row-clock and bodyless exemptions (D1–D5)', async () => {
     const p = await page();
     const old = await version(p, 1, 200, { source: 'confluence', editedAge: 300 });

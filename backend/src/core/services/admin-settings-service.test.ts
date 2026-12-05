@@ -181,12 +181,38 @@ describe.each([
 
 describe('page version invalid stored windows (#2118 D4)', () => {
   afterEach(() => { delete process.env.RETENTION_PAGE_VERSIONS_DAYS; });
-  it.each(['0', '', 'abc', '3', '9999'])('invalid %j falls back to a non-default env value, then 90', async raw => {
+  it.each(['0', '', 'abc', '3', '9999', '7days', '7.5', '7e2', '0x10', '+7', '-7', '7 0'])('invalid %j falls back to a non-default env value, then 90', async raw => {
     process.env.RETENTION_PAGE_VERSIONS_DAYS = '30';
     mockQuery.mockResolvedValue({ rows: [{ setting_value: raw }] });
+    expect(await getPageVersionsRetentionDays()).toBe(30);
     expect(await getPageVersionsRetentionDaysStrict()).toBe(30);
     delete process.env.RETENTION_PAGE_VERSIONS_DAYS;
     expect(await getPageVersionsRetentionDaysStrict()).toBe(90);
+    expect(await getPageVersionsRetentionDays()).toBe(90);
+  });
+
+  it.each(['7days', '7.5', '7e2', '0x10', '+7', '-7', '7 0', '', '6', '3651'])('invalid env %j falls back to 90 for display and sweep', async raw => {
+    process.env.RETENTION_PAGE_VERSIONS_DAYS = raw;
+    mockQuery.mockResolvedValue({ rows: [] });
+    expect(await getPageVersionsRetentionDays()).toBe(90);
+    expect(await getPageVersionsRetentionDaysStrict()).toBe(90);
+  });
+
+  it.each(['7', '3650', ' 120 ', '007'])('accepts whole-day value %j for row and env', async raw => {
+    mockQuery.mockResolvedValue({ rows: [{ setting_value: raw }] });
+    expect(await getPageVersionsRetentionDays()).toBe(Number(raw));
+    expect(await getPageVersionsRetentionDaysStrict()).toBe(Number(raw));
+    mockQuery.mockResolvedValue({ rows: [] });
+    process.env.RETENTION_PAGE_VERSIONS_DAYS = raw;
+    expect(await getPageVersionsRetentionDays()).toBe(Number(raw));
+    expect(await getPageVersionsRetentionDaysStrict()).toBe(Number(raw));
+  });
+
+  it('validates the display fallback without swallowing a failed sweep read', async () => {
+    process.env.RETENTION_PAGE_VERSIONS_DAYS = '7.5';
+    mockQuery.mockRejectedValue(new Error('db down'));
+    expect(await getPageVersionsRetentionDays()).toBe(90);
+    await expect(getPageVersionsRetentionDaysStrict()).rejects.toThrow('db down');
   });
 });
 
