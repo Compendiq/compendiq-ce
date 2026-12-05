@@ -8,6 +8,7 @@ import { setImmediate as nextMacrotask } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import {
+  _sameTreeForTest,
   CARRIER_KINDS,
   reconcileConfluenceCarriers,
   type CarrierKind,
@@ -1367,5 +1368,230 @@ describe('review r4', () => {
     expect(reconcile(F.anchorLink).report).toMatchObject({ recovered: { link: 1 }, skipped: {} });
     expect(reconcile(F.pageLink).report).toMatchObject({ recovered: { link: 1 }, skipped: {} });
     expect(reconcile(F.attachmentOwned).report).toMatchObject({ recovered: { link: 1 }, skipped: {} });
+  });
+});
+
+/**
+ * #2146: a version restore recovers only where the whole target is, node for node, the legacy projection of
+ * today's conversion of the storage (`requireExplainedTarget`, with the snapshot as stored body and target).
+ */
+describe('requireExplainedTarget: the whole target must be explained (#2146)', () => {
+  const restore = (storage: string, snapshot: string): { html: string; report: CarrierReport } =>
+    reconcileConfluenceCarriers(snapshot, storage, snapshot, { marker: MARKER, features: ALL, requireExplainedTarget: true });
+  const live = (storage: string, snapshot: string): { html: string; report: CarrierReport } =>
+    reconcileConfluenceCarriers(snapshot, storage, snapshot, { marker: MARKER, features: ALL });
+  const fixtures: Record<string, LegacyCarrierFixture> = F;
+
+  it('recovers an unedited legacy version exactly as the option-less matcher does', () => {
+    const result = restore(F.code.storage, F.code.legacyHtml);
+    expect(result.report).toMatchObject({ outcome: 'recovered', recovered: { 'macro.code': 1 }, skipped: {} });
+    expect(result).toEqual(live(F.code.storage, F.code.legacyHtml));
+    expect(result.html).toBe(confluenceToHtml(F.code.storage));
+  });
+
+  it.each([
+    ['text edited in another block', F.code.legacyHtml.replace('<p>Intro</p>', '<p>Intro, edited in the room</p>')],
+    ['an attribute added to another block', F.code.legacyHtml.replace('<p>', '<p style="text-align: center">')],
+    ['a block appended', `${F.code.legacyHtml}<p>added</p>`],
+    ['a trailing empty paragraph', `${F.code.legacyHtml}<p></p>`],
+    ['a block removed', F.code.legacyHtml.replace('<p>Intro</p>', '')],
+    ['two blocks in another order', '<pre><code class="language-java">class A {}</code></pre><p>Intro</p>'],
+    ['a comment added', `${F.code.legacyHtml}<!-- room -->`],
+    ['another element of the same text', F.code.legacyHtml.replace('<p>Intro</p>', '<div>Intro</div>')],
+  ])('abstains for %s, where the option-less matcher borrows the title', (_name, snapshot) => {
+    const result = restore(F.code.storage, snapshot);
+    expect(result.html).toBe(snapshot);
+    expect(result.report).toMatchObject({ outcome: 'target_unexplained', recovered: {}, skipped: {}, codeOps: [] });
+    expect(htmlToConfluence(result.html, { previousStorage: F.code.storage })).not.toContain('ac:name="title"');
+  });
+
+  it('is the only difference: without the option the same edits still recover, as the live writers do today', () => {
+    for (const snapshot of [
+      F.code.legacyHtml.replace('<p>Intro</p>', '<p>Intro, edited in the room</p>'),
+      F.code.legacyHtml.replace('<p>', '<p style="text-align: center">'),
+    ]) {
+      const result = live(F.code.storage, snapshot);
+      expect(result.report).toMatchObject({ outcome: 'recovered', recovered: { 'macro.code': 1 } });
+      expect(result.html).toContain('data-title="Main"');
+    }
+  });
+
+  // Review r4 M4-3: the content of a template is a fragment, not a child list. Storage can only bring an empty
+  // template here (one with content reads differently in the two readers and abstains before any comparison);
+  // equal and nested content is compared directly in "the tree comparison itself" below.
+  describe('template content', () => {
+    const storage = `${F.code.storage}<template></template>`;
+    const snapshot = (content: string): string => `${F.code.legacyHtml}<template>${content}</template>`;
+
+    it('the conversion keeps an empty template, so the cases below compare what they say', () => {
+      expect(confluenceToHtml(storage)).toBe(`${confluenceToHtml(F.code.storage)}<template></template>`);
+      expect(restore(`${F.code.storage}<template><p>kept</p></template>`, snapshot('<p>kept</p>')).report.outcome)
+        .toBe('storage_reading_differs');
+    });
+
+    it('abstains when only the content of a template differs: no title is borrowed', () => {
+      const edited = snapshot('<p>room edit</p>');
+      const result = restore(storage, edited);
+      expect(result.html).toBe(edited);
+      expect(result.report).toMatchObject({ outcome: 'target_unexplained', recovered: {}, skipped: {} });
+      expect(htmlToConfluence(result.html, { previousStorage: storage })).not.toContain('ac:name="title"');
+      // The two template elements have equal children (none): only their content fragments differ, and a walk
+      // of child lists alone borrows the title.
+      const borrowed = live(storage, edited);
+      expect(borrowed.report).toMatchObject({ outcome: 'recovered', recovered: { 'macro.code': 1 } });
+      expect(htmlToConfluence(borrowed.html, { previousStorage: storage })).toContain('ac:name="title"');
+    });
+
+    it('recovers when the template matches', () => {
+      const result = restore(storage, snapshot(''));
+      expect(result.report).toMatchObject({ outcome: 'recovered', recovered: { 'macro.code': 1 }, skipped: {} });
+      expect(result.html).toBe(confluenceToHtml(storage));
+    });
+
+    it('abstains for content nested in a second template', () => {
+      const edited = snapshot('<template><p>room edit</p></template>');
+      expect(restore(storage, edited)).toMatchObject({ html: edited, report: { outcome: 'target_unexplained', recovered: {} } });
+    });
+  });
+
+  // Review r4 M4-4: an empty snapshot is not "nothing lost" when the storage carries details.
+  describe('an empty snapshot', () => {
+    it('is unexplained by storage that carries details, and nothing is attached', () => {
+      const result = restore(F.code.storage, '');
+      expect(result).toMatchObject({ html: '', report: { outcome: 'target_unexplained', recovered: {}, skipped: {} } });
+    });
+
+    it('ends none for storage that can carry nothing, and for storage that converts to nothing', () => {
+      expect(restore('<p>Plain</p>', '').report.outcome).toBe('none');
+      expect(restore('', '').report.outcome).toBe('none');
+    });
+
+    it('still ends none without the option: the live writers are unchanged', () => {
+      expect(live(F.code.storage, '').report.outcome).toBe('none');
+      expect(reconcileConfluenceCarriers(null, F.code.storage, '', { marker: MARKER, features: ALL, requireExplainedTarget: true }).report.outcome)
+        .toBe('none');
+    });
+  });
+
+  it('charges the walk to the work budget: a spent budget ends bound, never a recovery', () => {
+    const paragraphs = '<p>filler text of some length</p>'.repeat(400);
+    const storage = `${paragraphs}${F.code.storage}`;
+    const snapshot = `${paragraphs}${F.code.legacyHtml}`;
+    expect(restore(storage, snapshot).report.outcome).toBe('recovered');
+    const tight = reconcileConfluenceCarriers(snapshot, storage, snapshot, {
+      marker: MARKER, features: ALL, requireExplainedTarget: true, budget: { workFactor: 0.05 },
+    });
+    expect(tight.html).toBe(snapshot);
+    expect(tight.report.outcome).toBe('bound');
+  });
+
+  it('holds on the legacy corpus: 52 of the 57 recoveries remain, and no result differs from the option-less matcher', () => {
+    const tally: Record<string, string[]> = {};
+    let currentConversion = 0;
+    // A marker no fixture spells: `markerSpelled` holds this file's own MARKER in its storage on purpose.
+    const options = { marker: `data-cq-${'a'.repeat(32)}`, features: ALL };
+    for (const [name, fixture] of Object.entries(fixtures)) {
+      const base = reconcileConfluenceCarriers(fixture.legacyHtml, fixture.storage, fixture.legacyHtml, options);
+      const result = reconcileConfluenceCarriers(fixture.legacyHtml, fixture.storage, fixture.legacyHtml, {
+        ...options, requireExplainedTarget: true,
+      });
+      (tally[`${base.report.outcome} -> ${result.report.outcome}`] ??= []).push(name);
+      if (result.report.outcome === 'target_unexplained') {
+        expect(result.html).toBe(fixture.legacyHtml);
+        expect(result.report).toMatchObject({ recovered: {}, skipped: {}, codeOps: [] });
+      } else {
+        // Explained or never compared: byte for byte today's result.
+        expect(result).toEqual(base);
+      }
+      if (result.report.outcome === 'recovered' && result.html === confluenceToHtml(fixture.storage)) currentConversion += 1;
+    }
+    expect(Object.fromEntries(Object.entries(tally).map(([key, names]) => [key, names.length]))).toEqual({
+      'recovered -> recovered': 52,
+      'recovered -> target_unexplained': 5,
+      'evaluated -> evaluated': 20,
+      'evaluated -> target_unexplained': 8,
+      'none -> none': 3,
+      'none -> target_unexplained': 5,
+      'storage_reading_differs -> storage_reading_differs': 14,
+      'bound -> bound': 2,
+      'storage_unreadable -> storage_unreadable': 1,
+    });
+    // The stated cost: a legacy page with a task list, and four shapes today's conversion writes differently.
+    expect(tally['recovered -> target_unexplained']!.sort()).toEqual([
+      'blogLinkBodyless', 'linkCodeBody', 'presentationNameBesideGenuine', 'sourcesInContainers', 'taskLeadingRun',
+    ]);
+    // With no skip, what is sent is today's conversion of that version's own storage.
+    expect(currentConversion).toBe(50);
+  });
+
+  describe('the tree comparison itself', () => {
+    const body = (html: string): HTMLElement => new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document.body;
+    const same = (a: string, b: string): boolean | 'bound' => _sameTreeForTest(body(a), body(b), 1_000_000);
+
+    it('ignores attribute order and how text is split into nodes, and nothing else', () => {
+      expect(same('<p class="a" id="b">x</p>', '<p id="b" class="a">x</p>')).toBe(true);
+      const split = body('<p>one two</p>');
+      const text = split.firstChild!.firstChild as Text;
+      text.splitText(3);
+      split.firstChild!.appendChild(split.ownerDocument.createTextNode(''));
+      expect(_sameTreeForTest(split, body('<p>one two</p>'), 1_000_000)).toBe(true);
+      expect(same('<p>one two</p>', '<p>one  two</p>')).toBe(false);
+      expect(same('<p>one two</p>', '<p>one two </p>')).toBe(false);
+      expect(same('<p class="a">x</p>', '<p class="a b">x</p>')).toBe(false);
+      expect(same('<p class="">x</p>', '<p>x</p>')).toBe(false);
+      expect(same('<p data-a="1">x</p>', '<p data-b="1">x</p>')).toBe(false);
+      expect(same('<p><!--a-->x</p>', '<p><!--b-->x</p>')).toBe(false);
+      expect(same('<p><!--a-->x</p>', '<p><!--a-->x</p>')).toBe(true);
+    });
+
+    it('compares element and attribute identities with their namespaces', () => {
+      // The same local name `a`, `title` and `href` in the SVG, XLink and HTML namespaces.
+      const html = body('<div><a href="#x">t</a></div>');
+      const svg = body('<div></div>');
+      const svgAnchor = svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'a');
+      svgAnchor.setAttribute('href', '#x');
+      svgAnchor.textContent = 't';
+      svg.firstChild!.appendChild(svgAnchor);
+      expect(svgAnchor.localName).toBe('a');
+      expect(_sameTreeForTest(html, svg, 1_000_000)).toBe(false);
+
+      const plain = body('<svg><a href="#x">t</a></svg>');
+      const xlink = body('<svg><a>t</a></svg>');
+      xlink.querySelector('a')!.setAttributeNS('http://www.w3.org/1999/xlink', 'href', '#x');
+      expect(xlink.querySelector('a')!.attributes[0]!.localName).toBe('href');
+      expect(_sameTreeForTest(plain, xlink, 1_000_000)).toBe(false);
+      expect(same('<svg><a href="#x">t</a></svg>', '<svg><a href="#x">t</a></svg>')).toBe(true);
+    });
+
+    it('walks the content of a template, and of a template inside it', () => {
+      const nested = (inner: string): string => `<div><template><p>outer</p><template>${inner}</template></template></div>`;
+      expect(same('<template><p>a</p></template>', '<template><p>a</p></template>')).toBe(true);
+      expect(same('<template><p>a</p></template>', '<template><p>b</p></template>')).toBe(false);
+      expect(same('<template></template>', '<template><p>b</p></template>')).toBe(false);
+      expect(same(nested('<p>one</p>'), nested('<p>one</p>'))).toBe(true);
+      expect(same(nested('<p>one</p>'), nested('<p>two</p>'))).toBe(false);
+      expect(same(nested('<p>one</p>'), nested('<p>one</p><p></p>'))).toBe(false);
+      expect(same(nested('<p class="a">one</p>'), nested('<p class="b">one</p>'))).toBe(false);
+      // Children appended to a template element by script are not its content, and are compared as well.
+      const scripted = body('<template><p>a</p></template>');
+      scripted.firstElementChild!.appendChild(scripted.ownerDocument.createElement('p'));
+      expect(_sameTreeForTest(scripted, body('<template><p>a</p></template>'), 1_000_000)).toBe(false);
+    });
+
+    it('cannot compare a node that is neither element, text nor comment, and says so by differing', () => {
+      const a = body('<p>x</p>');
+      const b = body('<p>x</p>');
+      for (const tree of [a, b]) {
+        const xml = new JSDOM('<r/>', { contentType: 'application/xml' }).window.document;
+        tree.appendChild(tree.ownerDocument.importNode(xml.createProcessingInstruction('target', 'data'), true));
+      }
+      expect(_sameTreeForTest(a, b, 1_000_000)).toBe(false);
+    });
+
+    it('stops at its work limit before it has read the rest', () => {
+      const long = `<p>${'x'.repeat(10_000)}</p>`;
+      expect(same(long, long)).toBe(true);
+      expect(_sameTreeForTest(body(long), body(long), 5_000)).toBe('bound');
+    });
   });
 });
