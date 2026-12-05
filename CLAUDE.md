@@ -541,11 +541,21 @@ are ignored. The controls preserve edits made during a save, distinguish
 unreadable settings from cached settings, and retain Retry focus through
 recovery. Use the shared `nm-input` treatment, not structural border tokens.
 
-**Retention sweeps (#1760).** `job_history` and **read** notifications are pruned
-under `job_history_retention_days` / `notifications_read_retention_days`
-(default 90, [7, 3650]); unread notifications are never deleted. The sweeps use
-the strict resolvers (a failed settings read skips the sweep; only an absent row
-falls back to env, then 90) and write one `RETENTION_PRUNED` row per run.
+**Retention sweeps (#1760, #2118).** `job_history` and **read** notifications
+use their strict 90-day windows ([7, 3650]); unread notifications never expire.
+`page_versions_retention_days` uses the same row → env → 90 cascade (invalid
+or empty is not off). Only confirmed `community` loader state permits age
+deletion; Enterprise, failed and unloaded states keep the count cap only.
+A failed setting read skips age only. Age is `GREATEST(synced_at, edited_at)`,
+with no floor, including Local overwrite snapshots; body-less Confluence rows
+are age-exempt, not count-exempt. Both limits protect baseline links and
+pending-intent pages. Discover advisory candidates, then re-decide under
+`inTransaction` and the lifecycle try-lock; only `freeze_busy` means skip.
+Lock available history rows before limiting, and recheck their timestamps,
+body presence and baseline links; changed inputs defer this statement only.
+Emit one `RETENTION_PRUNED` heartbeat including committed counts and `partial`
+on a later failure. Upgrade requires previous-release producers stopped and
+their database sessions ended, not an empty statement search.
 
 **Rate limits soft-fail (#1755).** `getRateLimits()` never rejects: on a failed
 or slow (> 1 s) settings read it serves the last loaded limits, else the

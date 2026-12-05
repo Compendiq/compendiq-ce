@@ -444,6 +444,46 @@ Compendiq uses BullMQ (Redis-backed) for reliable background job processing. Six
 - `webhook_deliveries_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Webhook delivery attempts retention** under Retention windows (below), or as `webhookDeliveriesRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_WEBHOOK_DELIVERIES_DAYS` when the row is absent): the daily `maintenance` retention sweep prunes `webhook_deliveries` attempt rows older than this, in batches of 10 000, and always emits a `RETENTION_PRUNED` heartbeat (zero-row runs included). Only attempts of finished deliveries (`webhook_outbox.status` `done`/`dead`) are pruned, because the delivery worker counts a pending item's ledger rows to pick its next attempt number. `webhook_outbox` rows are never deleted by this sweep.
 - `job_history_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Job history retention** under Retention windows (below), or as `jobHistoryRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_JOB_HISTORY_DAYS` only while the row is absent): the daily `maintenance` retention sweep deletes `job_history` rows older than this, in batches of 10 000, and always emits a `RETENTION_PRUNED` heartbeat (zero-row runs included). Every `job_history` row records a finished job (`completed` or `failed`), so age alone decides; no other table is touched. If the setting cannot be read, the sweep is skipped and logged instead of running with a default. **Upgrading deletes `job_history` rows older than 90 days at the first sweep unless you set the window first (see the upgrade paragraph below).**
 - `notifications_read_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Read notifications retention** under Retention windows (below), or as `notificationsReadRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_NOTIFICATIONS_READ_DAYS` only while the row is absent): the same sweep deletes notifications that have been read (`is_read = TRUE`) and are older than this, in batches of 10 000, with its own `RETENTION_PRUNED` heartbeat (zero-row runs included). **Unread notifications are never deleted, whatever their age**, and `notification_preferences` is untouched. If the setting cannot be read, the sweep is skipped and logged instead of running with a default. **Upgrading deletes read notifications older than 90 days at the first sweep unless you set the window first (see the upgrade paragraph below).**
+- `page_versions_retention_days` (default 90, whole days [7, 3650], env fallback `RETENTION_PAGE_VERSIONS_DAYS`): **Page version history retention** / `pageVersionsRetentionDays` in `GET`/`PUT /api/admin/settings`. Age is the later of when Compendiq stored the row (`synced_at`) and its provider edit time (`edited_at`), not time since its body was filled. Local overwrite snapshots expire irreversibly too; reusing an identical snapshot does not restart its clock. There is **no age floor**, even for a standalone page's only snapshot. Body-less Confluence list entries are age-exempt. The existing per-page count cap (`RETENTION_VERSIONS_MAX`, default 50, minimum 1) also applies; passing either limit is enough. Both rules protect baseline-linked snapshots and pages with any pending write intent. Batches lock up to 10 000 available rows per page, skipping busy pages/rows without waiting. Each run emits one `RETENTION_PRUNED` with committed totals, disjoint age/count counts (count takes precedence on overlap), busy-page count, window and cap; a later failure adds `partial: true` without losing earlier committed counts. An unreadable setting skips age only. Invalid, zero or empty stored values fall back to the environment, then 90; they do not turn age deletion off.
+
+**Upgrading to page-version age retention (#2118).** Before starting this
+release, stop **every previous-release backend process**, including its timers
+and BullMQ workers, and verify that no producer can reconnect or submit work.
+Drain any intermediary that can still submit previously accepted work too.
+Then, from a separate fresh operator connection, confirm the application's
+database role has no session left in `pg_stat_activity` other than your own:
+
+```sql
+SELECT pid, state, query
+FROM pg_stat_activity
+WHERE usename = 'your_application_role' AND pid <> pg_backend_pid();
+```
+
+Use the actual application role. If previous-release sessions cannot be told
+apart from other sessions, stop the whole application fleet and confirm the
+role has no session at all (except your operator connection if using that
+role). **Ambiguity keeps the maintenance hold.** A connected process that has
+not sent a visible statement, a blocked DELETE, and an idle session after
+rollback all keep the hold. A search for a visible previous-release
+`page_versions` DELETE is diagnostic only, never the release criterion.
+Nothing is cancelled automatically and the new backend does not wait for this
+precondition; its migration would wait behind a previous-release delete.
+Starting it earlier is unsupported: old sweeps can still prune a pending
+restore target or baseline snapshot. Already-pending restores keep the old
+behaviour: a previously pruned target can yield
+`intent_restore_target_unavailable`; draining is not a repair operation.
+Set `RETENTION_PAGE_VERSIONS_DAYS` **before the first upgraded sweep** if 90
+days is too short (a stored row wins; no migration seeds it). The first sweep
+can delete many snapshots and removed Local versions cannot be recovered.
+Confluence bodies can be fetched again only if Confluence still has them.
+Run the **same edition on every replica sharing a database**: package absence
+is a fact about one process, not the fleet.
+
+**Rolling updates — page-version history.** This release requires the offline
+producer-stop **and** database-session-end boundary above, not merely draining
+HTTP traffic or finding no running old DELETE. Do not start any upgraded
+replica until both conditions hold; stop the whole fleet if session ownership
+is ambiguous. This is a one-time operator precondition, not a startup gate.
 
 **Upgrading to the job history and read notification windows.** Migration 154
 seeds both windows at 90 days, so the first daily sweep after the upgrade
@@ -469,18 +509,25 @@ the daily sweep applies: **Admin access-denied audit retention**
 (`admin_access_denied_retention_days`, `ADMIN_ACCESS_DENIED` rows of
 `audit_log`), **Webhook delivery attempts retention**
 (`webhook_deliveries_retention_days`), **Job history retention**
-(`job_history_retention_days`) and **Read notifications retention**
-(`notifications_read_retention_days`). All take whole days from 7 to 3650;
+(`job_history_retention_days`), **Read notifications retention**
+(`notifications_read_retention_days`) and **Page version history retention**
+(`page_versions_retention_days`). All take whole days from 7 to 3650;
 an out-of-range or fractional value is rejected inline and cannot be saved.
 Each window has its own **Save** (or Enter in its field), which sends only
 that one setting, so saving one never changes another window or any other admin
 setting. A failed save keeps the typed value and shows the server's reason.
 If the settings cannot be read, the section says so and offers **Retry**
 instead of showing defaults. The section sits above, and is independent of,
-the Enterprise per-table policy matrix. The Retention tab itself is shown only
-under an Enterprise licence with the `data_retention_policies` feature; other
-deployments set these windows through `PUT /api/admin/settings` (or the env
-fallbacks while the rows are absent).
+the Enterprise per-table policy matrix, and is available in Community mode too.
+The page-version row reports process eligibility: `pageVersionsAgeRule` is
+`active` only on a confirmed Community process, not proof the last sweep
+succeeded. `inactive` names Enterprise, a failed Enterprise load, or an unknown
+edition (`pageVersionsAgeRuleReason`); the value is stored but not applied
+here. A missing field on an older backend means unsupported, not inactive or
+a default 90. Saving is confirmed only when PUT echoes the submitted value in
+`applied.pageVersionsRetentionDays`; an older pod's “No changes” is not success.
+Enterprise age archival has no coordination protocol with this CE deletion,
+so age deletion stays inactive there; the existing count cap still runs.
 
 ### LLM Request Queue
 

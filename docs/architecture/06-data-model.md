@@ -1525,9 +1525,19 @@ together, which matters most for #1114's query-side prefix.
   Confluence version so the next sync doesn't clobber the revert. A restore that
   stays local (a standalone page, or the caller's integration is off) applies
   the `PUT /pages/:id` authority, `userCanAccessPage` AND `userCanEditPage`,
-  both before the write and under the page fence. Retention
-  keeps the last `RETENTION_VERSIONS_MAX` (default 50) snapshots per page
-  (`data-retention-service.ts`).
+  both before the write and under the page fence. Retention deletes a snapshot
+  past either the per-page `RETENTION_VERSIONS_MAX` cap (default 50, minimum 1)
+  or the 90-day `page_versions_retention_days` window ([7, 3650], env fallback
+  `RETENTION_PAGE_VERSIONS_DAYS`). Age uses the later of `synced_at` and
+  `edited_at`; there is no age floor, including for Local snapshots.
+  Body-less Confluence rows are age-exempt. Both limits preserve baseline
+  links and pages with pending write intents. Advisory keyset discovery is
+  followed by a fresh READ COMMITTED decision under the page lifecycle
+  try-lock; available history rows are locked without waiting before limiting
+  each batch to 10 000. Changed timestamps/body presence defer that statement
+  only; the next batch decides afresh. Age runs only in confirmed Community
+  mode, never on an unloaded, failed or Enterprise loader. Unreadable settings
+  skip age only; the heartbeat records committed counts and partial failure.
 - **Confluence binding generation (migration 163, ee#354).**
   `pages.confluence_binding_generation` identifies the binding incarnation:
   a page keeps its primary key through relocation and rebinds, so equal ids do

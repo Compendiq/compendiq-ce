@@ -1519,9 +1519,11 @@ transient list (`busy`, `changed`) → hourly retries of exactly those owners
 (plus the daily pass when a too-large owner exists); an overflowing list →
 `waiting` with a 1 h → 24 h doubling backoff (the daily cadence when a
 too-large owner exists). `status` is never `done` while a page is over the D12
-limit. **Clearing a blocked page** means reducing its history (retention,
-`RETENTION_VERSIONS_MAX`) or raising the limit in code; the daily full pass
-re-examines it. An explicit restart before a stored, still-future re-check
+limit. **Clearing a blocked page** means reducing its history (the
+`page_versions_retention_days` window or `RETENTION_VERSIONS_MAX`) or raising
+the limit in code; the daily full pass re-examines it. Age has no history
+floor, but baseline-linked rows and pending-intent pages remain protected;
+body-less Confluence rows are age-exempt. An explicit restart before a stored, still-future re-check
 keeps it: a too-large checkpoint stores the earlier of that time and
 `passStartedAt + 24 h`, and the release keeps the earlier of it and its own
 next time, also after the restarted pass is interrupted. A trigger that is due
