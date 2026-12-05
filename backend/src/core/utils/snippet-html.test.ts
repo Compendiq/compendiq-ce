@@ -7,6 +7,7 @@ import {
   HEADLINE_OPTIONS_SQL,
   headlineNeedsAlternateSql,
   keywordHeadlineHtml,
+  restoredKeywordHeadlineHtml,
   takeCodePoints,
 } from './snippet-html.js';
 
@@ -91,6 +92,138 @@ describe('keywordHeadlineHtml with an alternate headline (#1964)', () => {
   ])('emits the primary headline escaped, with no mark, for %s', (_case, headline, alternate) => {
     expect(keywordHeadlineHtml(headline, alternate)).toBe(escapeSnippetHtml(headline));
     expect(keywordHeadlineHtml(headline, alternate)).not.toContain('<mark>');
+  });
+});
+
+describe('restoredKeywordHeadlineHtml (#2111)', () => {
+  /** Where PostgreSQL wrote one space for a tag, the projected passage holds this character. */
+  const SLOT = '\u0001';
+
+  it('puts a tag back as escaped text and keeps the marks of the headline', () => {
+    expect(restoredKeywordHeadlineHtml(`Use   for a ${S}line${E} break`, `Use ${SLOT} for a line break`, ['<br>'], [' br '], false)).toBe(
+      'Use &lt;br&gt; for a <mark>line</mark> break',
+    );
+  });
+
+  it('escapes every character of a restored tag, quotes and ampersands included', () => {
+    const tag = `<a href="x&y" title='q>r'>`;
+    expect(restoredKeywordHeadlineHtml(`${S}go${E}  now`, `go${SLOT} now`, [tag], null, false)).toBe(
+      '<mark>go</mark>&lt;a href=&quot;x&amp;y&quot; title=&#39;q&gt;r&#39;&gt; now',
+    );
+  });
+
+  it('shows authored <script> and <mark> tags as text', () => {
+    expect(
+      restoredKeywordHeadlineHtml(
+        `${S}Example${E}:  alert("x")  is blocked`,
+        `Example: ${SLOT}alert("x")${SLOT} is blocked`,
+        ['<script>', '</script>'],
+        null,
+        false,
+      ),
+    ).toBe('<mark>Example</mark>: &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; is blocked');
+    expect(
+      restoredKeywordHeadlineHtml(
+        `${S}Wrap${E} the term in  important  tags`,
+        `Wrap the term in ${SLOT}important${SLOT} tags`,
+        ['<mark>', '</mark>'],
+        [` ${S}mark${E} `, `  ${S}mark${E} `],
+        false,
+      ),
+    ).toBe('<mark>Wrap</mark> the term in &lt;mark&gt;important&lt;/mark&gt; tags');
+  });
+
+  it('restores a tag at the start and at the end of the passage', () => {
+    expect(restoredKeywordHeadlineHtml(` a ${S}b${E} `, `${SLOT}a b${SLOT}`, ['<i>', '</i>'], null, false)).toBe(
+      '&lt;i&gt;a <mark>b</mark>&lt;/i&gt;',
+    );
+  });
+
+  it('keeps characters outside the BMP around a tag slot intact', () => {
+    const face = '\u{1F642}';
+    expect(restoredKeywordHeadlineHtml(`${face} ${face}${S}end${E}`, `${face}${SLOT}${face}end`, ['<br>'], null, true)).toBe(
+      `${face}&lt;br&gt;${face}<mark>end</mark>`,
+    );
+    // Half of a surrogate pair is not the pair.
+    expect(restoredKeywordHeadlineHtml(`${face} x`, `\ud83d${SLOT}x`, ['<br>'], null, true)).toBeNull();
+  });
+
+  describe('marks inside a restored tag', () => {
+    const headline = `Use   for a ${S}line${E} break`;
+    const passage = `Use ${SLOT} for a line break`;
+
+    it('takes them from the tag headline for a positive query', () => {
+      expect(restoredKeywordHeadlineHtml(headline, passage, ['<br>'], [` ${S}br${E} `], true)).toBe(
+        'Use &lt;<mark>br</mark>&gt; for a <mark>line</mark> break',
+      );
+    });
+
+    it('never adds them for a query that is not positive', () => {
+      expect(restoredKeywordHeadlineHtml(headline, passage, ['<br>'], [` ${S}br${E} `], false)).toBe(
+        'Use &lt;br&gt; for a <mark>line</mark> break',
+      );
+    });
+
+    it('accepts the blanked slash of a closing tag and several marks in one tag', () => {
+      expect(
+        restoredKeywordHeadlineHtml('a   b', `a ${SLOT} b`, ['</line-break>'], [`  ${S}line${E}-${S}break${E} `], true),
+      ).toBe('a &lt;/<mark>line</mark>-<mark>break</mark>&gt; b');
+      expect(
+        restoredKeywordHeadlineHtml('a   b', `a ${SLOT} b`, ['<a b="c>d">'], [` a ${S}b${E}="c d" `], true),
+      ).toBe('a &lt;a <mark>b</mark>=&quot;c&gt;d&quot;&gt; b');
+    });
+
+    it('uses each tag with its own headline, and none where the headline is missing', () => {
+      expect(
+        restoredKeywordHeadlineHtml(
+          `a ${' '.repeat(3)} b`,
+          `a ${SLOT} ${SLOT} b`,
+          ['<br>', '<hr>'],
+          [null, ` ${S}hr${E} `],
+          true,
+        ),
+      ).toBe('a &lt;br&gt; &lt;<mark>hr</mark>&gt; b');
+      expect(restoredKeywordHeadlineHtml('a   b', `a ${SLOT} b`, ['<br>'], [], true)).toBe('a &lt;br&gt; b');
+      expect(restoredKeywordHeadlineHtml('a   b', `a ${SLOT} b`, ['<br>'], null, true)).toBe('a &lt;br&gt; b');
+    });
+
+    it.each([
+      ['a character that differs from the tag', '<br>', ` ${S}bx${E} `],
+      ['a space where the tag has an ordinary character', '<br>', ` ${S}b${E}  `],
+      ['a space where the tag has a slash that was not blanked', '<a/b>', ` a ${S}b${E} `],
+      ['text longer than the tag', '<br>', ` ${S}br${E}  `],
+      ['text shorter than the tag', '<br>', ` ${S}br${E}`],
+      ['a nested start', '<br>', ` ${S}b${S}r${E} `],
+      ['a stop with no open mark', '<br>', ` br${E} `],
+      ['a mark still open at the end', '<br>', ` ${S}br `],
+      ['a compound word repeated by HighlightAll', '<br>', ` ${S}br${E}${S}br${E} `],
+    ])('restores the tag without marks for %s', (_case, tag, tagHeadline) => {
+      expect(restoredKeywordHeadlineHtml('a   b', `a ${SLOT} b`, [tag], [tagHeadline], true)).toBe(
+        `a ${escapeSnippetHtml(tag)} b`,
+      );
+    });
+  });
+
+  it.each([
+    ['a nested start', `${S}a${S}b${E} `, `ab${SLOT}`, ['<br>']],
+    ['a stop with no open mark', `a${E}  b`, `a${SLOT} b`, ['<br>']],
+    ['a mark still open at the end', `a ${S}b`, `a${SLOT}b`, ['<br>']],
+    ['a character that differs from the passage', 'a   c', `a ${SLOT} b`, ['<br>']],
+    ['a tag slot where the headline has no space', 'a x b', `a ${SLOT} b`, ['<br>']],
+    ['a tag slot inside an open mark', `${S}a b${E}`, `a${SLOT}b`, ['<br>']],
+    ['a tag slot with no tag left', `a ${' '.repeat(3)} b`, `a ${SLOT} ${SLOT} b`, ['<br>']],
+    ['a tag that no slot consumes', 'a   b', `a ${SLOT} b`, ['<br>', '<hr>']],
+    ['a headline longer than the passage', 'a   b c', `a ${SLOT} b`, ['<br>']],
+    ['a passage longer than the headline', 'a   b', `a ${SLOT} b c`, ['<br>']],
+  ])('returns null for %s', (_case, headline, passage, tags) => {
+    expect(restoredKeywordHeadlineHtml(headline, passage, tags, null, true)).toBeNull();
+  });
+
+  it('renders a passage without tags exactly as keywordHeadlineHtml does', () => {
+    const headline = `It's "quoted" & ${S}done${E}`;
+    expect(restoredKeywordHeadlineHtml(headline, `It's "quoted" & done`, [], null, true)).toBe(
+      keywordHeadlineHtml(headline, null),
+    );
   });
 });
 
