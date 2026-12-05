@@ -4,9 +4,11 @@ import {
   AiPolicyConflictSchema,
   AiPolicyDeniedSchema,
   AiPolicyLabelConflictSchema,
+  PageEditBaseSchema,
   UpdatePageSchema,
   type AiPolicy,
   type AiPolicyFilter,
+  type PageEditBase,
   type PageIcon,
   type PageLifecycleState,
   type SettablePageIcon,
@@ -102,6 +104,19 @@ export interface PageDetail extends PageSummary, Partial<PageLifecycleState>, Pa
   /** An unpublished draft exists beside the published body (standalone pages). */
   hasDraft?: boolean;
   draftUpdatedAt?: string | null;
+  /**
+   * #2175: the server's token for the `title` and `bodyHtml` in this same
+   * object, sent back with a save so an inbound write that kept `version` is
+   * still refused. Absent on a server that predates it. Read it only through
+   * `pageEditBaseState`, which validates it and honours the marker below.
+   */
+  editBase?: PageEditBase;
+  /**
+   * Client-only, never sent by the server (#2175): an optimistic save replaced
+   * this entry's title or body, so no base describes them until the next
+   * detail read replaces the whole entry.
+   */
+  editBaseUnconfirmed?: true;
 }
 
 interface PaginatedPages {
@@ -287,37 +302,110 @@ export function useCreatePage() {
 }
 
 /**
+ * #2175: what a detail read, a save reply or an editing session knows about
+ * the content a save would be based on.
+ * - `unprotected`: the server sent no `editBase` (it predates the field); the
+ *   version fence alone applies, as before.
+ * - `protected`: a valid base that describes the title and body it came with.
+ * - `unconfirmed`: a base was expected but none describes the content at hand
+ *   (malformed value, optimistic cache entry, own save without a successor).
+ *   Nothing may issue a content PUT from it; only a fresh detail read ends it.
+ */
+export type PageEditBaseState =
+  | { status: 'unprotected' }
+  | { status: 'protected'; base: PageEditBase }
+  | { status: 'unconfirmed' };
+
+const UNPROTECTED_EDIT_BASE: PageEditBaseState = { status: 'unprotected' };
+export const UNCONFIRMED_EDIT_BASE: PageEditBaseState = { status: 'unconfirmed' };
+
+function readEditBase(holder: unknown): PageEditBaseState {
+  if (typeof holder !== 'object' || holder === null || !('editBase' in holder) || holder.editBase === undefined) {
+    return UNPROTECTED_EDIT_BASE;
+  }
+  const parsed = PageEditBaseSchema.safeParse(holder.editBase);
+  return parsed.success ? { status: 'protected', base: parsed.data } : UNCONFIRMED_EDIT_BASE;
+}
+
+/** The content base a cached page detail offers to an edit that starts from it. */
+export function pageEditBaseState(page: object): PageEditBaseState {
+  return 'editBaseUnconfirmed' in page && page.editBaseUnconfirmed === true
+    ? UNCONFIRMED_EDIT_BASE
+    : readEditBase(page);
+}
+
+/**
+ * The base of an editing session after its own successful content PUT. The
+ * base it sent described the content before that write and must not be used
+ * again: a reply without a valid successor leaves a protected session
+ * unconfirmed, never back on its old base and never unprotected.
+ */
+export function editBaseAfterSave(sent: PageEditBaseState, reply: PageEditBaseState): PageEditBaseState {
+  if (reply.status !== 'unprotected') return reply;
+  return sent.status === 'protected' ? UNCONFIRMED_EDIT_BASE : sent;
+}
+
+/**
+ * A 2xx `PUT /pages/:id` whose reply names no usable version: the write may
+ * have landed, and this tab cannot tell what it wrote.
+ */
+export class PageSaveUnconfirmedError extends Error {
+  constructor() {
+    super('The server did not confirm which version was saved. Reload the page before saving again.');
+    this.name = 'PageSaveUnconfirmedError';
+  }
+}
+
+/**
  * A successful `PUT /pages/:id` answers the version the row now has. The page
  * editor sends it back as the next Save's optimistic-concurrency base (#1746),
  * so it must satisfy the request contract that carries it: a positive integer.
  */
 const SavedPageVersionSchema = UpdatePageSchema.pick({ version: true }).required();
 
+/** What a confirmed save tells the editing session that sent it. */
+export interface SavedPage {
+  version: number;
+  /** The reply's successor base; `unprotected` when the reply carried none. */
+  editBase: PageEditBaseState;
+}
+
 export function useUpdatePage() {
   const queryClient = useQueryClient();
   const { markComplete } = useOnboardingActions();
   return useMutation({
-    mutationFn: async ({ id, ...data }: { id: string; title: string; bodyHtml: string; version?: number }) => {
-      const saved = SavedPageVersionSchema.safeParse(await apiFetch(`/pages/${id}`, {
+    mutationFn: async ({ id, ...data }: {
+      id: string; title: string; bodyHtml: string; version?: number; editBase?: PageEditBase;
+    }): Promise<SavedPage> => {
+      const reply: unknown = await apiFetch(`/pages/${id}`, {
         method: 'PUT',
         body: JSON.stringify(data),
-      }));
+      });
+      const saved = SavedPageVersionSchema.safeParse(reply);
       // Without a usable version this tab cannot tell what it wrote: report the
       // save as unconfirmed instead of guessing the next base.
-      if (!saved.success) {
-        throw new Error('The server did not confirm which version was saved. Reload the page before saving again.');
-      }
-      return saved.data;
+      if (!saved.success) throw new PageSaveUnconfirmedError();
+      // The reply's `editBase` describes what the server stored, which a
+      // Confluence save may have normalized: it is for the session that sent
+      // the write, never for the cache entry below (#2175).
+      return { version: saved.data.version, editBase: readEditBase(reply) };
     },
     onMutate: async ({ id, title, bodyHtml }) => {
       await queryClient.cancelQueries({ queryKey: ['pages', id] });
       const previous = queryClient.getQueryData<PageDetail>(['pages', id]);
+      // The submitted title and body are not server evidence, and the entry's
+      // `editBase` describes the content they replace. Until the refetch in
+      // `onSettled` delivers a detail read, nothing may base a save on this
+      // entry (#2175). A failed refetch leaves it unconfirmed.
       queryClient.setQueryData<PageDetail>(['pages', id], (old) =>
-        old ? { ...old, title, bodyHtml } : old,
+        old ? { ...old, title, bodyHtml, editBase: undefined, editBaseUnconfirmed: true } : old,
       );
       return { previous };
     },
     onError: (_err, variables, context) => {
+      // Back to exactly the entry the server last described (or one that was
+      // already unconfirmed): its title, body and base still belong together,
+      // and if the write landed after all its version refuses a save.
       if (context?.previous) {
         queryClient.setQueryData(['pages', variables.id], context.previous);
       }

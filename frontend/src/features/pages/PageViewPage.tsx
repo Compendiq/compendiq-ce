@@ -20,7 +20,13 @@ import {
   useUpdatePageIcon,
   useUploadPageIcon,
   describeAiPolicyRefusal,
+  editBaseAfterSave,
+  pageEditBaseState,
+  PageSaveUnconfirmedError,
+  UNCONFIRMED_EDIT_BASE,
   type AiPolicyRefusal,
+  type PageEditBaseState,
+  type SavedPage,
 } from '../../shared/hooks/use-pages';
 
 /**
@@ -310,6 +316,15 @@ export function PageViewPage() {
   // stale draft onto someone else's version. 0 = no session; no page has
   // version 0 and UpdatePageSchema refuses it, so an unset base fails closed.
   const editBaseVersionRef = useRef(0);
+  // #2175: the content base of the same session, sent beside the version so
+  // an inbound write that kept `version` is refused too. Seeded at the same
+  // three sites from the detail that seeds the editor, and replaced only by
+  // this session's own successful PUT, whose reply names the successor. An
+  // `unconfirmed` base sends no content PUT at all: the base before the
+  // session's own write must never be reused, and a missing successor is not
+  // an old server. Only a new session (Reload, then one of the seed sites)
+  // ends it. No session = unconfirmed, so an unset base fails closed.
+  const editBaseRef = useRef<PageEditBaseState>(UNCONFIRMED_EDIT_BASE);
   // State-backed pending flags update on the next render, which leaves a
   // same-tick Ctrl/Cmd+S window. Claim the ref synchronously so every entry
   // path shares one flight, including draw.io draining and collab commit; keep
@@ -709,6 +724,7 @@ export function PageViewPage() {
     }
     editSessionRef.current += 1;
     editBaseVersionRef.current = page.version;
+    editBaseRef.current = pageEditBaseState(page);
     setEditingBlocked(false);
     setSessionLifecycleRevision(page.lifecycleRevision);
     captureScrollOffset();
@@ -744,6 +760,7 @@ export function PageViewPage() {
     // and the title must describe that same version (#1746).
     if (page) {
       editBaseVersionRef.current = page.version;
+      editBaseRef.current = pageEditBaseState(page);
       setEditTitle(page.title);
     }
     setEditHtml(pendingDraft);
@@ -760,6 +777,7 @@ export function PageViewPage() {
     captureScrollOffset();
     if (!page) return;
     editBaseVersionRef.current = page.version;
+    editBaseRef.current = pageEditBaseState(page);
     setEditTitle(page.title);
     setEditHtml(page.bodyHtml);
     seedLabelSession(page.labels ?? []);
@@ -986,6 +1004,22 @@ export function PageViewPage() {
     heading.focus();
   }, []);
 
+  // The one notice for a save whose base is stale or cannot be confirmed:
+  // Reload leaves edit mode with the local draft kept, and the next session
+  // (Restore draft or Edit published version) starts from a fresh detail.
+  const showVersionConflictNotice = useCallback(() => {
+    toast.error('Version conflict detected.', {
+      action: {
+        label: 'Reload',
+        onClick: () => {
+          queryClient.invalidateQueries({ queryKey: ['pages', id] });
+          setEditing(false);
+        },
+      },
+      duration: 10_000,
+    });
+  }, [id, queryClient]);
+
   const handleSave = useCallback(async () => {
     if (!id || !page || saveInFlightRef.current) return;
     if (saveBlocked) {
@@ -1028,6 +1062,13 @@ export function PageViewPage() {
         pushedToConfluence = result.pushedToConfluence === true;
         setConfluenceModified(null);
       } else {
+        const base = editBaseRef.current;
+        if (base.status === 'unconfirmed') {
+          // #2175: nothing describes the content this session is based on, so
+          // no PUT is sent, before any diagram is uploaded either.
+          showVersionConflictNotice();
+          return;
+        }
         const drain = await drainPendingDrawioDiagrams(editorInstance, {
           attachmentPageId: page.confluenceId ?? id,
           pageSource: page.confluenceId ? 'confluence' : 'standalone',
@@ -1039,15 +1080,31 @@ export function PageViewPage() {
           return;
         }
         const bodyToSave = editorInstance.getHTML();
-        const saved = await updateMutation.mutateAsync({
-          id,
-          title: editTitle,
-          bodyHtml: bodyToSave,
-          version: editBaseVersionRef.current,
-        });
+        let saved: SavedPage;
+        try {
+          saved = await updateMutation.mutateAsync({
+            id,
+            title: editTitle,
+            bodyHtml: bodyToSave,
+            version: editBaseVersionRef.current,
+            ...(base.status === 'protected' ? { editBase: base.base } : {}),
+          });
+        } catch (saveError) {
+          // A 2xx without a usable version may have written: a protected
+          // session then has no base that describes the page (#2175).
+          if (saveError instanceof PageSaveUnconfirmedError && base.status === 'protected'
+              && editSessionRef.current === session) {
+            editBaseRef.current = UNCONFIRMED_EDIT_BASE;
+          }
+          throw saveError;
+        }
         // This session's own write is its new base: a Save that stays open
-        // (a refused label write below) must not 409 against it (#1746).
-        if (editSessionRef.current === session) editBaseVersionRef.current = saved.version;
+        // (a refused label write below) must not 409 against it (#1746), and
+        // never reuses the base from before that write (#2175).
+        if (editSessionRef.current === session) {
+          editBaseVersionRef.current = saved.version;
+          editBaseRef.current = editBaseAfterSave(base, saved.editBase);
+        }
       }
       if (editSessionRef.current !== session) return;
       let committedLabels: string[] | null = null;
@@ -1161,16 +1218,7 @@ export function PageViewPage() {
       }
       const message = error instanceof Error ? error.message : 'Failed to save page.';
       if (message.includes('modified since you loaded')) {
-        toast.error('Version conflict detected.', {
-          action: {
-            label: 'Reload',
-            onClick: () => {
-              queryClient.invalidateQueries({ queryKey: ['pages', id] });
-              setEditing(false);
-            },
-          },
-          duration: 10_000,
-        });
+        showVersionConflictNotice();
       } else {
         toast.error(message);
       }
@@ -1178,7 +1226,7 @@ export function PageViewPage() {
       saveInFlightRef.current = false;
       setSaveInFlight(false);
     }
-  }, [collab.ydoc, collabLive, declareCommitUnknown, draftKey, editTitle, editing, editorInstance, id, labelsMutation, page, queryClient, readOnlyReasonOf, saveBlocked, seedLabelSession, sessionLifecycleRevision, updateDraftLabels, updateMutation]);
+  }, [collab.ydoc, collabLive, declareCommitUnknown, draftKey, editTitle, editing, editorInstance, id, labelsMutation, page, queryClient, readOnlyReasonOf, saveBlocked, seedLabelSession, sessionLifecycleRevision, showVersionConflictNotice, updateDraftLabels, updateMutation]);
 
   // Draw.io inline editing handlers
   const handleEditDiagram = useCallback(async (diagramName: string) => {

@@ -11,6 +11,7 @@ import { apiFetch } from '../../../shared/lib/api';
 import { Button } from '../../../shared/components/Button';
 import { toast } from 'sonner';
 import { useAutoGrowTextarea } from '../../../shared/hooks/use-auto-grow-textarea';
+import { pageEditBaseState } from '../../../shared/hooks/use-pages';
 import { useArticleViewStore } from '../../../stores/article-view-store';
 import { AssistantAttachmentsScope, useAssistantAttachments } from '../AssistantAttachments';
 
@@ -86,6 +87,15 @@ export function DiagramPreview() {
 
   const handleInsertDiagram = useCallback(async () => {
     if (!diagramCode || !page || !pageId || isInsertingDiagram || editing) return;
+    // #2175: the cached detail's base travels with its version. An entry whose
+    // body no base describes (an optimistic save not yet re-read) sends no
+    // PUT; the refetch requested here is what makes the next attempt possible.
+    const base = pageEditBaseState(page);
+    if (base.status === 'unconfirmed') {
+      void queryClient.invalidateQueries({ queryKey: ['pages', pageId] });
+      toast.error('Page has been modified since you loaded it. Please refresh and try again.');
+      return;
+    }
     setIsInsertingDiagram(true);
     try {
       const diagramHtml = `\n<pre><code class="language-mermaid">${escapeHtml(diagramCode)}</code></pre>\n`;
@@ -96,6 +106,7 @@ export function DiagramPreview() {
           title: page.title,
           bodyHtml: updatedHtml,
           version: page.version,
+          ...(base.status === 'protected' ? { editBase: base.base } : {}),
         }),
       });
       toast.success('Diagram inserted into page');
