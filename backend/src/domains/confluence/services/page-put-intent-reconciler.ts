@@ -468,10 +468,12 @@ export async function publishConfluencePagePut(
     // evidence first. An intent that records neither takes the path it
     // always took. A pin can be missing only by operator action: then an
     // as-saved restore is accepted if the live row still derives the exact
-    // reserved bytes, and nothing else is.
+    // reserved bytes, and nothing else is. Only those two paths read the
+    // live row's inputs: its task shape is a parse of the whole live body,
+    // which a pinned replay must not pay for under the page lock.
     const features = publication.derivationFeatures;
     const recovers = features.has('restore-carriers');
-    let inputs: RestoreDerivationInputs = restoreDerivationInputs(page);
+    let pinnedInputs: RestoreDerivationInputs | null = null;
     let targetHtml = target.body_html;
     let unreproducible: 'intent_restore_target_changed' | 'intent_restore_evidence_unavailable' = 'intent_restore_target_changed';
     if (features.has('pinned-inputs')) {
@@ -485,7 +487,7 @@ export async function publishConfluencePagePut(
         if (recovers) throw restoreEvidenceUnavailable();
         unreproducible = 'intent_restore_evidence_unavailable';
       } else {
-        inputs = { previousStorage: pin.previous_storage, legacyTasks: pin.legacy_tasks };
+        pinnedInputs = { previousStorage: pin.previous_storage, legacyTasks: pin.legacy_tasks };
         if (recovers) {
           if (pin.evidence_storage === null) throw restoreEvidenceUnavailable();
           targetHtml = reconcileRestoreCarriers({
@@ -498,6 +500,7 @@ export async function publishConfluencePagePut(
         }
       }
     }
+    const inputs = pinnedInputs ?? restoreDerivationInputs(page);
     const notReproduced = (): PageWriteError => (unreproducible === 'intent_restore_evidence_unavailable'
       ? restoreEvidenceUnavailable()
       : new PageWriteError(

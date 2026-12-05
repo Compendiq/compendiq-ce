@@ -9,10 +9,11 @@
  * dispatched intent whose request died before its answer was recorded, as the
  * harness seeds it, and is recovered by an operator.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { query } from '../../../core/db/postgres.js';
 import { reconcileRestoreCarriers } from '../../../core/services/confluence-carrier-recovery.js';
-import { _setForwardDerivationStepForTest } from '../../../core/services/content-converter.js';
+import { _setForwardDerivationStepForTest, hasOnlyUncarriedTasks } from '../../../core/services/content-converter.js';
+import type * as ContentConverter from '../../../core/services/content-converter.js';
 import { LEGACY_CARRIER_FIXTURES as LEGACY } from '../../../core/services/__fixtures__/confluence-carrier-legacy.js';
 import {
   ALL_STORAGE_DERIVATION_FEATURES,
@@ -58,6 +59,13 @@ function recoveredStorage(
 
 const asSavedStorage = (features: StorageDerivationFeatures): string =>
   deriveVersionRestoreStorage(TARGET, { body_storage: LIVE.previousStorage, body_html: LIVE.storedBodyHtml }, features);
+
+// The task shape of a live row is a parse of its whole body. The real function runs; the cases below read which
+// bodies it was asked about.
+vi.mock('../../../core/services/content-converter.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof ContentConverter>();
+  return { ...actual, hasOnlyUncarriedTasks: vi.fn(actual.hasOnlyUncarriedTasks) };
+});
 
 describe.skipIf(!restoreDerivationStackAvailable)('replay of a restore from its pinned inputs (#2146)', () => {
   const harness = useRestoreDerivationHarness();
@@ -266,6 +274,64 @@ describe.skipIf(!restoreDerivationStackAvailable)('replay of a restore from its 
         [seeded.intentId, LIVE.previousStorage, EVIDENCE, harness.destinationId],
       );
       await expectRestoreFenced(harness, seeded, 'intent_restore_target_changed');
+    });
+  });
+
+  describe('the live row’s task shape is parsed only where the live row is the input (review C06)', () => {
+    // The live body by the time the recovery runs: a task list whose items carry no id, the shape that makes the
+    // derivation parse it, beside storage that holds the ids Confluence has.
+    const LIVE_TASKS_HTML = '<ul data-type="taskList"><li data-type="taskItem" data-checked="false">Live task</li></ul>';
+    const LIVE_TASKS = {
+      previousStorage: '<ac:task-list><ac:task><ac:task-id>424242</ac:task-id><ac:task-status>incomplete</ac:task-status>'
+        + '<ac:task-body>Live task</ac:task-body></ac:task></ac:task-list>',
+      storedBodyHtml: LIVE_TASKS_HTML,
+    };
+    /** What the restore pinned when it was reserved: the row as it was then, without tasks. */
+    const PINNED = { previousStorage: LIVE.previousStorage, legacyTasks: false };
+    const taskShapeReads = (): unknown[] => vi.mocked(hasOnlyUncarriedTasks).mock.calls.map(([html]) => html);
+
+    it.each([
+      ['sent as saved', AS_SAVED, () => asSavedStorage(AS_SAVED_RESTORE_DERIVATION_FEATURES), {}],
+      ['with recovered carriers', RECOVERED, () => recoveredStorage(), { evidenceStorage: EVIDENCE }],
+    ] as const)('a restore %s whose pin is present is published without parsing the live body', async (_name, recorded, storage, evidence) => {
+      const reserved = storage();
+      const seeded = await harness.seedRestore({
+        ...LIVE_TASKS, targetHtml: TARGET, reservedStorage: reserved, recordedFeatures: recorded, pin: { ...PINNED, ...evidence },
+      });
+      vi.mocked(hasOnlyUncarriedTasks).mockClear();
+
+      await expectRestoreRecoveredOnce(harness, seeded, reserved);
+
+      expect(taskShapeReads()).toEqual([]);
+    });
+
+    it('a restore reserved before the feature still derives from the live row, task shape included', async () => {
+      const features = withFeatures(...PREVIOUS);
+      const reserved = deriveVersionRestoreStorage(
+        TARGET, { body_storage: LIVE_TASKS.previousStorage, body_html: LIVE_TASKS_HTML }, features,
+      );
+      const seeded = await harness.seedRestore({
+        ...LIVE_TASKS, targetHtml: TARGET, reservedStorage: reserved, recordedFeatures: PREVIOUS,
+      });
+      vi.mocked(hasOnlyUncarriedTasks).mockClear();
+
+      await expectRestoreRecoveredOnce(harness, seeded, reserved);
+
+      expect(taskShapeReads()).toEqual([LIVE_TASKS_HTML]);
+    });
+
+    it('an as-saved restore whose pin is missing still derives from the live row, task shape included', async () => {
+      const reserved = deriveVersionRestoreStorage(
+        TARGET, { body_storage: LIVE_TASKS.previousStorage, body_html: LIVE_TASKS_HTML }, AS_SAVED_RESTORE_DERIVATION_FEATURES,
+      );
+      const seeded = await harness.seedRestore({
+        ...LIVE_TASKS, targetHtml: TARGET, reservedStorage: reserved, recordedFeatures: AS_SAVED, pin: null,
+      });
+      vi.mocked(hasOnlyUncarriedTasks).mockClear();
+
+      await expectRestoreRecoveredOnce(harness, seeded, reserved);
+
+      expect(taskShapeReads()).toEqual([LIVE_TASKS_HTML]);
     });
   });
 
