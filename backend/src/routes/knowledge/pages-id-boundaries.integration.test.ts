@@ -469,7 +469,14 @@ describe('#1739 real page-ID route boundaries', () => {
         expect(response.json()).toMatchObject({ id: String(page.id), confluenceId: page.confluence_id, title: 'ID target', bodyHtml: before.body_html, version: before.version });
         break;
       case 'L02':
-        expect(response.json()).toEqual({ id: page.id, title: 'Updated', version: 2, source: 'confluence' });
+        expect(response.json()).toEqual({
+          id: page.id, title: 'Updated', version: 2, source: 'confluence',
+          // #2175: the base of the next save describes the row as written.
+          editBase: {
+            contentRevision: after!.content_revision,
+            contentDigest: createHash('sha256').update('Updated\0<p>Updated</p>').digest('hex'),
+          },
+        });
         expect(after).toMatchObject({ title: 'Updated', body_html: '<p>Updated</p>', version: 2, confluence_id: page.confluence_id });
         break;
       case 'L03':
