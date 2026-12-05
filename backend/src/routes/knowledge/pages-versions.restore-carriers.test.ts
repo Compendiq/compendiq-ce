@@ -11,8 +11,9 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
+import pino from 'pino';
 import sensible from '@fastify/sensible';
 import * as Y from 'yjs';
 import { createClient, type RedisClientType } from 'redis';
@@ -23,7 +24,8 @@ import * as enterpriseLoader from '../../core/enterprise/loader.js';
 import { runPageVersionsRetention } from '../../core/services/data-retention-service.js';
 import { setRedisClient } from '../../core/services/redis-cache.js';
 import { encryptPat } from '../../core/utils/crypto.js';
-import { logger } from '../../core/utils/logger.js';
+import { logger, PINO_REDACT_PATHS } from '../../core/utils/logger.js';
+import { generateAccessToken } from '../../core/plugins/auth.js';
 import { confluenceToHtml } from '../../core/services/content-converter.js';
 import { LEGACY_CARRIER_FIXTURES as LEGACY } from '../../core/services/__fixtures__/confluence-carrier-legacy.js';
 import {
@@ -371,7 +373,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
   /** Everything a restore may have written about `SENTINEL`: log lines, the audit row, the effect and the answer. */
   async function expectSentinelUnexposed(pageId: number, responseBody: string, logged: unknown[][]): Promise<void> {
     expect(responseBody).not.toContain(SENTINEL);
-    expect(JSON.stringify(logged)).not.toContain(SENTINEL);
+    expect(productionLogText(logged)).not.toContain(SENTINEL);
     expect(JSON.stringify(await restoreAudit(pageId))).not.toContain(SENTINEL);
     expect(JSON.stringify((await intents(pageId)).map((intent) => intent.effect))).not.toContain(SENTINEL);
   }
@@ -382,6 +384,15 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       vi.spyOn(logger, level).mockImplementation((...args: unknown[]) => { lines.push(args); });
     }
     return lines;
+  }
+
+  /** The captured lines as the production logger writes them: pino's own error serializer and redaction. */
+  function productionLogText(lines: unknown[][]): string {
+    const written: string[] = [];
+    const production = pino({ redact: { paths: [...PINO_REDACT_PATHS] } }, { write: (line: string) => { written.push(line); } });
+    const write: (...args: unknown[]) => void = production.error.bind(production);
+    for (const line of lines) write(...line);
+    return written.join('');
   }
 
 
@@ -865,24 +876,64 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       const failures = logged.filter((line) => line[1] === 'Version restore could not pin its derivation inputs');
       expect(failures).toHaveLength(3);
       expect(failures[0]![0]).toEqual({ pageId, reason: 'restore_pin_write_failed', sqlState: '23514' });
-      expect(JSON.stringify(logged)).not.toContain(SENTINEL);
+      expect(productionLogText(logged)).not.toContain(SENTINEL);
 
       // The page is not left reserved: the same restore succeeds once the pin can be written.
       const retried = await restore(pageId, 3, 'confluence', 4);
       expect(retried.statusCode, retried.body).toBe(200);
     });
 
-    it('keeps the local reservation after a COMMIT that failed: its outcome is not known to be a rollback', async () => {
-      const pageId = await seedLegacyHistory('commit-failed');
+    it('reports a COMMIT that failed as one fixed failure and keeps the local reservation: the database error, which holds the pinned row, reaches no log, no error record and no answer', async () => {
+      const pageId = await seedLegacyHistory('commit-failed', { v4: codeStorage(SENTINEL) });
       const known = new Set(Object.keys(_localIntentEntriesForTest().effects));
+      // The real application: its error handler writes the production log line and the error record. Loaded here,
+      // like the routes above, after the hoisted block set the attachment root the route graph reads at module load.
+      const { buildApp } = await import('../../app.js');
+      const production = await buildApp();
+      onTestFinished(async () => {
+        await production.close();
+        // The application installed its own Redis client for the process and closed it; the file's client is back.
+        setRedisClient(redis);
+      });
+      const token = await generateAccessToken({ sub: actorId, username: `restore-carriers-actor-${sequence}`, role: 'user' });
+      const logged = captureLogs();
 
-      const response = await withPinTrigger('commit', () => restore(pageId, 3, 'confluence', 4));
+      const response = await withPinTrigger('commit', () => production.inject({
+        method: 'POST',
+        url: `/api/pages/${pageId}/versions/3/restore?source=confluence`,
+        headers: { authorization: `Bearer ${token}` },
+        payload: { version: 4 },
+      }));
 
       expect(response.statusCode, response.body).toBe(500);
+      expect(response.json()).toMatchObject({ message: 'Internal Server Error', statusCode: 500 });
       expect(confluence.sent('PUT')).toEqual([]);
+      // Its outcome is not known to be a rollback, so the process keeps what it reserved.
       const added = Object.entries(_localIntentEntriesForTest().effects).filter(([id]) => !known.has(id));
       expect(added.map(([, state]) => state)).toEqual(['reserved_uncommitted']);
       expect(_localIntentEntriesForTest().recoveryModes).toContain(added[0]![0]);
+
+      // What production reported: every log line as the logger writes it, the error record and the answer.
+      const tracked = await vi.waitFor(async () => {
+        const records = await query<{ error_type: string; message: string; stack: string | null; context: unknown }>(
+          'SELECT error_type, message, stack, context FROM error_log',
+        );
+        expect(records.rows).toHaveLength(1);
+        return records.rows;
+      });
+      const reported = [productionLogText(logged), JSON.stringify(tracked), response.body].join('\n');
+      for (const hidden of [SENTINEL, 'refused pin holding']) expect(reported).not.toContain(hidden);
+
+      // The route's line names the failure class and the SQLSTATE of the deferred trigger; the error handler's
+      // line and the error record hold the fixed failure in place of the database error.
+      const UNKNOWN = 'Version restore reservation has an unknown commit outcome';
+      expect(logged.filter((line) => line[1] === UNKNOWN)).toEqual([
+        [{ pageId, reason: 'restore_reservation_commit_unknown', sqlState: '23514' }, UNKNOWN],
+      ]);
+      expect(logged.filter((line) => line[1] === 'Request error')).toEqual([
+        [{ err: expect.objectContaining({ message: UNKNOWN, statusCode: 500 }) }, 'Request error'],
+      ]);
+      expect(tracked[0]!.message).toBe(UNKNOWN);
     });
   });
 

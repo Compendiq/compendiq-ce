@@ -289,6 +289,9 @@ function sqlStateOf(error: unknown): string {
   return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : 'unknown';
 }
 
+/** The fixed failure of a reservation whose COMMIT failed: it replaces the database error wherever it is reported. */
+const RESTORE_RESERVATION_UNKNOWN_MESSAGE = 'Version restore reservation has an unknown commit outcome';
+
 export async function pagesVersionRoutes(fastify: FastifyInstance) {
   registerConfluencePagePutIntentReconcilers();
   fastify.addHook('onRequest', fastify.authenticate);
@@ -791,6 +794,17 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
             'Version restore could not pin its derivation inputs',
           );
           throw fastify.httpErrors.serviceUnavailable('The restore could not be prepared. Nothing was changed; try again.');
+        }
+        if (commitMayHaveBeenSent) {
+          // A deferred constraint or trigger reports at COMMIT, and its error
+          // can hold the pinned row as the INSERT's does. Whether the intent
+          // exists is not known here, so the failure claims neither a
+          // rollback nor a retry and carries the SQLSTATE only.
+          logger.error(
+            { pageId: ctx.id, reason: 'restore_reservation_commit_unknown', sqlState: sqlStateOf(error) },
+            RESTORE_RESERVATION_UNKNOWN_MESSAGE,
+          );
+          throw fastify.httpErrors.internalServerError(RESTORE_RESERVATION_UNKNOWN_MESSAGE);
         }
         throw error;
       }

@@ -1,7 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import pino from 'pino';
 import type { PoolClient } from 'pg';
 import { setupTestDb, teardownTestDb, truncateAllTables, isDbAvailable } from '../../test-db-helper.js';
 import { getPool, query } from '../db/postgres.js';
+import { logger, PINO_REDACT_PATHS } from '../utils/logger.js';
 import {
   coResidentStorageDigest,
   fillVersionBody,
@@ -321,6 +323,46 @@ describe.skipIf(!dbAvailable)('snapshot storage digest (#2146)', () => {
     await saveVersionSnapshotByPageId(pageId, 8, 'Synced', HTML, 'Intro', 'confluence');
     expect(await digestOf(pageId, 'local', 4)).toBeNull();
     for (const version of [5, 6, 7, 8]) expect(await digestOf(pageId, 'confluence', version)).toBeNull();
+  });
+
+  it('a snapshot the database refuses is logged with its SQLSTATE only: the failing row stays out of the production log', async () => {
+    const BODY = '<p>SENTINEL-2146</p>';
+    const pageId = await seedConfluencePage({ html: BODY });
+    // A row-bearing failure: PostgreSQL's detail of a CHECK violation is the row, its body and storage digest included.
+    await query(`ALTER TABLE page_versions ADD CONSTRAINT snapshot_log_test_refuse CHECK (title <> 'Refused') NOT VALID`);
+    const logged = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    try {
+      await expect(query(
+        `INSERT INTO page_versions (page_id, source, version_number, title, body_html, source_storage_sha256)
+         VALUES ($1, 'confluence', 9, 'Refused', $2, $3)`,
+        [pageId, BODY, utf8Sha256(STORAGE)],
+      )).rejects.toMatchObject({
+        code: '23514',
+        detail: expect.stringMatching(new RegExp(`SENTINEL-2146.*${utf8Sha256(STORAGE)}`, 's')),
+      });
+
+      await onClient(async (client) => {
+        expect(await saveVersionSnapshotByPageId(pageId, 4, 'Refused', BODY, 'Intro', 'confluence', client)).toBe(false);
+        // The savepoint keeps the caller's transaction usable.
+        expect(await saveVersionSnapshotByPageId(pageId, 5, 'Synced', BODY, 'Intro', 'confluence', client)).toBe(true);
+      });
+      expect(await saveVersionSnapshotByPageId(pageId, 6, 'Refused', BODY, 'Intro', 'confluence')).toBe(false);
+
+      expect(logged.mock.calls).toEqual([
+        [{ pageId, versionNumber: 4, sqlState: '23514' }, 'Failed to save version snapshot'],
+        [{ pageId, versionNumber: 6, sqlState: '23514' }, 'Failed to save version snapshot'],
+      ]);
+      // The lines as the production logger writes them: pino's own error serializer and redaction.
+      const lines: string[] = [];
+      const production = pino({ redact: { paths: [...PINO_REDACT_PATHS] } }, { write: (line: string) => { lines.push(line); } });
+      for (const [fields, message] of logged.mock.calls) production.error(fields, String(message));
+      expect(lines).toHaveLength(2);
+      for (const hidden of ['SENTINEL-2146', utf8Sha256(STORAGE), 'Failing row']) expect(lines.join('')).not.toContain(hidden);
+    } finally {
+      logged.mockRestore();
+      await query('ALTER TABLE page_versions DROP CONSTRAINT snapshot_log_test_refuse');
+    }
+    expect(await digestOf(pageId, 'confluence', 5)).toBe(utf8Sha256(STORAGE));
   });
 
   it('the Local overwrite helper records no digest', async () => {

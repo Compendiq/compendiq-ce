@@ -60,6 +60,12 @@ export function utf8Sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
+/** The SQLSTATE of a database error, and nothing else of it. */
+function sqlStateOf(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : 'unknown';
+}
+
 /**
  * The row a storage digest may be taken from (#2146): a Confluence page with
  * storage, no local modification and no collaborative document, which is the
@@ -177,7 +183,8 @@ export async function saveVersionSnapshotByPageId(
     return result.rowCount === 1;
   } catch (err) {
     if (client) await client.query('ROLLBACK TO SAVEPOINT routine_version_snapshot');
-    logger.error({ err, pageId, versionNumber }, 'Failed to save version snapshot');
+    // The SQLSTATE only (#2146): a constraint failure's detail holds the row, its body and storage digest included.
+    logger.error({ pageId, versionNumber, sqlState: sqlStateOf(err) }, 'Failed to save version snapshot');
     return false;
   } finally {
     if (client) await client.query('RELEASE SAVEPOINT routine_version_snapshot');
