@@ -263,9 +263,11 @@ Skipped and unselected Notion items keep their Notion URLs in imported page bodi
 
 Changes to Confluence-synced pages can be pushed back to Confluence.
 
-When collaborative editing is off and someone else saves the page while you
-are editing it, **Save** is refused with *Version conflict detected* instead
-of overwriting their change, and it stays refused until you decide. Choose
+When collaborative editing is off and the page's title or text changes while
+you are editing it — someone else saved it, or a Confluence sync or Re-sync
+brought in a newer Confluence version — **Save** is refused with *Version
+conflict detected* instead of overwriting that change, and it stays refused
+until you decide. Choose
 **Reload** in that message: the current version opens and the text of your
 unsaved draft stays in this browser (title and tag changes are not kept).
 Press **Edit** again and choose **Restore draft** to continue with your text —

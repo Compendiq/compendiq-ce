@@ -401,6 +401,24 @@ or any other failure keeps it, so a stale draft is refused until the user
 reconciles it (Reload, then Restore draft or Edit published version). The
 server's `version < current` rule and the collaborative commit are unchanged.
 
+**Edit base beside the version (#2175).** An inbound write that stores no
+snapshot keeps `pages.version`, so the session also holds the `editBase` of
+the detail that seeded it (`contentRevision` + SHA-256 of title ‖ NUL ‖
+`body_html`, built by `core/services/page-edit-base.ts` from the same row read
+as the body, never from the lifecycle `contentRevision`). `PUT /pages/:id`
+refuses with the same 409 only when the revision moved **and** the digest
+differs; absent `editBase` = version fence only, byte for byte. With the field,
+page authority (space and `userCanAccessPage`) precedes both stale answers.
+The session base has three states (`PageEditBaseState` in `use-pages.ts`):
+`unprotected` (detail without the field), `protected`, `unconfirmed`. An
+unconfirmed session sends no content PUT and shows the conflict notice; only a
+new session ends it. A protected PUT whose reply has no valid successor makes
+the session unconfirmed, whatever the label write did: never reuse the base
+from before the session's own write. `useUpdatePage` marks the optimistic
+cache entry unconfirmed until the next detail read and never copies the
+reply's base into it (a Confluence save stores normalized bytes); `DiagramMode`
+follows the same states. Collab commit, AI Apply and restore are unchanged.
+
 ## Writer upgrade retirement (#2063)
 
 Migration `151b_page_writer_upgrade_retirement.sql` retires every pre-upgrade

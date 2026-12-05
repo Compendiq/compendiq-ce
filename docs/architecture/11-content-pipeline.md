@@ -2015,7 +2015,7 @@ naming the class is not. An excluded row writes T unchanged.
 
 | Writer | When | Eligibility at reservation |
 | --- | --- | --- |
-| PUT `/api/pages/:id` | after the content authorization, before image planning | 409 `stale_content_revision` |
+| PUT `/api/pages/:id` | after the content authorization and the stale-edit tests (version, and the `editBase` of #2175 when sent), before image planning; a refused save evaluates no carriers | 409 `stale_content_revision` |
 | Draft publish | before `assignTaskIds`, remote publish only | 409 `stale_content_revision` |
 | AI Improve Apply | after finalize, remote exit only; code via #1958 witnesses | 409 `stale_content_revision` |
 | Collaborative seed | writable load of a missing document, same transaction | no pending intent on the page |

@@ -454,6 +454,18 @@ the edit's version number. The scheduled version-unchanged branch uses it too
 (#2091), with the hold-and-fail refusal described above; a refused version jump
 rolls back instead.
 
+**Editor save fence (#2175).** An inbound write that saves no snapshot leaves
+the local `version` level whenever it is already at or above the incoming
+number: Bulk Re-sync and the scheduled version-unchanged write without a local
+edit, and a scheduled version jump whose routine snapshot finds its history
+slot taken. The version test of `PUT /api/pages/:id` cannot see such a write.
+The editor therefore returns the `editBase` it read with the page
+(`content_revision` plus a SHA-256 of title and `body_html`), and the save is
+refused with the same 409 when the revision moved and the digest differs.
+A write that moved only the revision (labels, icon, attachments, a
+counter-only observation) is not a conflict. A request without `editBase`
+keeps the version test alone.
+
 ### Counter-only observations for held and frozen pages (#1918)
 
 The editor, Version History and stale-edit guards use the monotonic local

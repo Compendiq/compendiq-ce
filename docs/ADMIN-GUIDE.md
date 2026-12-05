@@ -1337,6 +1337,12 @@ Saving a new policy publishes on the `sync:conflict:policy:changed` cache-bus ch
 
 The conflict-detection branch in `sync-service.ts::syncPage` runs the inbound-update UPDATE inside a transaction that opens with `SELECT … FOR UPDATE`. Two concurrent sync runs that touch the same page now serialise on the row lock — the second caller blocks until the first commits, then re-reads and either short-circuits (the first run already applied the same content) or queues a fresh `pending_sync_versions` row reflecting the post-merge truth. Without this lock, a second concurrent run could read the same `local_modified_at` snapshot, decide independently to apply the policy-driven UPDATE, and silently clobber the first run's writes. When the Confluence version moved, the policy decision takes the same lock before the cached attachments are touched, and the later write re-reads the row under its own lock. If a local save landed while attachments were downloading, that run writes nothing and the next sync decides on the new edit.
 
+### Editor save conflicts
+
+With collaborative editing off, a save is refused with *Version conflict detected* when the page's title or text changed after the editor was opened. This includes a change that a Confluence sync or Re-sync applied without raising the local version number (#2175). A sync that changed only tags, the icon or an attachment does not refuse the save.
+
+**Rolling updates.** The content check applies to an editing session that was opened on this release and whose save is handled by a backend replica running this release. A replica still running the previous release ignores the check and tests the version number only, and an editor tab opened before the update keeps the version check alone until the user reloads the page and presses **Edit** again. During a rolling backend update, an inbound overwrite that keeps the local version can therefore still be saved over until the old replicas have drained and open editors were reloaded. If a save reaches an old replica, the editor of this release sends no further save from that session and shows the same conflict message; **Reload** keeps the draft.
+
 ### Version History titles
 
 Opening **Version History** in Confluence mode imports missing versions and

@@ -453,6 +453,22 @@ observation and AI policy, runs restriction sync, then fails the page with a
 fixed, content-free error (#2091). Without a local edit it stays a routine
 refresh with no history and a level version.
 
+**Editor save fence (#2175).** A routine refresh that keeps `version` level
+still replaces the title or body, so the version test alone would pass a save
+based on the replaced content. `GET /pages/:id` and a successful
+`PUT /pages/:id` answer `editBase` (`content_revision` and a SHA-256 of title
+and `body_html`, from the same row read as the body); the editor sends it
+back. The PUT answers the version test's 409 when the row's revision differs
+**and** its digest differs, so a label, icon, attachment or counter write is
+not a conflict and content changed back saves. It is tested where the version
+is: on the Confluence path before the AI-policy check, any derivation, intent
+or egress (the locked `content_revision` equality checks carry it to
+publication); on the local path under the row lock, only when authored content
+changes. With the field, page-level authority is decided first; without it
+every answer and its order are the previous ones. The digest is an optimistic
+check, never authority. Bulk Re-sync, draft publish, restore and AI Apply keep
+their own fences.
+
 The three inbound publications that replace the body of an existing page
 (scheduled version-jump upsert, scheduled conflict-policy update, bulk Re-sync
 `apply_incoming`) delete the page's `page_collaborative_docs` row in that same

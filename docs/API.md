@@ -370,6 +370,54 @@ curl http://localhost:3051/api/pages/<page-id> \
   -H "Authorization: Bearer <access-token>"
 ```
 
+The reply carries `editBase`, which describes the `title` and `bodyHtml` of
+that same reply:
+
+```json
+{ "editBase": { "contentRevision": "20", "contentDigest": "<64 lowercase hex characters>" } }
+```
+
+`contentRevision` is the row's content revision as a decimal string (a 64-bit
+counter, never a JSON number). `contentDigest` is the SHA-256 of the UTF-8
+title, one zero byte, and the UTF-8 `bodyHtml`. The separate top-level
+`contentRevision` of the lifecycle fields is read later and is not a
+substitute.
+
+### Update a Page
+
+```bash
+curl -X PUT http://localhost:3051/api/pages/<page-id> \
+  -H "Authorization: Bearer <access-token>" -H "Content-Type: application/json" \
+  -d '{"title":"Runbook","bodyHtml":"<p>New text</p>","version":13,
+       "editBase":{"contentRevision":"20","contentDigest":"<from the read>"}}'
+```
+
+`version` and `editBase` are both optional and say what the edit was based on.
+The save answers **409** `Page has been modified since you loaded it. Please
+refresh and try again.` when
+
+- `version` is lower than the page's current version, or
+- `editBase` is sent, the page's content revision differs from
+  `editBase.contentRevision` **and** its title or body differs from the digest
+  (#2175).
+
+The second rule catches a Confluence sync or Re-sync that replaced the content
+without raising the local version. A write that moved only the revision (tags,
+icon, attachments) is not a conflict, and content that was changed back saves.
+A request without `editBase` is tested on the version alone, as before. With
+`editBase`, access to the page is decided before either conflict is reported,
+so a caller the page denies gets that denial (403) and never a 409. A
+malformed `editBase` is a 400.
+`editBase` is compared, never trusted: it grants nothing.
+
+A successful reply is `{ id, title, version, source, editBase }`. Its
+`editBase` describes the row as stored, which for a Confluence page can differ
+from the submitted title and body (Confluence's own form is stored), and it is
+the base to send with the next save of the same editing session. A client that
+sent `editBase` and receives a success without a valid one (a backend replica
+of the previous release during a rolling update) must read the page again
+before it saves again.
+
 ### Article Connections
 
 `GET /api/pages/:id/connections` returns the article's `linked`, `section`, and
