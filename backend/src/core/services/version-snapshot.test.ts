@@ -1,7 +1,17 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import type { PoolClient } from 'pg';
 import { setupTestDb, teardownTestDb, truncateAllTables, isDbAvailable } from '../../test-db-helper.js';
 import { getPool, query } from '../db/postgres.js';
-import { upsertVersionMetadata, fillVersionBody, isVersionPlaceholderTitle, saveVersionSnapshotByPageId, snapshotLocalVersionBeforeOverwrite } from './version-snapshot.js';
+import {
+  coResidentStorageDigest,
+  fillVersionBody,
+  isVersionPlaceholderTitle,
+  readCoResidentStorage,
+  saveVersionSnapshotByPageId,
+  snapshotLocalVersionBeforeOverwrite,
+  upsertVersionMetadata,
+  utf8Sha256,
+} from './version-snapshot.js';
 import { runRetentionCleanup } from './data-retention-service.js';
 
 describe('isVersionPlaceholderTitle', () => {
@@ -176,5 +186,174 @@ describe.skipIf(!dbAvailable)('upsertVersionMetadata + fillVersionBody (#722)', 
       [id],
     );
     expect(retained.rows.map((row) => row.version_number)).toEqual([1, 3]);
+  });
+});
+
+/**
+ * #2146: `page_versions.source_storage_sha256` says which storage a snapshot's
+ * HTML was stored with. Every digest below is written by the code under test
+ * and compared with an independently computed value.
+ */
+describe.skipIf(!dbAvailable)('snapshot storage digest (#2146)', () => {
+  beforeAll(async () => { await setupTestDb(); });
+  afterAll(async () => { await teardownTestDb(); });
+  beforeEach(async () => { await truncateAllTables(); });
+
+  const HTML = '<p>Intro</p>';
+  const STORAGE = '<p>Intro</p><ac:structured-macro ac:name="toc"/>';
+
+  async function seedConfluencePage(overrides: {
+    storage?: string | null;
+    html?: string;
+    source?: string;
+    confluenceId?: string | null;
+    locallyModified?: boolean;
+  } = {}): Promise<number> {
+    const res = await query<{ id: number }>(
+      `INSERT INTO pages (confluence_id, space_key, title, body_html, body_storage, body_text, version, remote_version,
+                          source, local_modified_at, embedding_dirty, embedding_status)
+       VALUES ($1, 'TEST', 'Synced', $2, $3, 'Intro', 4, 4, $4, CASE WHEN $5::boolean THEN NOW() END, FALSE, 'not_embedded')
+       RETURNING id`,
+      [
+        overrides.confluenceId === undefined ? 'cf-2146' : overrides.confluenceId,
+        overrides.html ?? HTML,
+        overrides.storage === undefined ? STORAGE : overrides.storage,
+        overrides.source ?? 'confluence',
+        overrides.locallyModified === true,
+      ],
+    );
+    return res.rows[0]!.id;
+  }
+
+  async function onClient<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {
+    const client = await getPool().connect();
+    try {
+      await client.query('BEGIN');
+      const result = await run(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async function digestOf(pageId: number, source: string, version: number): Promise<string | null | undefined> {
+    const r = await query<{ source_storage_sha256: string | null }>(
+      'SELECT source_storage_sha256 FROM page_versions WHERE page_id = $1 AND source = $2 AND version_number = $3',
+      [pageId, source, version],
+    );
+    return r.rows[0]?.source_storage_sha256;
+  }
+
+  it.each([
+    ['ASCII', '<p>plain</p>'],
+    ['two- and three-byte characters', '<p>Grüße, naïve — „Zitat“ 日本語</p>'],
+    ['astral characters', '<p>😀 𝒳 🧑🏽‍🚀 \u{10FFFF}</p>'],
+    ['the empty string', ''],
+    ['line breaks, tabs and a byte-order mark', '\uFEFF<p>a\r\n\tb</p>\n'],
+  ])('Node and PostgreSQL agree on the sha256 of %s', async (_name, text) => {
+    const pg = await query<{ digest: string }>(
+      `SELECT encode(sha256(convert_to($1::text, 'UTF8')), 'hex') AS digest`,
+      [text],
+    );
+    expect(utf8Sha256(text)).toBe(pg.rows[0]!.digest);
+    // The same holds for the value as the column returns it, which is what the helper hashes.
+    const pageId = await seedConfluencePage({ storage: text, html: text });
+    expect(await onClient((client) => coResidentStorageDigest(client, pageId, text))).toBe(utf8Sha256(text));
+  });
+
+  it('answers the digest of the storage only for the HTML stored beside it on a lockstep row', async () => {
+    const pageId = await seedConfluencePage();
+    expect(await onClient((client) => coResidentStorageDigest(client, pageId, HTML))).toBe(utf8Sha256(STORAGE));
+    expect(await onClient((client) => readCoResidentStorage(client, pageId)))
+      .toEqual({ storageSha256: utf8Sha256(STORAGE), htmlSha256: utf8Sha256(HTML) });
+    expect(await onClient((client) => coResidentStorageDigest(client, pageId, '<p>Other</p>'))).toBeNull();
+  });
+
+  it.each([
+    ['a local modification', { locallyModified: true }],
+    ['no storage', { storage: null }],
+    ['a standalone page', { source: 'standalone', confluenceId: null }],
+    ['a Confluence row without its identity', { confluenceId: null }],
+  ] as const)('answers nothing for %s', async (_name, overrides) => {
+    const pageId = await seedConfluencePage(overrides);
+    expect(await onClient((client) => coResidentStorageDigest(client, pageId, HTML))).toBeNull();
+    expect(await onClient((client) => readCoResidentStorage(client, pageId))).toBeNull();
+  });
+
+  it('answers nothing while the page holds a collaborative document', async () => {
+    const pageId = await seedConfluencePage();
+    await query(
+      `INSERT INTO page_collaborative_docs (page_id, doc_state, state_vector, version) VALUES ($1, '\\x00', '\\x00', 4)`,
+      [pageId],
+    );
+    expect(await onClient((client) => coResidentStorageDigest(client, pageId, HTML))).toBeNull();
+    expect(await onClient((client) => readCoResidentStorage(client, pageId))).toBeNull();
+  });
+
+  it('a Confluence snapshot written on a transaction records the digest; an existing row never gains one', async () => {
+    const pageId = await seedConfluencePage();
+    await query(
+      `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text)
+       VALUES ($1, 'confluence', 3, 'Before the feature', $2, 'Intro')`,
+      [pageId, HTML],
+    );
+    await onClient(async (client) => {
+      expect(await saveVersionSnapshotByPageId(pageId, 4, 'Synced', HTML, 'Intro', 'confluence', client)).toBe(true);
+      expect(await saveVersionSnapshotByPageId(pageId, 3, 'Synced', HTML, 'Intro', 'confluence', client)).toBe(false);
+    });
+    expect(await digestOf(pageId, 'confluence', 4)).toBe(utf8Sha256(STORAGE));
+    expect(await digestOf(pageId, 'confluence', 3)).toBeNull();
+  });
+
+  it('records no digest for a Local snapshot, a body-less one, another HTML or a call without a transaction', async () => {
+    const pageId = await seedConfluencePage();
+    await onClient(async (client) => {
+      await saveVersionSnapshotByPageId(pageId, 4, 'Synced', HTML, 'Intro', 'local', client);
+      await saveVersionSnapshotByPageId(pageId, 5, 'Synced', null, null, 'confluence', client);
+      await saveVersionSnapshotByPageId(pageId, 6, 'Synced', '<p>Other</p>', 'Other', 'confluence', client);
+      // No stated source: the namespace is the page's, the digest is not taken.
+      await saveVersionSnapshotByPageId(pageId, 7, 'Synced', HTML, 'Intro', undefined, client);
+    });
+    await saveVersionSnapshotByPageId(pageId, 8, 'Synced', HTML, 'Intro', 'confluence');
+    expect(await digestOf(pageId, 'local', 4)).toBeNull();
+    for (const version of [5, 6, 7, 8]) expect(await digestOf(pageId, 'confluence', version)).toBeNull();
+  });
+
+  it('the Local overwrite helper records no digest', async () => {
+    const pageId = await seedConfluencePage();
+    await onClient(async (client) => {
+      await client.query('SELECT id FROM pages WHERE id = $1 FOR UPDATE', [pageId]);
+      await snapshotLocalVersionBeforeOverwrite(client, {
+        id: pageId, version: 4, title: 'Synced', body_html: HTML, body_text: 'Intro',
+      }, 'local');
+    });
+    expect(await digestOf(pageId, 'local', 4)).toBeNull();
+  });
+
+  it('a lazy fill records the digest of the storage it converted, and only on the body it fills', async () => {
+    const pageId = await seedConfluencePage();
+    await upsertVersionMetadata(pageId, 2, 'v2', { editedAt: null, author: null, message: null });
+    expect(await digestOf(pageId, 'confluence', 2)).toBeNull();
+    await fillVersionBody(pageId, 2, HTML, 'Intro', STORAGE);
+    expect(await digestOf(pageId, 'confluence', 2)).toBe(utf8Sha256(STORAGE));
+    // A second fill writes neither the body nor the digest.
+    await fillVersionBody(pageId, 2, '<p>Other</p>', 'Other', '<p>Other storage</p>');
+    expect(await digestOf(pageId, 'confluence', 2)).toBe(utf8Sha256(STORAGE));
+
+    await query(
+      `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text)
+       VALUES ($1, 'confluence', 3, 'Body before the feature', $2, 'Intro')`,
+      [pageId, HTML],
+    );
+    await fillVersionBody(pageId, 3, HTML, 'Intro', STORAGE);
+    expect(await digestOf(pageId, 'confluence', 3)).toBeNull();
+
+    await upsertVersionMetadata(pageId, 5, 'v5', { editedAt: null, author: null, message: null });
+    await fillVersionBody(pageId, 5, HTML, 'Intro');
+    expect(await digestOf(pageId, 'confluence', 5)).toBeNull();
   });
 });

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type { PageVersionRef, PageVersionSource } from '@compendiq/contracts';
 import { PageWriteError } from './page-write-admission.js';
@@ -54,21 +55,80 @@ export function isVersionPlaceholderTitle(title: string, versionNumber: number):
   return title === `v${versionNumber}`;
 }
 
+/** Hex sha256 of a text as PostgreSQL hashes it (`sha256(convert_to(text, 'UTF8'))`). */
+export function utf8Sha256(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/**
+ * The row a storage digest may be taken from (#2146): a Confluence page with
+ * storage, no local modification and no collaborative document, which is the
+ * row a PUT trusts for carrier recovery (`lockstepStoredBody`).
+ */
+const CO_RESIDENT_STORAGE_ROW = `p.id = $1 AND p.source = 'confluence' AND p.confluence_id IS NOT NULL
+   AND p.local_modified_at IS NULL AND p.body_storage IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM page_collaborative_docs d WHERE d.page_id = p.id)`;
+const STORAGE_DIGEST_SQL = `encode(sha256(convert_to(p.body_storage, 'UTF8')), 'hex')`;
+
+/**
+ * `page_versions.source_storage_sha256` of a Confluence snapshot that stores
+ * `bodyHtml` (#2146): the digest of the storage the live row holds beside
+ * exactly that HTML, or null when the row is not such a pair. It says which
+ * storage the HTML was stored with, nothing about how the HTML came to be.
+ *
+ * One statement on the caller's transaction, under the page lifecycle lock,
+ * before the collaborative document is invalidated and before the page changes.
+ */
+export async function coResidentStorageDigest(
+  client: PoolClient,
+  pageId: number,
+  bodyHtml: string,
+): Promise<string | null> {
+  const result = await client.query<{ digest: string }>(
+    `SELECT ${STORAGE_DIGEST_SQL} AS digest FROM pages p WHERE ${CO_RESIDENT_STORAGE_ROW} AND p.body_html = $2`,
+    [pageId, bodyHtml],
+  );
+  return result.rows[0]?.digest ?? null;
+}
+
+/**
+ * {@link coResidentStorageDigest} for a writer that reads the HTML it will
+ * snapshot only after it has invalidated the collaborative document: the
+ * digest together with the digest of the HTML it stood beside, so the writer
+ * uses it only for that HTML ({@link utf8Sha256} of the row it then locks).
+ */
+export async function readCoResidentStorage(
+  client: PoolClient,
+  pageId: number,
+): Promise<{ storageSha256: string; htmlSha256: string } | null> {
+  const result = await client.query<{ storageSha256: string; htmlSha256: string }>(
+    `SELECT ${STORAGE_DIGEST_SQL} AS "storageSha256",
+            encode(sha256(convert_to(p.body_html, 'UTF8')), 'hex') AS "htmlSha256"
+       FROM pages p WHERE ${CO_RESIDENT_STORAGE_ROW} AND p.body_html IS NOT NULL`,
+    [pageId],
+  );
+  return result.rows[0] ?? null;
+}
+
 /**
  * Fill in body_html / body_text for a version row that has no body yet
  * (metadata-only rows created by backfillVersionHistory). The WHERE clause
- * ensures we never overwrite an existing body.
+ * ensures we never overwrite an existing body. `storage` is the Confluence
+ * storage the body was converted from; its digest is stored with the body
+ * it fills (#2146), so a row that already had a body never gains one, and a
+ * caller that states no storage records none.
  */
 export async function fillVersionBody(
   pageId: number,
   versionNumber: number,
   bodyHtml: string,
   bodyText: string,
+  storage: string | null = null,
 ): Promise<void> {
   await query(
-    `UPDATE page_versions SET body_html = $3, body_text = $4
+    `UPDATE page_versions SET body_html = $3, body_text = $4, source_storage_sha256 = $5
        WHERE page_id = $1 AND source = 'confluence' AND version_number = $2 AND body_html IS NULL`,
-    [pageId, versionNumber, bodyHtml, bodyText],
+    [pageId, versionNumber, bodyHtml, bodyText, storage === null ? null : utf8Sha256(storage)],
   );
 }
 
@@ -85,6 +145,10 @@ export async function fillVersionBody(
  * Returns true only when a new snapshot was inserted. With a transaction
  * client, a savepoint allows the caller to proceed after a history error.
  *
+ * A `confluence` snapshot written on a transaction client records the digest
+ * of its co-resident storage ({@link coResidentStorageDigest}, #2146); every
+ * other call leaves the column NULL, as does an existing row.
+ *
  * Lives in core so both the confluence and knowledge domains can use it
  * without violating domain boundary rules.
  */
@@ -99,13 +163,16 @@ export async function saveVersionSnapshotByPageId(
 ): Promise<boolean> {
   if (client) await client.query('SAVEPOINT routine_version_snapshot');
   try {
+    const storageDigest = client && source === 'confluence' && bodyHtml !== null
+      ? await coResidentStorageDigest(client, pageId, bodyHtml)
+      : null;
     const sql =
-      `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text)
+      `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text, source_storage_sha256)
        SELECT id, COALESCE($6::text, CASE WHEN pages.source = 'confluence' THEN 'confluence' ELSE 'local' END),
-              $2, $3, $4, $5
+              $2, $3, $4, $5, $7
          FROM pages WHERE id = $1
        ON CONFLICT (page_id, source, version_number) DO NOTHING`;
-    const params = [pageId, versionNumber, title, bodyHtml, bodyText, source ?? null];
+    const params = [pageId, versionNumber, title, bodyHtml, bodyText, source ?? null, storageDigest];
     const result = client ? await client.query(sql, params) : await query(sql, params);
     return result.rowCount === 1;
   } catch (err) {

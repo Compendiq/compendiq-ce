@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable } from '../../../test-db-helper.js';
 import { query } from '../../../core/db/postgres.js';
@@ -335,6 +336,37 @@ describe.skipIf(!dbAvailable)('VersionTracker', () => {
       expect(live.rows[0].title).toBe('Live Title');
       expect(live.rows[0].body_html).toBe('<p>live body</p>');
       expect(live.rows[0].body_text).toBe('live body');
+    });
+
+    // #2146: the row a local restore supersedes is stored with the digest of
+    // its storage only while it is the page's Confluence version.
+    it.each([
+      ['a synced row', { locallyModified: false }, true],
+      ['a locally modified row', { locallyModified: true }, false],
+    ] as const)('snapshots %s with or without the digest of its storage', async (_name, row, recorded) => {
+      const storage = '<p>live</p><ac:structured-macro ac:name="toc"/>';
+      await query(
+        `UPDATE pages SET source = 'confluence', version = 3, remote_version = 3, body_html = '<p>live</p>',
+                body_storage = $2, local_modified_at = CASE WHEN $3::boolean THEN NOW() END
+          WHERE id = $1`,
+        [pageId, storage, row.locallyModified],
+      );
+      await saveVersionSnapshotByPageId(pageId, 2, 'Old Title', '<p>old body</p>', 'old body', 'confluence');
+
+      await restoreVersion(pageId, 2, { source: 'confluence' });
+
+      const snapshot = await query<{ source: string; source_storage_sha256: string | null }>(
+        'SELECT source, source_storage_sha256 FROM page_versions WHERE page_id = $1 AND version_number = 3',
+        [pageId],
+      );
+      expect(snapshot.rows).toEqual([{
+        source: recorded ? 'confluence' : 'local',
+        source_storage_sha256: recorded ? createHash('sha256').update(storage, 'utf8').digest('hex') : null,
+      }]);
+      expect((await getVersion(pageId, 3, { source: recorded ? 'confluence' : 'local' }))!.sourceStorageSha256)
+        .toBe(snapshot.rows[0]!.source_storage_sha256);
+      // The target, written without a transaction client, has none.
+      expect((await getVersion(pageId, 2, { source: 'confluence' }))!.sourceStorageSha256).toBeNull();
     });
   });
 

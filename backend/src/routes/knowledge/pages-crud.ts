@@ -5,7 +5,7 @@ import { query, getPool } from '../../core/db/postgres.js';
 import { withEmbeddingDraftContinuity } from '../../core/services/embedding-draft-continuity.js';
 import { observeIngestionAdmission, publishIngestionPolicyOnClient } from '../../core/services/ai-policy-deferred-ingestion.js';
 import { admitAutomaticIngestionPolicy, FreshPublicationDeferredError } from '../../core/services/ai-policy-ingestion.js';
-import { livePageVersion, snapshotLocalVersionBeforeOverwrite } from '../../core/services/version-snapshot.js';
+import { coResidentStorageDigest, livePageVersion, snapshotLocalVersionBeforeOverwrite } from '../../core/services/version-snapshot.js';
 import { getFtsLanguage } from '../../core/services/fts-language.js';
 import { RedisCache } from '../../core/services/redis-cache.js';
 import { isConfluenceEnabled } from '../../core/services/confluence-integration.js';
@@ -3765,13 +3765,20 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       // #1953 (Y7): before the lineage is invalidated and the page changes, the row must still be a lockstep row.
       if (carriers?.changed) await assertCarrierRecoveryEligible(writeClient, page.id);
       remoteVersion = current.remoteVersion;
+      // #2146: a Confluence-identity snapshot records the digest of the storage its HTML is
+      // stored with, read before the invalidation removes the collaborative document.
+      const snapshotSource = livePageVersion(current).source;
+      const snapshotStorageDigest = snapshotSource === 'confluence' && page.body_html !== null
+        ? await coResidentStorageDigest(writeClient, page.id, page.body_html)
+        : null;
       await invalidateCollabDocAfterBodyWrite(page.id, writeClient);
       publishedVisibility = current.visibility;
       await writeClient.query(
-        `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text, synced_at)
-         VALUES ($1, $6, $2, $3, $4, $5, NOW())
+        `INSERT INTO page_versions
+           (page_id, source, version_number, title, body_html, body_text, synced_at, source_storage_sha256)
+         VALUES ($1, $6, $2, $3, $4, $5, NOW(), $7)
          ON CONFLICT (page_id, source, version_number) DO NOTHING`,
-        [page.id, page.version, page.title, page.body_html, page.body_text, livePageVersion(current).source],
+        [page.id, page.version, page.title, page.body_html, page.body_text, snapshotSource, snapshotStorageDigest],
       );
       await writeClient.query(
         `UPDATE pages SET

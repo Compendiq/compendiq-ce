@@ -10,7 +10,13 @@ import { materializeDrawioPreviews } from '../../../core/services/drawio-preview
 import { invalidateCollabDocAfterBodyWrite } from '../../../core/services/collab-guard.js';
 import { enqueuePageWriteInvalidation } from '../../../core/services/page-write-invalidation.js';
 import { getUserAccessibleSpaces } from '../../../core/services/rbac-service.js';
-import { isVersionPlaceholderTitle, livePageVersion, type PageVersionSource } from '../../../core/services/version-snapshot.js';
+import {
+  isVersionPlaceholderTitle,
+  livePageVersion,
+  readCoResidentStorage,
+  utf8Sha256,
+  type PageVersionSource,
+} from '../../../core/services/version-snapshot.js';
 import {
   PageWriteError,
   registerPageWriteIntentPreflight,
@@ -315,6 +321,12 @@ export async function publishConfluencePagePut(
   // Admission already holds the page lifecycle lock. Collaboration init must
   // be fenced before taking the page row lock so a recovered body write cannot
   // leave persisted editor bytes for the previous authored body.
+  // #2146: the pre-restore snapshot records which storage its HTML was stored
+  // with, and the collaborative document is part of that answer, so it is
+  // read before the invalidation removes it.
+  const coResident = publication.kind === 'page.version_restore'
+    ? await readCoResidentStorage(dbClient, publication.pageId)
+    : null;
   await invalidateCollabDocAfterBodyWrite(publication.pageId, dbClient);
 
   const pageResult = await dbClient.query<{
@@ -431,12 +443,18 @@ export async function publishConfluencePagePut(
     }
 
     const snapshotSource = live.source;
+    // Only for the HTML the digest stood beside, and only in the Confluence namespace.
+    const snapshotStorageDigest = snapshotSource === 'confluence' && coResident !== null
+      && page.body_html !== null && utf8Sha256(page.body_html) === coResident.htmlSha256
+      ? coResident.storageSha256
+      : null;
     const inserted = await dbClient.query(
-      `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text, synced_at)
-       VALUES ($1, $6, $2, $3, $4, $5, NOW())
+      `INSERT INTO page_versions
+         (page_id, source, version_number, title, body_html, body_text, synced_at, source_storage_sha256)
+       VALUES ($1, $6, $2, $3, $4, $5, NOW(), $7)
        ON CONFLICT (page_id, source, version_number) DO NOTHING
        RETURNING id`,
-      [publication.pageId, page.version, page.title, page.body_html, page.body_text, snapshotSource],
+      [publication.pageId, page.version, page.title, page.body_html, page.body_text, snapshotSource, snapshotStorageDigest],
     );
     if (inserted.rowCount !== 1) {
       // Backfill can reserve the live version number with a placeholder.
@@ -452,6 +470,8 @@ export async function publishConfluencePagePut(
       const completed = await dbClient.query(
         `UPDATE page_versions
             SET title = $3,
+                -- #2146: only the body this statement fills gains a digest.
+                source_storage_sha256 = CASE WHEN body_html IS NULL THEN $8 ELSE source_storage_sha256 END,
                 body_html = COALESCE(body_html, $4),
                 body_text = COALESCE(body_text, $5),
                 synced_at = COALESCE(synced_at, NOW())
@@ -462,7 +482,10 @@ export async function publishConfluencePagePut(
             AND (body_html IS NULL OR body_html = $4)
             AND (body_text IS NULL OR body_text = $5)
         RETURNING id`,
-        [publication.pageId, page.version, page.title, page.body_html, page.body_text, hasPlaceholderTitle, snapshotSource],
+        [
+          publication.pageId, page.version, page.title, page.body_html, page.body_text, hasPlaceholderTitle,
+          snapshotSource, snapshotStorageDigest,
+        ],
       );
       if (completed.rowCount !== 1) {
         throw new PageWriteError(
