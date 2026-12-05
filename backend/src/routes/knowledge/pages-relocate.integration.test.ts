@@ -1128,6 +1128,24 @@ describe.skipIf(!dbAvailable || !redisAvailable)('POST /api/pages/:id/relocate (
       expect((await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::int[]', [id])).rowCount).toBe(0);
     });
 
+    // #2147: relocation re-sends existing HTML with no stored storage to prove a target, so a page, attachment or
+    // anchor target holding its own closing tag (what a pre-#2147 reading injected) is refused, genuine or not.
+    it.each([
+      ['an anchor a pre-#2147 reading cut', '<p><a href="#confluence-anchor:See%20%3E%3C%2Fac%3Alink%3E%20here" data-confluence-link="anchor">jump</a></p>'],
+      ['a page title holding its closing tag', '<p><a href="#confluence-page:CI%20%3E%3C%2Fri%3Apage%3E%20CD" data-confluence-link="page">r</a></p>'],
+    ])('refuses a move holding %s as an unverified target, before any remote call, changing nothing (#2147)', async (_name, bodyHtml) => {
+      const id = await createPage({ title: 'Unverified move', source: 'standalone', spaceKey: 'LOCAL', ownerId: userId, bodyHtml });
+
+      const res = await toConfluence(id);
+
+      expect(res.statusCode, res.body).toBe(422);
+      // The relocate route answers with the refusal's message (no reason field).
+      expect(res.json()).toEqual({ error: expect.stringContaining('holds a target that could not be verified') });
+      expect(h.client.createPage).not.toHaveBeenCalled();
+      expect(await getRow(id)).toMatchObject({ source: 'standalone', confluence_id: null, space_key: 'LOCAL', body_html: bodyHtml });
+      expect((await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::int[]', [id])).rowCount).toBe(0);
+    });
+
     it('never deletes the committed upstream page when protected filesystem cleanup fails', async () => {
       const id = await createPage({
         title: 'Committed cleanup failure',
