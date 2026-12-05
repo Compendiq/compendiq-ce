@@ -138,9 +138,11 @@ any change to the existing conflict policy.
   lexed as the HTML tokenizer lexes it (`expandEmptyElements`, one linear
   pass): a quoted value may hold `/>` or `>`; comments, `<?…>`/`<!…>`, end
   tags and the content of `script`, `style`, `xmp`, `iframe`, `noembed`,
-  `noframes`, `textarea` and `title` are copied as they are; a self-closing
-  one of those is expanded and opens no text content; `plaintext` is never
-  expanded and the scan stops there (HTML reads the rest as text). An
+  `noframes`, `textarea` and `title` are copied as they are, with script data's
+  escaped/double-escaped transitions (a double-escaped `</script>` does not close
+  the element); a self-closing one of those is expanded and opens no text
+  content; `plaintext` is never expanded and the scan stops there (HTML reads
+  the rest as text). An
   unterminated quote, tag, comment or text content leaves the rest as it is;
   nothing throws. Supported grammar, where the HTML tree equals the storage
   reader's: storage the reader reads `ok`, no `svg`, `math` or `plaintext`,

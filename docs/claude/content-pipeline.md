@@ -445,9 +445,10 @@ tag `<x …/>` as `<x …></x>` (`expandEmptyElements`, one linear pass followin
 the HTML tokenizer) so the HTML parser reads the empty element the storage
 reader reads: a quoted value may hold `/>`, and a self-closing toc, `<p/>` or
 any other name no longer swallows its siblings. Comments, `<?…>`/`<!…>`, end
-tags and raw-text/RCDATA content are copied as they are; `plaintext` is never
-expanded (the scan stops there). Tree equality is claimed only for the grammar
-of `docs/architecture/11-content-pipeline.md` (no svg/math/plaintext, HTML
+tags and raw-text/RCDATA content are copied as they are, including script data's
+escaped/double-escaped transitions (a double-escaped `</script>` does not close
+the element); `plaintext` is never expanded (the scan stops there). Tree equality
+is claimed only for the grammar of `docs/architecture/11-content-pipeline.md` (no svg/math/plaintext, HTML
 names only where their content model allows them); elsewhere it is best effort
 and the reading comparisons decide. A restore recorded without the feature
 uses `legacyExpandLinear`, the old seven-name expansion made linear with

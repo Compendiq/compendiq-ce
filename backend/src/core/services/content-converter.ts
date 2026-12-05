@@ -169,9 +169,9 @@ const HTML_VOID_ELEMENTS = new Set([
 ]);
 
 /**
- * Elements whose content the HTML parser reads as text up to their end tag:
- * raw text and RCDATA. `noscript` is markup (JSDOM runs without scripting);
- * `plaintext` reads the rest of the document as text and stops the scan.
+ * Elements whose content the HTML parser reads as text: raw text and RCDATA.
+ * Script data also has escaped/double-escaped states. `noscript` is markup
+ * (JSDOM runs without scripting); `plaintext` stops the scan.
  */
 const HTML_TEXT_CONTENT_ELEMENTS = new Set(['script', 'style', 'xmp', 'iframe', 'noembed', 'noframes', 'textarea', 'title']);
 
@@ -254,6 +254,110 @@ function lexHtmlTag(s: string, start: number, work: ExpansionWork): { nameEnd: n
     }
   }
   return null;
+}
+
+type ScriptState = 'data' | 'lessThan' | 'escapeStart' | 'escapeStartDash'
+  | 'escaped' | 'escapedDash' | 'escapedDashDash' | 'escapedLessThan'
+  | 'doubleEscapeStart' | 'doubleEscaped' | 'doubleEscapedDash' | 'doubleEscapedDashDash'
+  | 'doubleEscapedLessThan' | 'doubleEscapeEnd' | 'endTagName';
+
+/**
+ * Locate the actual script end tag without changing its data. In particular,
+ * `</script>` in double-escaped data only returns to escaped data. Each code
+ * unit is consumed once, or reconsumed once after a state transition; the
+ * temporary tokenizer word is compared to `script` without building a string.
+ */
+function findScriptEnd(s: string, from: number, work: ExpansionWork): number {
+  let state: ScriptState = 'data';
+  let endTagState: 'data' | 'escaped' = 'data';
+  let endTagStart = -1;
+  let wordLength = 0;
+  let wordMatches = true;
+  let i = from;
+  while (i < s.length) {
+    const c = s.charCodeAt(i);
+    work.visited += 1;
+    switch (state) {
+      case 'data':
+        if (c === 0x3c) { state = 'lessThan'; endTagStart = i; }
+        break;
+      case 'lessThan':
+        if (c === 0x2f) {
+          state = 'endTagName';
+          endTagState = 'data';
+          wordLength = 0;
+          wordMatches = true;
+        } else if (c === 0x21) state = 'escapeStart';
+        else { state = 'data'; continue; }
+        break;
+      case 'escapeStart':
+        if (c === 0x2d) state = 'escapeStartDash';
+        else { state = 'data'; continue; }
+        break;
+      case 'escapeStartDash':
+        if (c === 0x2d) state = 'escapedDashDash';
+        else { state = 'data'; continue; }
+        break;
+      case 'escaped':
+      case 'escapedDash':
+      case 'escapedDashDash':
+        if (c === 0x3c) { state = 'escapedLessThan'; endTagStart = i; }
+        else if (c === 0x2d) state = state === 'escaped' ? 'escapedDash' : 'escapedDashDash';
+        else if (c === 0x3e && state === 'escapedDashDash') state = 'data';
+        else state = 'escaped';
+        break;
+      case 'escapedLessThan':
+        if (c === 0x2f) {
+          state = 'endTagName';
+          endTagState = 'escaped';
+          wordLength = 0;
+          wordMatches = true;
+        } else if (isAsciiAlpha(c)) {
+          state = 'doubleEscapeStart';
+          wordLength = 0;
+          wordMatches = true;
+          continue;
+        } else { state = 'escaped'; continue; }
+        break;
+      case 'doubleEscaped':
+      case 'doubleEscapedDash':
+      case 'doubleEscapedDashDash':
+        if (c === 0x3c) state = 'doubleEscapedLessThan';
+        else if (c === 0x2d) state = state === 'doubleEscaped' ? 'doubleEscapedDash' : 'doubleEscapedDashDash';
+        else if (c === 0x3e && state === 'doubleEscapedDashDash') state = 'data';
+        else state = 'doubleEscaped';
+        break;
+      case 'doubleEscapedLessThan':
+        if (c === 0x2f) {
+          state = 'doubleEscapeEnd';
+          wordLength = 0;
+          wordMatches = true;
+        } else { state = 'doubleEscaped'; continue; }
+        break;
+      case 'endTagName':
+      case 'doubleEscapeStart':
+      case 'doubleEscapeEnd':
+        if (isAsciiAlpha(c)) {
+          wordMatches = wordMatches && (c | 0x20) === 'script'.charCodeAt(wordLength);
+          wordLength += 1;
+        } else {
+          const delimiter = isHtmlSpace(c) || c === 0x2f || c === 0x3e;
+          const scriptWord = wordMatches && wordLength === 6 && delimiter;
+          if (state === 'endTagName') {
+            if (scriptWord) return endTagStart;
+            state = endTagState;
+            continue;
+          }
+          state = state === 'doubleEscapeStart'
+            ? (scriptWord ? 'doubleEscaped' : 'escaped')
+            : (scriptWord ? 'escaped' : 'doubleEscaped');
+          if (!delimiter) continue;
+        }
+        break;
+    }
+    i += 1;
+  }
+  return -1;
 }
 
 /**
@@ -342,6 +446,12 @@ function expandEmptyElements(s: string, work: ExpansionWork = { visited: 0 }): s
       continue;
     }
     if (!HTML_TEXT_CONTENT_ELEMENTS.has(lower)) continue;
+    if (lower === 'script') {
+      const end = findScriptEnd(s, i, work);
+      if (end < 0) break;
+      i = end;
+      continue;
+    }
     // Text content to `</name` followed by white space, `/` or `>`, the name in any case.
     let end = -1;
     let p = i;

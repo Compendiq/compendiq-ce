@@ -148,6 +148,85 @@ describe('expandEmptyElements (#2147)', () => {
     expect(expandEmptyElements('<style><q/></style><q/>')).toBe('<style><q/></style><q></q>');
   });
 
+  it.each([
+    ['double-escaped script data', '<!--<script></script><p/>-->'],
+    ['case-insensitive double-escape words', '<!--<ScRiPt ></sCrIpT ><p/>-->'],
+    ['slash-delimited double-escape words', '<!--<script/></script/><p/>-->'],
+    ['whitespace-delimited double-escape words', '<!--<script\t></script\n><p/>-->'],
+    ['a longer word does not enter double-escaped data', '<!--<scriptx><p/>-->'],
+    ['a non-delimiter does not enter double-escaped data', '<!--<script!><p/>-->'],
+    ['a longer end word does not leave double-escaped data', '<!--<script></scriptx><p/></script><q/>-->'],
+    ['a non-delimiter does not leave double-escaped data', '<!--<script></script!><p/></script><q/>-->'],
+    ['less-than signs reconsumed in escaped data', '<!--<<script></script><p/>-->'],
+    ['less-than signs reconsumed in double-escaped data', '<!--<script><</script><p/>-->'],
+    ['dashes leave double-escaped data', '<!--<script>--><p/>'],
+    ['a single dash stays double-escaped', '<!--<script>-></script><p/>-->'],
+    ['a mismatched end tag stays escaped', '<!--</scripty><p/>-->'],
+    ['an incomplete escape start stays script data', '<!-<p/>'],
+  ])('preserves %s and expands the real following sibling', (_name, raw) => {
+    const storage = `<script>${raw}</script><p/>`;
+    expect(expandEmptyElements(storage)).toBe(`<script>${raw}</script><p></p>`);
+    for (const html of [storage, expandEmptyElements(storage), confluenceToHtml(storage)]) {
+      const doc = new JSDOM(`<body>${html}</body>`).window.document;
+      const script = doc.querySelector('script')!;
+      expect(script.textContent).toBe(raw);
+      expect(script.nextElementSibling?.outerHTML).toBe('<p></p>');
+    }
+  });
+
+  it('preserves the XML-readable double-escaped fixture through the actual converter', () => {
+    const storage = '<script><!--<script></script><p/>--></script><p/>';
+    expect(readConfluenceStorage(storage).ok).toBe(true);
+    const doc = new JSDOM(`<body>${confluenceToHtml(storage)}</body>`).window.document;
+    expect(doc.querySelector('script')?.textContent).toBe('<!--<script></script><p/>-->');
+    expect(doc.querySelector('script')?.nextElementSibling?.outerHTML).toBe('<p></p>');
+    for (const features of [PREVIOUS, NO_STORAGE_DERIVATION_FEATURES]) {
+      expect(_confluenceToHtmlWithForTest(storage, features)).toBe('<script><!--<script></script><p/>--></script><p></p>');
+    }
+  });
+
+  it.each(['style', 'xmp', 'iframe', 'noembed', 'noframes', 'textarea', 'title'])(
+    'keeps %s text until its own end tag, without script escape states',
+    (name) => {
+      const raw = '<!--<script></script><p/>-->';
+      const storage = `<${name}>${raw}</${name.toUpperCase()} ><p/>`;
+      expect(expandEmptyElements(storage)).toBe(`<${name}>${raw}</${name.toUpperCase()} ><p></p>`);
+      for (const html of [storage, expandEmptyElements(storage), confluenceToHtml(storage)]) {
+        const doc = new JSDOM(`<body>${html}</body>`).window.document;
+        const element = doc.querySelector(name)!;
+        expect(element.textContent).toBe(raw);
+        expect(element.nextElementSibling?.outerHTML).toBe('<p></p>');
+      }
+    },
+  );
+
+  it.each(['style', 'xmp', 'iframe', 'noembed', 'noframes', 'textarea', 'title'])(
+    'closes %s at its first own end tag even after a comment and a nested-looking start tag',
+    (name) => {
+      const raw = `<!--/*<${name}>*/`;
+      const storage = `<${name}>${raw}</${name}><p/>--><q/>`;
+      expect(expandEmptyElements(storage)).toBe(`<${name}>${raw}</${name}><p></p>--><q></q>`);
+      const original = new JSDOM(`<body>${storage}</body>`).window.document;
+      expect(original.querySelector(name)?.textContent).toBe(raw);
+      for (const html of [expandEmptyElements(storage), confluenceToHtml(storage)]) {
+        const doc = new JSDOM(`<body>${html}</body>`).window.document;
+        const element = doc.querySelector(name)!;
+        expect(element.textContent).toBe(raw);
+        expect(element.nextElementSibling?.outerHTML).toBe('<p></p>');
+        expect(element.nextElementSibling?.nextElementSibling?.outerHTML).toBe('<q></q>');
+      }
+    },
+  );
+
+  it('treats noscript as markup in JSDOM with scripting disabled', () => {
+    const storage = '<noscript><p/></noscript><q/>';
+    const expanded = expandEmptyElements(storage);
+    expect(expanded).toBe('<noscript><p></p></noscript><q></q>');
+    const doc = new JSDOM(`<body>${expanded}</body>`).window.document;
+    expect(doc.querySelector('noscript')?.innerHTML).toBe('<p></p>');
+    expect(doc.querySelector('noscript')?.nextElementSibling?.outerHTML).toBe('<q></q>');
+  });
+
   it('never expands plaintext and stops at it', () => {
     expect(expandEmptyElements('<p/><plaintext/><p/>')).toBe('<p></p><plaintext/><p/>');
     expect(expandEmptyElements('<p/><PLAINTEXT><p/>')).toBe('<p></p><PLAINTEXT><p/>');
@@ -158,6 +237,7 @@ describe('expandEmptyElements (#2147)', () => {
     ['an unterminated tag', '<p/><x a'],
     ['an unterminated comment', '<p/><!-- <q/>'],
     ['unterminated text content', '<p/><style><q/>'],
+    ['unterminated double-escaped script data', '<p/><script><!--<script></script><q/>'],
   ])('copies the rest of %s as it is and does not throw', (_name, input) => {
     expect(expandEmptyElements(input)).toBe(`<p></p>${input.slice('<p/>'.length)}`);
   });
@@ -178,6 +258,20 @@ describe('the expansions stay linear (#2147 r2 M9b)', () => {
     const work = measureStorageExpansion(input);
     expect(work.legacyVisited).toBeLessThanOrEqual(14 * input.length);
     expect(work.newVisited).toBeLessThanOrEqual(2 * input.length);
+  });
+
+  it.each([
+    '<!--<script></script><p/>-->',
+    '<!--<scriptx></scriptx><p/>-->',
+    '<!--<script></scriptx></script!><<p/></script>-->',
+    '<!-<<!--<ScRiPt/><!--x</ScRiPt/>-->',
+  ])('bounds script-state scanning and leaves its raw text unchanged: %s', (raw) => {
+    const input = `<script>${raw.repeat(10_000)}</script><p/>`;
+    expect(expandEmptyElements(input)).toBe(`<script>${raw.repeat(10_000)}</script><p></p>`);
+    const work = measureStorageExpansion(input);
+    expect(work.newVisited).toBeLessThanOrEqual(2 * input.length);
+    expect(work.legacyVisited).toBeLessThanOrEqual(14 * input.length);
+    expect(work.compared).toBeLessThanOrEqual(input.length + 1);
   });
 
   it('converts the whitespace run that took the expression 14.9 s', () => {
