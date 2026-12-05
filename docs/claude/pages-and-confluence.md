@@ -491,6 +491,17 @@ admission fence and pin historical comparisons to their saved snapshot IDs.
 Restoring a version titled exactly `vN` at version `N` keeps the live title (#2038).
 Confluence restore and recovery complete a body-less placeholder at the superseded live version with its title and body.
 
+A restore decides its mode once (`staysLocal`) and both of its Confluence
+reads follow that decision (#2146): the lazy fill of a body-less target and
+the evidence read happen only on the remote path, so a request that decided
+to stay local contacts nothing even when the integration is switched on
+before it finishes; such a target answers the ordinary unavailable-body
+error. On the remote path the restore reads the selected version's storage
+once to recover the details a version saved before v0.10.0 lost, and answers
+`carrierWarning` when it could not check or place them; the reply's other
+fields, the mode and authority rechecks and the #2038 title rule are
+unchanged. Gates, pin and replay: `docs/claude/content-pipeline.md`.
+
 **The mode changes where a write lands, never who may make it.** The toggle
 belongs to the caller, so it must not relax page authority. Every local write
 to a synced page must enforce at least the `PUT /pages/:id` rule,

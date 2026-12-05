@@ -826,6 +826,28 @@ dispatch. Other snapshot titles are restored along with the body. Older
 rows already labeled `vN` use this same rule, since their original titles
 are unavailable.
 
+**Restore to Confluence: evidence, pin, replay (#2146).** A restore decides
+its mode once. A local one contacts nothing, the lazy fill of a body-less
+target included. A remote one runs in this order: lazy fill if the target has
+no body (the fill stores the digest of the storage it converted); read the
+snapshot and the live row (a moved `content_revision` answers 409); for a
+snapshot stored with `source_storage_sha256`, one bounded
+`readStorageEvidence` of exactly that version with the actor's client, before
+any lock; admit it by digest and by the matcher's whole-version comparison,
+recover carriers, derive the storage; in ONE transaction reserve the intent
+and insert its `page_restore_recovery_inputs` row; recheck actor, revisions,
+target row (digest included) and, when evidence was used, the connection's
+destination under the lifecycle lock; PUT; read back through a connection to
+the same destination; publish from the snapshot and the pin, which the
+settlement trigger then removes. Any gate that does not hold sends the
+version as saved and the reply carries `carrierWarning`. Recovery of a
+dispatched restore reads no evidence from Confluence: it derives from the
+pin, and refuses a missing recovered pin or another destination before it
+observes the provider. Age retention (#2118) and a restore serialise on the
+page lifecycle lock: a pending restore intent makes the sweep skip the page;
+a sweep that removes the target first makes the locked recheck answer 409
+`restore_target_changed` before dispatch.
+
 ## Page relocate across the boundary (#1123)
 
 `POST /api/pages/:id/relocate` moves a single article between a local space and

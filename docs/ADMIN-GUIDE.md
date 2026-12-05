@@ -1726,6 +1726,20 @@ settlement; it is not a timeout-based cancellation. Conditional Confluence
 recovery reads exact provider history and atomically publishes the matching
 local content and completion metadata before clearing the intent. It never
 reissues an unknown remote mutation.
+A version restore reserved by this release publishes from the inputs pinned
+beside its intent (`page_restore_recovery_inputs`; page content at rest,
+included in backups, removed when the intent settles), so recovery reproduces
+the reserved bytes whatever the live page holds by then (#2146). Three
+refusals leave such an intent pending and publish nothing:
+`intent_restore_evidence_unavailable` (the pinned row is gone and the
+reserved bytes cannot be reproduced; do not delete rows of that table),
+`intent_restore_destination_changed` (the original writer's Confluence URL,
+or `CONFLUENCE_DOCKER_HOST`, no longer leads to the server the restore read
+from; restore that connection and retry, nothing was read from the other
+server) and `intent_restore_target_changed` (the history row or a pinned
+input no longer reproduces the digest). A backend of the previous release
+refuses these intents with `intent_restore_derivation_unsupported` before it
+takes ownership; recover them on a backend of this release.
 Recovery itself belongs to the process performing it: quiescence waits for its
 verification, repair and settlement. If that process dies, fence its new runtime
 ID before retrying. A failed provider read after an acknowledged page PUT keeps

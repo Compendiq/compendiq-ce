@@ -163,6 +163,34 @@ not trash; a concurrent loser refuses instead of producing a live orphan.
 `missingSpaceKey` only for actual rehome; padded URL resource identity stays
 raw. Audit restoredCount uses actual updated rows, not a new response field.
 
+### Version restore (#2146)
+
+`POST /api/pages/:id/versions/:version/restore?source=local|confluence`
+answers `{ id, title, version, restoredFrom, source, pushedToConfluence }`
+(`RestoreVersionResponseSchema`). A restore that was sent to Confluence may
+add `carrierWarning`; a local restore never does, and an older backend never
+sends it.
+
+```json
+{ "status": "partial", "reason": "unmatched",
+  "details": [{ "kind": "link", "count": 2 }] }
+```
+
+- `partial` / `unmatched`: the version's own Confluence storage was read and
+  some details could not be attached. `details` lists, per kind (`macro.code`,
+  `macro.status`, `macro.toc`, `link`, `emoticon`), how many were left as
+  saved.
+- `unverified`: the version was sent exactly as saved because it could not be
+  checked. `details` is always empty. `reason` is one of `no_provenance` (the
+  snapshot was stored without a record of its storage, which includes every
+  snapshot from before this release and every Local one),
+  `provenance_mismatch`, `evidence_unavailable`, `evidence_unreadable`,
+  `too_large`, `unsupported_content`.
+
+The restore succeeded in every case; the field describes what the restored
+content may lack. A restore whose inputs cannot be recorded answers 503
+`The restore could not be prepared. Nothing was changed; try again.`
+
 ### Duplicate lookup
 
 `GET /api/pages/:id/duplicates` accepts a standalone page's internal numeric ID

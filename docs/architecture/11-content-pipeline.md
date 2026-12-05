@@ -2022,8 +2022,20 @@ naming the class is not. An excluded row writes T unchanged.
 | AI Improve Apply | after finalize, remote exit only; code via #1958 witnesses | 409 `stale_content_revision` |
 | Collaborative seed | writable load of a missing document, same transaction | no pending intent on the page |
 
-A version restore runs no recovery (D9 R1): it publishes the snapshot as it
-was stored. A changed result is re-checked under the reservation locks, so a
+A version restore runs no recovery from the live row (D9 R1). It recovers
+from Confluence's own storage of the selected version (#2146): the snapshot's
+`source_storage_sha256` admits one bounded evidence read by content, the
+matcher runs with the snapshot as stored body and target, and
+`requireExplainedTarget` requires the snapshot's DOM to equal, node for node,
+the legacy projection of today's conversion of that storage (template content
+included; an empty snapshot is compared too). Anything else sends the
+snapshot as it was stored and answers a warning: `unverified` without kinds
+or counts, or `partial` with the count of skipped records per kind. On the
+110 legacy fixtures 52 of the 57 recoveries remain; a legacy page with a task
+list is among the five that do not (today's conversion gives its tasks ids).
+The restore pins its inputs with its intent (`pinned-inputs`; evidence and
+`restore-carriers` only when recovery changed the HTML), so a replay derives
+the same bytes and never reads the live row or Confluence for them. A changed result is re-checked under the reservation locks, so a
 row that moved since it was read refuses rather than writing carriers from
 another storage. On Apply, the legacy code metadata the matcher found is
 admitted through `admitLegacyCodeMetadata`, and the attributes actually
@@ -2042,7 +2054,7 @@ write logs only its outcome. Lines never carry content, titles, link targets
 or the marker. Outcome `none` is not logged.
 
 Scoped exceptions (maintainer decision D9): version restore recovers nothing
-(R1); a collaborative Save over a room without the `confluenceCarriers` key
+from the live row (R1; its own evidence is described above); a collaborative Save over a room without the `confluenceCarriers` key
 writes what the room holds and logs `collab.commit_carriers_unproven` (R2);
 an existing room lineage is never replaced (R3); a row or block without proof
 is skipped and counted (R4). Limits (design reductions R6-5, R6-6, R7-1 to

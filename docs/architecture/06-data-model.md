@@ -46,6 +46,7 @@ erDiagram
     page_write_intents ||--o{ page_baselines : "preparation intent; RESTRICT"
     page_write_intents ||--o| page_relocation_preparations : "operation preparation; RESTRICT"
     page_write_intents ||--o{ page_write_recovery_history_segments : "append-only attempts; RESTRICT"
+    page_write_intents ||--o| page_restore_recovery_inputs : "pinned restore inputs; CASCADE"
     pages ||--o{ page_relocation_preparations : "preserves source until settlement; RESTRICT"
     page_versions o|--o{ page_baselines : "snapshot locator; SET NULL"
     page_baselines ||--o{ page_baseline_history : "evidence; RESTRICT"
@@ -186,6 +187,18 @@ erDiagram
         timestamptz edited_at "nullable; real Confluence edit time (migration 077)"
         text author "nullable; Confluence author display name (migration 077)"
         text message "nullable; Confluence version comment (migration 077)"
+        text source_storage_sha256 "nullable (migration 167, #2146): sha256 of the storage stored beside body_html; CHECK 64 hex, source = confluence, body present"
+    }
+
+    page_restore_recovery_inputs {
+        uuid intent_id PK,FK "page_write_intents; ON DELETE CASCADE; removed by trigger when the intent leaves pending"
+        text previous_storage "live body_storage at reservation; no bound"
+        boolean legacy_tasks "NOT NULL; task shape of the live body_html at reservation"
+        int evidence_version "nullable; > 0"
+        text evidence_storage "nullable; CHECK <= 6291456 bytes"
+        text evidence_destination_sha256 "nullable; CHECK 64 hex"
+        text evidence_space_key "nullable; only with evidence"
+        timestamptz created_at "DEFAULT NOW"
     }
 
     page_writer_runtimes {
@@ -1538,6 +1551,19 @@ together, which matters most for #1114's query-side prefix.
   only; the next batch decides afresh. Age runs only in confirmed Community
   mode, never on an unloaded, failed or Enterprise loader. Unreadable settings
   skip age only; the heartbeat records committed counts and partial failure.
+- **Restore recovery inputs (migration 167, #2146).**
+  `page_versions.source_storage_sha256` identifies, by content, the storage a
+  Confluence snapshot's HTML was stored with; every row that existed before
+  the migration keeps NULL and is restored as saved. A Confluence-mode restore
+  inserts one `page_restore_recovery_inputs` row in the transaction that
+  reserves its `page.version_restore` intent: the live storage and task shape
+  it derived from, and, only when carriers were recovered, the evidence
+  (version, storage, destination digest, space key; the three evidence CHECKs
+  keep them all-or-none). The table holds page content at rest and is part of
+  a backup. It is read by intent id inside the publishing or recovering
+  transaction only, and `page_restore_recovery_inputs_release` (AFTER UPDATE
+  OF `status` ON `page_write_intents`, pending → any other status) deletes the
+  row in the settling transaction. Retention never touches it.
 - **Confluence binding generation (migration 163, ee#354).**
   `pages.confluence_binding_generation` identifies the binding incarnation:
   a page keeps its primary key through relocation and rebinds, so equal ids do

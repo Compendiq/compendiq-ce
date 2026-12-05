@@ -414,6 +414,31 @@ Every other writer passes no set and derives with all features. The digest
 proves the derived storage and the effective title, not the historical row: the
 route compares the row's id, title and HTML before the provider PUT.
 
+**A restore pins its inputs, and two names say so (#2146, migration 167).**
+`pinned-inputs` and `restore-carriers` gate no step of `htmlToConfluence`; they
+say where a replay takes its inputs from. Every new Confluence-mode restore
+records `pinned-inputs` and inserts one `page_restore_recovery_inputs` row
+(`previous_storage`, `legacy_tasks`) in the transaction that reserves the
+intent; a failed insert rolls both back (503, no dispatch) and the
+process-local reservation is released only because no COMMIT was sent
+(`releaseRolledBackPageWriteIntent`), never after a COMMIT that failed.
+`publishConfluencePagePut` then derives from the snapshot row and the pin
+(`deriveRestoreStorageFromInputs`), whatever the live row holds; shared
+admission still refuses a changed local revision. An intent that records
+neither name takes the path it always took, from the live row, and reads no
+pin. `restore-carriers` is recorded, and the evidence columns filled, only
+when recovery changed the HTML; without `pinned-inputs` it is
+`intent_recovery_metadata_invalid`. Replay with a missing pin: an as-saved
+intent is published only if the live row still derives the exact reserved
+bytes, otherwise 409 `intent_restore_evidence_unavailable`; a recovered one
+is refused with that reason before any provider read. Settlement removes the
+pin (trigger on `page_write_intents.status`). **Because inputs are pinned, not
+bytes, the carrier matcher (`confluence-carrier-reconcile.ts`) and the
+forward conversion it runs are replay-critical for an intent that records
+`restore-carriers`: a change to what either produces from the same inputs
+must be a new storage-derivation feature**, gated on the recorded set that
+`reconcileRestoreCarriers` passes on.
+
 **Self-closing tags are expanded as HTML lexes them (#2147, feature
 `empty-elements`).** Every forward pass rewrites each non-void self-closing
 tag `<x …/>` as `<x …></x>` (`expandEmptyElements`, one linear pass following
@@ -499,7 +524,8 @@ confirms the attributes applied per ordinal. A writable room load of a
 missing document seeds the recovered HTML and the `confluenceCarriers` meta
 key in the same update, unless a pending intent names the page; the key lists
 only the kinds evaluated with no skipped record, is written by the seed only
-and is never evidence. Version restore never recovers (D9 R1); a
+and is never evidence. A version restore never recovers from the live row
+(D9 R1); it has evidence of its own (#2146, below). A
 collaborative Save from a room without the key writes what the room holds and
 logs `collab.commit_carriers_unproven` (D9 R2); an existing lineage is never
 replaced (D9 R3). Logs (`Confluence carriers reconciled (#1953)`) carry page
@@ -545,8 +571,54 @@ unchanged pages). Before that, the first PUT, remote draft publish, remote AI
 Improve Apply or newly seeded room of a lockstep page recovers them from
 `body_storage` where the matcher proves them (#1953, above); every other save
 of such a page (a locally edited row, one with a collaborative document or a
-draw.io wrapper, a room created before v0.10.0, a version restore, or a
-carrier the matcher skips) still drops them.
+draw.io wrapper, a room created before v0.10.0, or a carrier the matcher
+skips) still drops them.
+
+**A version restore recovers from Confluence's storage of the selected
+version, or not at all (#2146).** The gates are separate and all must hold;
+the first that does not sends the version as saved and answers
+`carrierWarning` (`RestoreCarrierWarningSchema`): (1) the snapshot is a
+Confluence one stored with `source_storage_sha256`, the sha256 of the storage
+that stood beside its HTML when it was written
+(`coResidentStorageDigest`: Confluence row, storage, no local modification, no
+collaborative document, that exact HTML; written by a sync version jump, draft
+publish, a restore's own publication, a local restore of a synced row and the
+lazy history fill; NULL for rows that existed before, Local rows, the Local
+overwrite helper and Enterprise archive re-inserts) → else `no_provenance`;
+(2) the body is within the reconcile bound and holds no draw.io wrapper (the
+preview writer rewrites that HTML without its storage) → `too_large`,
+`unsupported_content`; (3) the actor's client has a `destinationId` →
+`evidence_unavailable`; (4) `ConfluenceClient.readStorageEvidence` answers
+`ok`: one request, one 10 s deadline from entry, a free rate-limit token or
+none (`tryAcquireToken` never queues), a 16 MiB read cap, the requested id and
+version, no retry, no log line and no response excerpt → `too_large`,
+`evidence_unavailable`; (5) its sha256 equals the digest →
+`provenance_mismatch`; (6) the matcher, run with the snapshot as stored body
+and target and `requireExplainedTarget`, finds the snapshot's DOM equal, node
+for node, to the legacy projection of today's conversion of that storage
+(template content included, namespace-aware, charged to the work budget; an
+empty snapshot is compared too) → `target_unexplained` answers
+`provenance_mismatch`, a bound or reading abstention `evidence_unreadable`;
+(7) the write-back accepts the recovered HTML, else the version as saved must
+derive on its own (`evidence_unreadable`), and an as-saved refusal still fails
+with 422 before the intent. `partial` / `unmatched` counts, per kind, the
+records the matcher skipped for a reason other than `carried`; `unverified`
+never names a kind or a count. The digest says which storage; the comparison
+says the HTML is that storage's conversion; neither says who wrote it, and an
+HTML-only edit that removes every carrier of one kind and nothing else is the
+legacy shape itself (stated limit). Nothing is reconstructed from the live
+page. The evidence destination (`destinationId`: sha256 of the JSON array of
+the stored and the effective route of `/rest/api/content/42`, built as the
+client builds a request; frozen, no credential in it; none for a URL with a
+query, fragment or userinfo) is pinned with admitted evidence and must be the
+actor's connection again at dispatch and readback (409
+`confluence_connection_changed`) and in recovery (409
+`intent_restore_destination_changed`, before any provider read). The audit
+entry and the one log line carry `carriers` (evidence class, outcome, per-kind
+counts); storage, digests, the destination and credentials appear in no log,
+audit row, effect or response. A restore that stays local (standalone page or
+integration off) reads nothing, the lazy fill of a body-less row included,
+and answers no warning.
 
 **AI Improve keeps code-block title and options (#1958).** With `layoutTokens`
 an annotated `pre` that can travel (one `code` child without elements, not in

@@ -239,6 +239,27 @@ publication. Recheck the stored title and body before dispatch. Publication
 and recovery use the live title when completing a body-less placeholder at
 the superseded version.
 
+A restore to Confluence recovers the carriers a saved version lost only from
+Confluence's own storage of that version (#2146, migration 167), as separate
+gates: the snapshot's `page_versions.source_storage_sha256` (written by the
+writer that stored the HTML beside that storage; NULL for every older row,
+Local rows and Enterprise archive re-inserts), one bounded read through
+`readStorageEvidence` with the actor's client, digest equality, and the
+matcher's whole-version check (`requireExplainedTarget`). A gate that does not
+hold sends the version as saved with a `carrierWarning`; nothing is rebuilt
+from the live page, and `unverified` names no kind or count. Every new remote
+restore records `pinned-inputs` and inserts its `page_restore_recovery_inputs`
+row in the intent's transaction; `restore-carriers` and the evidence columns
+only when recovery changed the HTML. Replay derives from the pin; a missing
+recovered pin or another `ConfluenceClient.destinationId` refuses before any
+provider read, and an intent that records neither name keeps the live-row
+path. The destination identity form is frozen. Inputs are pinned, not bytes:
+for an intent that records `restore-carriers` the carrier matcher and the
+forward conversion are replay-critical, so a change to what either produces
+from the same inputs must be a new storage-derivation feature. A restore that
+decided to stay local reads nothing from Confluence, the lazy history fill
+included. See `docs/claude/content-pipeline.md`.
+
 The sidebar's space-home projection detaches the configured homepage from its
 actual parent before promoting its children to roots. Keep the original page
 IDs for keyboard navigation, and retain the sole-homepage fallback (#1815).

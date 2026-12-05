@@ -326,6 +326,19 @@ the version label, such as `v6` on version 6, the restore keeps the page's
 current title and restores the body. This applies in both modes, even if
 the version originally had that exact title.
 
+Versions that Compendiq saved from a sync before v0.10.0 do not hold some
+details Confluence has for them: code block titles and options, status and
+table of contents options, emoticons and some link targets. When you restore
+such a version to Confluence, Compendiq reads that version from Confluence
+and puts back the details it can match with certainty. If it cannot check the
+version, or cannot place some details, the restore still completes and its
+notification says so: either which kinds of detail were left as saved and how
+many, or that the version was restored exactly as saved without a check.
+Versions saved before this release, and Local versions, are always restored
+as saved. To get the missing details back, compare the page in Confluence and
+edit it there, or use **Pull latest from Confluence…** if Confluence still
+holds the content you want.
+
 ### Tagging Pages
 
 Tags help organize and categorize your knowledge base:
