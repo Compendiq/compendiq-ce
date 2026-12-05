@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Bell, History, ShieldAlert, Webhook, type LucideIcon } from 'lucide-react';
-import { AdminSettingsSchema, type AdminSettings } from '@compendiq/contracts';
+import { Bell, FileClock, History, ShieldAlert, Webhook, type LucideIcon } from 'lucide-react';
+import { AdminSettingsSchema, UpdateAdminSettingsResultSchema, type AdminSettings } from '@compendiq/contracts';
 import { apiFetch } from '../../shared/lib/api';
 import { cn } from '../../shared/lib/cn';
 import { useNoticeRetry } from '../../shared/hooks/use-notice-retry';
@@ -23,7 +23,8 @@ type RetentionField =
   | 'adminAccessDeniedRetentionDays'
   | 'webhookDeliveriesRetentionDays'
   | 'jobHistoryRetentionDays'
-  | 'notificationsReadRetentionDays';
+  | 'notificationsReadRetentionDays'
+  | 'pageVersionsRetentionDays';
 
 /** Backend default for every window; shown when an older backend omits a field. */
 const RETENTION_DEFAULT_DAYS = 90;
@@ -112,6 +113,26 @@ const RETENTION_ROWS: RetentionRowConfig[] = [
     icon: Bell,
     successToast: 'Read notifications retention updated',
   },
+  {
+    field: 'pageVersionsRetentionDays',
+    idBase: 'page-versions-retention',
+    saveTestId: 'page-versions-retention-save-btn',
+    rowTestId: 'page-versions-retention-section',
+    label: 'Page version history retention (days)',
+    description: (
+      <>
+        Default 90 days, measured from the later of when Compendiq stored the
+        row and its provider edit time. Local versions expire too and cannot
+        be recovered. There is no minimum history kept by age. Baseline-linked
+        versions and pages with a pending write are protected from both limits.
+        Confluence list entries without a stored body are exempt from age only.
+        The per-page count cap also applies (default 50,{' '}
+        <code className={inlineCode}>RETENTION_VERSIONS_MAX</code>).
+      </>
+    ),
+    icon: FileClock,
+    successToast: 'Page version retention updated',
+  },
 ];
 
 /**
@@ -122,18 +143,20 @@ const RETENTION_ROWS: RetentionRowConfig[] = [
 function parseRetentionDays(field: RetentionField, raw: string): number | null {
   if (raw.trim() === '') return null;
   const result = AdminSettingsSchema.shape[field].safeParse(Number(raw));
-  return result.success ? result.data : null;
+  return result.success ? result.data ?? null : null;
 }
-
 function withTerminalPunctuation(message: string): string {
   const trimmed = message.trim();
   return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
 }
 
-function RetentionDaysRow({ config, serverValue }: { config: RetentionRowConfig; serverValue: number }) {
+function RetentionDaysRow({ config, serverValue, note }: {
+  config: RetentionRowConfig;
+  serverValue: number;
+  note?: string;
+}) {
   const queryClient = useQueryClient();
-  // Raw input text over the server value: `undefined` means "showing saved",
-  // so a background refetch never clobbers an unsaved edit.
+  // Undefined means saved; a refetch never clobbers an unsaved edit.
   const [draft, setDraft] = useState<string | undefined>(undefined);
   // The validation message waits for blur or a submit attempt, so typing "30"
   // never flashes (or announces) an error at "3". `aria-invalid` stays live.
@@ -153,14 +176,20 @@ function RetentionDaysRow({ config, serverValue }: { config: RetentionRowConfig;
   }, []);
 
   const save = useMutation({
-    mutationFn: ({ days }: { days: number; submitted: string }) =>
-      apiFetch('/admin/settings', {
+    mutationFn: async ({ days }: { days: number; submitted: string }) => {
+      const result = await apiFetch('/admin/settings', {
         method: 'PUT',
         body: JSON.stringify({ [config.field]: days }),
-      }),
+      });
+      if (config.field === 'pageVersionsRetentionDays') {
+        const parsed = UpdateAdminSettingsResultSchema.safeParse(result);
+        if (!parsed.success || parsed.data.applied?.pageVersionsRetentionDays !== days) {
+          throw new Error('This backend did not confirm the page version retention setting');
+        }
+      }
+      return result;
+    },
     onSuccess: (_result, { days, submitted }) => {
-      // The write is confirmed even if the follow-up read fails. Merge only
-      // this field: the key is shared with other settings panels.
       queryClient.setQueryData<AdminSettings>(['admin-settings'], (current) =>
         current ? { ...current, [config.field]: days } : current,
       );
@@ -226,6 +255,7 @@ function RetentionDaysRow({ config, serverValue }: { config: RetentionRowConfig;
           <p id={descriptionId} className="mt-1 text-xs text-muted-foreground">
             {config.description}
           </p>
+          {note && <p className="mt-1 text-xs text-muted-foreground">{note}</p>}
           <p id={hintId} className="mt-1 text-xs text-muted-foreground">
             Whole days, 7–3650.
           </p>
@@ -332,13 +362,38 @@ export function RetentionWindowsSection() {
         // `max-w-2xl` matches the cap SettingsLayout puts on every form (each
         // row is one), so the hairlines run exactly as wide as the rows.
         <div className="mt-4 max-w-2xl divide-y divide-border border-t border-border">
-          {RETENTION_ROWS.map((config) => (
-            <RetentionDaysRow
-              key={config.field}
-              config={config}
-              serverValue={serverValues[config.field] ?? RETENTION_DEFAULT_DAYS}
-            />
-          ))}
+          {RETENTION_ROWS.map((config) => {
+            const pageVersions = config.field === 'pageVersionsRetentionDays';
+            if (pageVersions && (settings?.pageVersionsRetentionDays === undefined
+              || settings.pageVersionsAgeRule === undefined)) {
+              return (
+                <div key={config.field} className="py-4" data-testid={config.rowTestId}>
+                  <p className="text-sm font-medium">{config.label}</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Unavailable: this backend does not support page version age retention.
+                  </p>
+                </div>
+              );
+            }
+            const reasons = {
+              enterprise: 'Age deletion is inactive on this Enterprise process. The value is stored but is not applied here.',
+              enterprise_load_failed: 'Age deletion is inactive because the Enterprise package failed to load. Fix the backend installation; the stored value is not applied here.',
+              edition_unknown: 'Age deletion is inactive because this process has not confirmed its edition. The stored value is not applied here.',
+            };
+            const note = pageVersions
+              ? settings?.pageVersionsAgeRule === 'inactive'
+                ? reasons[settings.pageVersionsAgeRuleReason ?? 'edition_unknown']
+                : 'Age deletion is eligible on this Community process. This does not confirm that the last sweep succeeded.'
+              : undefined;
+            return (
+              <RetentionDaysRow
+                key={config.field}
+                config={config}
+                serverValue={serverValues[config.field] ?? RETENTION_DEFAULT_DAYS}
+                note={note}
+              />
+            );
+          })}
         </div>
       ) : !showFailure ? (
         <div role="status" className="mt-4 space-y-3" data-testid="denied-admin-retention-loading">
