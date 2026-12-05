@@ -503,9 +503,10 @@ is right at start, so inserting the rows first is the only guaranteed way. The
 windows also apply to restored data: after a restore, the next sweep deletes
 restored `job_history` rows and read notifications older than the window.
 
-**Retention windows.** **Settings → Governance → Data & Compliance → Retention**
-opens with a *Retention windows* section holding the single-table windows
-the daily sweep applies: **Admin access-denied audit retention**
+**Retention windows (Enterprise screen).** **Settings → Governance → Data & Compliance → Retention**
+is part of the Enterprise Data & Compliance area and is not available to
+Community administrators. It opens with a *Retention windows* section holding
+the single-table windows: **Admin access-denied audit retention**
 (`admin_access_denied_retention_days`, `ADMIN_ACCESS_DENIED` rows of
 `audit_log`), **Webhook delivery attempts retention**
 (`webhook_deliveries_retention_days`), **Job history retention**
@@ -518,12 +519,26 @@ that one setting, so saving one never changes another window or any other admin
 setting. A failed save keeps the typed value and shows the server's reason.
 If the settings cannot be read, the section says so and offers **Retry**
 instead of showing defaults. The section sits above, and is independent of,
-the Enterprise per-table policy matrix, and is available in Community mode too.
-This retention window applies age-based removal only on a Community server.
+the Enterprise per-table policy matrix.
+
+**Community page-version window.** Set `RETENTION_PAGE_VERSIONS_DAYS` before
+the first run (only a valid stored row takes precedence), or use
+`PUT /api/admin/settings` with `{"pageVersionsRetentionDays": N}`. For example,
+to retain 120 days with an administrator's access token:
+
+```bash
+curl -X PUT -H "Authorization: Bearer <admin-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"pageVersionsRetentionDays": 120}' \
+  http://localhost:8081/api/admin/settings
+```
+
+This page-version window applies age-based removal only on a Community server.
 The API reports this as `pageVersionsAgeRule: "active"`; it does not report
-whether the last sweep succeeded. On Enterprise, the age of page versions is
+whether the last sweep succeeded. On the Enterprise Retention windows screen,
+the page-version window is shown but not applied: the age of page versions is
 governed by the Page Versions policy under Data Retention Policies (a licensed
-feature); this value is saved but has no effect, and the per-page limit still
+feature). This value is saved but has no effect there, and the per-page limit still
 applies. Other inactive notes explain a failed Enterprise package load that
 requires checking the backend log, or a server that has not finished starting.
 The API supplies the reason as `pageVersionsAgeRuleReason`. An older

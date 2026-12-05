@@ -10,6 +10,7 @@ import { authenticateContext, bearerHeaders, loginUser, type E2eUser } from './h
 interface RetentionWindows {
   webhook: number;
   denied: number;
+  pageVersions: number;
 }
 
 async function readRetentionWindows(
@@ -21,8 +22,13 @@ async function readRetentionWindows(
   const body = (await res.json()) as {
     webhookDeliveriesRetentionDays: number;
     adminAccessDeniedRetentionDays: number;
+    pageVersionsRetentionDays: number;
   };
-  return { webhook: body.webhookDeliveriesRetentionDays, denied: body.adminAccessDeniedRetentionDays };
+  return {
+    webhook: body.webhookDeliveriesRetentionDays,
+    denied: body.adminAccessDeniedRetentionDays,
+    pageVersions: body.pageVersionsRetentionDays,
+  };
 }
 
 /** Restores the webhook window. A failed PUT throws — never swallow. */
@@ -38,6 +44,21 @@ async function putWebhookRetention(
   if (!res.ok()) {
     throw new Error(`PUT webhookDeliveriesRetentionDays=${days} failed: ${res.status()} ${await res.text()}`);
   }
+}
+
+async function putPageVersionsRetention(
+  request: APIRequestContext,
+  session: E2eUser,
+  days: number,
+): Promise<void> {
+  const res = await request.put('/api/admin/settings', {
+    headers: { ...bearerHeaders(session), 'Content-Type': 'application/json' },
+    data: { pageVersionsRetentionDays: days },
+  });
+  if (!res.ok()) {
+    throw new Error(`PUT pageVersionsRetentionDays=${days} failed: ${res.status()} ${await res.text()}`);
+  }
+  expect(await res.json()).toMatchObject({ applied: { pageVersionsRetentionDays: days } });
 }
 
 test.describe('Data & Compliance → Retention windows', () => {
@@ -64,6 +85,7 @@ test.describe('Data & Compliance → Retention windows', () => {
     // Nothing to restore when beforeEach failed before reading the original.
     if (!session || !original) return;
     await putWebhookRetention(context.request, session, original.webhook);
+    await putPageVersionsRetention(context.request, session, original.pageVersions);
   });
 
   test('blocks invalid values and saves only the webhook delivery window', async ({ context, page }) => {
@@ -106,6 +128,54 @@ test.describe('Data & Compliance → Retention windows', () => {
     expect(await readRetentionWindows(context.request, admin)).toEqual({
       webhook: target,
       denied: before.denied,
+      pageVersions: before.pageVersions,
+    });
+  });
+
+  test('validates and persists only the active Community page-version window', async ({ context, page }) => {
+    if (!session || !original) throw new Error('beforeEach did not establish the admin session');
+    const admin = session;
+    const before = original;
+    // Ensure the required 120 save changes the value even on a reused local stack.
+    if (before.pageVersions === 120) await putPageVersionsRetention(context.request, admin, 90);
+    const putBodies: unknown[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'PUT' && new URL(request.url()).pathname === '/api/admin/settings') {
+        putBodies.push(request.postDataJSON());
+      }
+    });
+
+    await page.goto('/settings/governance/compliance');
+    const row = page.getByTestId('page-versions-retention-section');
+    const input = page.getByLabel('Page version history retention (days)', { exact: true });
+    const save = page.getByTestId('page-versions-retention-save-btn');
+    await expect(input).toHaveValue(String(before.pageVersions === 120 ? 90 : before.pageVersions));
+    await expect(input).toHaveAccessibleDescription(
+      /Automated purge of stored page versions.*Age counts from when Compendiq stored a version.*Whole days, 7–3650\./,
+    );
+    await expect(row.getByText(/Not applied/)).toHaveCount(0);
+    await input.fill('6');
+    await input.press('Enter');
+    await expect(row.getByText('Enter a whole number from 7 to 3650.', { exact: true })).toBeVisible();
+    await expect(input).toHaveAttribute('aria-invalid', 'true');
+    await expect(save).toHaveAttribute('aria-disabled', 'true');
+    expect(putBodies).toEqual([]);
+
+    await input.fill('120');
+    const saved = page.waitForResponse((response) =>
+      response.request().method() === 'PUT' && new URL(response.url()).pathname === '/api/admin/settings');
+    await save.click();
+    const response = await saved;
+    expect(response.ok()).toBe(true);
+    expect(await response.json()).toMatchObject({ applied: { pageVersionsRetentionDays: 120 } });
+    expect(putBodies).toEqual([{ pageVersionsRetentionDays: 120 }]);
+    await expect(page.getByText('Page version retention updated', { exact: true })).toBeVisible();
+
+    await page.reload();
+    await expect(input).toHaveValue('120');
+    expect(await readRetentionWindows(context.request, admin)).toEqual({
+      ...before,
+      pageVersions: 120,
     });
   });
 });
