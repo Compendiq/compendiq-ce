@@ -126,10 +126,10 @@ describe.skipIf(!dbAvailable)('upsertVersionMetadata + fillVersionBody (#722)', 
     const versions = await query<{ id: string; version_number: number }>(
       `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text, synced_at, edited_at)
        VALUES
-         ($1, 'local', 1, 'v1', '<p>v1</p>', 'v1', '2025-01-01', NULL),
-         ($1, 'confluence', 10, 'v10', '<p>v10</p>', 'v10', '2025-05-01', '2025-02-01'),
-         ($1, 'local', 3, 'v3', '<p>v3</p>', 'v3', '2025-03-01', NULL),
-         ($1, 'confluence', 11, 'v11', NULL, NULL, '2025-06-01', NULL)
+         ($1, 'local', 1, 'v1', '<p>v1</p>', 'v1', NOW() - INTERVAL '5 days', NULL),
+         ($1, 'confluence', 10, 'v10', '<p>v10</p>', 'v10', NOW() - INTERVAL '1 day', NOW() - INTERVAL '4 days'),
+         ($1, 'local', 3, 'v3', '<p>v3</p>', 'v3', NOW() - INTERVAL '3 days', NULL),
+         ($1, 'confluence', 11, 'v11', NULL, NULL, NOW(), NULL)
        RETURNING id, version_number`,
       [id],
     );

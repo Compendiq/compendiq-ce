@@ -1189,6 +1189,15 @@ export function getNotificationsReadRetentionDaysStrict(): Promise<number> {
   return readRetentionDaysStrict('notifications_read_retention_days', 'RETENTION_NOTIFICATIONS_READ_DAYS');
 }
 
+export function getPageVersionsRetentionDays(): Promise<number> {
+  return readRetentionDays('page_versions_retention_days', 'RETENTION_PAGE_VERSIONS_DAYS');
+}
+
+/** A failed read disables only age pruning; the independent count cap remains. */
+export function getPageVersionsRetentionDaysStrict(): Promise<number> {
+  return readRetentionDaysStrict('page_versions_retention_days', 'RETENTION_PAGE_VERSIONS_DAYS');
+}
+
 /**
  * Compendiq/compendiq-ee#118 — returns the configured retention window
  * (days) for `pending_sync_versions` rows. Stale conflict-pending versions

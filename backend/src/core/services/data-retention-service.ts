@@ -5,7 +5,7 @@
  *   - audit_log       (time-based: default 365 days)
  *   - search_analytics (time-based: default 90 days)
  *   - error_log       (time-based: default 30 days)
- *   - page_versions   (count-based: keep last N per page, default 50)
+ *   - page_versions   (age: default 90 days in CE; count: default 50 per page)
  *   - audit_log rows where action='ADMIN_ACCESS_DENIED' (#264): targeted
  *       time-based purge with an admin-configurable window (default 90d).
  *       Narrower than the umbrella audit_log sweep; rows that survive the
@@ -23,7 +23,7 @@
  *
  * Retention periods are configurable via environment variables:
  *   RETENTION_AUDIT_LOG_DAYS, RETENTION_SEARCH_ANALYTICS_DAYS,
- *   RETENTION_ERROR_LOG_DAYS, RETENTION_VERSIONS_MAX,
+ *   RETENTION_ERROR_LOG_DAYS, RETENTION_VERSIONS_MAX, RETENTION_PAGE_VERSIONS_DAYS,
  *   RETENTION_ADMIN_ACCESS_DENIED_DAYS (env fallback for the admin-configurable
  *   `admin_access_denied_retention_days` setting — consulted only when the DB
  *   row is absent), RETENTION_WEBHOOK_DELIVERIES_DAYS (same, for
@@ -42,10 +42,13 @@ import {
   getWebhookDeliveriesRetentionDays,
   getJobHistoryRetentionDaysStrict,
   getNotificationsReadRetentionDaysStrict,
+  getPageVersionsRetentionDaysStrict,
 } from './admin-settings-service.js';
 import { logAuditEvent } from './audit-service.js';
 import { cleanupStandalonePageAttachmentDirs } from './standalone-attachment-cleanup.js';
 import { withLocalAttachmentMutationLock } from './attachment-snapshot-lock.js';
+import { getEnterpriseLoadState } from '../enterprise/loader.js';
+import { inTransaction, lockPageLifecycle, PageWriteError } from './page-write-admission.js';
 
 export const RETENTION_DEFAULTS: Record<string, number> = {
   audit_log: 365,          // days
@@ -126,47 +129,7 @@ export async function runRetentionCleanup(): Promise<Record<string, number>> {
   // items only; never touches webhook_outbox itself.
   results['webhook_deliveries'] = await runWebhookDeliveriesRetention();
 
-  // Count-based retention for page_versions
-  // #828: safeIntOr guards against a non-numeric RETENTION_VERSIONS_MAX (NaN
-  // would break the `WHERE rn > $1` bind and disable page_versions pruning).
-  // Import time is not evidence of recency for a body-less Confluence row.
-  const maxVersions = safeIntOr(process.env.RETENTION_VERSIONS_MAX, 50, 1);
-  try {
-    const { rowCount } = await pool.query(`
-      DELETE FROM page_versions pv
-       WHERE pv.id IN (
-         SELECT id FROM (
-           SELECT id, ROW_NUMBER() OVER (
-             PARTITION BY page_id
-             ORDER BY CASE WHEN source = 'confluence' AND body_html IS NULL
-                           THEN edited_at ELSE COALESCE(edited_at, synced_at)
-                      END DESC NULLS LAST, version_number DESC, source DESC
-           ) AS rn
-             FROM page_versions
-         ) ranked WHERE rn > $1
-       )
-         AND NOT EXISTS (
-           SELECT 1
-             FROM page_baselines baseline
-            WHERE baseline.version_snapshot_id = pv.id
-         )
-    `, [maxVersions]);
-    results.page_versions = rowCount ?? 0;
-    if (results.page_versions > 0) {
-      logger.info({ deleted: results.page_versions, maxVersions }, 'Page versions retention cleanup completed');
-    }
-    // #307 Finding #4: always emit (heartbeat) — see umbrella loop above.
-    await logAuditEvent(
-      null,
-      'RETENTION_PRUNED',
-      'table',
-      'page_versions',
-      { table: 'page_versions', rows_pruned: results.page_versions, max_versions: maxVersions },
-    );
-  } catch (err) {
-    logger.error({ err }, 'Page versions retention cleanup failed');
-    results.page_versions = 0;
-  }
+  results.page_versions = await runPageVersionsRetention();
 
   // job_history and read-notification retention (#1760). Run after the
   // sweeps above; each is independent and never throws, so a failure here
@@ -712,4 +675,150 @@ function runReadNotificationsRetention(): Promise<number> {
                       LIMIT $2
                    )`,
   });
+}
+
+/** Process eligibility only, not evidence that any particular sweep succeeded. */
+export function getPageVersionsAgeRule(): {
+  pageVersionsAgeRule: 'active' | 'inactive';
+  pageVersionsAgeRuleReason?: 'enterprise' | 'enterprise_load_failed' | 'edition_unknown';
+} {
+  const state = getEnterpriseLoadState();
+  if (state === 'community') return { pageVersionsAgeRule: 'active' };
+  return {
+    pageVersionsAgeRule: 'inactive',
+    pageVersionsAgeRuleReason: state === 'enterprise'
+      ? 'enterprise'
+      : state === 'failed' ? 'enterprise_load_failed' : 'edition_unknown',
+  };
+}
+
+/**
+ * Discovery is advisory. Each destructive decision takes a fresh snapshot
+ * under the writers' lifecycle fence, then locks only available history rows.
+ */
+export async function runPageVersionsRetention(): Promise<number> {
+  const maxVersions = safeIntOr(process.env.RETENTION_VERSIONS_MAX, 50, 1);
+  const eligibility = getPageVersionsAgeRule();
+  let days: number | null = null;
+  let skipped: string | undefined = eligibility.pageVersionsAgeRuleReason;
+  if (eligibility.pageVersionsAgeRule === 'active') {
+    try {
+      days = await getPageVersionsRetentionDaysStrict();
+    } catch {
+      skipped = 'setting_unreadable';
+    }
+  }
+  if (skipped) logger.warn({ age_rule_skipped: skipped }, 'Page versions age retention skipped');
+  const cutoff = days === null ? null : new Date(Date.now() - days * 86_400_000);
+  let total = 0;
+  let byCount = 0;
+  let pagesBusy = 0;
+  let partial = false;
+  try {
+    let cursor = 0;
+    for (;;) {
+      const chunk = await getPool().query<{ id: number; candidate: boolean }>(`
+        WITH page_chunk AS MATERIALIZED (
+          SELECT id FROM pages WHERE id > $1 ORDER BY id LIMIT 500
+        ), ranked AS (
+          SELECT pv.page_id, pv.synced_at, pv.edited_at,
+                 pv.source = 'confluence' AND pv.body_html IS NULL AS bodyless,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY pv.page_id
+                   ORDER BY CASE WHEN pv.source = 'confluence' AND pv.body_html IS NULL
+                                 THEN pv.edited_at ELSE COALESCE(pv.edited_at, pv.synced_at)
+                            END DESC NULLS LAST, pv.version_number DESC, pv.source DESC
+                 ) AS rn
+            FROM page_versions pv JOIN page_chunk p ON p.id = pv.page_id
+        )
+        SELECT p.id, EXISTS (
+          SELECT 1 FROM ranked r WHERE r.page_id = p.id
+            AND (r.rn > $2 OR ($3::timestamptz IS NOT NULL AND NOT r.bodyless
+                 AND GREATEST(r.synced_at, r.edited_at) < $3))
+        ) AS candidate FROM page_chunk p ORDER BY p.id
+      `, [cursor, maxVersions, cutoff]);
+      for (const page of chunk.rows) {
+        if (!page.candidate) continue;
+        for (;;) {
+          let deleted: { total: number; by_count: number };
+          try {
+            deleted = await inTransaction(async (client) => {
+              await lockPageLifecycle(client, [page.id], { tryLock: true });
+              const result = await client.query<{ total: number; by_count: number }>(`
+                WITH ranked AS MATERIALIZED (
+                  SELECT pv.id, pv.synced_at, pv.edited_at,
+                         pv.body_html IS NOT NULL AS body_present,
+                         ROW_NUMBER() OVER (
+                           PARTITION BY pv.page_id
+                           ORDER BY CASE WHEN pv.source = 'confluence' AND pv.body_html IS NULL
+                                         THEN pv.edited_at ELSE COALESCE(pv.edited_at, pv.synced_at)
+                                    END DESC NULLS LAST, pv.version_number DESC, pv.source DESC
+                         ) AS rn
+                    FROM page_versions pv WHERE pv.page_id = $1
+                ), locked AS MATERIALIZED (
+                  SELECT pv.id, r.synced_at, r.edited_at, r.body_present, r.rn > $2 AS by_count
+                    FROM page_versions pv JOIN ranked r ON r.id = pv.id
+                   WHERE NOT EXISTS (
+                     SELECT 1 FROM page_write_intents i
+                      WHERE i.status = 'pending' AND i.page_ids @> ARRAY[$1]::int[]
+                   )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM page_baselines baseline WHERE baseline.version_snapshot_id = pv.id
+                     )
+                     AND (r.rn > $2 OR ($3::timestamptz IS NOT NULL
+                          AND NOT (pv.source = 'confluence' AND pv.body_html IS NULL)
+                          AND GREATEST(pv.synced_at, pv.edited_at) < $3))
+                     AND pv.synced_at IS NOT DISTINCT FROM r.synced_at
+                     AND pv.edited_at IS NOT DISTINCT FROM r.edited_at
+                     AND (pv.body_html IS NOT NULL) = r.body_present
+                   ORDER BY pv.id LIMIT $4 FOR UPDATE OF pv SKIP LOCKED
+                ), deleted AS (
+                DELETE FROM page_versions pv USING locked l
+                 WHERE pv.id = l.id
+                   AND pv.synced_at IS NOT DISTINCT FROM l.synced_at
+                   AND pv.edited_at IS NOT DISTINCT FROM l.edited_at
+                   AND (pv.body_html IS NOT NULL) = l.body_present
+                   AND NOT EXISTS (
+                     SELECT 1 FROM page_baselines baseline WHERE baseline.version_snapshot_id = pv.id
+                   )
+                   AND (l.by_count OR ($3::timestamptz IS NOT NULL
+                        AND NOT (pv.source = 'confluence' AND pv.body_html IS NULL)
+                        AND GREATEST(pv.synced_at, pv.edited_at) < $3))
+                RETURNING l.by_count
+                )
+                SELECT count(*)::int AS total,
+                       count(*) FILTER (WHERE by_count)::int AS by_count FROM deleted
+              `, [page.id, maxVersions, cutoff, BATCHED_PURGE_SIZE]);
+              return result.rows[0]!;
+            });
+          } catch (error) {
+            if (!(error instanceof PageWriteError) || error.reason !== 'freeze_busy') throw error;
+            pagesBusy++;
+            break;
+          }
+          // Count only acknowledged commits, never a transaction's tentative rows.
+          total += deleted.total;
+          byCount += deleted.by_count;
+          if (deleted.total < BATCHED_PURGE_SIZE) break;
+        }
+      }
+      if (chunk.rows.length < 500) break;
+      cursor = chunk.rows[chunk.rows.length - 1]!.id;
+    }
+  } catch {
+    partial = true;
+    logger.error('Page versions retention cleanup failed');
+  }
+  await logAuditEvent(null, 'RETENTION_PRUNED', 'table', 'page_versions', {
+    table: 'page_versions',
+    rows_pruned: total,
+    rows_pruned_by_age: total - byCount,
+    rows_pruned_by_count: byCount,
+    pages_skipped_busy: pagesBusy,
+    retention_days: days,
+    max_versions: maxVersions,
+    ...(skipped ? { age_rule_skipped: skipped } : {}),
+    ...(partial ? { partial: true } : {}),
+  });
+  return total;
 }

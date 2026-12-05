@@ -904,7 +904,7 @@ function recoveryIntentFromRow(row: IntentRow): PageWriteRecoveryIntent {
   };
 }
 
-async function inTransaction<T>(operation: (client: PoolClient) => Promise<T>): Promise<T> {
+export async function inTransaction<T>(operation: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await getPool().connect();
   let discard: Error | undefined;
   let began = false;

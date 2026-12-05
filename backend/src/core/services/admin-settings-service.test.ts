@@ -27,6 +27,8 @@ import {
   getJobHistoryRetentionDaysStrict,
   getNotificationsReadRetentionDays,
   getNotificationsReadRetentionDaysStrict,
+  getPageVersionsRetentionDays,
+  getPageVersionsRetentionDaysStrict,
   getAdminAccessDeniedRetentionDays,
   getRagPinIdentifiersEnabled,
   invalidateRagPinIdentifiersCache,
@@ -91,6 +93,13 @@ describe('getWebhookDeliveriesRetentionDays (#1797)', () => {
 });
 
 describe.each([
+  {
+    name: 'getPageVersionsRetentionDays',
+    getter: getPageVersionsRetentionDays,
+    strict: getPageVersionsRetentionDaysStrict,
+    settingKey: 'page_versions_retention_days',
+    envKey: 'RETENTION_PAGE_VERSIONS_DAYS',
+  },
   {
     name: 'getJobHistoryRetentionDays',
     getter: getJobHistoryRetentionDays,
@@ -167,6 +176,17 @@ describe.each([
       mockQuery.mockRejectedValueOnce(new Error('db down'));
       await expect(strict()).rejects.toThrow('db down');
     });
+  });
+});
+
+describe('page version invalid stored windows (#2118 D4)', () => {
+  afterEach(() => { delete process.env.RETENTION_PAGE_VERSIONS_DAYS; });
+  it.each(['0', '', 'abc', '3', '9999'])('invalid %j falls back to a non-default env value, then 90', async raw => {
+    process.env.RETENTION_PAGE_VERSIONS_DAYS = '30';
+    mockQuery.mockResolvedValue({ rows: [{ setting_value: raw }] });
+    expect(await getPageVersionsRetentionDaysStrict()).toBe(30);
+    delete process.env.RETENTION_PAGE_VERSIONS_DAYS;
+    expect(await getPageVersionsRetentionDaysStrict()).toBe(90);
   });
 });
 

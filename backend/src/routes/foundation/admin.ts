@@ -28,6 +28,7 @@ import {
   getWebhookDeliveriesRetentionDays,
   getJobHistoryRetentionDays,
   getNotificationsReadRetentionDays,
+  getPageVersionsRetentionDays,
   getWorkerBatchSize,
   getLlmConcurrency,
   getLlmMaxQueueDepth,
@@ -79,6 +80,7 @@ import { sanitizeLlmInput } from '../../core/utils/sanitize-llm-input.js';
 import { getSmtpConfig, updateSmtpConfig, reloadSmtpConfigFromDb, sendTestEmail, stripMaskedSmtpPass } from '../../core/services/email-service.js';
 import { publish } from '../../core/services/redis-cache-bus.js';
 import { isCollabEditingEnabled, refreshCollabFlag } from '../../core/services/collab-flag.js';
+import { getPageVersionsAgeRule } from '../../core/services/data-retention-service.js';
 
 const AuditLogQuerySchema = z.object({
   userId: z.string().optional(),
@@ -456,6 +458,7 @@ export async function adminRoutes(fastify: FastifyInstance) {
       webhookDeliveriesRetentionDays,
       jobHistoryRetentionDays,
       notificationsReadRetentionDays,
+      pageVersionsRetentionDays,
       registrationMode,
       ftsLanguage,
       ragFetchWidth,
@@ -484,6 +487,7 @@ export async function adminRoutes(fastify: FastifyInstance) {
       getWebhookDeliveriesRetentionDays(),
       getJobHistoryRetentionDays(),
       getNotificationsReadRetentionDays(),
+      getPageVersionsRetentionDays(),
       getRegistrationMode(),
       // #1114 — read the keyword-index language through its own reader for
       // the same reason as the nine below: `getFtsLanguage` DISCARDS a value
@@ -608,6 +612,8 @@ export async function adminRoutes(fastify: FastifyInstance) {
       // #1760 — retention for job_history rows and READ notifications (default 90, [7, 3650]).
       jobHistoryRetentionDays,
       notificationsReadRetentionDays,
+      pageVersionsRetentionDays,
+      ...getPageVersionsAgeRule(),
       // AI Safety
       aiGuardrailNoFabrication: guardrails.noFabricationInstruction,
       aiGuardrailNoFabricationEnabled: guardrails.noFabricationEnabled,
@@ -822,6 +828,12 @@ export async function adminRoutes(fastify: FastifyInstance) {
       updates.push({
         key: 'notifications_read_retention_days',
         value: String(body.notificationsReadRetentionDays),
+      });
+    }
+    if (body.pageVersionsRetentionDays !== undefined) {
+      updates.push({
+        key: 'page_versions_retention_days',
+        value: String(body.pageVersionsRetentionDays),
       });
     }
 
@@ -1277,11 +1289,15 @@ export async function adminRoutes(fastify: FastifyInstance) {
       return {
         message: 'Admin settings updated, all pages queued for re-embedding',
         ragConfidenceCalibrationWrite,
+        ...(body.pageVersionsRetentionDays !== undefined
+          ? { applied: { pageVersionsRetentionDays: body.pageVersionsRetentionDays } } : {}),
       } satisfies UpdateAdminSettingsResult;
     }
     return {
       message: 'Admin settings updated',
       ragConfidenceCalibrationWrite,
+      ...(body.pageVersionsRetentionDays !== undefined
+        ? { applied: { pageVersionsRetentionDays: body.pageVersionsRetentionDays } } : {}),
     } satisfies UpdateAdminSettingsResult;
   });
 
