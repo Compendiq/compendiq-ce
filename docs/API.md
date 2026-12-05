@@ -188,8 +188,13 @@ sends it.
   `too_large`, `unsupported_content`.
 
 The restore succeeded in every case; the field describes what the restored
-content may lack. A restore whose inputs cannot be recorded answers 503
-`The restore could not be prepared. Nothing was changed; try again.`
+content may lack. A restore whose inputs are known not to have been recorded,
+because the failure came before the reservation was committed, answers 503
+`The restore could not be prepared. Nothing was changed; try again.` When the
+commit of that reservation itself fails, the server cannot tell whether it
+was recorded: the request gets the ordinary 500 `Internal Server Error`,
+which does not establish that a retry is safe. This route answers 500 for
+other failures as well.
 
 ### Duplicate lookup
 
