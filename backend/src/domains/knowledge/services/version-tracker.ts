@@ -1,4 +1,5 @@
 import { query, getPool } from '../../../core/db/postgres.js';
+import { rethrowWithoutRowContent } from '../../../core/db/sanitized-database-error.js';
 import type { PoolClient } from 'pg';
 import { resolveUsecase } from '../../llm/services/llm-provider-resolver.js';
 import { chat, type TransportContext } from '../../llm/services/openai-compatible-client.js';
@@ -268,7 +269,7 @@ export async function restoreVersion(
        VALUES ($1, $6, $2, $3, $4, $5, NOW(), $7)
        ON CONFLICT (page_id, source, version_number) DO NOTHING`,
       [pageId, live.version, live.title, live.body_html, live.body_text, liveIdentity.source, storageDigest],
-    );
+    ).catch(rethrowWithoutRowContent);
 
     const newVersion = live.version + 1;
     const restoredTitle = isVersionPlaceholderTitle(target.title, targetVersion) ? live.title : target.title;

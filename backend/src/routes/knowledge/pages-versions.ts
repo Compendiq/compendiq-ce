@@ -44,6 +44,7 @@ import {
   getHistoricalBody,
 } from '../../domains/confluence/services/version-backfill.js';
 import { logAuditEvent } from '../../core/services/audit-service.js';
+import { sqlStateOf } from '../../core/db/sanitized-database-error.js';
 import { logger } from '../../core/utils/logger.js';
 import { emitWebhookEvent } from '../../core/services/webhook-emit-hook.js';
 import { RedisCache } from '../../core/services/redis-cache.js';
@@ -281,12 +282,6 @@ async function planRestoreCarriers(input: {
     warning: restoreCarrierWarning(reconciled.report),
     summary: restoreCarrierSummary('ok', reconciled.report, reconciled.changed),
   };
-}
-
-/** The SQLSTATE of a database error, and nothing else of it. */
-function sqlStateOf(error: unknown): string {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : 'unknown';
 }
 
 /** The fixed failure of a reservation whose COMMIT failed: it replaces the database error wherever it is reported. */

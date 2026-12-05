@@ -22,6 +22,7 @@ import { isRedisAvailable } from '../../test-redis-helper.js';
 import { query } from '../../core/db/postgres.js';
 import * as enterpriseLoader from '../../core/enterprise/loader.js';
 import { runPageVersionsRetention } from '../../core/services/data-retention-service.js';
+import { AI_POLICY_RUNTIME_GUARD_CONSTRAINT } from '../../core/services/ai-policy-runtime-guard.js';
 import { setRedisClient } from '../../core/services/redis-cache.js';
 import { encryptPat } from '../../core/utils/crypto.js';
 import { logger, PINO_REDACT_PATHS } from '../../core/utils/logger.js';
@@ -408,6 +409,40 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
     const write: (...args: unknown[]) => void = production.error.bind(production);
     for (const line of lines) write(...line);
     return written.join('');
+  }
+
+  /**
+   * The real application: its error handler writes the production log line and the error record. Loaded here, like
+   * the routes above, after the hoisted block set the attachment root the route graph reads at module load.
+   */
+  async function productionApp() {
+    const { buildApp } = await import('../../app.js');
+    const production = await buildApp();
+    onTestFinished(async () => {
+      await production.close();
+      // The application installed its own Redis client for the process and closed it; the file's client is back.
+      setRedisClient(redis);
+    });
+    const token = await generateAccessToken({ sub: actorId, username: `restore-carriers-actor-${sequence}`, role: 'user' });
+    const send = (url: string, payload?: Record<string, unknown>) =>
+      production.inject({ method: 'POST', url, headers: { authorization: `Bearer ${token}` }, ...(payload ? { payload } : {}) });
+    return {
+      send,
+      restore: (pageId: number, version: number, expected: number) =>
+        send(`/api/pages/${pageId}/versions/${version}/restore?source=confluence`, { version: expected }),
+    };
+  }
+
+  /** What production reported for a request that failed: every log line as the logger writes it, the error record and the answer. */
+  async function productionReport(logged: unknown[][], responseBody: string) {
+    const tracked = await vi.waitFor(async () => {
+      const records = await query<{ error_type: string; message: string; stack: string | null; context: unknown }>(
+        'SELECT error_type, message, stack, context FROM error_log',
+      );
+      expect(records.rows).toHaveLength(1);
+      return records.rows;
+    });
+    return { record: tracked[0]!, text: [productionLogText(logged), JSON.stringify(tracked), responseBody].join('\n') };
   }
 
 
@@ -909,24 +944,10 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
     it('reports a COMMIT that failed as one fixed failure and keeps the local reservation: the database error, which holds the pinned row, reaches no log, no error record and no answer', async () => {
       const pageId = await seedLegacyHistory('commit-failed', { v4: codeStorage(SENTINEL) });
       const known = new Set(Object.keys(_localIntentEntriesForTest().effects));
-      // The real application: its error handler writes the production log line and the error record. Loaded here,
-      // like the routes above, after the hoisted block set the attachment root the route graph reads at module load.
-      const { buildApp } = await import('../../app.js');
-      const production = await buildApp();
-      onTestFinished(async () => {
-        await production.close();
-        // The application installed its own Redis client for the process and closed it; the file's client is back.
-        setRedisClient(redis);
-      });
-      const token = await generateAccessToken({ sub: actorId, username: `restore-carriers-actor-${sequence}`, role: 'user' });
+      const production = await productionApp();
       const logged = captureLogs();
 
-      const response = await withPinTrigger('commit', () => production.inject({
-        method: 'POST',
-        url: `/api/pages/${pageId}/versions/3/restore?source=confluence`,
-        headers: { authorization: `Bearer ${token}` },
-        payload: { version: 4 },
-      }));
+      const response = await withPinTrigger('commit', () => production.restore(pageId, 3, 4));
 
       expect(response.statusCode, response.body).toBe(500);
       expect(response.json()).toMatchObject({ message: 'Internal Server Error', statusCode: 500 });
@@ -936,16 +957,8 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       expect(added.map(([, state]) => state)).toEqual(['reserved_uncommitted']);
       expect(_localIntentEntriesForTest().recoveryModes).toContain(added[0]![0]);
 
-      // What production reported: every log line as the logger writes it, the error record and the answer.
-      const tracked = await vi.waitFor(async () => {
-        const records = await query<{ error_type: string; message: string; stack: string | null; context: unknown }>(
-          'SELECT error_type, message, stack, context FROM error_log',
-        );
-        expect(records.rows).toHaveLength(1);
-        return records.rows;
-      });
-      const reported = [productionLogText(logged), JSON.stringify(tracked), response.body].join('\n');
-      for (const hidden of [SENTINEL, 'refused pin holding']) expect(reported).not.toContain(hidden);
+      const reported = await productionReport(logged, response.body);
+      for (const hidden of [SENTINEL, 'refused pin holding']) expect(reported.text).not.toContain(hidden);
 
       // The route's line names the failure class and the SQLSTATE of the deferred trigger; the error handler's
       // line and the error record hold the fixed failure in place of the database error.
@@ -956,7 +969,205 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       expect(logged.filter((line) => line[1] === 'Request error')).toEqual([
         [{ err: expect.objectContaining({ message: UNKNOWN, statusCode: 500 }) }, 'Request error'],
       ]);
-      expect(tracked[0]!.message).toBe(UNKNOWN);
+      expect(reported.record.message).toBe(UNKNOWN);
+    });
+  });
+
+  describe('a write that stores a version’s body and storage digest, refused by the database, is reported without its row (review C11)', () => {
+    const REFUSAL = 'restore_test_refuse_sentinel';
+    const SANITIZED = `Database statement failed (SQLSTATE 23514, constraint ${REFUSAL})`;
+
+    /**
+     * While `run` runs the history table refuses a body that holds the sentinel. A CHECK failure is row-bearing:
+     * its DETAIL lists the refused row, the body and the storage digest among its values.
+     */
+    async function refusingSentinelBodies<T>(run: () => Promise<T>): Promise<T> {
+      await query(
+        `ALTER TABLE page_versions ADD CONSTRAINT ${REFUSAL}
+           CHECK (body_html IS NULL OR body_html NOT LIKE '%${SENTINEL}%') NOT VALID`,
+      );
+      try {
+        return await run();
+      } finally {
+        await query(`ALTER TABLE page_versions DROP CONSTRAINT ${REFUSAL}`);
+      }
+    }
+
+    /**
+     * The same refusal for an UPDATE only, with the same row-bearing DETAIL. A CHECK cannot tell the completion of
+     * a placeholder from the INSERT before it: PostgreSQL checks the proposed row before it finds the conflict.
+     */
+    async function refusingSentinelUpdates<T>(run: () => Promise<T>): Promise<T> {
+      await query(
+        `CREATE FUNCTION ${REFUSAL}() RETURNS trigger AS $$
+         BEGIN
+           RAISE EXCEPTION 'new row for relation "page_versions" violates check constraint "${REFUSAL}"' USING
+             ERRCODE = '23514', CONSTRAINT = '${REFUSAL}',
+             DETAIL = format('Failing row contains (%s, %s).', NEW.body_html, NEW.source_storage_sha256);
+         END;
+         $$ LANGUAGE plpgsql`,
+      );
+      await query(
+        `CREATE TRIGGER ${REFUSAL} BEFORE UPDATE ON page_versions
+           FOR EACH ROW WHEN (NEW.body_html LIKE '%${SENTINEL}%') EXECUTE FUNCTION ${REFUSAL}()`,
+      );
+      try {
+        return await run();
+      } finally {
+        await query(`DROP TRIGGER ${REFUSAL} ON page_versions`);
+        await query(`DROP FUNCTION ${REFUSAL}()`);
+      }
+    }
+
+    /** The request failed as it did before; what was logged and recorded names the SQLSTATE and the constraint only. */
+    async function expectReportedWithoutRow(
+      logged: unknown[][],
+      response: { statusCode: number; body: string; json(): unknown },
+      storage: string,
+    ): Promise<void> {
+      expect(response.statusCode, response.body).toBe(500);
+      expect(response.json()).toMatchObject({ message: 'Internal Server Error', statusCode: 500 });
+      const reported = await productionReport(logged, response.body);
+      for (const hidden of [SENTINEL, sha256(storage), 'Failing row']) expect(reported.text).not.toContain(hidden);
+      expect(logged.filter((line) => line[1] === 'Request error')).toEqual([[
+        { err: expect.objectContaining({ name: 'SanitizedDatabaseError', message: SANITIZED, code: '23514', constraint: REFUSAL }) },
+        'Request error',
+      ]]);
+      expect(reported.record).toMatchObject({ error_type: 'SanitizedDatabaseError', message: SANITIZED });
+    }
+
+    /** A page at v4 whose v2 is known by its metadata only; Confluence holds `storage` for it. */
+    async function seedBodylessVersion(confluenceId: string, storage: string): Promise<number> {
+      const pageId = await seedSyncedPage({ confluenceId, version: 4, storage: codeStorage('Version two'), html: LEGACY_CODE_HTML });
+      confluence.setVersion(confluenceId, 2, { title: 'Runbook', storage });
+      await query(`INSERT INTO page_versions (page_id, source, version_number, title) VALUES ($1, 'confluence', 2, 'v2')`, [pageId]);
+      return pageId;
+    }
+
+    it('the lazy fill of a body-less target during a restore to Confluence', async () => {
+      const storage = codeStorage('Version zero', SENTINEL);
+      const pageId = await seedBodylessVersion('fill-refused', storage);
+      const before = await page(pageId);
+      const production = await productionApp();
+      const logged = captureLogs();
+
+      const response = await refusingSentinelBodies(() => production.restore(pageId, 2, 4));
+
+      await expectReportedWithoutRow(logged, response, storage);
+      // The restore failed where it failed before: after the read of the version, before any reservation.
+      expect(confluence.sent('GET').map((request) => request.query.get('expand'))).toEqual(['body.storage']);
+      expect(confluence.sent('PUT')).toEqual([]);
+      expect(await intents(pageId)).toEqual([]);
+      expect(await snapshot(pageId, 2)).toEqual({ body_html: null, source_storage_sha256: null, title: 'v2' });
+      expect(await page(pageId)).toEqual(before);
+    });
+
+    it('the snapshot of the live version in a restore that stays local', async () => {
+      const live = codeStorage('Version two', SENTINEL);
+      const pageId = await seedLegacyHistory('local-refused', { v4: live });
+      await connect(confluence.url, PAT, false);
+      const before = await page(pageId);
+      const production = await productionApp();
+      const logged = captureLogs();
+
+      const response = await refusingSentinelBodies(() => production.restore(pageId, 3, 4));
+
+      await expectReportedWithoutRow(logged, response, live);
+      expect(confluence.requests).toEqual([]);
+      expect(await snapshot(pageId, 4)).toBeUndefined();
+      expect(await page(pageId)).toEqual(before);
+    });
+
+    it('the snapshot of the live version in a draft publication', async () => {
+      const live = `<p>${SENTINEL}</p>`;
+      const pageId = await seedSyncedPage({ confluenceId: 'publish-refused', version: 3, storage: live, html: live });
+      await query(
+        `UPDATE pages SET draft_body_html = '<p>Draft</p>', draft_body_text = 'Draft', draft_updated_at = NOW(), draft_updated_by = $2
+          WHERE id = $1`,
+        [pageId, actorId],
+      );
+      const before = await page(pageId);
+      const production = await productionApp();
+      const logged = captureLogs();
+
+      const response = await refusingSentinelBodies(() => production.send(`/api/pages/${pageId}/draft/publish`));
+
+      await expectReportedWithoutRow(logged, response, live);
+      // Rolled back with its reservation: the draft is still a draft and nothing was sent.
+      expect(confluence.sent('PUT')).toEqual([]);
+      expect(await snapshot(pageId, 3)).toBeUndefined();
+      expect(await page(pageId)).toEqual(before);
+      const kept = await query<{ draft: string | null; intents: string }>(
+        `SELECT draft_body_html AS draft,
+                (SELECT COUNT(*)::text FROM page_write_intents WHERE page_ids = ARRAY[$1]::integer[]) AS intents
+           FROM pages WHERE id = $1`,
+        [pageId],
+      );
+      expect(kept.rows).toEqual([{ draft: '<p>Draft</p>', intents: '0' }]);
+    });
+
+    it.each([
+      ['inserts', refusingSentinelBodies, false],
+      ['completes from a placeholder', refusingSentinelUpdates, true],
+    ] as const)('the snapshot of the live version that the publication of a restore to Confluence %s', async (_statement, refusing, placeholder) => {
+      const live = codeStorage('Version two', SENTINEL);
+      const pageId = await seedLegacyHistory('snapshot-refused', { v4: live });
+      if (placeholder) {
+        await query(`INSERT INTO page_versions (page_id, source, version_number, title) VALUES ($1, 'confluence', 4, 'v4')`, [pageId]);
+      }
+      const production = await productionApp();
+      const logged = captureLogs();
+
+      const response = await refusing(() => production.restore(pageId, 3, 4));
+
+      await expectReportedWithoutRow(logged, response, live);
+      // Confluence accepted the restore before the local publication failed: the intent stays pending with its
+      // pin for recovery, and the page is not published.
+      expect(confluence.sent('PUT')).toHaveLength(1);
+      expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+      expect(await pins()).toHaveLength(1);
+      expect(await page(pageId)).toMatchObject({ version: 4, remote_version: 4, body_storage: live });
+      expect((await snapshot(pageId, 4))?.body_html ?? null).toBeNull();
+    });
+
+    it('a refusal the application classifies keeps its answer: the AI policy runtime guard still answers 409', async () => {
+      const storage = codeStorage('Version zero', SENTINEL);
+      const pageId = await seedBodylessVersion('fill-guarded', storage);
+      onTestFinished(async () => {
+        await query('DROP TRIGGER IF EXISTS restore_test_guard ON page_versions');
+        await query('DROP FUNCTION IF EXISTS restore_test_guard()');
+      });
+      // A stand-in for the guard, which is a trigger on `pages`: the same SQLSTATE and constraint name, raised by
+      // the fill itself with a message that quotes the body.
+      await query(
+        `CREATE FUNCTION restore_test_guard() RETURNS trigger AS $$
+         BEGIN
+           RAISE EXCEPTION 'guard refused %', NEW.body_html
+             USING ERRCODE = '55000', CONSTRAINT = '${AI_POLICY_RUNTIME_GUARD_CONSTRAINT}';
+         END;
+         $$ LANGUAGE plpgsql`,
+      );
+      await query(
+        `CREATE TRIGGER restore_test_guard BEFORE UPDATE ON page_versions FOR EACH ROW EXECUTE FUNCTION restore_test_guard()`,
+      );
+      const production = await productionApp();
+      const logged = captureLogs();
+
+      const response = await production.restore(pageId, 2, 4);
+
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json()).toEqual({
+        error: 'ai_policy_enforcement_unavailable',
+        reason: 'incompatible_runtime_active',
+        message: 'Restrictive AI policies are unavailable while a runtime without AI policy enforcement is active; retire it first.',
+        pageIds: [],
+      });
+      const refusals = logged.filter((line) => line[1] === 'AI policy tightening refused: incompatible runtime active');
+      expect(refusals).toEqual([[
+        { err: expect.objectContaining({ code: '55000', constraint: AI_POLICY_RUNTIME_GUARD_CONSTRAINT }) },
+        'AI policy tightening refused: incompatible runtime active',
+      ]]);
+      for (const hidden of [SENTINEL, 'guard refused']) expect(productionLogText(logged)).not.toContain(hidden);
     });
   });
 

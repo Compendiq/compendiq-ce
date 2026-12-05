@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { PoolClient } from 'pg';
 import { createHash, randomUUID } from 'node:crypto';
 import { query, getPool } from '../../core/db/postgres.js';
+import { rethrowWithoutRowContent } from '../../core/db/sanitized-database-error.js';
 import { withEmbeddingDraftContinuity } from '../../core/services/embedding-draft-continuity.js';
 import { observeIngestionAdmission, publishIngestionPolicyOnClient } from '../../core/services/ai-policy-deferred-ingestion.js';
 import { admitAutomaticIngestionPolicy, FreshPublicationDeferredError } from '../../core/services/ai-policy-ingestion.js';
@@ -3779,7 +3780,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
          VALUES ($1, $6, $2, $3, $4, $5, NOW(), $7)
          ON CONFLICT (page_id, source, version_number) DO NOTHING`,
         [page.id, page.version, page.title, page.body_html, page.body_text, snapshotSource, snapshotStorageDigest],
-      );
+      ).catch(rethrowWithoutRowContent);
       await writeClient.query(
         `UPDATE pages SET
           body_html = $2, body_text = COALESCE($4::text, draft_body_text),

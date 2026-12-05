@@ -620,8 +620,14 @@ counts). What this feature adds — the evidence storage, the snapshot's storage
 digest (`source_storage_sha256`), the destination identity and everything the
 pin holds — and credentials appear in no log, audit row, effect or response.
 The effect keeps the intended-state digest (`intendedStateDigest`) it held
-before this feature; that digest is not new and is deliberately retained. A
-restore that stays local (standalone page or
+before this feature; that digest is not new and is deliberately retained.
+Every statement that binds `source_storage_sha256` rejects through
+`rethrowWithoutRowContent` (`core/db/sanitized-database-error.ts`): an error
+the server reported leaves the writer as a `SanitizedDatabaseError` with the
+SQLSTATE and the constraint name only, because the DETAIL of a constraint
+failure is the row; driver and socket errors pass unchanged, so the
+connection class is still recognized. A new writer of the column does the
+same. A restore that stays local (standalone page or
 integration off) reads nothing, the lazy fill of a body-less row included,
 and answers no warning.
 

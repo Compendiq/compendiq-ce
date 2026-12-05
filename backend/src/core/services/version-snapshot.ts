@@ -3,6 +3,7 @@ import type { PoolClient } from 'pg';
 import type { PageVersionRef, PageVersionSource } from '@compendiq/contracts';
 import { PageWriteError } from './page-write-admission.js';
 import { query } from '../db/postgres.js';
+import { rethrowWithoutRowContent, sqlStateOf } from '../db/sanitized-database-error.js';
 import { logger } from '../utils/logger.js';
 
 export type { PageVersionSource } from '@compendiq/contracts';
@@ -58,12 +59,6 @@ export function isVersionPlaceholderTitle(title: string, versionNumber: number):
 /** Hex sha256 of a text as PostgreSQL hashes it (`sha256(convert_to(text, 'UTF8'))`). */
 export function utf8Sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
-}
-
-/** The SQLSTATE of a database error, and nothing else of it. */
-function sqlStateOf(error: unknown): string {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : 'unknown';
 }
 
 /**
@@ -122,7 +117,8 @@ export async function readCoResidentStorage(
  * ensures we never overwrite an existing body. `storage` is the Confluence
  * storage the body was converted from; its digest is stored with the body
  * it fills (#2146), so a row that already had a body never gains one, and a
- * caller that states no storage records none.
+ * caller that states no storage records none. A database refusal rejects
+ * without the row (`rethrowWithoutRowContent`).
  */
 export async function fillVersionBody(
   pageId: number,
@@ -135,7 +131,7 @@ export async function fillVersionBody(
     `UPDATE page_versions SET body_html = $3, body_text = $4, source_storage_sha256 = $5
        WHERE page_id = $1 AND source = 'confluence' AND version_number = $2 AND body_html IS NULL`,
     [pageId, versionNumber, bodyHtml, bodyText, storage === null ? null : utf8Sha256(storage)],
-  );
+  ).catch(rethrowWithoutRowContent);
 }
 
 /**

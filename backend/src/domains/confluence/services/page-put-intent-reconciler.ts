@@ -17,6 +17,7 @@ import {
   utf8Sha256,
   type PageVersionSource,
 } from '../../../core/services/version-snapshot.js';
+import { rethrowWithoutRowContent } from '../../../core/db/sanitized-database-error.js';
 import {
   PageWriteError,
   registerPageWriteIntentPreflight,
@@ -541,7 +542,7 @@ export async function publishConfluencePagePut(
        ON CONFLICT (page_id, source, version_number) DO NOTHING
        RETURNING id`,
       [publication.pageId, page.version, page.title, page.body_html, page.body_text, snapshotSource, snapshotStorageDigest],
-    );
+    ).catch(rethrowWithoutRowContent);
     if (inserted.rowCount !== 1) {
       // Backfill can reserve the live version number with a placeholder.
       // Lock the history row before checking its title so a concurrent body
@@ -572,7 +573,7 @@ export async function publishConfluencePagePut(
           publication.pageId, page.version, page.title, page.body_html, page.body_text, hasPlaceholderTitle,
           snapshotSource, snapshotStorageDigest,
         ],
-      );
+      ).catch(rethrowWithoutRowContent);
       if (completed.rowCount !== 1) {
         throw new PageWriteError(
           409,
