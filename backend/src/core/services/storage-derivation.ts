@@ -18,6 +18,16 @@
  * (`__fixtures__/storage-derivation-base-corpus.ts`).
  *
  * Every other writer derives with all features and passes nothing.
+ *
+ * Two names gate no step of the write-back; they say where a restore's inputs
+ * come from when it is replayed (#2146, page-put-intent-reconciler.ts):
+ * `pinned-inputs` — the live row's storage and task shape were pinned with the
+ * intent (`page_restore_recovery_inputs`), so the replay does not read the
+ * live row; `restore-carriers` — carriers were recovered into the historical
+ * HTML from pinned evidence before it was derived. Inputs are pinned, not
+ * bytes, so for an intent that records `restore-carriers` the carrier matcher
+ * and the forward conversion are replay-critical too: a change to what either
+ * produces from the same inputs must be a new feature.
  */
 
 /**
@@ -25,7 +35,9 @@
  * a pending intent may record it. A name is 1–32 characters of `a-z`, `0-9`
  * and `-`, starting with a letter; at most 16 names.
  */
-export const STORAGE_DERIVATION_FEATURES = ['cell-align', 'nested-tasks', 'link-kinds', 'empty-elements'] as const satisfies readonly string[];
+export const STORAGE_DERIVATION_FEATURES = [
+  'cell-align', 'nested-tasks', 'link-kinds', 'empty-elements', 'pinned-inputs', 'restore-carriers',
+] as const satisfies readonly string[];
 
 export type StorageDerivationFeature = (typeof STORAGE_DERIVATION_FEATURES)[number];
 export type StorageDerivationFeatures = ReadonlySet<StorageDerivationFeature>;

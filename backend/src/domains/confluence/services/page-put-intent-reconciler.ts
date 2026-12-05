@@ -25,7 +25,9 @@ import {
   type PageWriteIntentReconciler,
   type PageWriteRecoveryIntent,
 } from '../../../core/services/page-write-admission.js';
+import { reconcileRestoreCarriers } from '../../../core/services/confluence-carrier-recovery.js';
 import {
+  ALL_STORAGE_DERIVATION_FEATURES,
   decodeStorageDerivationFeatures,
   encodeStorageDerivationFeatures,
   NO_STORAGE_DERIVATION_FEATURES,
@@ -113,13 +115,56 @@ export function deriveVersionRestoreStorage(
   stored: { body_storage: string | null | undefined; body_html: string | null | undefined },
   features: StorageDerivationFeatures,
 ): string {
-  return htmlToConfluence(targetHtml, {
-    previousStorage: stored.body_storage,
-    legacyTasks: hasOnlyUncarriedTasks(stored.body_html),
+  return deriveRestoreStorageFromInputs(targetHtml, restoreDerivationInputs(stored), features);
+}
+
+/**
+ * What a restore derivation takes from the live page row (#2146): the storage
+ * whose task ids it keeps (#1751) and whether the row's tasks are the legacy
+ * shape. A new restore pins these with its intent (`pinned-inputs`), so a
+ * replay derives from them and not from whatever the row holds by then.
+ */
+export interface RestoreDerivationInputs {
+  previousStorage: string | null | undefined;
+  legacyTasks: boolean;
+}
+
+export function restoreDerivationInputs(
+  stored: { body_storage: string | null | undefined; body_html: string | null | undefined },
+): RestoreDerivationInputs {
+  return { previousStorage: stored.body_storage, legacyTasks: hasOnlyUncarriedTasks(stored.body_html) };
+}
+
+/** The write-back of a restore from its inputs alone: `html` is the historical HTML, as saved or with recovered carriers. */
+export function deriveRestoreStorageFromInputs(
+  html: string,
+  inputs: RestoreDerivationInputs,
+  features: StorageDerivationFeatures,
+): string {
+  return htmlToConfluence(html, {
+    previousStorage: inputs.previousStorage,
+    legacyTasks: inputs.legacyTasks,
     derivationFeatures: features,
     // #2147: a historical link the live storage no longer holds cannot be verified against it.
     refuseUnverifiedLinkTargets: true,
   });
+}
+
+/**
+ * The set a new restore records when it sends the version as saved (#2146):
+ * every registered feature but `restore-carriers`, which is recorded only
+ * when recovery changed the HTML and its evidence is pinned.
+ */
+export const AS_SAVED_RESTORE_DERIVATION_FEATURES: StorageDerivationFeatures = new Set(
+  [...ALL_STORAGE_DERIVATION_FEATURES].filter((feature) => feature !== 'restore-carriers'),
+);
+
+/** The pinned inputs of a restore intent (`page_restore_recovery_inputs`, migration 167). */
+interface RestoreRecoveryPin {
+  previous_storage: string | null;
+  legacy_tasks: boolean;
+  evidence_storage: string | null;
+  evidence_space_key: string | null;
 }
 
 /**
@@ -257,7 +302,11 @@ function publicationFromRecoveryIntent(
       : effect.targetVersion !== expectedLocalVersion)
     && Number.isSafeInteger(effect.targetVersion)
     && effect.targetVersion > 0
-    && (derivation.ok || derivation.reason === 'unknown')
+    // #2146: recovered carriers are derived from pinned inputs only, so the
+    // one name without the other was never recorded by a restore.
+    && (derivation.ok
+      ? !derivation.features.has('restore-carriers') || derivation.features.has('pinned-inputs')
+      : derivation.reason === 'unknown')
   ) {
     if (!derivation.ok) {
       // Reserved by a release that registers a feature this one does not.
@@ -412,20 +461,60 @@ export async function publishConfluencePagePut(
     // injective, e.g. it drops a generated figure index). The route compares
     // the row's id, title and HTML before the provider PUT. The derivation
     // uses the features the intent recorded, once (#1953).
+    //
+    // #2146: an intent that records `pinned-inputs` is derived from the
+    // inputs pinned with it, not from the live row, and one that also
+    // records `restore-carriers` recovers its carriers from the pinned
+    // evidence first. An intent that records neither takes the path it
+    // always took. A pin can be missing only by operator action: then an
+    // as-saved restore is accepted if the live row still derives the exact
+    // reserved bytes, and nothing else is.
+    const features = publication.derivationFeatures;
+    const recovers = features.has('restore-carriers');
+    let inputs: RestoreDerivationInputs = restoreDerivationInputs(page);
+    let targetHtml = target.body_html;
+    let unreproducible: 'intent_restore_target_changed' | 'intent_restore_evidence_unavailable' = 'intent_restore_target_changed';
+    if (features.has('pinned-inputs')) {
+      const pinned = await dbClient.query<RestoreRecoveryPin>(
+        `SELECT previous_storage, legacy_tasks, evidence_storage, evidence_space_key
+           FROM page_restore_recovery_inputs WHERE intent_id = $1`,
+        [intentId],
+      );
+      const pin = pinned.rows[0];
+      if (!pin) {
+        if (recovers) throw restoreEvidenceUnavailable();
+        unreproducible = 'intent_restore_evidence_unavailable';
+      } else {
+        inputs = { previousStorage: pin.previous_storage, legacyTasks: pin.legacy_tasks };
+        if (recovers) {
+          if (pin.evidence_storage === null) throw restoreEvidenceUnavailable();
+          targetHtml = reconcileRestoreCarriers({
+            targetHtml,
+            evidenceStorage: pin.evidence_storage,
+            confluenceId: publication.confluenceId,
+            spaceKey: pin.evidence_space_key,
+            features,
+          }).html;
+        }
+      }
+    }
+    const notReproduced = (): PageWriteError => (unreproducible === 'intent_restore_evidence_unavailable'
+      ? restoreEvidenceUnavailable()
+      : new PageWriteError(
+        409,
+        'intent_restore_target_changed',
+        `Historical version ${publication.targetVersion} no longer matches the durable restore intent`,
+      ));
     let targetStorage: string;
     try {
-      targetStorage = deriveVersionRestoreStorage(target.body_html, page, publication.derivationFeatures);
+      targetStorage = deriveRestoreStorageFromInputs(targetHtml, inputs, features);
     } catch (error) {
       // #1955: the route derived this storage to reserve the intent, so a
       // derivation that is refused now is one whose inputs changed since.
       // Only the write-back's own typed refusal is read that way; any other
       // error propagates, and nothing is derived again under another set.
       if (!(error instanceof ConfluenceStorageRefusedError)) throw error;
-      throw new PageWriteError(
-        409,
-        'intent_restore_target_changed',
-        `Historical version ${publication.targetVersion} no longer matches the durable restore intent`,
-      );
+      throw notReproduced();
     }
     const targetDigest = confluencePagePutDigest({
       pageId: publication.pageId,
@@ -434,13 +523,7 @@ export async function publishConfluencePagePut(
       bodyStorage: targetStorage,
       expectedRemoteVersion: publication.expectedRemoteVersion,
     });
-    if (targetDigest !== publication.intendedStateDigest) {
-      throw new PageWriteError(
-        409,
-        'intent_restore_target_changed',
-        `Historical version ${publication.targetVersion} no longer matches the durable restore intent`,
-      );
-    }
+    if (targetDigest !== publication.intendedStateDigest) throw notReproduced();
 
     const snapshotSource = live.source;
     // Only for the HTML the digest stood beside, and only in the Confluence namespace.
@@ -602,6 +685,14 @@ export async function publishConfluencePagePut(
   };
 }
 
+function restoreEvidenceUnavailable(): PageWriteError {
+  return new PageWriteError(
+    409,
+    'intent_restore_evidence_unavailable',
+    'The inputs pinned for this restore are unavailable, so the storage it reserved cannot be reproduced',
+  );
+}
+
 /**
  * Refuse a restore whose recorded storage-derivation features this runtime
  * does not register before recovery takes ownership of it (#1953): the intent
@@ -623,6 +714,25 @@ const reconcilePagePut: PageWriteIntentReconciler = async (dbClient, intent) => 
   const confluence = await getClientForUser(publication.actorId, dbClient);
   if (!confluence) {
     throw new PageWriteError(409, 'intent_actor_credentials_unavailable', 'The original writer credentials are unavailable for reconciliation');
+  }
+  // #2146: a restore that recovered carriers read its evidence from one
+  // destination. Before anything is observed, the writer's connection must
+  // still lead there; otherwise another server's page would be compared with
+  // this intent and could settle it either way.
+  if (publication.kind === 'page.version_restore' && publication.derivationFeatures.has('restore-carriers')) {
+    const pinned = await dbClient.query<{ evidence_destination_sha256: string | null }>(
+      'SELECT evidence_destination_sha256 FROM page_restore_recovery_inputs WHERE intent_id = $1',
+      [intent.id],
+    );
+    const destination = pinned.rows[0]?.evidence_destination_sha256 ?? null;
+    if (destination === null) throw restoreEvidenceUnavailable();
+    if (confluence.destinationId !== destination) {
+      throw new PageWriteError(
+        409,
+        'intent_restore_destination_changed',
+        'The Confluence connection of the original writer no longer leads to the destination this restore was read from',
+      );
+    }
   }
 
   const current = await confluence.getPage(publication.confluenceId);

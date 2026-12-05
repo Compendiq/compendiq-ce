@@ -9,8 +9,13 @@
  * evidence `content_revision` does not cover under the lifecycle lock of the reserving transaction (Y7, D14.4).
  *
  * Supported writers (maintainer decision D9): PUT, draft publish and AI Improve apply on lockstep rows, and the
- * seed of a new collaborative room from a lockstep row. A collaborative Save, version restore and every existing
- * room lineage recover nothing.
+ * seed of a new collaborative room from a lockstep row. A collaborative Save and every existing room lineage
+ * recover nothing.
+ *
+ * A version restore to Confluence (#2146) has other evidence: not the live row but Confluence's storage of the
+ * selected version, admitted by the digest its snapshot was stored with. {@link reconcileRestoreCarriers} runs the
+ * matcher with the snapshot as stored body and target and requires that storage to explain the whole snapshot;
+ * {@link restoreEvidenceExclusion} and {@link restoreCarrierWarning} say what the user is told.
  */
 import { randomBytes } from 'node:crypto';
 import type { PoolClient } from 'pg';
@@ -24,11 +29,12 @@ import {
   type CarrierKindId,
   type CarrierReport,
 } from './confluence-carrier-reconcile.js';
+import type { PageVersionSource, RestoreCarrierWarning } from '@compendiq/contracts';
 import { PageWriteError } from './page-write-admission.js';
-import { ALL_STORAGE_DERIVATION_FEATURES } from './storage-derivation.js';
+import { ALL_STORAGE_DERIVATION_FEATURES, type StorageDerivationFeatures } from './storage-derivation.js';
 
-/** The writers that recover carriers (D9), as they appear in the log line. */
-export type CarrierWriter = 'put' | 'draft_publish' | 'ai_apply' | 'collab_seed';
+/** The writers that recover carriers (D9, and the version restore of #2146), as they appear in the log line. */
+export type CarrierWriter = 'put' | 'draft_publish' | 'ai_apply' | 'collab_seed' | 'version_restore';
 
 /** Why a Confluence row with storage is not reconciled (D9 R4: counted and disclosed). */
 export type CarrierExclusion = 'local_modified' | 'collab_document' | 'drawio';
@@ -98,7 +104,7 @@ export function lockstepStoredBody(row: CarrierRow): CarrierGate {
  * body whose class list holds `confluence-drawio`, the selector both use. Structural, never a spelling: an
  * entity-spelled class is the same element, prose or code naming the class is none.
  */
-function holdsDrawioWrapper(html: string): boolean {
+export function holdsDrawioWrapper(html: string): boolean {
   return new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document.querySelector('.confluence-drawio') !== null;
 }
 
@@ -145,6 +151,118 @@ export function reconcileStoredCarriers(input: {
     excluded: null,
     kinds: [],
   };
+}
+
+/** Why a restore answers `unverified` (#2146); `unmatched` belongs to `partial`. */
+export type RestoreUnverifiedReason = Exclude<RestoreCarrierWarning['reason'], 'unmatched'>;
+
+/** The warning of a restore that sent the version as saved without checking it; it claims no kind and no count. */
+export function unverifiedRestoreWarning(reason: RestoreUnverifiedReason): RestoreCarrierWarning {
+  return { status: 'unverified', reason, details: [] };
+}
+
+/**
+ * Why no evidence is read for a restore target (#2146), first match: a Local snapshot or one stored without the
+ * digest of its storage has nothing evidence could be admitted by; a body past the reconcile bound is not
+ * reconciled; a draw.io wrapper is rewritten by the preview writer without its storage, so the digest does not
+ * describe that HTML. Null when evidence may be read.
+ */
+export function restoreEvidenceExclusion(target: {
+  source: PageVersionSource;
+  sourceStorageSha256: string | null;
+  bodyHtml: string;
+}): RestoreUnverifiedReason | null {
+  if (target.source !== 'confluence' || target.sourceStorageSha256 === null) return 'no_provenance';
+  if (!withinCarrierBound(target.bodyHtml)) return 'too_large';
+  if (holdsDrawioWrapper(target.bodyHtml)) return 'unsupported_content';
+  return null;
+}
+
+/**
+ * Recover the carriers of a historical version from Confluence's storage of that version (#2146). The snapshot is
+ * both the stored body and the target, and the storage must explain all of it (`requireExplainedTarget`); the
+ * gates of {@link lockstepStoredBody} describe the live row and do not apply. `features` is the set the restore
+ * records: a replay calls this with the same pinned inputs and must get the same HTML. The marker is drawn here
+ * and never reaches the result. Pure but for that draw; logs nothing.
+ */
+export function reconcileRestoreCarriers(input: {
+  targetHtml: string;
+  evidenceStorage: string;
+  confluenceId: string;
+  spaceKey: string | null;
+  features: StorageDerivationFeatures;
+}): { html: string; changed: boolean; report: CarrierReport } {
+  const result = reconcileConfluenceCarriers(input.targetHtml, input.evidenceStorage, input.targetHtml, {
+    marker: `data-cq-${randomBytes(16).toString('hex')}`,
+    confluenceId: input.confluenceId,
+    spaceKey: input.spaceKey ?? undefined,
+    features: input.features,
+    requireExplainedTarget: true,
+  });
+  return { html: result.html, changed: result.report.outcome === 'recovered', report: result.report };
+}
+
+/** Per kind, the records the matcher left out for a reason other than `carried`, in registry order. */
+function unrecoveredCarriers(report: CarrierReport): Array<{ kind: CarrierKindId; count: number }> {
+  if (report.outcome !== 'recovered' && report.outcome !== 'evaluated') return [];
+  const details: Array<{ kind: CarrierKindId; count: number }> = [];
+  for (const { id } of CARRIER_KINDS) {
+    let count = 0;
+    for (const [reason, skipped] of Object.entries(report.skipped[id] ?? {})) {
+      if (reason !== 'carried') count += skipped;
+    }
+    if (count > 0) details.push({ kind: id, count });
+  }
+  return details;
+}
+
+/**
+ * What a restore whose evidence was admitted tells the user (#2146). An abstaining outcome sent the version as
+ * saved: `unverified`, without kinds or counts. A record the matcher skipped for a reason other than `carried`
+ * is a detail left out: `partial`, with the count of those skips per kind. Otherwise nothing is missing and
+ * there is no warning.
+ */
+export function restoreCarrierWarning(report: CarrierReport): RestoreCarrierWarning | null {
+  switch (report.outcome) {
+    case 'none':
+      return null;
+    case 'target_unexplained':
+      return unverifiedRestoreWarning('provenance_mismatch');
+    case 'recovered':
+    case 'evaluated': {
+      const details = unrecoveredCarriers(report);
+      return details.length > 0 ? { status: 'partial', reason: 'unmatched', details } : null;
+    }
+    default:
+      return unverifiedRestoreWarning('evidence_unreadable');
+  }
+}
+
+/**
+ * What a restore did about carriers (#2146), for its audit entry and its one log line. Fixed names and numbers
+ * only: `evidence` is the class of the evidence read or the reason none was read; never a digest, a destination,
+ * a storage or a response. `recovered` counts what was sent; `unrecovered` what the matcher left out.
+ */
+export interface RestoreCarrierSummary {
+  evidence: string;
+  outcome?: CarrierReport['outcome'];
+  recovered: Partial<Record<CarrierKindId, number>>;
+  unrecovered: Partial<Record<CarrierKindId, number>>;
+}
+
+/** `applied`: whether the recovered HTML is what the restore sends (false when the write-back refused it). */
+export function restoreCarrierSummary(evidence: string, report: CarrierReport | null, applied: boolean): RestoreCarrierSummary {
+  return {
+    evidence,
+    ...(report ? { outcome: report.outcome } : {}),
+    recovered: report && applied ? { ...report.recovered } : {},
+    unrecovered: report ? Object.fromEntries(unrecoveredCarriers(report).map(({ kind, count }) => [kind, count])) : {},
+  };
+}
+
+/** The one line of a restore, written once its reservation has committed. */
+export function logRestoreCarriers(pageId: number, summary: RestoreCarrierSummary): void {
+  logger.info({ pageId, writer: 'version_restore' satisfies CarrierWriter, ...summary }, 'Confluence carriers reconciled (#1953)');
 }
 
 /**

@@ -10,11 +10,20 @@ import {
   legacyCodeApplicationHolds,
   lockstepStoredBody,
   logCollabCarriersUnproven,
+  logRestoreCarriers,
   logStoredCarriers,
+  reconcileRestoreCarriers,
   reconcileStoredCarriers,
+  restoreCarrierSummary,
+  restoreCarrierWarning,
+  restoreEvidenceExclusion,
   seededCarrierKinds,
+  unverifiedRestoreWarning,
   type CarrierRow,
 } from './confluence-carrier-recovery.js';
+import { RestoreCarrierWarningSchema } from '@compendiq/contracts';
+import { ALL_STORAGE_DERIVATION_FEATURES as ALL } from './storage-derivation.js';
+import type { CarrierOutcome, CarrierReport } from './confluence-carrier-reconcile.js';
 import { applyHtmlToYDoc, collabSeededCarrierKinds } from './collab-schema.js';
 import { LEGACY_CARRIER_FIXTURES as F } from './__fixtures__/confluence-carrier-legacy.js';
 import { CARRIER_RECONCILE_MAX_UNITS } from './confluence-carrier-reconcile.js';
@@ -250,5 +259,150 @@ describe('legacyCodeApplicationHolds (§3.7 step 3)', () => {
     expect(legacyCodeApplicationHolds(before, before.replace('>x<', '>y<'), [])).toBe(false);
     const nested = '<pre><span><code>z</code></span></pre>';
     expect(legacyCodeApplicationHolds(nested, '<pre data-title="T"><span><code>z</code></span></pre>', [])).toBe(false);
+  });
+});
+
+// #2146: a version restore recovers from Confluence's storage of the selected version.
+describe('reconcileRestoreCarriers (#2146)', () => {
+  const restoreOf = (fixture: { storage: string; legacyHtml: string }, targetHtml = fixture.legacyHtml) =>
+    reconcileRestoreCarriers({ targetHtml, evidenceStorage: fixture.storage, confluenceId: 'page-1', spaceKey: 'OPS', features: ALL });
+
+  it.each(['ac1', 'code', 'statusToc', 'pageLink'] as const)(
+    'recovers what a PUT of the unedited %s row recovers from the same inputs',
+    (name) => {
+      const fixture = F[name];
+      const put = reconcileStoredCarriers({ row: row({ body_html: fixture.legacyHtml, body_storage: fixture.storage }), targetHtml: fixture.legacyHtml });
+      const restored = restoreOf(fixture);
+      expect(put.changed).toBe(true);
+      expect(restored).toEqual({ html: put.html, changed: true, report: put.report });
+    },
+  );
+
+  it('has no gate on the live row: the evidence is of the selected version, not of the page', () => {
+    // A PUT refuses the same pair for a locally modified row; the restore's evidence is not that row.
+    const excluded = reconcileStoredCarriers({ row: row({ local_modified_at: new Date() }), targetHtml: F.ac1.legacyHtml });
+    expect(excluded).toMatchObject({ changed: false, excluded: 'local_modified' });
+    expect(restoreOf(F.ac1).changed).toBe(true);
+  });
+
+  it('requires the storage to explain the whole version, where a PUT does not', () => {
+    const edited = F.code.legacyHtml.replace('<p>Intro</p>', '<p>Intro, edited</p>');
+    expect(reconcileStoredCarriers({ row: row({ body_html: edited, body_storage: F.code.storage }), targetHtml: edited }).changed).toBe(true);
+    expect(restoreOf(F.code, edited)).toMatchObject({ html: edited, changed: false, report: { outcome: 'target_unexplained' } });
+  });
+
+  it('derives with the set it is given: a replay under the recorded set gets the recorded HTML', () => {
+    const recorded = new Set([...ALL].filter((feature) => feature !== 'empty-elements'));
+    const underRecorded = reconcileRestoreCarriers({
+      targetHtml: F.code.legacyHtml, evidenceStorage: F.code.storage, confluenceId: 'page-1', spaceKey: 'OPS', features: recorded,
+    });
+    expect(underRecorded.html).toBe(restoreOf(F.code).html);
+    expect(underRecorded.changed).toBe(true);
+  });
+
+  it('draws its own marker and returns the same HTML every time', () => {
+    const random = vi.spyOn(Math, 'random');
+    expect(restoreOf(F.ac1).html).toBe(restoreOf(F.ac1).html);
+    expect(restoreOf(F.ac1).html).not.toContain('data-cq-');
+    expect(random).not.toHaveBeenCalled();
+  });
+});
+
+describe('restoreEvidenceExclusion (#2146: no evidence is read for these targets)', () => {
+  const digest = 'a'.repeat(64);
+
+  it('lets a Confluence snapshot with a digest, within the bound and without a diagram, be checked', () => {
+    expect(restoreEvidenceExclusion({ source: 'confluence', sourceStorageSha256: digest, bodyHtml: F.code.legacyHtml })).toBeNull();
+    expect(restoreEvidenceExclusion({ source: 'confluence', sourceStorageSha256: digest, bodyHtml: '' })).toBeNull();
+  });
+
+  it('answers the first reason that holds, in the order of the table', () => {
+    const drawio = '<div class="confluence-drawio"></div>';
+    const oversized = 'x'.repeat(CARRIER_RECONCILE_MAX_UNITS + 1);
+    expect(restoreEvidenceExclusion({ source: 'local', sourceStorageSha256: null, bodyHtml: `${drawio}${oversized}` })).toBe('no_provenance');
+    expect(restoreEvidenceExclusion({ source: 'confluence', sourceStorageSha256: null, bodyHtml: drawio })).toBe('no_provenance');
+    // The bound is checked before the body is parsed for a diagram.
+    expect(restoreEvidenceExclusion({ source: 'confluence', sourceStorageSha256: digest, bodyHtml: `${drawio}${oversized}` })).toBe('too_large');
+    expect(restoreEvidenceExclusion({ source: 'confluence', sourceStorageSha256: digest, bodyHtml: 'x'.repeat(CARRIER_RECONCILE_MAX_UNITS) })).toBeNull();
+    expect(restoreEvidenceExclusion({ source: 'confluence', sourceStorageSha256: digest, bodyHtml: drawio })).toBe('unsupported_content');
+  });
+});
+
+describe('restoreCarrierWarning and restoreCarrierSummary (#2146)', () => {
+  const report = (outcome: CarrierOutcome, extra: Partial<CarrierReport> = {}): CarrierReport => ({
+    outcome,
+    recovered: {},
+    skipped: {},
+    codeOps: [],
+    droppedLinkAttributes: 0,
+    work: { nodes: 0, passes: 0, projectedUnits: 0, keyUnits: 0, spliceUnits: 0, containment: 0 },
+    ...extra,
+  });
+
+  it('has nothing to say when nothing was left out', () => {
+    expect(restoreCarrierWarning(report('none'))).toBeNull();
+    expect(restoreCarrierWarning(report('recovered', { recovered: { 'macro.code': 2 } }))).toBeNull();
+    // A detail the version already carries is not a detail left out.
+    expect(restoreCarrierWarning(report('evaluated', { skipped: { link: { carried: 3 } } }))).toBeNull();
+  });
+
+  it('counts, per kind and in registry order, the records left out for any reason but carried', () => {
+    const warning = restoreCarrierWarning(report('recovered', {
+      recovered: { 'macro.code': 1 },
+      skipped: {
+        emoticon: { boundary: 1 },
+        link: { ambiguous: 2, carried: 5, changed: 1 },
+        'macro.status': { carried: 1 },
+        'macro.code': { unsupported: 1 },
+      },
+    }));
+    expect(warning).toEqual({
+      status: 'partial',
+      reason: 'unmatched',
+      details: [{ kind: 'macro.code', count: 1 }, { kind: 'link', count: 3 }, { kind: 'emoticon', count: 1 }],
+    });
+    expect(RestoreCarrierWarningSchema.parse(warning)).toEqual(warning);
+  });
+
+  it.each([
+    ['target_unexplained', 'provenance_mismatch'],
+    ['bound', 'evidence_unreadable'],
+    ['storage_unreadable', 'evidence_unreadable'],
+    ['storage_reading_differs', 'evidence_unreadable'],
+    ['storage_unconvertible', 'evidence_unreadable'],
+    ['failed', 'evidence_unreadable'],
+  ] as const)('answers unverified without kinds or counts for the abstaining outcome %s', (outcome, reason) => {
+    // Counts an abstaining matcher happens to hold are not a claim about the version.
+    const warning = restoreCarrierWarning(report(outcome, { skipped: { link: { ambiguous: 2 } }, recovered: { emoticon: 1 } }));
+    expect(warning).toEqual({ status: 'unverified', reason, details: [] });
+    expect(RestoreCarrierWarningSchema.parse(warning)).toEqual(warning);
+  });
+
+  it('builds every unverified warning the schema accepts', () => {
+    for (const reason of ['no_provenance', 'provenance_mismatch', 'evidence_unavailable', 'evidence_unreadable', 'too_large', 'unsupported_content'] as const) {
+      expect(RestoreCarrierWarningSchema.parse(unverifiedRestoreWarning(reason))).toEqual({ status: 'unverified', reason, details: [] });
+    }
+  });
+
+  it('summarises what was sent and what was left out, in names and numbers', () => {
+    const mixed = report('recovered', { recovered: { emoticon: 1 }, skipped: { link: { ambiguous: 2, carried: 1 } } });
+    expect(restoreCarrierSummary('ok', mixed, true)).toEqual({
+      evidence: 'ok', outcome: 'recovered', recovered: { emoticon: 1 }, unrecovered: { link: 2 },
+    });
+    // The write-back refused the recovered HTML: nothing of it was sent.
+    expect(restoreCarrierSummary('ok', mixed, false)).toEqual({
+      evidence: 'ok', outcome: 'recovered', recovered: {}, unrecovered: { link: 2 },
+    });
+    expect(restoreCarrierSummary('not_found', null, false)).toEqual({ evidence: 'not_found', recovered: {}, unrecovered: {} });
+    expect(restoreCarrierSummary('ok', report('target_unexplained', { skipped: { link: { ambiguous: 2 } } }), false))
+      .toEqual({ evidence: 'ok', outcome: 'target_unexplained', recovered: {}, unrecovered: {} });
+  });
+
+  it('writes one line with the summary and the writer name', () => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined);
+    logRestoreCarriers(7, restoreCarrierSummary('digest_mismatch', null, false));
+    expect(info.mock.calls).toEqual([[
+      { pageId: 7, writer: 'version_restore', evidence: 'digest_mismatch', recovered: {}, unrecovered: {} }, LOG,
+    ]]);
   });
 });

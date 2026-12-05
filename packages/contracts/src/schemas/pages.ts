@@ -283,6 +283,45 @@ export const RestoreVersionSchema = z.object({
 });
 export type RestoreVersionInput = z.infer<typeof RestoreVersionSchema>;
 
+/** The kinds of Confluence detail a version restore can recover (#2146). */
+export const RESTORE_CARRIER_KINDS = ['macro.code', 'macro.status', 'macro.toc', 'link', 'emoticon'] as const;
+export type RestoreCarrierKind = (typeof RESTORE_CARRIER_KINDS)[number];
+
+/**
+ * Why a version restored to Confluence may be missing details Confluence held
+ * for it (#2146): macro parameters, emoticons and link targets that a version
+ * saved before v0.10.0 does not carry.
+ *
+ * - `partial` / `unmatched`: the version's own Confluence storage was read
+ *   and some details could not be attached; `details` holds, per kind, how
+ *   many were left out.
+ * - `unverified`: the restore could not check the version against Confluence
+ *   and sent it as saved. `details` is empty: nothing is known about what, if
+ *   anything, is missing.
+ */
+export const RestoreCarrierWarningSchema = z.object({
+  status: z.enum(['partial', 'unverified']),
+  reason: z.enum([
+    'unmatched',
+    'no_provenance',
+    'provenance_mismatch',
+    'evidence_unavailable',
+    'evidence_unreadable',
+    'too_large',
+    'unsupported_content',
+  ]),
+  details: z.array(z.object({
+    kind: z.enum(RESTORE_CARRIER_KINDS),
+    count: z.number().int().positive(),
+  })).max(RESTORE_CARRIER_KINDS.length),
+}).refine(
+  (warning) => (warning.status === 'partial'
+    ? warning.reason === 'unmatched' && warning.details.length > 0
+    : warning.reason !== 'unmatched' && warning.details.length === 0),
+  { message: 'A partial warning lists what was left out; an unverified one lists nothing' },
+);
+export type RestoreCarrierWarning = z.infer<typeof RestoreCarrierWarningSchema>;
+
 /** Response shape of a successful version restore. */
 export const RestoreVersionResponseSchema = z.object({
   id: z.number(),
@@ -291,6 +330,8 @@ export const RestoreVersionResponseSchema = z.object({
   restoredFrom: z.number(),
   source: PageSourceEnum,
   pushedToConfluence: z.boolean(),
+  /** #2146: present only on a restore sent to Confluence that may be missing details. */
+  carrierWarning: RestoreCarrierWarningSchema.optional(),
 });
 export type RestoreVersionResponse = z.infer<typeof RestoreVersionResponseSchema>;
 

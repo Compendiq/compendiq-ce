@@ -5,7 +5,9 @@ import {
   PageConnectionsSchema,
   PageDetailSchema,
   PageEditBaseSchema,
+  RestoreCarrierWarningSchema,
   RestorePageBodySchema,
+  RestoreVersionResponseSchema,
   TrashItemSchema,
   TrashListResponseSchema,
   UpdatePageResponseSchema,
@@ -347,5 +349,52 @@ describe('PageEditBaseSchema and its three carriers (#2175)', () => {
     expect(UpdatePageResponseSchema.safeParse({ ...reply, editBase: { ...base, contentDigest: 'x' } }).success).toBe(false);
     expect(PageDetailSchema.shape.editBase.parse(undefined)).toBeUndefined();
     expect(PageDetailSchema.shape.editBase.parse(base)).toEqual(base);
+  });
+});
+
+// #2146: the optional warning of a version restore sent to Confluence.
+describe('RestoreVersionResponseSchema carrierWarning (#2146)', () => {
+  const reply = { id: 7, title: 'Restored', version: 9, restoredFrom: 3, source: 'confluence', pushedToConfluence: true } as const;
+
+  it('accepts a reply without the field, as an older backend sends it', () => {
+    expect(RestoreVersionResponseSchema.parse(reply)).toEqual(reply);
+  });
+
+  it('accepts a partial warning with a count per kind', () => {
+    const carrierWarning = {
+      status: 'partial',
+      reason: 'unmatched',
+      details: [{ kind: 'link', count: 2 }, { kind: 'macro.code', count: 1 }],
+    } as const;
+    expect(RestoreVersionResponseSchema.parse({ ...reply, carrierWarning })).toEqual({ ...reply, carrierWarning });
+  });
+
+  it.each([
+    'no_provenance', 'provenance_mismatch', 'evidence_unavailable', 'evidence_unreadable', 'too_large', 'unsupported_content',
+  ] as const)('accepts an unverified warning for %s only without details', (reason) => {
+    expect(RestoreCarrierWarningSchema.safeParse({ status: 'unverified', reason, details: [] }).success).toBe(true);
+    // Nothing is known about what is missing, so no kind or count may be claimed.
+    expect(RestoreCarrierWarningSchema.safeParse({
+      status: 'unverified', reason, details: [{ kind: 'link', count: 1 }],
+    }).success).toBe(false);
+    expect(RestoreCarrierWarningSchema.safeParse({ status: 'partial', reason, details: [{ kind: 'link', count: 1 }] }).success)
+      .toBe(false);
+  });
+
+  it.each([
+    ['a partial warning that lists nothing', { status: 'partial', reason: 'unmatched', details: [] }],
+    ['an unverified warning with the partial reason', { status: 'unverified', reason: 'unmatched', details: [] }],
+    ['an unknown status', { status: 'complete', reason: 'unmatched', details: [] }],
+    ['an unknown reason', { status: 'unverified', reason: 'guessed', details: [] }],
+    ['an unknown kind', { status: 'partial', reason: 'unmatched', details: [{ kind: 'macro.panel', count: 1 }] }],
+    ['a count of zero', { status: 'partial', reason: 'unmatched', details: [{ kind: 'link', count: 0 }] }],
+    ['a fractional count', { status: 'partial', reason: 'unmatched', details: [{ kind: 'link', count: 1.5 }] }],
+    ['a detail without a count', { status: 'partial', reason: 'unmatched', details: [{ kind: 'link' }] }],
+    ['more details than there are kinds', {
+      status: 'partial', reason: 'unmatched', details: Array.from({ length: 6 }, () => ({ kind: 'link', count: 1 })),
+    }],
+    ['no details', { status: 'unverified', reason: 'no_provenance' }],
+  ])('refuses %s', (_name, warning) => {
+    expect(RestoreCarrierWarningSchema.safeParse(warning).success).toBe(false);
   });
 });

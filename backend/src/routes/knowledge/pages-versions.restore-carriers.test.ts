@@ -1,0 +1,1162 @@
+/**
+ * #2146 — a version restore to Confluence recovers the carriers its saved
+ * version lost, only from Confluence's own storage of that version.
+ *
+ * Real PostgreSQL and Redis, the real `ConfluenceClient` against a loopback
+ * Confluence that keeps its versions, and the real writers: the snapshot a
+ * restore targets, and the digest that admits its evidence, are written by a
+ * scheduled sync jump, a draft publication or a room, never by the test,
+ * except where a case says it seeds a row no writer of this release can
+ * produce (a snapshot from before the feature) or a refusal.
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import { createClient, type RedisClientType } from 'redis';
+import { isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '../../test-db-helper.js';
+import { isRedisAvailable } from '../../test-redis-helper.js';
+import { query } from '../../core/db/postgres.js';
+import * as enterpriseLoader from '../../core/enterprise/loader.js';
+import { runPageVersionsRetention } from '../../core/services/data-retention-service.js';
+import { setRedisClient } from '../../core/services/redis-cache.js';
+import { encryptPat } from '../../core/utils/crypto.js';
+import { logger } from '../../core/utils/logger.js';
+import { confluenceToHtml } from '../../core/services/content-converter.js';
+import { LEGACY_CARRIER_FIXTURES as LEGACY } from '../../core/services/__fixtures__/confluence-carrier-legacy.js';
+import {
+  _localIntentEntriesForTest,
+  reconcilePageWriteIntent,
+} from '../../core/services/page-write-admission.js';
+import type * as CollabGuard from '../../core/services/collab-guard.js';
+import { ConfluenceClient } from '../../domains/confluence/services/confluence-client.js';
+import {
+  getRateLimit,
+  resetRateLimiter,
+  setRateLimit,
+  tryAcquireToken,
+} from '../../domains/confluence/services/confluence-rate-limiter.js';
+import {
+  confluencePagePutDigest,
+  deriveVersionRestoreStorage,
+} from '../../domains/confluence/services/page-put-intent-reconciler.js';
+import { ALL_STORAGE_DERIVATION_FEATURES } from '../../core/services/storage-derivation.js';
+import { __internal as syncInternal } from '../../domains/confluence/services/sync-service.js';
+import { buildKnowledgeTestApp } from './pages.test-helpers.js';
+import { ConfluenceHistoryFixture, type HistoryFixtureRequest } from './confluence-history-fixture.test-helpers.js';
+
+// Deterministic points inside a request: both run the real function afterwards.
+const hooks = vi.hoisted(() => ({
+  /** After a restore decided its mode and before it reads anything further. */
+  beforeCollabRoomCheck: null as (() => Promise<void>) | null,
+}));
+
+vi.mock('../../core/services/collab-guard.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof CollabGuard>();
+  return {
+    ...actual,
+    rejectIfLiveCollabRoom: async (...args: Parameters<typeof actual.rejectIfLiveCollabRoom>) => {
+      await hooks.beforeCollabRoomCheck?.();
+      return actual.rejectIfLiveCollabRoom(...args);
+    },
+  };
+});
+
+// The attachment cache captures its root at module initialisation.
+const { attachmentsRoot, originalAttachmentsRoot } = await vi.hoisted(async () => {
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const attachmentsRoot = join(tmpdir(), `restore-carriers-${globalThis.crypto.randomUUID()}`);
+  const originalAttachmentsRoot = process.env.ATTACHMENTS_DIR;
+  process.env.ATTACHMENTS_DIR = attachmentsRoot;
+  return { attachmentsRoot, originalAttachmentsRoot };
+});
+
+const available = (await isDbAvailable()) && (await isRedisAvailable());
+const SPACE = 'OPS';
+const PAT = 'restore-carriers-pat';
+/** Stands in the evidence and must never reach a log, an audit row, an effect or a response. */
+const SENTINEL = 'SENTINEL-2146';
+
+const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
+
+/** A code macro with a title: the detail a version saved before v0.10.0 does not carry. */
+const codeStorage = (title: string, intro = 'Intro'): string =>
+  `<p>${intro}</p><ac:structured-macro ac:name="code"><ac:parameter ac:name="language">java</ac:parameter>`
+  + `<ac:parameter ac:name="title">${title}</ac:parameter>`
+  + '<ac:plain-text-body><![CDATA[class A {}]]></ac:plain-text-body></ac:structured-macro>';
+/** What the converter of v0.9.2 stored for {@link codeStorage}: no title. */
+const LEGACY_CODE_HTML = LEGACY.code.legacyHtml;
+const titleOf = (storage: string): string | null =>
+  /<ac:parameter ac:name="title">([^<]*)<\/ac:parameter>/.exec(storage)?.[1] ?? null;
+
+interface PinRow {
+  intent_id: string;
+  previous_storage: string | null;
+  legacy_tasks: boolean;
+  evidence_version: number | null;
+  evidence_storage: string | null;
+  evidence_destination_sha256: string | null;
+  evidence_space_key: string | null;
+}
+
+describe.skipIf(!available)('version restore recovers Confluence carriers from the version’s own storage (#2146)', () => {
+  let app: FastifyInstance;
+  let redis: RedisClientType;
+  let confluence: ConfluenceHistoryFixture;
+  let other: ConfluenceHistoryFixture;
+  let actorId = '';
+  let adminId = '';
+  let sequence = 0;
+
+  beforeAll(async () => {
+    process.env.PAT_ENCRYPTION_KEY ??= 'restore-carriers-test-key-32byte';
+    await setupTestDb();
+    confluence = await ConfluenceHistoryFixture.start();
+    other = await ConfluenceHistoryFixture.start();
+    redis = createClient({ url: process.env.REDIS_URL, socket: { reconnectStrategy: false } });
+    await redis.connect();
+    setRedisClient(redis);
+    app = await buildKnowledgeTestApp(() => actorId, async (instance) => {
+      instance.redis = redis;
+      // Loaded here, after the hoisted block set the attachment root the route graph reads at module load.
+      const { pagesVersionRoutes } = await import('./pages-versions.js');
+      const { pagesCrudRoutes } = await import('./pages-crud.js');
+      await instance.register(pagesVersionRoutes, { prefix: '/api' });
+      await instance.register(pagesCrudRoutes, { prefix: '/api' });
+    });
+  }, 60_000);
+
+  beforeEach(async () => {
+    await truncateAllTables();
+    await redis.flushDb();
+    confluence.reset();
+    other.reset();
+    hooks.beforeCollabRoomCheck = null;
+    setRateLimit(600);
+    resetRateLimiter();
+    sequence += 1;
+    const users = await query<{ id: string; role: string }>(
+      `INSERT INTO users (username, email, password_hash, role)
+       VALUES ($1, $1 || '@test', 'x', 'user'), ($2, $2 || '@test', 'x', 'admin') RETURNING id, role`,
+      [`restore-carriers-actor-${sequence}`, `restore-carriers-admin-${sequence}`],
+    );
+    actorId = users.rows.find((row) => row.role === 'user')!.id;
+    adminId = users.rows.find((row) => row.role === 'admin')!.id;
+    await query(`INSERT INTO spaces (space_key, space_name, source, last_synced) VALUES ($1, $1, 'confluence', NOW())`, [SPACE]);
+    const role = await query<{ id: number }>(
+      `INSERT INTO roles (name, display_name, permissions) VALUES ($1, 'Restore carriers editor', ARRAY['read', 'write'])
+       RETURNING id`,
+      [`restore-carriers-editor-${randomUUID()}`],
+    );
+    await query(
+      `INSERT INTO space_role_assignments (space_key, principal_type, principal_id, role_id) VALUES ($1, 'user', $2, $3)`,
+      [SPACE, actorId, role.rows[0]!.id],
+    );
+    await connect(confluence.url);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  afterAll(async () => {
+    await app.close();
+    if (redis.isOpen) await redis.quit();
+    await confluence.close();
+    await other.close();
+    setRateLimit(60);
+    await teardownTestDb();
+    await rm(attachmentsRoot, { recursive: true, force: true });
+    if (originalAttachmentsRoot === undefined) delete process.env.ATTACHMENTS_DIR;
+    else process.env.ATTACHMENTS_DIR = originalAttachmentsRoot;
+  });
+
+  // --- The actor's connection -------------------------------------------------
+
+  async function connect(url: string, pat = PAT, enabled = true): Promise<void> {
+    await query(
+      `INSERT INTO user_settings (user_id, confluence_url, confluence_pat, confluence_enabled) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id) DO UPDATE SET confluence_url = EXCLUDED.confluence_url,
+         confluence_pat = EXCLUDED.confluence_pat, confluence_enabled = EXCLUDED.confluence_enabled`,
+      [actorId, url, encryptPat(pat), enabled],
+    );
+  }
+
+  // --- Pages and the writers that snapshot them --------------------------------
+
+  /**
+   * A page as a sync before v0.10.0 left it: the legacy HTML beside the
+   * storage Confluence held, in lockstep at `version`. The row stands for
+   * that old sync; nothing here writes history.
+   */
+  async function seedSyncedPage(input: {
+    confluenceId: string;
+    version: number;
+    storage: string;
+    html: string;
+    title?: string;
+    fixture?: ConfluenceHistoryFixture;
+  }): Promise<number> {
+    const page = await query<{ id: number }>(
+      `INSERT INTO pages
+         (confluence_id, source, space_key, title, body_storage, body_html, body_text, version, remote_version,
+          visibility, last_synced, embedding_dirty, embedding_status)
+       VALUES ($1, 'confluence', $2, $3, $4, $5, 'text', $6, $6, 'shared', NOW() - INTERVAL '1 hour', FALSE, 'not_embedded')
+       RETURNING id`,
+      [input.confluenceId, SPACE, input.title ?? 'Runbook', input.storage, input.html, input.version],
+    );
+    (input.fixture ?? confluence).setVersion(input.confluenceId, input.version, {
+      title: input.title ?? 'Runbook', storage: input.storage,
+    });
+    return page.rows[0]!.id;
+  }
+
+  /** Confluence moved on: the scheduled sync finds a newer version and snapshots the row it replaces. */
+  async function syncJump(confluenceId: string, version: number, storage: string, title = 'Runbook'): Promise<void> {
+    confluence.setVersion(confluenceId, version, { title, storage });
+    const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
+    await syncInternal.syncPage(
+      new ConfluenceClient(confluence.url, PAT), actorId, SPACE, { id: confluenceId }, new Date(), new Map(), counts, randomUUID(),
+    );
+    expect(counts).toMatchObject({ pagesUpdated: 1 });
+    confluence.requests.length = 0;
+  }
+
+  /** The legacy page of most cases: v3 holds `Version one`, a sync jump to v4 (`Version two`) made v3 history. */
+  async function seedLegacyHistory(confluenceId: string, options: { v3?: string; html?: string; v4?: string } = {}): Promise<number> {
+    const pageId = await seedSyncedPage({
+      confluenceId,
+      version: 3,
+      storage: options.v3 ?? codeStorage('Version one'),
+      html: options.html ?? LEGACY_CODE_HTML,
+    });
+    await syncJump(confluenceId, 4, options.v4 ?? codeStorage('Version two'));
+    return pageId;
+  }
+
+  // --- Requests and observations ------------------------------------------------
+
+  const restore = (pageId: number, version: number, source: 'confluence' | 'local' = 'confluence', expected?: number) =>
+    app.inject({
+      method: 'POST',
+      url: `/api/pages/${pageId}/versions/${version}/restore?source=${source}`,
+      payload: expected === undefined ? {} : { version: expected },
+    });
+
+  const evidenceReads = (fixture = confluence): HistoryFixtureRequest[] =>
+    fixture.sent('GET').filter((request) => request.query.get('expand') === 'body.storage,version');
+
+  async function snapshot(pageId: number, version: number, source = 'confluence') {
+    const result = await query<{ body_html: string | null; source_storage_sha256: string | null; title: string }>(
+      'SELECT body_html, source_storage_sha256, title FROM page_versions WHERE page_id = $1 AND version_number = $2 AND source = $3',
+      [pageId, version, source],
+    );
+    return result.rows[0];
+  }
+
+  async function intents(pageId: number) {
+    const result = await query<{ id: string; status: string; effect: Record<string, unknown> }>(
+      `SELECT id, status, effect FROM page_write_intents
+        WHERE kind = 'page.version_restore' AND page_ids = ARRAY[$1]::integer[] ORDER BY created_at`,
+      [pageId],
+    );
+    return result.rows;
+  }
+
+  async function pins(intentId?: string): Promise<PinRow[]> {
+    const result = await query<PinRow>(
+      `SELECT intent_id, previous_storage, legacy_tasks, evidence_version, evidence_storage,
+              evidence_destination_sha256, evidence_space_key
+         FROM page_restore_recovery_inputs WHERE $1::uuid IS NULL OR intent_id = $1`,
+      [intentId ?? null],
+    );
+    return result.rows;
+  }
+
+  async function page(pageId: number) {
+    const result = await query<{
+      title: string; body_html: string; body_storage: string | null; version: number; remote_version: number | null;
+    }>('SELECT title, body_html, body_storage, version, remote_version FROM pages WHERE id = $1', [pageId]);
+    return result.rows[0]!;
+  }
+
+  async function restoreAudit(pageId: number): Promise<Record<string, unknown> | undefined> {
+    const result = await query<{ metadata: Record<string, unknown> }>(
+      `SELECT metadata FROM audit_log WHERE action = 'PAGE_VERSION_RESTORED' AND resource_id = $1`,
+      [String(pageId)],
+    );
+    return result.rows[0]?.metadata;
+  }
+
+  const EFFECT_KEYS = [
+    'confluenceId', 'derivationFeatures', 'effectClass', 'expectedLocalVersion', 'expectedRemoteVersion',
+    'intendedStateDigest', 'pageId', 'targetSource', 'targetVersion',
+  ];
+  const AS_SAVED = ['cell-align', 'empty-elements', 'link-kinds', 'nested-tasks', 'pinned-inputs'];
+  const RECOVERED = [...AS_SAVED, 'restore-carriers'].sort();
+
+  /** Move a pending intent to a writer that is proven stopped, as an operator recovery finds it. */
+  async function recover(intentId: string) {
+    const runtimeId = `retired-restore-carriers-${randomUUID()}`;
+    await query(
+      `INSERT INTO page_writer_runtimes (runtime_id, deployment_identity, fenced_at, fenced_by, fence_reason, fence_proof)
+       VALUES ($1, '{"fixture":"retired restore writer"}', NOW(), $2, 'Fixture confirms the restore writer stopped',
+               '{"kind":"verified_local_termination"}')`,
+      [runtimeId, adminId],
+    );
+    await query('UPDATE page_write_intents SET runtime_id = $2 WHERE id = $1', [intentId, runtimeId]);
+    return reconcilePageWriteIntent(intentId, { actorId: adminId, reason: 'Recover the acknowledged restore from its pinned inputs' });
+  }
+
+
+  /**
+   * A history row no writer of this release produces for these inputs: one saved before the feature (no digest),
+   * or the stored result of a sequence a case names. `digestOf` is the storage whose digest the row claims.
+   */
+  async function seedSnapshot(
+    pageId: number,
+    version: number,
+    html: string,
+    options: { digestOf?: string; source?: 'confluence' | 'local'; title?: string } = {},
+  ): Promise<void> {
+    await query(
+      `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text, source_storage_sha256)
+       VALUES ($1, $2, $3, $4, $5, 'text', $6)`,
+      [
+        pageId, options.source ?? 'confluence', version, options.title ?? 'Runbook', html,
+        options.digestOf === undefined ? null : sha256(options.digestOf),
+      ],
+    );
+  }
+
+  /** What the restore sends when it sends `html` as saved over the live row `live` holds. */
+  const asSavedStorage = (html: string, live: { body_storage: string | null; body_html: string }): string =>
+    deriveVersionRestoreStorage(html, live, ALL_STORAGE_DERIVATION_FEATURES);
+
+  /** Everything a restore may have written about `SENTINEL`: log lines, the audit row, the effect and the answer. */
+  async function expectSentinelUnexposed(pageId: number, responseBody: string, logged: unknown[][]): Promise<void> {
+    expect(responseBody).not.toContain(SENTINEL);
+    expect(JSON.stringify(logged)).not.toContain(SENTINEL);
+    expect(JSON.stringify(await restoreAudit(pageId))).not.toContain(SENTINEL);
+    expect(JSON.stringify((await intents(pageId)).map((intent) => intent.effect))).not.toContain(SENTINEL);
+  }
+
+  function captureLogs(): unknown[][] {
+    const lines: unknown[][] = [];
+    for (const level of ['info', 'warn', 'error', 'debug'] as const) {
+      vi.spyOn(logger, level).mockImplementation((...args: unknown[]) => { lines.push(args); });
+    }
+    return lines;
+  }
+
+
+  /** Hold the next request `matches` until the returned `release` is called; `arrived` resolves when it was sent. */
+  function gate(fixture: ConfluenceHistoryFixture, matches: (request: HistoryFixtureRequest) => boolean) {
+    const arrived = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    let held = false;
+    fixture.intercept = async (request) => {
+      if (held || !matches(request)) return;
+      held = true;
+      arrived.resolve();
+      await released.promise;
+    };
+    return { arrived: arrived.promise, release: () => released.resolve() };
+  }
+
+  const isEvidenceRead = (request: HistoryFixtureRequest): boolean =>
+    request.method === 'GET' && request.query.get('expand') === 'body.storage,version';
+
+  /**
+   * A restore whose request dies after Confluence accepted the PUT: the provider answers the update with id and
+   * version only, and the readback the restore then needs is refused. The intent stays pending with its pin.
+   */
+  async function restoreThatDiesOnReadback(pageId: number, version: number, expected: number): Promise<string> {
+    confluence.compactUpdateReply = true;
+    confluence.intercept = (request) =>
+      (request.method === 'GET' && confluence.sent('PUT').length > 0 ? { status: 403, body: { message: 'readback refused' } } : undefined);
+    const response = await restore(pageId, version, 'confluence', expected);
+    expect(response.statusCode, response.body).toBe(403);
+    confluence.intercept = null;
+    const pending = (await intents(pageId)).filter((intent) => intent.status === 'pending');
+    expect(pending).toHaveLength(1);
+    return pending[0]!.id;
+  }
+
+  async function withPinTrigger<T>(timing: 'insert' | 'commit', run: () => Promise<T>): Promise<T> {
+    // The message holds the pinned row, as the detail of a real constraint failure does.
+    await query(
+      `CREATE FUNCTION restore_pin_test_refuse() RETURNS trigger AS $$
+       BEGIN RAISE EXCEPTION 'refused pin holding %', NEW.previous_storage USING ERRCODE = '23514'; END;
+       $$ LANGUAGE plpgsql`,
+    );
+    await query(timing === 'insert'
+      ? `CREATE TRIGGER restore_pin_test_refuse BEFORE INSERT ON page_restore_recovery_inputs
+           FOR EACH ROW EXECUTE FUNCTION restore_pin_test_refuse()`
+      : `CREATE CONSTRAINT TRIGGER restore_pin_test_refuse AFTER INSERT ON page_restore_recovery_inputs
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION restore_pin_test_refuse()`);
+    try {
+      return await run();
+    } finally {
+      await query('DROP TRIGGER restore_pin_test_refuse ON page_restore_recovery_inputs');
+      await query('DROP FUNCTION restore_pin_test_refuse()');
+    }
+  }
+
+  // =============================================================================
+
+  describe('with verified evidence', () => {
+    it('recovers the title of the selected version, not the live one, exactly as a PUT of that version would', async () => {
+      const pageId = await seedLegacyHistory('recover-title');
+      // The sync jump is the writer of both the snapshot and its digest.
+      expect(await snapshot(pageId, 3)).toEqual({
+        body_html: LEGACY_CODE_HTML, source_storage_sha256: sha256(codeStorage('Version one')), title: 'Runbook',
+      });
+      // What `PUT /api/pages/:id` sends for a twin row (the same legacy HTML beside the same storage) saving that HTML.
+      const twinId = await seedSyncedPage({ confluenceId: 'recover-title-twin', version: 3, storage: codeStorage('Version one'), html: LEGACY_CODE_HTML });
+      const put = await app.inject({
+        method: 'PUT', url: `/api/pages/${twinId}`, payload: { title: 'Runbook', bodyHtml: LEGACY_CODE_HTML, version: 3 },
+      });
+      expect(put.statusCode, put.body).toBe(200);
+      const [twinStorage] = confluence.updates();
+      expect(titleOf(twinStorage!)).toBe('Version one');
+      confluence.requests.length = 0;
+
+      let pinnedWhileDispatched: PinRow[] = [];
+      confluence.intercept = async (request) => {
+        if (request.method === 'PUT') pinnedWhileDispatched = await pins();
+      };
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).toEqual({
+        id: pageId, title: 'Runbook', version: 5, restoredFrom: 3, source: 'confluence', pushedToConfluence: true,
+      });
+      // One evidence read of exactly that version, then the PUT.
+      expect(evidenceReads().map((request) => [request.contentId, request.query.get('status'), request.query.get('version')]))
+        .toEqual([['recover-title', 'historical', '3']]);
+      expect(confluence.updates()).toEqual([twinStorage]);
+      expect(confluence.updates()[0]).not.toContain('Version two');
+
+      const [intent] = await intents(pageId);
+      expect(intent).toMatchObject({ status: 'completed' });
+      expect(Object.keys(intent!.effect).sort()).toEqual(EFFECT_KEYS);
+      expect(intent!.effect.derivationFeatures).toEqual(RECOVERED);
+      expect(intent!.effect.intendedStateDigest).toBe(confluencePagePutDigest({
+        pageId, confluenceId: 'recover-title', title: 'Runbook', bodyStorage: twinStorage!, expectedRemoteVersion: 4,
+      }));
+      // Pinned with the intent while it was pending, with the evidence; removed at settlement.
+      expect(pinnedWhileDispatched).toEqual([{
+        intent_id: intent!.id,
+        previous_storage: codeStorage('Version two'),
+        legacy_tasks: false,
+        evidence_version: 3,
+        evidence_storage: codeStorage('Version one'),
+        evidence_destination_sha256: new ConfluenceClient(confluence.url, PAT).destinationId,
+        evidence_space_key: SPACE,
+      }]);
+      expect(await pins()).toEqual([]);
+      expect(await page(pageId)).toMatchObject({ body_storage: twinStorage, version: 5, remote_version: 5 });
+      expect((await restoreAudit(pageId))!.carriers).toEqual({
+        evidence: 'ok', outcome: 'recovered', recovered: { 'macro.code': 1 }, unrecovered: {},
+      });
+    });
+
+    it('sends a version that already carries its details as saved, without a warning and without pinned evidence', async () => {
+      const current = confluenceToHtml(codeStorage('Version one'), 'carried', SPACE);
+      const pageId = await seedLegacyHistory('carried', { html: current });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).not.toHaveProperty('carrierWarning');
+      expect(evidenceReads()).toHaveLength(1);
+      expect(titleOf(confluence.updates()[0]!)).toBe('Version one');
+      const [intent] = await intents(pageId);
+      expect(intent!.effect.derivationFeatures).toEqual(AS_SAVED);
+      expect((await restoreAudit(pageId))!.carriers).toEqual({ evidence: 'ok', outcome: 'none', recovered: {}, unrecovered: {} });
+    });
+  });
+
+  describe('without proof the version is sent as saved, with a warning that claims no detail', () => {
+    const NO_TITLE = '<p>Intro</p><ac:structured-macro ac:name="code"><ac:parameter ac:name="language">java</ac:parameter>'
+      + '<ac:plain-text-body><![CDATA[class A {}]]></ac:plain-text-body></ac:structured-macro>';
+
+    async function expectAsSaved(
+      pageId: number,
+      response: { statusCode: number; body: string; json(): Record<string, unknown> },
+      reason: string,
+      evidence: string,
+    ): Promise<void> {
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason, details: [] });
+      expect(confluence.updates()).toEqual([NO_TITLE]);
+      const [intent] = await intents(pageId);
+      expect(Object.keys(intent!.effect).sort()).toEqual(EFFECT_KEYS);
+      expect(intent!.effect.derivationFeatures).toEqual(AS_SAVED);
+      expect((await restoreAudit(pageId))!.carriers).toEqual({ evidence, recovered: {}, unrecovered: {} });
+    }
+
+    it('a snapshot stored before the feature has no digest: no evidence is read (no_provenance)', async () => {
+      const pageId = await seedSyncedPage({ confluenceId: 'pre-feature', version: 4, storage: codeStorage('Version two'), html: LEGACY_CODE_HTML });
+      confluence.setVersion('pre-feature', 3, { title: 'Runbook', storage: codeStorage('Version one') });
+      await seedSnapshot(pageId, 3, LEGACY_CODE_HTML);
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      await expectAsSaved(pageId, response, 'no_provenance', 'no_provenance');
+      expect(confluence.sent('GET')).toEqual([]);
+    });
+
+    it('a Local snapshot is never evidence-backed, whatever Confluence holds at its number', async () => {
+      const pageId = await seedSyncedPage({ confluenceId: 'local-target', version: 4, storage: codeStorage('Version two'), html: LEGACY_CODE_HTML });
+      confluence.setVersion('local-target', 3, { title: 'Runbook', storage: codeStorage('Version one') });
+      await seedSnapshot(pageId, 3, LEGACY_CODE_HTML, { source: 'local' });
+
+      const response = await restore(pageId, 3, 'local', 4);
+
+      await expectAsSaved(pageId, response, 'no_provenance', 'no_provenance');
+      expect(confluence.sent('GET')).toEqual([]);
+    });
+
+    it('Confluence serving another storage for that version is a provenance mismatch: its title is not borrowed', async () => {
+      const pageId = await seedLegacyHistory('mismatch');
+      confluence.setVersion('mismatch', 3, { title: 'Runbook', storage: codeStorage('Version three, edited upstream') });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      await expectAsSaved(pageId, response, 'provenance_mismatch', 'digest_mismatch');
+      expect(evidenceReads()).toHaveLength(1);
+      expect((await pins())).toEqual([]);
+    });
+
+    it('an actor re-bound to another Confluence that holds other storage for that version gets the same answer', async () => {
+      const pageId = await seedLegacyHistory('rebound');
+      for (const [version, title] of [[3, 'Version two'], [4, 'Version two']] as const) {
+        other.setVersion('rebound', version, { title: 'Runbook', storage: codeStorage(title) });
+      }
+      await connect(other.url);
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'provenance_mismatch', details: [] });
+      expect(other.updates()).toEqual([NO_TITLE]);
+      expect(confluence.requests).toEqual([]);
+    });
+
+    it.each([
+      ['the version is gone upstream', { status: 404, body: { message: SENTINEL } }, 'not_found'],
+      ['Confluence fails', { status: 500, body: { message: SENTINEL } }, 'http_error'],
+      ['the token is refused', { status: 401, body: { message: SENTINEL } }, 'unauthorized'],
+      ['the answer is not JSON', { status: 200, body: `<html>${SENTINEL}</html>` }, 'malformed'],
+      ['the answer names another page', { status: 200, body: { id: 'someone-else', version: { number: 3 }, body: { storage: { value: SENTINEL } } } }, 'identity_mismatch'],
+      ['the answer names another version', { status: 200, body: { id: 'unavailable', version: { number: 2 }, body: { storage: { value: SENTINEL } } } }, 'identity_mismatch'],
+      ['the connection drops', 'reset', 'transport'],
+    ] as const)('evidence_unavailable when %s: one read, no retry, nothing of the answer exposed', async (_name, reply, evidence) => {
+      const pageId = await seedLegacyHistory('unavailable');
+      const logged = captureLogs();
+      confluence.intercept = (request) => (request.method === 'GET' && request.query.get('status') === 'historical' ? reply : undefined);
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      await expectAsSaved(pageId, response, 'evidence_unavailable', evidence);
+      expect(evidenceReads()).toHaveLength(1);
+      await expectSentinelUnexposed(pageId, response.body, logged);
+    });
+
+    it('too_large for evidence past the bound: the version is sent as saved and nothing is pinned', async () => {
+      const pageId = await seedLegacyHistory('oversized');
+      confluence.setVersion('oversized', 3, { title: 'Runbook', storage: `<p>${'x'.repeat(2_097_152)}</p>` });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      await expectAsSaved(pageId, response, 'too_large', 'too_large');
+      expect(await pins()).toEqual([]);
+    });
+
+    it('evidence_unavailable without a request when no rate limit token is free', async () => {
+      const pageId = await seedLegacyHistory('no-quota');
+      while (tryAcquireToken()) { /* take every token */ }
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      await expectAsSaved(pageId, response, 'evidence_unavailable', 'quota_exhausted');
+      expect(confluence.sent('GET')).toEqual([]);
+      expect(getRateLimit().queueDepth).toBe(0);
+    });
+
+    it('unsupported_content for a version that holds a draw.io diagram: no evidence is read', async () => {
+      const drawio = '<div class="confluence-drawio" data-diagram-name="flow"><span>Draw.io preview unavailable: flow</span></div>';
+      const pageId = await seedSyncedPage({ confluenceId: 'drawio', version: 4, storage: '<p>Live</p>', html: '<p>Live</p>' });
+      await seedSnapshot(pageId, 3, drawio, { digestOf: codeStorage('Version one') });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'unsupported_content', details: [] });
+      expect(confluence.sent('GET')).toEqual([]);
+      expect((await restoreAudit(pageId))!.carriers).toEqual({ evidence: 'unsupported_content', recovered: {}, unrecovered: {} });
+    });
+
+    it('a small version is restored over a large live page: the live storage is pinned whole', async () => {
+      const large = `<p>${'live '.repeat(700_000)}</p>`;
+      expect(Buffer.byteLength(large)).toBeGreaterThan(3_000_000);
+      const pageId = await seedLegacyHistory('large-live', { v4: large });
+      let pinned: PinRow[] = [];
+      confluence.intercept = async (request) => {
+        if (request.method === 'PUT') pinned = await pins();
+      };
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(titleOf(confluence.updates()[0]!)).toBe('Version one');
+      expect(pinned).toHaveLength(1);
+      expect(pinned[0]!.previous_storage).toBe(large);
+    });
+  });
+
+  describe('a detail the evidence cannot place is left out and counted', () => {
+    it('two links that look alike are both left as saved: partial, link ×2, nothing recorded as recovered', async () => {
+      const fixture = LEGACY.twoLookalikeLinks;
+      const pageId = await seedLegacyHistory('lookalike', { v3: fixture.storage, html: fixture.legacyHtml, v4: '<p>Later</p>' });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().carrierWarning).toEqual({
+        status: 'partial', reason: 'unmatched', details: [{ kind: 'link', count: 2 }],
+      });
+      expect(confluence.updates()).toEqual([asSavedStorage(fixture.legacyHtml, { body_storage: '<p>Later</p>', body_html: '<p>Later</p>' })]);
+      expect(confluence.updates()[0]).not.toContain('ri:space-key');
+      const [intent] = await intents(pageId);
+      expect(intent!.effect.derivationFeatures).toEqual(AS_SAVED);
+      expect((await restoreAudit(pageId))!.carriers).toEqual({
+        evidence: 'ok', outcome: 'evaluated', recovered: {}, unrecovered: { link: 2 },
+      });
+    });
+
+    it('recovers the detail it can place and counts the ones it cannot, in one restore', async () => {
+      const fixture = LEGACY.evaluatedMix;
+      const pageId = await seedLegacyHistory('mixed', { v3: fixture.storage, html: fixture.legacyHtml, v4: '<p>Later</p>' });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().carrierWarning).toEqual({
+        status: 'partial', reason: 'unmatched', details: [{ kind: 'link', count: 2 }],
+      });
+      const [sent] = confluence.updates();
+      expect(sent).toContain('<ac:emoticon ac:name="tick"');
+      expect(sent).not.toContain('ri:space-key');
+      const [intent] = await intents(pageId);
+      expect(intent!.effect.derivationFeatures).toEqual(RECOVERED);
+      expect((await restoreAudit(pageId))!.carriers).toEqual({
+        evidence: 'ok', outcome: 'recovered', recovered: { emoticon: 1 }, unrecovered: { link: 2 },
+      });
+    });
+  });
+
+  describe('the whole version must be explained by its storage', () => {
+    it('an empty template in the storage does not explain an edited one: no title is recovered (provenance_mismatch)', async () => {
+      const storage = `${codeStorage('Version one')}<template></template>`;
+      const edited = `${LEGACY_CODE_HTML}<template><p>room edit</p></template>`;
+      const pageId = await seedSyncedPage({ confluenceId: 'template', version: 4, storage: '<p>Live</p>', html: '<p>Live</p>' });
+      confluence.setVersion('template', 3, { title: 'Runbook', storage });
+      await seedSnapshot(pageId, 3, edited, { digestOf: storage });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'provenance_mismatch', details: [] });
+      expect(evidenceReads()).toHaveLength(1);
+      expect(confluence.updates()).toEqual([asSavedStorage(edited, { body_storage: '<p>Live</p>', body_html: '<p>Live</p>' })]);
+      expect(titleOf(confluence.updates()[0]!)).toBeNull();
+      expect((await restoreAudit(pageId))!.carriers).toEqual({
+        evidence: 'ok', outcome: 'target_unexplained', recovered: {}, unrecovered: {},
+      });
+    });
+
+    it('the same storage does explain the version when the template matches: the title is recovered', async () => {
+      const storage = `${codeStorage('Version one')}<template></template>`;
+      const pageId = await seedLegacyHistory('template-control', { v3: storage, html: `${LEGACY_CODE_HTML}<template></template>` });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).not.toHaveProperty('carrierWarning');
+      expect(titleOf(confluence.updates()[0]!)).toBe('Version one');
+    });
+
+    it('an empty saved version is not explained by storage that carries details: sent empty, with a warning', async () => {
+      const pageId = await seedLegacyHistory('empty', { html: '' });
+      expect(await snapshot(pageId, 3)).toMatchObject({ body_html: '', source_storage_sha256: sha256(codeStorage('Version one')) });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'provenance_mismatch', details: [] });
+      expect(confluence.updates()).toEqual(['']);
+    });
+
+    it('an empty saved version of storage that carries nothing has nothing to warn about', async () => {
+      const pageId = await seedLegacyHistory('empty-control', { v3: '', html: '' });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).not.toHaveProperty('carrierWarning');
+      expect(evidenceReads()).toHaveLength(1);
+      expect(confluence.updates()).toEqual(['']);
+    });
+  });
+
+  describe('a recovered version the write-back refuses', () => {
+    const anchor = (value: string): string =>
+      `<p><ac:link ac:anchor="${value}"><ac:plain-text-link-body><![CDATA[jump]]></ac:plain-text-link-body></ac:link></p>`;
+    // A genuine anchor whose value the write-back cannot verify without the link in the live storage (#2147).
+    const STORAGE = anchor('See &gt;&lt;/ac:link&gt; here');
+    const LEGACY_HTML = '<p><a>jump</a></p>';
+
+    it('falls back to the version as saved, records no recovery and pins no evidence (evidence_unreadable)', async () => {
+      const pageId = await seedLegacyHistory('refused-recovery', { v3: STORAGE, html: LEGACY_HTML, v4: '<p>other</p>' });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'evidence_unreadable', details: [] });
+      expect(confluence.updates()).toEqual([LEGACY_HTML]);
+      const [intent] = await intents(pageId);
+      expect(intent!.effect.derivationFeatures).toEqual(AS_SAVED);
+      expect((await restoreAudit(pageId))!.carriers).toEqual({ evidence: 'ok', outcome: 'recovered', recovered: {}, unrecovered: {} });
+    });
+
+    it('is recovered when the live storage still holds that link', async () => {
+      const pageId = await seedLegacyHistory('verified-recovery', { v3: STORAGE, html: LEGACY_HTML, v4: `${STORAGE}<p>later</p>` });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).not.toHaveProperty('carrierWarning');
+      expect(confluence.updates()).toEqual([STORAGE]);
+    });
+
+    it('still fails as it always did when the version as saved is refused too: no intent, no PUT', async () => {
+      const cut = '<p><a href="#confluence-anchor:See%20%3E%3C%2Fac%3Alink%3E%20here" data-confluence-link="anchor">jump</a></p>';
+      const pageId = await seedSyncedPage({ confluenceId: 'refused-saved', version: 4, storage: '<p>other</p>', html: '<p>other</p>' });
+      await seedSnapshot(pageId, 3, cut);
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(422);
+      expect(response.json()).toMatchObject({ reason: 'unverified-link-target' });
+      expect(confluence.sent('PUT')).toEqual([]);
+      expect(await intents(pageId)).toEqual([]);
+      expect(await pins()).toEqual([]);
+    });
+  });
+
+  describe('nothing of the evidence leaves the restore', () => {
+    it('keeps storage, digests and the destination out of logs, the audit row, the effect and the answer', async () => {
+      const storage = codeStorage(SENTINEL);
+      const pageId = await seedLegacyHistory('unexposed', { v3: storage });
+      const logged = captureLogs();
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(titleOf(confluence.updates()[0]!)).toBe(SENTINEL);
+      await expectSentinelUnexposed(pageId, response.body, logged);
+      const exposed = [
+        response.body, JSON.stringify(logged), JSON.stringify(await restoreAudit(pageId)),
+        JSON.stringify((await intents(pageId)).map((intent) => intent.effect)),
+      ].join('\n');
+      for (const hidden of [sha256(storage), new ConfluenceClient(confluence.url, PAT).destinationId!, confluence.url, PAT]) {
+        expect(exposed).not.toContain(hidden);
+      }
+      // The one line of the restore: fixed names and counts.
+      const lines = logged.filter((line) => line[1] === 'Confluence carriers reconciled (#1953)');
+      expect(lines).toEqual([[
+        { pageId, writer: 'version_restore', evidence: 'ok', outcome: 'recovered', recovered: { 'macro.code': 1 }, unrecovered: {} },
+        'Confluence carriers reconciled (#1953)',
+      ]]);
+    });
+  });
+
+  describe('the intent and its pinned inputs commit together', () => {
+    it('a pin that cannot be written leaves no intent, no dispatch and no local reservation, however often it is tried', async () => {
+      const pageId = await seedLegacyHistory('pin-refused', { v4: codeStorage(SENTINEL) });
+      const before = await page(pageId);
+      const entriesBefore = _localIntentEntriesForTest();
+      const logged = captureLogs();
+
+      await withPinTrigger('insert', async () => {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const response = await restore(pageId, 3, 'confluence', 4);
+          expect(response.statusCode, response.body).toBe(503);
+          expect(response.json()).toEqual({ error: 'The restore could not be prepared. Nothing was changed; try again.' });
+        }
+      });
+
+      expect(await intents(pageId)).toEqual([]);
+      expect(await pins()).toEqual([]);
+      expect(confluence.sent('PUT')).toEqual([]);
+      expect(await page(pageId)).toEqual(before);
+      expect(_localIntentEntriesForTest()).toEqual(entriesBefore);
+      // The line names the failure class and the SQLSTATE; the database error, which holds the row, is not logged.
+      const failures = logged.filter((line) => line[1] === 'Version restore could not pin its derivation inputs');
+      expect(failures).toHaveLength(3);
+      expect(failures[0]![0]).toEqual({ pageId, reason: 'restore_pin_write_failed', sqlState: '23514' });
+      expect(JSON.stringify(logged)).not.toContain(SENTINEL);
+
+      // The page is not left reserved: the same restore succeeds once the pin can be written.
+      const retried = await restore(pageId, 3, 'confluence', 4);
+      expect(retried.statusCode, retried.body).toBe(200);
+    });
+
+    it('keeps the local reservation after a COMMIT that failed: its outcome is not known to be a rollback', async () => {
+      const pageId = await seedLegacyHistory('commit-failed');
+      const known = new Set(Object.keys(_localIntentEntriesForTest().effects));
+
+      const response = await withPinTrigger('commit', () => restore(pageId, 3, 'confluence', 4));
+
+      expect(response.statusCode, response.body).toBe(500);
+      expect(confluence.sent('PUT')).toEqual([]);
+      const added = Object.entries(_localIntentEntriesForTest().effects).filter(([id]) => !known.has(id));
+      expect(added.map(([, state]) => state)).toEqual(['reserved_uncommitted']);
+      expect(_localIntentEntriesForTest().recoveryModes).toContain(added[0]![0]);
+    });
+  });
+
+  describe('the destination the evidence was read from', () => {
+    it('refuses to send when the actor’s connection changed after the evidence was read: nothing reaches either server', async () => {
+      const pageId = await seedLegacyHistory('rebind-before-put');
+      other.setVersion('rebind-before-put', 4, { title: 'Runbook', storage: codeStorage('Version two') });
+      const before = await page(pageId);
+      const held = gate(confluence, isEvidenceRead);
+
+      const pendingResponse = restore(pageId, 3, 'confluence', 4);
+      await held.arrived;
+      await connect(other.url);
+      held.release();
+      const response = await pendingResponse;
+
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json()).toMatchObject({ reason: 'confluence_connection_changed' });
+      expect(confluence.sent('PUT')).toEqual([]);
+      expect(other.requests).toEqual([]);
+      expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['cancelled']);
+      expect(await pins()).toEqual([]);
+      expect(await page(pageId)).toEqual(before);
+    });
+
+    it('keeps working across a rotated token and another spelling of the same URL', async () => {
+      const pageId = await seedLegacyHistory('respelled');
+      const held = gate(confluence, isEvidenceRead);
+
+      const pendingResponse = restore(pageId, 3, 'confluence', 4);
+      await held.arrived;
+      await connect(`${confluence.url}/`, 'rotated-pat');
+      held.release();
+      const response = await pendingResponse;
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).not.toHaveProperty('carrierWarning');
+      expect(titleOf(confluence.updates()[0]!)).toBe('Version one');
+      expect(confluence.sent('PUT')[0]!.authorization).toBe('Bearer rotated-pat');
+    });
+
+    it('does not read back from, or recover against, another server; the original one settles the restore', async () => {
+      const pageId = await seedLegacyHistory('rebind-after-put');
+      // The other server holds the same page id, and at the accepted version another body.
+      for (const version of [4, 5]) other.setVersion('rebind-after-put', version, { title: 'Runbook', storage: '<p>Someone else’s page</p>' });
+      confluence.compactUpdateReply = true;
+      confluence.intercept = async (request) => {
+        if (request.method === 'PUT') await connect(other.url);
+      };
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      // The readback must go through a connection to the evidence's destination.
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json()).toMatchObject({ reason: 'confluence_connection_changed' });
+      const [intent] = await intents(pageId);
+      expect(intent!.status).toBe('pending');
+      confluence.intercept = null;
+
+      const beforeRecovery = { page: await page(pageId), pins: await pins() };
+      await expect(recover(intent!.id)).rejects.toMatchObject({ statusCode: 409, reason: 'intent_restore_destination_changed' });
+      expect(other.requests).toEqual([]);
+      expect((await intents(pageId))[0]!.status).toBe('pending');
+      expect({ page: await page(pageId), pins: await pins() }).toEqual(beforeRecovery);
+      expect(beforeRecovery.pins).toHaveLength(1);
+
+      await connect(confluence.url);
+      await expect(reconcilePageWriteIntent(intent!.id, { actorId: adminId, reason: 'Recover against the original destination' }))
+        .resolves.toEqual({ intentId: intent!.id, status: 'reconciled_applied' });
+      expect(confluence.sent('PUT')).toHaveLength(1);
+      expect(titleOf((await page(pageId)).body_storage!)).toBe('Version one');
+      expect(await pins()).toEqual([]);
+      expect(other.requests).toEqual([]);
+    });
+
+    it('binds the route requests actually take: one stored URL behind another Docker host is another destination', async () => {
+      const stored = `http://localhost:${confluence.port}`;
+      vi.stubEnv('CONFLUENCE_DOCKER_HOST', '127.0.0.1');
+      await connect(stored);
+      const pageId = await seedLegacyHistory('docker-host');
+      const intentId = await restoreThatDiesOnReadback(pageId, 3, 4);
+      const requestsBefore = confluence.requests.length;
+
+      vi.stubEnv('CONFLUENCE_DOCKER_HOST', '127.0.0.2');
+      // A refusal of the destination, not a transport error against the other host.
+      await expect(recover(intentId)).rejects.toMatchObject({ statusCode: 409, reason: 'intent_restore_destination_changed' });
+      expect(confluence.requests).toHaveLength(requestsBefore);
+      expect((await intents(pageId))[0]!.status).toBe('pending');
+
+      vi.stubEnv('CONFLUENCE_DOCKER_HOST', '127.0.0.1');
+      await expect(reconcilePageWriteIntent(intentId, { actorId: adminId, reason: 'Recover through the original route' }))
+        .resolves.toEqual({ intentId, status: 'reconciled_applied' });
+      expect(confluence.sent('PUT')).toHaveLength(1);
+    });
+
+    it('a connection URL without an identity reads no evidence and restores the version as saved', async () => {
+      const pageId = await seedLegacyHistory('query-url');
+      await connect(`${confluence.url}?tenant=one`);
+      // Such a base sends every request to `/` with the REST path inside the query; answer the update as Confluence would.
+      confluence.intercept = (request) => {
+        if (request.method !== 'PUT') return undefined;
+        const update = request.json as { title: string; version: { number: number }; body: { storage: { value: string } } };
+        return { status: 200, body: confluence.pageJson('query-url', update.version.number, { title: update.title, storage: update.body.storage.value }) };
+      };
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'evidence_unavailable', details: [] });
+      expect(confluence.requests.filter((request) => request.method === 'GET')).toEqual([]);
+      expect((await restoreAudit(pageId))!.carriers).toEqual({ evidence: 'no_destination', recovered: {}, unrecovered: {} });
+      const sent = confluence.requests.filter((request) => request.method === 'PUT').map((request) => request.json as { body: { storage: { value: string } } });
+      expect(sent).toHaveLength(1);
+      expect(titleOf(sent[0]!.body.storage.value)).toBeNull();
+    });
+  });
+
+  describe('replay of a dispatched restore', () => {
+    it('publishes from the pinned inputs after upstream moved past the accepted version: one PUT, the reserved bytes', async () => {
+      const pageId = await seedLegacyHistory('replay-upstream-moved');
+      const intentId = await restoreThatDiesOnReadback(pageId, 3, 4);
+      const [sent] = confluence.updates();
+      expect(titleOf(sent!)).toBe('Version one');
+      expect(await pins(intentId)).toHaveLength(1);
+      // Someone edits the page upstream before the recovery runs; the accepted version is history now.
+      confluence.setVersion('replay-upstream-moved', 6, { title: 'Runbook', storage: '<p>Edited upstream afterwards</p>' });
+
+      await expect(recover(intentId)).resolves.toEqual({ intentId, status: 'reconciled_applied' });
+
+      expect(confluence.sent('PUT')).toHaveLength(1);
+      expect(await page(pageId)).toMatchObject({ body_storage: sent, version: 5, remote_version: 5 });
+      expect(await pins()).toEqual([]);
+      // The row the restore superseded is history with the digest of the storage it stood beside.
+      expect(await snapshot(pageId, 4)).toMatchObject({ source_storage_sha256: sha256(codeStorage('Version two')) });
+    });
+
+    it('never publishes over a live page that changed since: the claim is refused and intent, page, history and pin stay', async () => {
+      const pageId = await seedLegacyHistory('replay-live-changed');
+      const intentId = await restoreThatDiesOnReadback(pageId, 3, 4);
+      // A real local body change; the database moves the content revision itself.
+      await query(`UPDATE pages SET body_html = '<p>Edited locally afterwards</p>', body_storage = '<p>Edited locally afterwards</p>' WHERE id = $1`, [pageId]);
+      const before = {
+        page: await page(pageId), pins: await pins(),
+        history: (await query('SELECT * FROM page_versions WHERE page_id = $1 ORDER BY id', [pageId])).rows,
+      };
+
+      await expect(recover(intentId)).rejects.toMatchObject({ statusCode: 409, reason: 'stale_content_revision' });
+
+      expect((await intents(pageId))[0]!.status).toBe('pending');
+      expect({
+        page: await page(pageId), pins: await pins(),
+        history: (await query('SELECT * FROM page_versions WHERE page_id = $1 ORDER BY id', [pageId])).rows,
+      }).toEqual(before);
+      expect(before.pins).toHaveLength(1);
+      expect(confluence.sent('PUT')).toHaveLength(1);
+    });
+
+    it('stops before publication when the pinned evidence is gone: the recovered bytes cannot be reproduced', async () => {
+      const pageId = await seedLegacyHistory('replay-pin-gone');
+      const intentId = await restoreThatDiesOnReadback(pageId, 3, 4);
+      await query('DELETE FROM page_restore_recovery_inputs WHERE intent_id = $1', [intentId]);
+      const before = await page(pageId);
+      const requestsBefore = confluence.requests.length;
+
+      await expect(recover(intentId)).rejects.toMatchObject({ statusCode: 409, reason: 'intent_restore_evidence_unavailable' });
+
+      // Refused before any provider observation.
+      expect(confluence.requests).toHaveLength(requestsBefore);
+      expect((await intents(pageId))[0]!.status).toBe('pending');
+      expect(await page(pageId)).toEqual(before);
+    });
+  });
+
+  describe('age retention and a restore of the same page (#2118)', () => {
+    beforeEach(() => {
+      vi.spyOn(enterpriseLoader, 'getEnterpriseLoadState').mockReturnValue('community');
+      vi.stubEnv('RETENTION_PAGE_VERSIONS_DAYS', '90');
+      vi.stubEnv('RETENTION_VERSIONS_MAX', '50');
+    });
+
+    const age = (pageId: number) => query(
+      `UPDATE page_versions SET synced_at = NOW() - INTERVAL '200 days', edited_at = NULL WHERE page_id = $1`,
+      [pageId],
+    );
+
+    it('reservation first: the sweep skips the page, history and pin stay, and the replay reproduces the digest', async () => {
+      const pageId = await seedLegacyHistory('retention-after');
+      await age(pageId);
+      const intentId = await restoreThatDiesOnReadback(pageId, 3, 4);
+      const history = (await query('SELECT id FROM page_versions WHERE page_id = $1 ORDER BY id', [pageId])).rows;
+
+      await runPageVersionsRetention();
+
+      expect((await query('SELECT id FROM page_versions WHERE page_id = $1 ORDER BY id', [pageId])).rows).toEqual(history);
+      expect(await pins(intentId)).toHaveLength(1);
+      await expect(recover(intentId)).resolves.toEqual({ intentId, status: 'reconciled_applied' });
+      expect(confluence.sent('PUT')).toHaveLength(1);
+      expect(titleOf((await page(pageId)).body_storage!)).toBe('Version one');
+    });
+
+    it('sweep first: the restore that had read its target is refused before dispatch', async () => {
+      const pageId = await seedLegacyHistory('retention-before');
+      await age(pageId);
+      const before = await page(pageId);
+      // The restore has read the snapshot and waits for its evidence; the sweep runs on its own connection.
+      const held = gate(confluence, isEvidenceRead);
+      const pendingResponse = restore(pageId, 3, 'confluence', 4);
+      await held.arrived;
+      await runPageVersionsRetention();
+      expect(await snapshot(pageId, 3)).toBeUndefined();
+      held.release();
+      const response = await pendingResponse;
+
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json()).toMatchObject({ reason: 'restore_target_changed' });
+      expect(confluence.sent('PUT')).toEqual([]);
+      expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['cancelled']);
+      expect(await pins()).toEqual([]);
+      expect(await page(pageId)).toEqual(before);
+    });
+  });
+
+  describe('a restore that stays local contacts nothing (#1623)', () => {
+    async function seedBodylessTarget(confluenceId: string): Promise<number> {
+      const pageId = await seedSyncedPage({ confluenceId, version: 4, storage: codeStorage('Version two'), html: LEGACY_CODE_HTML });
+      confluence.setVersion(confluenceId, 2, { title: 'Runbook', storage: codeStorage('Version zero') });
+      await query(
+        `INSERT INTO page_versions (page_id, source, version_number, title) VALUES ($1, 'confluence', 2, 'v2')`,
+        [pageId],
+      );
+      return pageId;
+    }
+
+    it('a request that decided to stay local does not fill history or read evidence when the integration is switched on meanwhile', async () => {
+      const controlId = await seedBodylessTarget('stays-local-control');
+      const pageId = await seedBodylessTarget('stays-local');
+      await connect(confluence.url, PAT, false);
+      // The ordinary answer of a local restore whose target has no body.
+      const control = await restore(controlId, 2, 'confluence', 4);
+      expect(control.statusCode).toBe(500);
+      const before = await page(pageId);
+
+      // The integration is switched on right after this request decided its mode.
+      hooks.beforeCollabRoomCheck = async () => {
+        hooks.beforeCollabRoomCheck = null;
+        await connect(confluence.url, PAT, true);
+      };
+      const response = await restore(pageId, 2, 'confluence', 4);
+
+      expect(response.statusCode).toBe(control.statusCode);
+      expect(response.json().error).toBe(control.json().error.replace(String(controlId), String(pageId)));
+      expect(response.json()).not.toHaveProperty('carrierWarning');
+      expect(confluence.requests).toEqual([]);
+      expect(await snapshot(pageId, 2)).toEqual({ body_html: null, source_storage_sha256: null, title: 'v2' });
+      expect(await page(pageId)).toEqual(before);
+      expect(await intents(pageId)).toEqual([]);
+    });
+
+    it('with the integration on, a body-less target is still filled, with the digest of the storage it was filled from', async () => {
+      const pageId = await seedBodylessTarget('lazy-fill');
+
+      const response = await restore(pageId, 2, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).toMatchObject({ pushedToConfluence: true });
+      expect(response.json()).not.toHaveProperty('carrierWarning');
+      const filled = await snapshot(pageId, 2);
+      expect(filled).toMatchObject({ source_storage_sha256: sha256(codeStorage('Version zero')) });
+      expect(filled!.body_html).toContain('data-title="Version zero"');
+      expect(confluence.sent('GET').map((request) => request.query.get('expand'))).toEqual(['body.storage', 'body.storage,version']);
+      expect(titleOf(confluence.updates()[0]!)).toBe('Version zero');
+    });
+
+    it('a Confluence page restored with the integration off sends nothing and answers no warning', async () => {
+      const pageId = await seedLegacyHistory('integration-off');
+      await connect(confluence.url, PAT, false);
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).toEqual({
+        id: pageId, title: 'Runbook', version: 5, restoredFrom: 3, source: 'confluence', pushedToConfluence: false,
+      });
+      expect(confluence.requests).toEqual([]);
+      expect(await pins()).toEqual([]);
+      expect((await restoreAudit(pageId))).not.toHaveProperty('carriers');
+      // The row it superseded was the page's Confluence version: stored with the digest of its storage.
+      expect(await snapshot(pageId, 4)).toMatchObject({ source_storage_sha256: sha256(codeStorage('Version two')) });
+    });
+  });
+
+  describe('the digest is written by the writer that stores the pair', () => {
+    it('a draft publication whose storage the provider transformed: the version restores as a PUT of it would', async () => {
+      const transformed = codeStorage('Added upstream');
+      const pageId = await seedSyncedPage({ confluenceId: 'draft-publish', version: 3, storage: '<p>Live</p>', html: '<p>Live</p>' });
+      await query(
+        `UPDATE pages SET draft_body_html = $2, draft_body_text = 'Intro class A {}', draft_updated_at = NOW(), draft_updated_by = $3
+          WHERE id = $1`,
+        [pageId, LEGACY_CODE_HTML, actorId],
+      );
+      // Confluence stores the published body its own way: the answer holds a title the draft did not send.
+      confluence.intercept = (request) => {
+        if (request.method !== 'PUT') return undefined;
+        confluence.setVersion('draft-publish', 4, { title: 'Runbook', storage: transformed });
+        return { status: 200, body: confluence.pageJson('draft-publish', 4, { title: 'Runbook', storage: transformed }) };
+      };
+      const published = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+      expect(published.statusCode, published.body).toBe(200);
+      confluence.intercept = null;
+      // The publication snapshots the row it replaces, and keeps the draft's HTML beside the confirmed storage.
+      expect(await snapshot(pageId, 3)).toMatchObject({ body_html: '<p>Live</p>', source_storage_sha256: sha256('<p>Live</p>') });
+      expect(await page(pageId)).toMatchObject({ body_html: LEGACY_CODE_HTML, body_storage: transformed, version: 4, remote_version: 4 });
+
+      await syncJump('draft-publish', 5, codeStorage('Version five'));
+      expect(await snapshot(pageId, 4)).toMatchObject({ body_html: LEGACY_CODE_HTML, source_storage_sha256: sha256(transformed) });
+      const twinId = await seedSyncedPage({ confluenceId: 'draft-publish-twin', version: 4, storage: transformed, html: LEGACY_CODE_HTML });
+      const put = await app.inject({
+        method: 'PUT', url: `/api/pages/${twinId}`, payload: { title: 'Runbook', bodyHtml: LEGACY_CODE_HTML, version: 4 },
+      });
+      expect(put.statusCode, put.body).toBe(200);
+      const [twinStorage] = confluence.updates();
+      confluence.requests.length = 0;
+
+      const response = await restore(pageId, 4, 'confluence', 5);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).not.toHaveProperty('carrierWarning');
+      expect(confluence.updates()).toEqual([twinStorage]);
+      expect(titleOf(twinStorage!)).toBe('Added upstream');
+    });
+  });
+});

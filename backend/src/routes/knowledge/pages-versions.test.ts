@@ -21,6 +21,7 @@ import { encryptPat } from '../../core/utils/crypto.js';
 import { confluenceToHtml } from '../../core/services/content-converter.js';
 import { oracleUrlLinks } from '../../core/services/__fixtures__/storage-oracle.js';
 import {
+  AS_SAVED_RESTORE_DERIVATION_FEATURES,
   confluencePagePutDigest,
   deriveVersionRestoreStorage,
 } from '../../domains/confluence/services/page-put-intent-reconciler.js';
@@ -188,7 +189,13 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
           authorization: request.headers.authorization,
         });
         if (historicalStorage !== null && request.url.includes('status=historical')) {
-          sendJson(response, 200, { body: { storage: { value: historicalStorage } } });
+          // The one historical version, with the identity Confluence answers it with.
+          const requested = new URL(request.url, confluenceBaseUrl);
+          sendJson(response, 200, {
+            id: requested.pathname.split('/').at(-1),
+            version: { number: Number(requested.searchParams.get('version')) },
+            body: { storage: { value: historicalStorage } },
+          });
         } else if (readbackStatus !== 200) {
           sendJson(response, readbackStatus, { message: 'readback refused by fixture' });
         } else if (providerPage) {
@@ -816,7 +823,13 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
 
     expect(response.statusCode, response.body).toBe(200);
     expect(response.json()).toMatchObject({ title, version: 7, pushedToConfluence: true });
-    expect(confluenceRequests.map(({ method }) => method)).toEqual(lazy ? ['GET', 'PUT'] : ['PUT']);
+    // #2146: a row filled in this request is stored with the digest of its storage, so the restore
+    // then reads that version once more as evidence, and has nothing to warn about. A row that was
+    // stored before the feature has no digest and is sent as saved without a read.
+    expect(confluenceRequests.map(({ method }) => method)).toEqual(lazy ? ['GET', 'GET', 'PUT'] : ['PUT']);
+    expect(response.json().carrierWarning).toEqual(lazy
+      ? undefined
+      : { status: 'unverified', reason: 'no_provenance', details: [] });
     expect(confluenceRequests.at(-1)?.body).toMatchObject({ title, version: { number: 6 }, body: { storage: { value: storage } } });
     expect((await query('SELECT title, body_html, version, remote_version FROM pages WHERE id = $1', [pageId])).rows)
       .toEqual([{ title, body_html: storage, version: 7, remote_version: 6 }]);
@@ -1040,7 +1053,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     );
   });
 
-  it('D9 R1 (#1953): restores a legacy version byte for byte as the snapshot holds it; today\'s carriers are not copied onto it', async () => {
+  it('D9 R1 (#1953, #2146): restores a legacy version saved before its storage was recorded byte for byte; today\'s carriers are not copied onto it', async () => {
     await configureConfluence('OPS');
     const pageId = await seedPage({
       source: 'confluence',
@@ -1065,10 +1078,14 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     });
 
     expect(response.statusCode, response.body).toBe(200);
+    // The live row is never evidence for another version, and this snapshot has none of its own:
+    // nothing is read, the version is sent as saved, and the answer says it was not verified.
+    expect(confluenceRequests.map(({ method }) => method)).toEqual(['PUT']);
     expect(confluenceRequests[0]?.body?.body.storage.value).toBe(
       '<p>Intro</p><ac:structured-macro ac:name="code"><ac:parameter ac:name="language">java</ac:parameter>'
       + '<ac:plain-text-body><![CDATA[class A {}]]></ac:plain-text-body></ac:structured-macro>',
     );
+    expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'no_provenance', details: [] });
   });
 
   it('restores a version saved before task ids were carried with the ids Confluence has (#1751)', async () => {
@@ -1304,14 +1321,29 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
         WHERE kind = 'page.version_restore' AND page_ids = ARRAY[$1]::integer[] AND status = 'pending'`,
       [pageId],
     );
-    // No key while no feature is registered: the effect a release before the
-    // first feature wrote, and the one a rolled-back release still reads.
-    const recorded = encodeStorageDerivationFeatures(ALL_STORAGE_DERIVATION_FEATURES);
+    // #2146: a restore that sends the version as saved records every feature but
+    // `restore-carriers`, in the same nine keys, and pins the live inputs it derived
+    // from beside the intent, without evidence.
+    const recorded = encodeStorageDerivationFeatures(AS_SAVED_RESTORE_DERIVATION_FEATURES);
+    expect(recorded).toEqual(['cell-align', 'empty-elements', 'link-kinds', 'nested-tasks', 'pinned-inputs']);
     expect(pending.rows[0]!.effect.derivationFeatures).toEqual(recorded);
     expect(Object.keys(pending.rows[0]!.effect).sort()).toEqual([
-      'confluenceId', 'effectClass', 'expectedLocalVersion', 'expectedRemoteVersion', 'intendedStateDigest',
-      'pageId', 'targetSource', 'targetVersion', ...(recorded ? ['derivationFeatures'] : []),
-    ].sort());
+      'confluenceId', 'derivationFeatures', 'effectClass', 'expectedLocalVersion', 'expectedRemoteVersion',
+      'intendedStateDigest', 'pageId', 'targetSource', 'targetVersion',
+    ]);
+    const pinned = (): Promise<{ rows: Array<Record<string, unknown>> }> => query(
+      `SELECT previous_storage, legacy_tasks, evidence_version, evidence_storage, evidence_destination_sha256, evidence_space_key
+         FROM page_restore_recovery_inputs WHERE intent_id = $1`,
+      [pending.rows[0]!.id],
+    );
+    expect((await pinned()).rows).toEqual([{
+      previous_storage: entry.previousStorage,
+      legacy_tasks: expect.any(Boolean),
+      evidence_version: null,
+      evidence_storage: null,
+      evidence_destination_sha256: null,
+      evidence_space_key: null,
+    }]);
 
     const retiredRuntime = `retired-restore-derivation-${Date.now()}`;
     await query(
@@ -1338,6 +1370,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
       remote_version: 4,
     }]);
     expect(confluenceRequests.filter((request) => request.method === 'PUT')).toHaveLength(1);
+    // Settlement removed the pin.
+    expect((await pinned()).rows).toEqual([]);
   });
 
   describe('ri:url links of a restored version (#1955)', () => {
