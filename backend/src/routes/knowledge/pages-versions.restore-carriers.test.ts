@@ -12,9 +12,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
+import sensible from '@fastify/sensible';
+import * as Y from 'yjs';
 import { createClient, type RedisClientType } from 'redis';
-import { isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '../../test-db-helper.js';
+import { insertTestRuntime, isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '../../test-db-helper.js';
 import { isRedisAvailable } from '../../test-redis-helper.js';
 import { query } from '../../core/db/postgres.js';
 import * as enterpriseLoader from '../../core/enterprise/loader.js';
@@ -26,8 +28,13 @@ import { confluenceToHtml } from '../../core/services/content-converter.js';
 import { LEGACY_CARRIER_FIXTURES as LEGACY } from '../../core/services/__fixtures__/confluence-carrier-legacy.js';
 import {
   _localIntentEntriesForTest,
+  admitPageRuntime,
+  getPageWriterRuntimeId,
   reconcilePageWriteIntent,
+  releasePageRuntime,
 } from '../../core/services/page-write-admission.js';
+import { loadOrInitCollabDoc, persistAndSnapshot } from '../../core/services/collab-persistence.js';
+import { htmlToYDoc } from '../../core/services/collab-schema.js';
 import type * as CollabGuard from '../../core/services/collab-guard.js';
 import { ConfluenceClient } from '../../domains/confluence/services/confluence-client.js';
 import {
@@ -49,6 +56,8 @@ import { ConfluenceHistoryFixture, type HistoryFixtureRequest } from './confluen
 const hooks = vi.hoisted(() => ({
   /** After a restore decided its mode and before it reads anything further. */
   beforeCollabRoomCheck: null as (() => Promise<void>) | null,
+  /** After a writer committed its publication and before its separate invalidation of the collaborative document. */
+  beforeDetachedInvalidation: null as ((pageId: number) => Promise<void>) | null,
 }));
 
 vi.mock('../../core/services/collab-guard.js', async (importOriginal) => {
@@ -58,6 +67,11 @@ vi.mock('../../core/services/collab-guard.js', async (importOriginal) => {
     rejectIfLiveCollabRoom: async (...args: Parameters<typeof actual.rejectIfLiveCollabRoom>) => {
       await hooks.beforeCollabRoomCheck?.();
       return actual.rejectIfLiveCollabRoom(...args);
+    },
+    invalidateCollabDocAfterBodyWrite: async (...args: Parameters<typeof actual.invalidateCollabDocAfterBodyWrite>) => {
+      // Without a client it is the writer's own transaction after its publication committed.
+      if (args[1] === undefined) await hooks.beforeDetachedInvalidation?.(args[0]);
+      return actual.invalidateCollabDocAfterBodyWrite(...args);
     },
   };
 });
@@ -102,6 +116,8 @@ interface PinRow {
 
 describe.skipIf(!available)('version restore recovers Confluence carriers from the version’s own storage (#2146)', () => {
   let app: FastifyInstance;
+  /** The relocation route, called by the administrator. */
+  let relocateApp: FastifyInstance;
   let redis: RedisClientType;
   let confluence: ConfluenceHistoryFixture;
   let other: ConfluenceHistoryFixture;
@@ -125,6 +141,21 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       await instance.register(pagesVersionRoutes, { prefix: '/api' });
       await instance.register(pagesCrudRoutes, { prefix: '/api' });
     });
+    const { pagesRelocateRoutes } = await import('./pages-relocate.js');
+    const { registerPageRelocateReconciler } = await import('../../domains/knowledge/services/page-relocate-service.js');
+    registerPageRelocateReconciler();
+    relocateApp = Fastify({ logger: false });
+    await relocateApp.register(sensible);
+    relocateApp.setErrorHandler((error: Error & { statusCode?: number }, _request, reply) =>
+      reply.status(error.statusCode ?? 500).send({ error: error.message }));
+    relocateApp.decorate('authenticate', async (request: Record<string, unknown>) => {
+      request.userId = adminId;
+      request.userRole = 'admin';
+      request.userCan = async () => true;
+    });
+    relocateApp.decorate('redis', redis);
+    await relocateApp.register(pagesRelocateRoutes, { prefix: '/api' });
+    await relocateApp.ready();
   }, 60_000);
 
   beforeEach(async () => {
@@ -133,6 +164,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
     confluence.reset();
     other.reset();
     hooks.beforeCollabRoomCheck = null;
+    hooks.beforeDetachedInvalidation = null;
     setRateLimit(600);
     resetRateLimiter();
     sequence += 1;
@@ -163,6 +195,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
 
   afterAll(async () => {
     await app.close();
+    await relocateApp.close();
     if (redis.isOpen) await redis.quit();
     await confluence.close();
     await other.close();
@@ -404,6 +437,28 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       await query('DROP FUNCTION restore_pin_test_refuse()');
     }
   }
+
+
+  /** A room joins the page's collaborative document, edits its first paragraph and persists, as rooms do: HTML only. */
+  async function roomEditsAndPersists(pageId: number, text: string): Promise<void> {
+    // The table reset between tests removed this process's writer registration; a room is admitted by it.
+    await insertTestRuntime({ runtimeId: await getPageWriterRuntimeId() });
+    const admission = await admitPageRuntime(pageId, actorId, 'collab_room');
+    const doc = new Y.Doc();
+    try {
+      const loaded = await loadOrInitCollabDoc(pageId, doc, admission);
+      if (loaded === 'missing' || loaded.docEpoch === null) throw new Error('The room found no document to join');
+      const paragraph = doc.getXmlFragment('default').get(0) as Y.XmlElement;
+      (paragraph.get(0) as Y.XmlText).insert(0, text);
+      await persistAndSnapshot(pageId, doc, admission, loaded.docEpoch);
+    } finally {
+      await releasePageRuntime(admission);
+      doc.destroy();
+    }
+  }
+
+  const hasCollabDoc = async (pageId: number): Promise<boolean> =>
+    (await query('SELECT 1 FROM page_collaborative_docs WHERE page_id = $1', [pageId])).rowCount === 1;
 
   // =============================================================================
 
@@ -1157,6 +1212,102 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       expect(response.json()).not.toHaveProperty('carrierWarning');
       expect(confluence.updates()).toEqual([twinStorage]);
       expect(titleOf(twinStorage!)).toBe('Added upstream');
+    });
+  });
+
+  describe('HTML a room wrote beside storage it did not write (review r3 B3-3)', () => {
+    // In both sequences the row ends as a pair a PUT would trust (storage, no local modification, no
+    // collaborative document) whose HTML is not the conversion of that storage, and the sync jump stores it
+    // with the digest of the storage. Only the comparison of the whole version keeps the restore from
+    // attaching Confluence's details to HTML they were never written for.
+
+    it('a room of an older lineage persists, a move to local is compensated, the sync snapshots the row: restored as saved', async () => {
+      const pageId = await seedSyncedPage({ confluenceId: 'room-then-rollback', version: 3, storage: codeStorage('Version one'), html: LEGACY_CODE_HTML });
+      // The document of a room opened before carriers were seeded into rooms: the legacy HTML as it stood.
+      const lineage = htmlToYDoc(LEGACY_CODE_HTML);
+      await query(
+        'INSERT INTO page_collaborative_docs (page_id, doc_state, state_vector) VALUES ($1, $2, $3)',
+        [pageId, Buffer.from(Y.encodeStateAsUpdate(lineage)), Buffer.from(Y.encodeStateVector(lineage))],
+      );
+      lineage.destroy();
+      await roomEditsAndPersists(pageId, 'Edited in the room. ');
+      const roomHtml = (await page(pageId)).body_html;
+      expect(roomHtml).toContain('Edited in the room. Intro');
+      expect(roomHtml).not.toContain('data-title');
+      expect(await hasCollabDoc(pageId)).toBe(true);
+
+      // The administrator moves the page to local; Confluence refuses the delete and still holds the page,
+      // so the move is compensated. The compensation restores the row and removes the collaborative document.
+      await query(`INSERT INTO spaces (space_key, space_name, source, created_by, last_synced) VALUES ('LOCAL', 'LOCAL', 'local', $1, NOW())`, [adminId]);
+      await query(
+        `INSERT INTO user_settings (user_id, confluence_url, confluence_pat, confluence_enabled) VALUES ($1, $2, $3, TRUE)`,
+        [adminId, confluence.url, encryptPat(PAT)],
+      );
+      confluence.intercept = (request) => (request.method === 'DELETE' ? { status: 500, body: { message: 'delete refused' } } : undefined);
+      const moved = await relocateApp.inject({
+        method: 'POST',
+        url: `/api/pages/${pageId}/relocate`,
+        payload: {
+          target: 'local', spaceKey: 'LOCAL', visibility: 'shared', acknowledgeAccessChange: true,
+          confirmDeleteConfluencePage: { confluenceId: 'room-then-rollback', spaceKey: SPACE },
+        },
+      });
+      expect(moved.statusCode, moved.body).toBe(500);
+      confluence.intercept = null;
+      expect(await hasCollabDoc(pageId)).toBe(false);
+      expect(await page(pageId)).toMatchObject({ body_html: roomHtml, body_storage: codeStorage('Version one'), version: 3, remote_version: 3 });
+      expect((await query('SELECT source, local_modified_at FROM pages WHERE id = $1', [pageId])).rows)
+        .toEqual([{ source: 'confluence', local_modified_at: null }]);
+
+      await syncJump('room-then-rollback', 4, codeStorage('Version two'));
+      // The digest is real: the row was such a pair when the sync replaced it.
+      expect(await snapshot(pageId, 3)).toMatchObject({ body_html: roomHtml, source_storage_sha256: sha256(codeStorage('Version one')) });
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'provenance_mismatch', details: [] });
+      expect(evidenceReads()).toHaveLength(1);
+      const [sent] = confluence.updates();
+      expect(titleOf(sent!)).toBeNull();
+      expect(sent).toContain('Edited in the room. Intro');
+      expect(sent).toBe(asSavedStorage(roomHtml, { body_storage: codeStorage('Version two'), body_html: (await snapshot(pageId, 4))!.body_html! }));
+      expect((await intents(pageId))[0]!.effect.derivationFeatures).toEqual(AS_SAVED);
+    });
+
+    it('a room persists between a PUT’s publication and its invalidation, the sync snapshots the row: restored as saved', async () => {
+      const pageId = await seedSyncedPage({ confluenceId: 'room-during-put', version: 3, storage: codeStorage('Version one'), html: LEGACY_CODE_HTML });
+      // The PUT has published; before its own invalidation runs, a room opens on the published row, edits and persists.
+      hooks.beforeDetachedInvalidation = async (publishedId) => {
+        hooks.beforeDetachedInvalidation = null;
+        await roomEditsAndPersists(publishedId, 'Edited in the room. ');
+        expect(await hasCollabDoc(publishedId)).toBe(true);
+      };
+      const put = await app.inject({
+        method: 'PUT', url: `/api/pages/${pageId}`, payload: { title: 'Runbook', bodyHtml: LEGACY_CODE_HTML, version: 3 },
+      });
+      expect(put.statusCode, put.body).toBe(200);
+      expect(hooks.beforeDetachedInvalidation).toBeNull();
+      const published = confluence.version('room-during-put', 4)!.storage;
+      expect(titleOf(published)).toBe('Version one');
+      const roomHtml = (await page(pageId)).body_html;
+      expect(roomHtml).toContain('Edited in the room. Intro');
+      expect(await hasCollabDoc(pageId)).toBe(false);
+      expect(await page(pageId)).toMatchObject({ body_storage: published, version: 4, remote_version: 4 });
+
+      await syncJump('room-during-put', 5, codeStorage('Version five'));
+      expect(await snapshot(pageId, 4)).toMatchObject({ body_html: roomHtml, source_storage_sha256: sha256(published) });
+
+      const response = await restore(pageId, 4, 'confluence', 5);
+
+      // The room's HTML is not the conversion of the storage the PUT published: nothing is attached to it.
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'provenance_mismatch', details: [] });
+      const sent = confluence.updates().at(-1)!;
+      expect(sent).toContain('Edited in the room. Intro');
+      expect(sent).toBe(asSavedStorage(roomHtml, { body_storage: codeStorage('Version five'), body_html: (await snapshot(pageId, 5))!.body_html! }));
+      expect((await intents(pageId))[0]!.effect.derivationFeatures).toEqual(AS_SAVED);
+      expect((await restoreAudit(pageId))!.carriers).toEqual({ evidence: 'ok', outcome: 'target_unexplained', recovered: {}, unrecovered: {} });
     });
   });
 });
