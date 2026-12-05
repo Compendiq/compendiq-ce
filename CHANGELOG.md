@@ -85,6 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Article PDFs print imported table captions above the first row and separate words in adjacent paragraphs, list items, line breaks and nested cells (#1969).
 - ODT files written with the standard prefixes no longer return text that was deleted under change tracking; inserted text is kept (#1968).
+- ODT files that bind the OpenDocument namespaces to other prefixes or use a default namespace now extract their text, and text deleted under change tracking stays out under any prefix (#2113).
 - Article PDF downloads keep non-Latin titles and accents in the filename, from both the read toolbar and the inspector (#1963). A title with no usable characters saves as `article-<id>.pdf`.
 - Analytics PDFs include columns introduced by later rows, with wide column sets continued on additional pages (#1961).
 - Search result snippets are HTML-safe in every search mode (#1964): escaped examples such as `&lt;br&gt;` show as written instead of decoded, and markup-like page text never renders as markup. Keyword snippets keep PostgreSQL's passage and highlights and, as before, omit tag-shaped text such as `<br>`; typo-tolerant title, semantic and hybrid snippets show it as text and are cut at 300 characters without splitting one.

@@ -742,12 +742,19 @@ ODT is read by one linear pass over `content.xml` that tracks element depth — 
 per element, which ended a paragraph at a nested note's `</text:p>` (#1734): a note or text
 box splits its paragraph in document order, at most 64 paragraphs are tracked open, and
 character references are decoded once (invalid code points become U+FFFD). It never loads
-or interprets a DTD and expands only the five XML entities and numeric references; do not
+or interprets a DTD, reads nothing a declaration holds, and expands only the five XML entities and numeric references; do not
 swap in an XML/DOM parser that expands declared entities (jsdom's XML mode does).
 ODT `text:tracked-changes` is skipped whole: text deleted under change tracking lives only there
 (`text:deletion`), inserted text stays inline in the body and is kept, and `text:track-changes="false"`
-needs no special case. Like every element the walk reads, it is matched by its conventional `text:` prefix
-(namespaces are not resolved), so the same element under another prefix is not recognised.
+needs no special case. Namespaces are resolved per element from the `xmlns` declarations in scope
+(#2113), so every element the walk reads is recognised under any prefix or a default namespace, and a
+declaration on an element ends with it. `text:`/`office:` that nothing declares read as the ODF
+namespaces; attributes (`text:c`, `text:outline-level`) must be prefixed, since a default namespace does
+not apply to them; a namespace given only by a DTD attribute default is not read; more than 1,024
+namespace binding changes in force at once is a 422. The text is the `office:body` element, found by
+namespace, from its start tag to its own end tag (a `</office:body>` written in a comment or CDATA section ends
+nothing, and nothing after the end tag is read or charged; the body starts after its start tag's own `>`,
+so a quoted `>` in an attribute value does not end the tag); a document whose body never ends is read whole.
 ODT `text:s` honours `text:c` (default one), with combined expansion bounded by
 the existing entry limit; do not expand each run without a shared budget.
 RTF is one linear token scan over the file's bytes (`rtfToText` takes a `Uint8Array`, never decoded text; a raw

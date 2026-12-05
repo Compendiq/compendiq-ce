@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { strToU8 } from 'fflate';
 import { describe, it, expect, vi } from 'vitest';
 import {
   buildPreview,
@@ -1290,5 +1291,758 @@ describe('buildPreview', () => {
     const preview = buildPreview('A'.repeat(PREVIEW_LENGTH + 100));
     expect(preview).toHaveLength(PREVIEW_LENGTH + 3);
     expect(preview.endsWith('...')).toBe(true);
+  });
+});
+
+// =============================================================================
+// ODT namespace resolution (#2113)
+// =============================================================================
+
+describe('odt namespace resolution (#2113)', () => {
+  const OFFICE_NS = 'urn:oasis:names:tc:opendocument:xmlns:office:1.0';
+  const TEXT_NS = 'urn:oasis:names:tc:opendocument:xmlns:text:1.0';
+  const OTHER_NS = 'urn:example:other';
+  const LIMIT = ZIP_LIMITS.maxEntryBytes;
+  const TOO_MANY_SPACES = 'unprocessable: ODT repeated spaces exceed the document limit';
+  const TOO_MANY_BINDINGS = 'unprocessable: ODT namespace declarations exceed the document limit';
+  const ROOT_NS =
+    `xmlns:office="${OFFICE_NS}" xmlns:text="${TEXT_NS}" ` +
+    'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" ' +
+    'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"';
+
+  /** An .odt whose `content.xml` is exactly `content`; `big` adds the noise entry that keeps a 20 MB entry under the ratio cap. */
+  const odtOf = (content: string, big = false): Buffer =>
+    buildZip({
+      mimetype: [strToU8('application/vnd.oasis.opendocument.text'), { level: 0 }],
+      'content.xml': strToU8(content),
+      ...(big ? { 'Pictures/noise.bin': incompressibleEntry(256 * 1024) } : {}),
+    });
+  /** The extracted text, or `kind: message` of the refusal. */
+  const outcome = async (content: string, big = false): Promise<string> => {
+    try {
+      return (await extractDocumentText(odtOf(content, big), 'test.odt')).text;
+    } catch (err) {
+      if (err instanceof DocumentExtractionError) return `${err.kind}: ${err.message}`;
+      throw err;
+    }
+  };
+  /** A conventionally declared document around `bodyXml`, written as `buildOdt` writes it. */
+  const conventional = (bodyXml: string, rootNs = ROOT_NS): string =>
+    `<?xml version="1.0" encoding="UTF-8"?>\n<office:document-content ${rootNs} office:version="1.2">\n` +
+    `<office:body><office:text>${bodyXml}</office:text></office:body></office:document-content>`;
+
+  const reprefixed = (content: string): string =>
+    content
+      .replace(/xmlns:text=/g, 'xmlns:t=')
+      .replace(/xmlns:office=/g, 'xmlns:o=')
+      .replace(/(<\/?|\s)text:/g, '$1t:')
+      .replace(/(<\/?|\s)office:/g, '$1o:');
+  const textDefault = (content: string): string =>
+    content
+      .replace(`xmlns:text="${TEXT_NS}"`, `xmlns="${TEXT_NS}" xmlns:t="${TEXT_NS}"`)
+      .replace(/(<\/?)text:/g, '$1')
+      .replace(/(\s)text:/g, '$1t:');
+  const officeDefault = (content: string): string =>
+    content
+      .replace(`xmlns:office="${OFFICE_NS}"`, `xmlns="${OFFICE_NS}" xmlns:o="${OFFICE_NS}"`)
+      .replace(/(<\/?)office:/g, '$1')
+      .replace(/(\s)office:/g, '$1o:');
+  /** Prefixes holding U+1680 and U+FEFF, which XML allows inside a name and `\s` matches. */
+  const nameChars = (content: string): string =>
+    content
+      .replace(/xmlns:text=/g, 'xmlns:t\u1680x=')
+      .replace(/xmlns:office=/g, 'xmlns:o\ufeffx=')
+      .replace(/(<\/?|\s)text:/g, '$1t\u1680x:')
+      .replace(/(<\/?|\s)office:/g, '$1o\ufeffx:');
+  const FORM_REWRITES: Array<[string, (content: string) => string]> = [
+    ['re-prefixed', reprefixed],
+    ['text namespace as default', textDefault],
+    ['office namespace as default', officeDefault],
+    ['prefixes holding U+1680 and U+FEFF', nameChars],
+  ];
+
+  const footnote = (mark: string, bodyXml: string): string =>
+    `<text:note text:id="ftn${mark}" text:note-class="footnote"><text:note-citation>${mark}</text:note-citation>` +
+    `<text:note-body><text:p>${bodyXml}</text:p></text:note-body></text:note>`;
+  const deleted = (id: string, contentXml: string): string =>
+    `<text:changed-region text:id="${id}"><text:deletion>` +
+    '<office:change-info><dc:creator>Ann</dc:creator></office:change-info>' +
+    `${contentXml}</text:deletion></text:changed-region>`;
+
+  const CORPUS: Array<[string, string, string]> = [
+    ['heading, paragraph, list',
+      '<text:h text:outline-level="2">Migration Plan</text:h><text:p>Cut over on <text:span>Friday</text:span> &amp; verify.</text:p>' +
+      '<text:list><text:list-item><text:p>Back up</text:p></text:list-item><text:list-item><text:p>Drain</text:p></text:list-item></text:list>',
+      '## Migration Plan\nCut over on Friday & verify.\n- Back up\n- Drain'],
+    ['spaces, tabs, line breaks',
+      '<text:p>A<text:s text:c="4"/>B<text:s/>C<text:tab/>D<text:line-break/>E<text:s text:c=\'2\'/>F</text:p>',
+      'A    B C\tD\nE  F'],
+    ['two footnotes', `<text:p>Alpha${footnote('1', 'One')} Beta${footnote('2', 'Two')} Gamma</text:p>`, 'Alpha\nOne\nBeta\nTwo\nGamma'],
+    ['tracked changes',
+      `<text:tracked-changes text:track-changes="true">${deleted('ct1', '<text:p>Deleted paragraph SENTINEL.</text:p>')}</text:tracked-changes>` +
+      '<text:p>Kept first.</text:p><text:p>Keep <text:change-start text:change-id="ct3"/>added words<text:change-end text:change-id="ct3"/> tail.</text:p>',
+      'Kept first.\nKeep added words tail.'],
+    ['comments and forms',
+      '<office:forms><text:p>FORM</text:p></office:forms><text:p>Deploy <office:annotation office:name="c1"><dc:creator>Ann</dc:creator>' +
+      '<text:p>Which agent?</text:p></office:annotation>the agent<office:annotation-end office:name="c1"/> now.</text:p>',
+      'Deploy the agent now.'],
+    ['frame text box',
+      '<text:p>See<draw:frame draw:name="C"><draw:text-box><text:h text:outline-level="2">Checklist</text:h>' +
+      '<text:list><text:list-item><text:p>Back up<text:tab/>daily</text:p></text:list-item></text:list></draw:text-box></draw:frame>below.</text:p>',
+      'See\n## Checklist\n- Back up\tdaily\nbelow.'],
+  ];
+
+  describe('forms of one document (N1, N13)', () => {
+    it.each(CORPUS)('conventional form: %s', async (_name, body, expected) => {
+      expect(await outcome(conventional(body))).toBe(expected);
+    });
+
+    describe.each(FORM_REWRITES)('under %s', (_form, rewrite) => {
+      it.each(CORPUS)('%s extracts as the conventional form', async (_name, body, expected) => {
+        expect(await outcome(rewrite(conventional(body)))).toBe(expected);
+      });
+    });
+  });
+
+  it('drops tracked deletions written under another prefix, on the element, on the root and as a default namespace (N2)', async () => {
+    const region = deleted('ct1', '<text:p>Deleted SENTINEL.</text:p>');
+    expect(await outcome(conventional(
+      `<x:tracked-changes xmlns:x="${TEXT_NS}">${region}</x:tracked-changes><text:p>Kept.</text:p>`))).toBe('Kept.');
+    expect(await outcome(conventional(
+      `<x:tracked-changes>${region}</x:tracked-changes><text:p>Kept.</text:p>`, `${ROOT_NS} xmlns:x="${TEXT_NS}"`))).toBe('Kept.');
+    expect(await outcome(conventional(
+      `<tracked-changes xmlns="${TEXT_NS}"><changed-region><deletion><text:p>Deleted SENTINEL.</text:p></deletion></changed-region></tracked-changes>` +
+      '<text:p>Kept.</text:p>'))).toBe('Kept.');
+  });
+
+  describe('scope (N3, N4, N5)', () => {
+    it('undoes a nested rebinding at its end tag, and shadows and re-shadows', async () => {
+      expect(await outcome(conventional(
+        `<text:section xmlns:text="${OTHER_NS}"><text:p>not ODF</text:p></text:section><text:p>ODF again</text:p>`))).toBe('ODF again');
+      expect(await outcome(conventional(
+        `<a xmlns:text="${OTHER_NS}"><b xmlns:text="${TEXT_NS}"><text:p>inner ODF</text:p></b><text:p>not ODF</text:p></a>` +
+        '<text:p>outer ODF</text:p>'))).toBe('inner ODF\nouter ODF');
+    });
+
+    it('honours an undeclared default namespace and an undeclared prefix', async () => {
+      expect(await outcome(conventional(
+        '<section xmlns=""><p>no namespace</p></section><p>default</p>',
+        `xmlns:office="${OFFICE_NS}" xmlns="${TEXT_NS}"`))).toBe('default');
+      expect(await outcome(conventional(
+        '<text:section><wrap xmlns:text=""><text:p>undeclared</text:p></wrap></text:section><text:p>bound</text:p>'))).toBe('bound');
+    });
+
+    it('ends a declaration on a self-closing element with it, and accepts one after the attribute that uses it', async () => {
+      expect(await outcome(conventional(
+        `<text:p>A<q:s xmlns:q="${TEXT_NS}" q:c="3"/>B<q:s q:c="3"/>C</text:p>`))).toBe('A   BC');
+      expect(await outcome(conventional(`<text:p>A<q:s q:c="3" xmlns:q="${TEXT_NS}"/>B</text:p>`))).toBe('A   B');
+    });
+  });
+
+  describe('attributes (N6)', () => {
+    it('ignores an unprefixed count, with and without a default namespace', async () => {
+      expect(await outcome(conventional('<text:p>A<text:s c="4"/>B</text:p>'))).toBe('A B');
+      expect(await outcome(conventional(
+        '<p>A<s c="4"/>B</p>', `xmlns:office="${OFFICE_NS}" xmlns="${TEXT_NS}"`))).toBe('A B');
+    });
+
+    it('honours a count and an outline level under another prefix bound to the text namespace', async () => {
+      const rootNs = `${ROOT_NS} xmlns:q="${TEXT_NS}"`;
+      expect(await outcome(conventional('<text:p>A<text:s q:c="4"/>B</text:p>', rootNs))).toBe('A    B');
+      expect(await outcome(conventional('<text:h q:outline-level="3">Deep</text:h>', rootNs))).toBe('### Deep');
+    });
+
+    it('ignores text:c where the text prefix is bound elsewhere, and text:c inside another value', async () => {
+      const elsewhere = ROOT_NS.replace(`xmlns:text="${TEXT_NS}"`, `xmlns:text="${OTHER_NS}" xmlns:q="${TEXT_NS}"`);
+      expect(await outcome(conventional('<q:p>A<q:s text:c="4"/>B</q:p>', elsewhere))).toBe('A B');
+      expect(await outcome(conventional('<text:p>A<text:s text:style-name="x text:c=\'7\'"/>B</text:p>'))).toBe('A B');
+    });
+
+    it('takes the first count whose value is all digits', async () => {
+      expect(await outcome(conventional('<text:p>A<text:s text:c="x" text:c="3"/>B</text:p>'))).toBe('A   B');
+    });
+  });
+
+  describe('namespace URI (N7)', () => {
+    const withUri = (declaration: string): Promise<string> =>
+      outcome(conventional('<q:p>ref</q:p><text:p>base</text:p>', `${ROOT_NS} ${declaration}`));
+
+    it.each([
+      ['a decimal character reference', 'xmlns:q="urn:oasis:names:tc:opendocument:xmlns:text:1&#46;0"'],
+      ['a hexadecimal character reference', 'xmlns:q="&#x75;rn:oasis:names:tc:opendocument:xmlns:text:1.0"'],
+      ['single quotes and spaces around =', `xmlns:q = '${TEXT_NS}'`],
+    ])('matches %s', async (_name, declaration) => {
+      expect(await withUri(declaration)).toBe('ref\nbase');
+    });
+
+    it.each([
+      ['an undeclared entity', 'xmlns:q="urn:oasis:names:tc:opendocument:xmlns:text:1&dot;0"'],
+      ['another letter case', 'xmlns:q="URN:oasis:names:tc:opendocument:xmlns:text:1.0"'],
+      ['a trailing space', `xmlns:q="${TEXT_NS} "`],
+      ['the name of an Object member', 'xmlns:q="constructor"'],
+    ])('does not match %s', async (_name, declaration) => {
+      expect(await withUri(declaration)).toBe('base');
+    });
+
+    it('binds a prefix named like an Object member', async () => {
+      expect(await outcome(conventional(
+        '<__proto__:p>proto</__proto__:p><text:p>base</text:p>', `${ROOT_NS} xmlns:__proto__="${TEXT_NS}"`))).toBe('proto\nbase');
+    });
+  });
+
+  describe('unbound and unrelated prefixes (N8)', () => {
+    it('does not read a prefix that was never declared', async () => {
+      expect(await outcome(conventional('<zz:p>unbound</zz:p><text:p>bound</text:p>'))).toBe('bound');
+    });
+
+    it('reads the conventional prefixes of a document that declares nothing', async () => {
+      expect(await outcome(
+        '<office:document-content><office:body><office:text><text:h text:outline-level="2">T</text:h>' +
+        '<text:p>A<text:s text:c="2"/>B</text:p></office:text></office:body></office:document-content>')).toBe('## T\nA  B');
+    });
+
+    it('lets a conventional prefix mean another namespace and reads t: as ODF', async () => {
+      const rootNs = ROOT_NS.replace(`xmlns:text="${TEXT_NS}"`, `xmlns:text="${OTHER_NS}" xmlns:t="${TEXT_NS}"`);
+      expect(await outcome(conventional(
+        '<text:p>unrelated</text:p><text:tracked-changes><t:p>not a deletion</t:p></text:tracked-changes>' +
+        '<t:p>ODF<t:s text:c="5"/>x</t:p>', rootNs))).toBe('not a deletion\nODF x');
+    });
+
+    it('cannot bind xml: or xmlns:', async () => {
+      expect(await outcome(conventional(
+        '<xml:p>a</xml:p><xmlns:p>b</xmlns:p><text:p>c</text:p>', `${ROOT_NS} xmlns:xml="${TEXT_NS}" xmlns:xmlns="${TEXT_NS}"`))).toBe('c');
+    });
+
+    it('matches nothing for names with stray colons', async () => {
+      expect(await outcome(conventional(
+        '<:p>a</:p><text::p>b</text::p><text:p:x>c</text:p:x><text:>d</text:><text:p>e</text:p>'))).toBe('e');
+    });
+  });
+
+  describe('declarations (N9)', () => {
+    const decl = async (doctype: string, bodyXml = '<text:p>Visible.</text:p>', closed = true): Promise<string> =>
+      (await extractDocumentText(buildOdt(bodyXml, {}, { doctype, closed }), 'test.odt')).text;
+
+    it.each([
+      ['the review case: an unused entity holding a balanced, locally bound o:body',
+        `<!DOCTYPE office:document-content [<!ENTITY unused "<o:body xmlns:o='${OFFICE_NS}'><text:p>Unused declaration.</text:p></o:body>">]>`],
+      ['a literal that rebinds text: and office:',
+        `<!DOCTYPE x [<!ENTITY e "<a xmlns:text='urn:x' xmlns:office='urn:y'>">]>`],
+      ['a literal that opens text:tracked-changes', '<!DOCTYPE x [<!ENTITY e "<text:tracked-changes>">]>'],
+      ['a literal holding an over-budget text:s', `<!DOCTYPE x [<!ENTITY e "<text:p>A<text:s text:c='99999999999'/></text:p>">]>`],
+      ['an ATTLIST default', '<!DOCTYPE x [<!ATTLIST text:p x CDATA "<text:p>no</text:p>">]>'],
+      ['a single-quoted literal holding a double quote, > and ]>', `<!DOCTYPE x [<!ENTITY e '"> ]> <text:p>no</text:p>'>]>`],
+      ['a comment and a processing instruction inside the subset', '<!DOCTYPE x [<!-- <text:p>no</text:p> --><?pi <text:p>no</text:p> ?>]>'],
+      ['a lowercase doctype', '<!doctype x [<!ENTITY e "<text:p>no</text:p>">]>'],
+      ['a literal with no whitespace before it', '<!DOCTYPE x [<!ENTITY e"<text:p>no</text:p>">]>'],
+      ['markup written unquoted inside the subset', '<!DOCTYPE x [<text:p>no</text:p>]>'],
+      ['a DOCTYPE with only an external identifier', '<!DOCTYPE office:document-content SYSTEM "x.dtd">'],
+    ])('reads only the visible paragraph with %s, closed and cut', async (_name, doctype) => {
+      expect(await decl(doctype)).toBe('Visible.');
+      expect(await decl(doctype, '<text:p>Visible.</text:p>', false)).toBe('Visible.');
+    });
+
+    it('reads nothing from an entity declaration inside the body', async () => {
+      expect(await decl('', '<!ENTITY e "<text:p>no</text:p>"><text:p>Visible.</text:p>')).toBe('Visible.');
+    });
+
+    it('does not honour a namespace declared only by a DTD attribute default', async () => {
+      expect(await outcome(
+        `<?xml version="1.0"?><!DOCTYPE o:document-content [<!ATTLIST o:document-content xmlns:t CDATA #FIXED "${TEXT_NS}">]>` +
+        `<o:document-content xmlns:o="${OFFICE_NS}"><o:body><o:text><t:p>dtd default</t:p></o:text></o:body></o:document-content>`)).toBe('');
+    });
+  });
+
+  // The same document in the spellings the extraction must not depend on.
+  interface Form {
+    label: string;
+    root: string;
+    o: (local: string) => string;
+    t: (local: string) => string;
+    /** The text-namespace attribute `local`. */
+    ta: (local: string) => string;
+  }
+  const FORMS: Form[] = [
+    { label: 'office:/text:', root: `xmlns:office="${OFFICE_NS}" xmlns:text="${TEXT_NS}"`, o: (l) => `office:${l}`, t: (l) => `text:${l}`, ta: (l) => `text:${l}` },
+    { label: 'o:/t:', root: `xmlns:o="${OFFICE_NS}" xmlns:t="${TEXT_NS}"`, o: (l) => `o:${l}`, t: (l) => `t:${l}`, ta: (l) => `t:${l}` },
+    { label: 'default office namespace', root: `xmlns="${OFFICE_NS}" xmlns:t="${TEXT_NS}"`, o: (l) => l, t: (l) => `t:${l}`, ta: (l) => `t:${l}` },
+  ];
+  const doc = (f: Form, inner: string, trailer = '', bodyEnd = `</${f.o('body')}>`, header = '', bodyStartExtra = ''): string =>
+    `<?xml version="1.0" encoding="UTF-8"?><${f.o('document-content')} ${f.root}>${header}<${f.o('body')}${bodyStartExtra}>` +
+    `<${f.o('text')}>${inner}</${f.o('text')}>${bodyEnd}</${f.o('document-content')}>${trailer}`;
+  const p = (f: Form, text: string): string => `<${f.t('p')}>${text}</${f.t('p')}>`;
+  const spaces = (f: Form, count: number): string => `<${f.t('p')}>A<${f.t('s')} ${f.ta('c')}="${count}"/>B</${f.t('p')}>`;
+  const scripts = (f: Form): string => `<${f.o('scripts')}>${p(f, 'BEFORE')}</${f.o('scripts')}>`;
+  /** `doc` with the input cut right after the paragraphs of the body. */
+  const cut = (f: Form, inner: string, header = ''): string =>
+    doc(f, inner, '', '', header).replace(`</${f.o('text')}></${f.o('document-content')}>`, '');
+
+  describe.each(FORMS)('body bounds, $label (N10)', (f) => {
+    const own = f.o('body');
+
+    it('ends the body at the end tag that pairs with it, whatever a CDATA section, comment or instruction says', async () => {
+      // The review case: a body end tag written with whitespace, and `</office:body>` in CDATA.
+      expect(await outcome(doc(f, `${p(f, '<![CDATA[Example </office:body>]]>')}${p(f, 'After')}`, '', `</${own} >`)))
+        .toBe('Example </office:body>\nAfter');
+      expect(await outcome(doc(f, `${p(f, `<![CDATA[Example </${own}>]]>`)}${p(f, 'After')}`, '', `</${own} >`)))
+        .toBe(`Example </${own}>\nAfter`);
+      expect(await outcome(doc(f, `${p(f, `<![CDATA[Example </${own}>]]>`)}${p(f, 'After')}`)))
+        .toBe(`Example </${own}>\nAfter`);
+      expect(await outcome(doc(f, `${p(f, 'Before')}<!-- </${own}> -->${p(f, 'After')}`, '', `</${own} >`))).toBe('Before\nAfter');
+      expect(await outcome(doc(f, `${p(f, 'Before')}<?note </${own}> ?>${p(f, 'After')}`, '', `</${own} >`))).toBe('Before\nAfter');
+    });
+
+    it('closes at an end tag with whitespace or a line break before >, and reads nothing outside the body', async () => {
+      expect(await outcome(doc(f, p(f, 'In body'), '', `</${own} >`, scripts(f)))).toBe('In body');
+      expect(await outcome(doc(f, p(f, 'In body'), '', `</${own}\n>`, scripts(f)))).toBe('In body');
+      expect(await outcome(doc(f, p(f, 'In body'), p(f, 'AFTER'), undefined, scripts(f)))).toBe('In body');
+      expect(await outcome(doc(f, p(f, 'In body'), '', undefined, scripts(f))
+        .replace(`</${f.o('document-content')}>`, `${p(f, 'AFTER')}</${f.o('document-content')}>`))).toBe('In body');
+    });
+
+    it('reads a document whose body never ends, or that has none, whole', async () => {
+      expect(await outcome(cut(f, p(f, 'In body'), scripts(f)))).toBe('BEFORE\nIn body');
+      expect(await outcome(`<${f.o('document-content')} ${f.root}>${p(f, 'Whole document')}</${f.o('document-content')}>`))
+        .toBe('Whole document');
+      expect(await outcome(`<${f.o('document-content')} ${f.root}>${scripts(f)}<${own}>${p(f, 'One')}<!-- </${own}> -->${p(f, 'Two')}`))
+        .toBe('BEFORE\nOne\nTwo');
+    });
+
+    it('starts at the first body start tag that is not self-closing and not inside a skipped subtree', async () => {
+      const root = f.o('document-content');
+      const body = (inner: string): string => `<${own}>${inner}</${own}>`;
+      expect(await outcome(`<${root} ${f.root}><${own}/>${p(f, 'After empty body')}</${root}>`)).toBe('After empty body');
+      expect(await outcome(`<${root} ${f.root}><${own}/>${p(f, 'Between')}${body(p(f, 'Two'))}${p(f, 'AFTER')}</${root}>`)).toBe('Two');
+      expect(await outcome(`<${root} ${f.root}>${body(p(f, 'One'))}${p(f, 'Between')}${body(p(f, 'Two'))}</${root}>`)).toBe('One');
+      expect(await outcome(`<${root} ${f.root}><${f.o('annotation')}>${body(p(f, 'In skipped body'))}</${f.o('annotation')}></${root}>`)).toBe('');
+      expect(await outcome(`<${root} ${f.root}><${f.o('forms')}>${body(p(f, 'Form body'))}</${f.o('forms')}>${body(p(f, 'Real'))}</${root}>`)).toBe('Real');
+    });
+
+    it('pairs the body end tag by name: nested, unpaired and look-alike bodies', async () => {
+      const root = f.o('document-content');
+      const body = (inner: string): string => `<${own}>${inner}</${own}>`;
+      expect(await outcome(`<${root} ${f.root}>${body(`${p(f, 'Outer')}${body(p(f, 'Inner'))}${p(f, 'Outer again')}`)}${p(f, 'AFTER')}</${root}>`))
+        .toBe('Outer\nInner\nOuter again');
+      // A second start tag that is never closed leaves the body unclosed: the document is read whole.
+      expect(await outcome(`<${root} ${f.root}>${p(f, 'BEFORE')}<${own}>${p(f, 'One')}<${own}>${p(f, 'Two')}</${own}>${p(f, 'AFTER')}</${root}>`))
+        .toBe('BEFORE\nOne\nTwo\nAFTER');
+      expect(await outcome(`<${root} ${f.root}>${p(f, 'BEFORE')}<${own}>${p(f, 'One')}</${own} x="1">${p(f, 'AFTER')}</${root}>`)).toBe('One');
+      expect(await outcome(`<${root} ${f.root}>${p(f, 'BEFORE')}<${own}>${p(f, 'One')}</${own}x>${p(f, 'Two')}</${own}>${p(f, 'AFTER')}</${root}>`))
+        .toBe('One\nTwo');
+      expect(await outcome(`<${root} ${f.root}><${own}><${f.t('p')}>open paragraph</${own}>${p(f, 'AFTER')}</${root}>`)).toBe('open paragraph');
+      expect(await outcome(doc(f, `</x></y></z>${p(f, 'a')}`))).toBe('a');
+    });
+
+    it('leaves no block or list item open across the body start tag', async () => {
+      const root = f.o('document-content');
+      expect(await outcome(`<${root} ${f.root}><${f.t('p')}>dangling<${own}>${p(f, 'In body')}</${own}></${root}>`)).toBe('In body');
+      expect(await outcome(`<${root} ${f.root}><${f.t('p')}>dangling<${own}>${p(f, 'In body')}tail`)).toBe('dangling\nIn body');
+      expect(await outcome(`<${root} ${f.root}><${f.t('list-item')}><${own}>${p(f, 'x')}`)).toBe('x');
+      expect(await outcome(`<${root} ${f.root}><${f.t('p')}>outer<${own}>${p(f, 'In body')}direct</${own}>after</${f.t('p')}></${root}>`)).toBe('In body');
+    });
+  });
+
+  describe('bounds on namespace changes (N11)', () => {
+    const aliases = (from: number, count: number): string =>
+      Array.from({ length: count }, (_, k) => `xmlns:a${from + k}="${TEXT_NS}"`).join(' ');
+    const withAliases = (onRoot: number, inBody: number): string =>
+      `<office:document-content xmlns:office="${OFFICE_NS}" xmlns:text="${TEXT_NS}" ${aliases(0, onRoot)}>` +
+      `<office:body><office:text><x ${aliases(onRoot, inBody)}><text:p>x</text:p></x></office:text></office:body></office:document-content>`;
+
+    it('accepts 1,024 changes on one tag and on open elements, and refuses 1,025', async () => {
+      expect(await outcome(conventional(`<x ${aliases(0, 1024)}><text:p>x</text:p></x>`))).toBe('x');
+      expect(await outcome(conventional(`<x ${aliases(0, 1025)}><text:p>x</text:p></x>`))).toBe(TOO_MANY_BINDINGS);
+      const nested = (count: number): string =>
+        `${Array.from({ length: count }, (_, k) => `<x xmlns:a${k}="${TEXT_NS}">`).join('')}<text:p>x</text:p>`;
+      expect(await outcome(conventional(nested(1024)))).toBe('x');
+      expect(await outcome(conventional(nested(1025)))).toBe(TOO_MANY_BINDINGS);
+    });
+
+    it.each([
+      [1024, 0, 'x'],
+      [1024, 1, TOO_MANY_BINDINGS],
+      [1024, 1024, TOO_MANY_BINDINGS],
+      [600, 424, 'x'],
+      [600, 425, TOO_MANY_BINDINGS],
+      [0, 1024, 'x'],
+      [0, 1025, TOO_MANY_BINDINGS],
+    ])('counts the changes in force at the body start tag: %i on the root, %i in the body', async (onRoot, inBody, expected) => {
+      expect(await outcome(withAliases(onRoot, inBody))).toBe(expected);
+    });
+
+    it('counts only the changes in force at once', async () => {
+      const sibling = `<a xmlns:text="${OTHER_NS}"><b xmlns:text="${TEXT_NS}"></b></a>`;
+      expect(await outcome(conventional(`${sibling.repeat(5_000)}<text:p>x</text:p>`))).toBe('x');
+    });
+
+    // Each shape is one 15–19 MB content.xml; the noise entry keeps the archive under the ratio cap.
+    const wrap = (inner: string): string => `<office:document-content ${ROOT_NS}><office:body><office:text>${inner}`;
+    it.each([
+      ['1,000,000 unrelated declarations in one tag',
+        (): string => `<text:p ${Array.from({ length: 1_000_000 }, (_, k) => `xmlns:p${k}="u"`).join(' ')}>x</text:p>`],
+      ['1,000,000 nested elements each declaring an unrelated prefix',
+        (): string => `${'<a xmlns:b="c">'.repeat(1_000_000)}<text:p>x</text:p>`],
+      ['18 MB of whitespace before = in one tag', (): string => `<text:p a${' '.repeat(18_000_000)}= xmlns>x</text:p>`],
+      ['1,000,000 declarations <!x "a">', (): string => `${'<!x "a">'.repeat(1_000_000)}<text:p>x</text:p>`],
+      ['18 MB of < inside a DOCTYPE subset', (): string => `<!DOCTYPE x [${'<'.repeat(18_000_000)}]><text:p>x</text:p>`],
+    ])('reads %s in linear time', async (_name, build) => {
+      expect(await outcome(wrap(build()), true)).toBe('x');
+    }, 5_000);
+  });
+
+  describe('expansion budget (N12)', () => {
+    /** The largest `count` for which `bytes(count)`, plus the `count` spaces expanded, still fits the limit. */
+    const largestFit = (bytes: (count: number) => number): number => {
+      let count = LIMIT - bytes(0);
+      while (bytes(count) + count > LIMIT) count -= 1;
+      while (bytes(count + 1) + count + 1 <= LIMIT) count += 1;
+      return count;
+    };
+    /** The largest run `f`'s own body slice (and its expansion) still fits into the limit. */
+    const fit = (f: Form): number =>
+      largestFit((count) => Buffer.byteLength(`<${f.o('text')}>${spaces(f, count)}</${f.o('text')}>`));
+    const run = (count: number): string => `A${' '.repeat(count)}B`;
+    const brief = (text: string): string => (text.length > 200 ? `${text.length} characters, ${JSON.stringify(text.slice(0, 5))}…${JSON.stringify(text.slice(-5))}` : JSON.stringify(text));
+    /** Whole-string equality without handing 20 MB strings to the failure diff. */
+    const expectOutcome = async (content: string, expected: string): Promise<void> => {
+      const got = await outcome(content, true);
+      expect(got === expected ? 'identical' : `${brief(got)}, expected ${brief(expected)}`).toBe('identical');
+    };
+
+    describe.each(FORMS)('$label', (f) => {
+      const own = f.o('body');
+      const comment = (literal: string): string => `<!--${'x'.repeat(500_000)}${literal}-->`;
+      const fillers: Array<[string, string]> = [
+        ['a 500,000-byte comment before the body', `<!--${'x'.repeat(500_000)}-->`],
+        ['500,000 bytes of automatic styles', `<${f.o('automatic-styles')}>${'x'.repeat(500_000)}</${f.o('automatic-styles')}>`],
+      ];
+
+      it.each(fillers)('charges the body alone: %s', async (_name, header) => {
+        await expectOutcome(doc(f, spaces(f, 20_500_000), '', undefined, header), run(20_500_000));
+      });
+
+      it.each([
+        ['after the root, ending in its own end tag', (): string => doc(f, spaces(f, 20_500_000), comment(`</${own}>`))],
+        ['after the root, ending in </o:body>', (): string => doc(f, spaces(f, 20_500_000), comment('</o:body>'))],
+        ['after the root, with no literal', (): string => doc(f, spaces(f, 20_500_000), comment(''))],
+        ['between the body end tag and the root end tag',
+          (): string => doc(f, spaces(f, 20_500_000)).replace(`</${f.o('document-content')}>`, `${comment(`</${own}>`)}</${f.o('document-content')}>`)],
+      ])('charges nothing that follows the body: a comment %s', async (_name, build) => {
+        await expectOutcome(build(), run(20_500_000));
+      });
+
+      it('accepts the largest run that fits the body and refuses one more space, with and without a header', async () => {
+        const count = fit(f);
+        for (const header of ['', `<!--${'x'.repeat(500_000)}-->`]) {
+          await expectOutcome(doc(f, spaces(f, count), comment(`</${own}>`), undefined, header), run(count));
+          await expectOutcome(doc(f, spaces(f, count + 1), comment(`</${own}>`), undefined, header), TOO_MANY_SPACES);
+        }
+      });
+
+      it('ends the body at the token\'s own > when an attribute value holds one (R3-9)', async () => {
+        // `e:a=">"` is well-formed; the slice starts after the tag's real `>`, two bytes later than dev's first `>`.
+        const extra = ' e:a=">"';
+        const root = f.root.replace(/^/, 'xmlns:e="urn:example:e" ');
+        const fitted = (count: number): string => doc({ ...f, root }, spaces(f, count), '', undefined, '', extra);
+        const count = fit(f);
+        await expectOutcome(fitted(count), run(count));
+        await expectOutcome(fitted(count + 1), TOO_MANY_SPACES);
+      });
+
+      it('refuses a pre-body run that fits no charge only when the body never ends', async () => {
+        const huge = `<${f.o('scripts')}><${f.o('script')}><${f.t('p')}><${f.t('s')} ${f.ta('c')}="${LIMIT}"/>s</${f.t('p')}></${f.o('script')}></${f.o('scripts')}>`;
+        await expectOutcome(doc(f, p(f, 'Body'), '', undefined, huge), 'Body');
+        await expectOutcome(cut(f, p(f, 'Body'), huge), TOO_MANY_SPACES);
+      });
+
+      it('charges the whole document when the body never ends, at its boundary', async () => {
+        const prefix = cut(f, '', scripts(f));
+        const count = largestFit((n) => Buffer.byteLength(`${prefix}${spaces(f, n)}`));
+        await expectOutcome(`${prefix}${spaces(f, count)}`, `BEFORE\n${run(count)}`);
+        await expectOutcome(`${prefix}${spaces(f, count + 1)}`, TOO_MANY_SPACES);
+      });
+
+      it('refuses a run that fits the characters read so far but not the body slice', async () => {
+        await expectOutcome(doc(f, `${spaces(f, LIMIT - 400_000)}<!--${'x'.repeat(500_000)}-->`), TOO_MANY_SPACES);
+      });
+    });
+
+    it('refuses a single run above the limit and a sum above it', async () => {
+      const [f] = FORMS as [Form];
+      await expectOutcome(doc(f, spaces(f, 999_999_999_999_999), '', undefined, ''), TOO_MANY_SPACES);
+      await expectOutcome(doc(f, spaces(f, LIMIT - 1000) + spaces(f, LIMIT - 1000)), TOO_MANY_SPACES);
+    });
+  });
+
+  describe('name characters (N13)', () => {
+    const ch1680 = '\u1680';
+    const feff = '\ufeff';
+    const trackedUnder = (ch: string): string => {
+      const t = `t${ch}x`;
+      return conventional(
+        `<${t}:tracked-changes xmlns:${t}="${TEXT_NS}"><${t}:changed-region><${t}:deletion><text:p>Deleted SENTINEL.</text:p></${t}:deletion>` +
+        `</${t}:changed-region></${t}:tracked-changes><text:p>Kept.</text:p>`);
+    };
+
+    it('drops a tracked deletion under a prefix holding U+FEFF or U+1680', async () => {
+      expect(await outcome(trackedUnder(feff))).toBe('Kept.');
+      expect(await outcome(trackedUnder(ch1680))).toBe('Kept.');
+    });
+
+    it('counts a text:c under a prefix holding such a character', async () => {
+      expect(await outcome(conventional(`<text:p>A<text:s t${feff}x:c="3"/>B</text:p>`, `${ROOT_NS} xmlns:t${feff}x="${TEXT_NS}"`))).toBe('A   B');
+    });
+
+    it('reads a local name that goes on after such a character as another element', async () => {
+      expect(await outcome(conventional(`<text:p>Real.</text:p><text:p${ch1680}x>Other element.</text:p${ch1680}x>`))).toBe('Real.');
+      expect(await outcome(conventional(`<text:p>A<office:annotation${ch1680}x>not a comment</office:annotation${ch1680}x>B</text:p>`)))
+        .toBe('Anot a commentB');
+    });
+
+    it('does not bind t for xmlns:t followed by such a character', async () => {
+      expect(await outcome(conventional(`<x xmlns:t${feff}="${TEXT_NS}"><t:p>unbound prefix t</t:p></x><text:p>Kept.</text:p>`))).toBe('Kept.');
+    });
+
+    it('still ends a name at a no-break space, a form feed and U+2003, as before', async () => {
+      expect(await outcome(conventional('<text:p>A<office:annotation\u00a0>comment</office:annotation>B</text:p>'))).toBe('AB');
+      expect(await outcome(conventional('<text:p>A<text:s\u000ctext:c="3"/>B</text:p>'))).toBe('A   B');
+      expect(await outcome(conventional('<text:p>A<text:s\u2003text:c="3"/>B</text:p>'))).toBe('A   B');
+    });
+
+    it('reads two 9 MB tag names in linear time', async () => {
+      const long = 'a'.repeat(9_000_000);
+      const content = `<office:document-content ${ROOT_NS}><office:body><office:text><${long}/><${long}\u1680${long.slice(0, 1000)} x="1">t</x>` +
+        '<text:p>x</text:p></office:text></office:body></office:document-content>';
+      expect(await outcome(content, true)).toBe('x');
+    }, 5_000);
+  });
+
+  // ---------------------------------------------------------------------------
+  // N14: one abstract document (elements carry namespaces, not prefixes), written in six spellings.
+  // ---------------------------------------------------------------------------
+  function createDifferential(seed: number) {
+  const TEXT = 'urn:oasis:names:tc:opendocument:xmlns:text:1.0';
+  const OFFICE = 'urn:oasis:names:tc:opendocument:xmlns:office:1.0';
+  const OTHER = 'urn:example:other';
+  type Ns = typeof TEXT | typeof OFFICE | typeof OTHER | '';
+
+  interface El { kind: 'el'; ns: Ns; local: string; attrs: Array<{ ns: Ns; local: string; value: string }>; children: Node[]; spaceInEndTag: boolean }
+  type Node = El | { kind: 'text'; value: string } | { kind: 'raw'; xml: string };
+
+  // xorshift32, seeded: every run is reproducible.
+  let state = seed;
+  const rnd = (): number => {
+    state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
+    return (state >>> 0) / 0x1_0000_0000;
+  };
+  const pick = <T>(items: readonly T[]): T => items[Math.floor(rnd() * items.length)] as T;
+  const chance = (p: number): boolean => rnd() < p;
+
+  const el = (ns: Ns, local: string, children: Node[] = [], attrs: El['attrs'] = []): El =>
+    ({ kind: 'el', ns, local, attrs, children, spaceInEndTag: false });
+  const text = (value: string): Node => ({ kind: 'text', value });
+  const raw = (xml: string): Node => ({ kind: 'raw', xml });
+
+  /** Text that looks like markup the walk acts on. Never contains `--`, `]]>` or `?>`. */
+  const TRAPS = [
+    '</office:body>', '</o:body>', '</body>', '<office:body>', '<o:body>', '<body>', '<text:p>trap</text:p>', '<p>trap</p>',
+    '<text:tracked-changes>', '</text:p>', 'xmlns:text="urn:x"', 'xmlns="urn:x"', " text:c='7'", '<text:s text:c="9"/>', '<!DOCTYPE x [', '<![CDATA[',
+  ];
+  const WORDS = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel', 'india', 'juliet'];
+  const words = (): string => Array.from({ length: 1 + Math.floor(rnd() * 3) }, () => pick(WORDS)).join(' ');
+  const escapeText = (value: string): string => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  interface Profile { traps: boolean; otherNs: boolean; endTagSpace: boolean; doctype: boolean; trailer: boolean; header: boolean }
+
+  const noise = (profile: Profile): Node[] => {
+    if (!profile.traps || !chance(0.35)) return [];
+    const trap = pick(TRAPS);
+    return [pick([
+      (): Node => raw(`<!-- ${trap} -->`),
+      (): Node => raw(`<![CDATA[${trap}]]>`),
+      (): Node => raw(`<?note ${trap} ?>`),
+      (): Node => text(trap),
+    ])()];
+  };
+  const inline = (profile: Profile, depth: number): Node[] => {
+    const out: Node[] = [];
+    const count = 1 + Math.floor(rnd() * 4);
+    for (let k = 0; k < count; k += 1) {
+      const roll = rnd();
+      if (roll < 0.4) out.push(text(words()));
+      else if (roll < 0.5) out.push(el(TEXT, 's', [], chance(0.7) ? [{ ns: TEXT, local: 'c', value: String(Math.floor(rnd() * 5)) }] : []));
+      else if (roll < 0.55) out.push(el(TEXT, 'tab'));
+      else if (roll < 0.6) out.push(el(TEXT, 'line-break'));
+      else if (roll < 0.7) out.push(el(TEXT, 'span', [text(words())], profile.traps && chance(0.3) ? [{ ns: TEXT, local: 'style-name', value: `x${pick(TRAPS)}` }] : []));
+      else if (roll < 0.76 && depth < 3) {
+        out.push(el(TEXT, 'note', [el(TEXT, 'note-citation', [text('1')]), el(TEXT, 'note-body', [paragraph(profile, depth + 1)])]));
+      } else if (roll < 0.82) out.push(el(OFFICE, 'annotation', [el(TEXT, 'p', [text(`hidden ${words()}`)])]));
+      else if (roll < 0.86 && profile.otherNs) out.push(el(OTHER, pick(['p', 's', 'body', 'tracked-changes', 'annotation']), [text(` other ${words()} `)], [{ ns: OTHER, local: 'c', value: '9' }]));
+      else if (roll < 0.9 && profile.otherNs) out.push(el('', pick(['p', 'body', 's']), [text(` none ${words()} `)], [{ ns: '', local: 'c', value: '9' }]));
+      else out.push(...noise(profile));
+    }
+    return out;
+  };
+  function paragraph(profile: Profile, depth: number): El {
+    return chance(0.15)
+      ? el(TEXT, 'h', inline(profile, depth), [{ ns: TEXT, local: 'outline-level', value: String(1 + Math.floor(rnd() * 4)) }])
+      : el(TEXT, 'p', inline(profile, depth));
+  }
+  const block = (profile: Profile, depth: number): Node[] => {
+    const roll = rnd();
+    if (roll < 0.55 || depth > 2) return [paragraph(profile, depth), ...noise(profile)];
+    if (roll < 0.7) {
+      return [el(TEXT, 'list', Array.from({ length: 1 + Math.floor(rnd() * 3) }, () =>
+        el(TEXT, 'list-item', [paragraph(profile, depth + 1), ...(chance(0.3) ? block(profile, depth + 1) : [])])))];
+    }
+    if (roll < 0.78) return [el(TEXT, 'tracked-changes', [el(TEXT, 'changed-region', [el(TEXT, 'deletion', [el(TEXT, 'p', [text(`deleted ${words()}`)])])])])];
+    if (roll < 0.86) return [el(TEXT, 'section', [...block(profile, depth + 1), ...block(profile, depth + 1)])];
+    if (roll < 0.93 && profile.otherNs) return [el(OTHER, 'table', [el(OTHER, 'cell', block(profile, depth + 1))])];
+    return [el(OFFICE, 'forms', [el(TEXT, 'p', [text('form text')])]), paragraph(profile, depth)];
+  };
+
+  interface Doc { header: Node[]; body: El; trailer: string; doctype: string }
+  const makeDoc = (profile: Profile): Doc => {
+    const header: Node[] = [];
+    if (profile.header && chance(0.5)) {
+      header.push(el(OFFICE, 'scripts', [el(OFFICE, 'script', [el(TEXT, 'p', [text(`script ${words()}`)])])]));
+    }
+    if (profile.header) header.push(...noise(profile));
+    const body = el(OFFICE, 'body', [el(OFFICE, 'text', Array.from({ length: 1 + Math.floor(rnd() * 5) }, () => block(profile, 0)).flat())]);
+    const mark = (node: Node): void => {
+      if (node.kind !== 'el') return;
+      node.spaceInEndTag = profile.endTagSpace && chance(0.25);
+      node.children.forEach(mark);
+    };
+    mark(body);
+    header.forEach(mark);
+    const trailer = profile.trailer && chance(0.5) ? pick([`<!-- ${pick(TRAPS)} -->`, `<?note ${pick(TRAPS)} ?>`, '\n']) : '';
+    const doctype = profile.doctype && chance(0.3)
+      ? `<!DOCTYPE x [<!ENTITY unused "${pick(TRAPS).replace(/"/g, "'")}"><!-- ${pick(TRAPS)} -->]>`
+      : '';
+    return { header, body, trailer, doctype };
+  };
+
+  /** How one spelling names the namespaces: a fixed prefix (or '' for the default namespace) per namespace. */
+  interface Spelling { label: string; prefixes: Map<Ns, string>; attrPrefixes: Map<Ns, string>; local: boolean }
+  const fixed = (label: string, office: string, textPrefix: string, textAttr: string, officeAttr: string): Spelling => ({
+    label,
+    prefixes: new Map<Ns, string>([[OFFICE, office], [TEXT, textPrefix], [OTHER, 'x']]),
+    attrPrefixes: new Map<Ns, string>([[OFFICE, officeAttr], [TEXT, textAttr], [OTHER, 'x']]),
+    local: false,
+  });
+  const SPELLINGS: Spelling[] = [
+    fixed('office:/text:', 'office', 'text', 'text', 'office'),
+    fixed('o:/t:', 'o', 't', 't', 'o'),
+    fixed('default text', 'office', '', 't', 'office'),
+    fixed('default office', '', 'text', 'text', 'o'),
+    // Prefixes holding the two characters `\\s` matches and XML allows in a name.
+    fixed('o<U+FEFF>x:/t<U+1680>x:', 'o\ufeffx', 't\u1680x', 't\u1680x', 'o\ufeffx'),
+    // Every element declares what it uses on itself, with prefixes chosen at random, the conventional
+    // prefixes included for the wrong namespace.
+    { label: 'local, random prefixes', prefixes: new Map(), attrPrefixes: new Map(), local: true },
+  ];
+
+  const serialize = (doc: Doc, spelling: Spelling, cut: boolean): string => {
+    // In scope: prefix ('' = default) -> namespace.
+    const write = (node: Node, scope: Map<string, Ns>): string => {
+      if (node.kind === 'text') return escapeText(node.value);
+      if (node.kind === 'raw') return node.xml;
+      const declared = new Map<string, Ns>();
+      const inScope = (prefix: string): Ns | undefined => declared.get(prefix) ?? scope.get(prefix);
+      const bind = (prefix: string, ns: Ns): void => { if (inScope(prefix) !== ns) declared.set(prefix, ns); };
+      let elementPrefix: string;
+      const attrPrefix = new Map<Ns, string>();
+      if (spelling.local) {
+        const pool = ['text', 'office', 'o', 't', 'q', 'zz', 'xml2'];
+        elementPrefix = node.ns === '' ? '' : chance(0.3) ? '' : pick(pool);
+        bind(elementPrefix, node.ns);
+        for (const attr of node.attrs) {
+          if (attr.ns === '' || attrPrefix.has(attr.ns)) continue;
+          let prefix = pick(pool);
+          // A prefix this element already uses for another namespace cannot be reused on it.
+          while (declared.has(prefix) && declared.get(prefix) !== attr.ns) prefix = `${prefix}x`;
+          if (prefix === elementPrefix && node.ns !== attr.ns) prefix = `${prefix}y`;
+          bind(prefix, attr.ns);
+          attrPrefix.set(attr.ns, prefix);
+        }
+      } else {
+        elementPrefix = node.ns === '' ? '' : spelling.prefixes.get(node.ns) ?? '';
+        bind(elementPrefix, node.ns);
+        for (const attr of node.attrs) {
+          if (attr.ns === '') continue;
+          const prefix = spelling.attrPrefixes.get(attr.ns) ?? 'x';
+          bind(prefix, attr.ns);
+          attrPrefix.set(attr.ns, prefix);
+        }
+      }
+      const name = elementPrefix === '' ? node.local : `${elementPrefix}:${node.local}`;
+      const decls = [...declared].map(([prefix, ns]) => ` ${prefix === '' ? 'xmlns' : `xmlns:${prefix}`}="${ns}"`);
+      const attrs = node.attrs.map((attr) => {
+        const prefix = attr.ns === '' ? '' : `${attrPrefix.get(attr.ns)}:`;
+        const equals = pick(['=', '=', ' = ', '\n=']);
+        const lead = pick([' ', ' ', '\n', '\t']);
+        // Single-quoted values keep their double quotes raw: a quoted `xmlns="…"` must stay a value.
+        if (!attr.value.includes("'") && chance(0.4)) return `${lead}${prefix}${attr.local}${equals}'${attr.value.replace(/&/g, '&amp;').replace(/</g, '&lt;')}'`;
+        return `${lead}${prefix}${attr.local}${equals}"${escapeText(attr.value).replace(/"/g, '&quot;')}"`;
+      });
+      // Declarations before or after the attributes that use them: both are legal.
+      const all = chance(0.5) ? [...decls, ...attrs] : [...attrs, ...decls];
+      const childScope = new Map(scope);
+      for (const [prefix, ns] of declared) childScope.set(prefix, ns);
+      const open = `<${name}${all.join('')}`;
+      if (node.children.length === 0 && chance(0.7)) return `${open}/>`;
+      const inner = node.children.map((child) => write(child, childScope)).join('');
+      if (cut && node === doc.body) return `${open}>${inner}\u0000CUT`;
+      return `${open}>${inner}</${name}${node.spaceInEndTag ? pick([' ', '\n', '\t ']) : ''}>`;
+    };
+    const root = el(OFFICE, 'document-content', [...doc.header, doc.body]);
+    const scope = new Map<string, Ns>([['', '']]);
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>${doc.doctype}${write(root, scope)}${doc.trailer}`;
+    const at = xml.indexOf('\u0000CUT');
+    return at === -1 ? xml : xml.slice(0, at);
+  };
+    return {
+      SPELLINGS,
+      makeDoc,
+      serialize,
+      /** The generator state, and the state to continue from after `serialize` consumed random choices. */
+      snapshot: (): number => state,
+      resume: (saved: number): void => {
+        state = saved ^ 0x9e3779b9;
+        rnd();
+      },
+    };
+  }
+
+  describe('spelling independence (N14)', () => {
+    const hostile = { traps: true, otherNs: true, endTagSpace: true, doctype: true, trailer: true, header: true };
+
+    it.each([
+      ['closed documents', false, 0x2161],
+      ['documents cut before the body end tag', true, 0x2162],
+    ])('gives one result for six spellings of 200 hostile %s', async (_name, cutBeforeEnd, seed) => {
+      const generator = createDifferential(seed);
+      const disagreements: string[] = [];
+      let nonEmpty = 0;
+      for (let k = 0; k < 200; k += 1) {
+        const abstract = generator.makeDoc(hostile);
+        const saved = generator.snapshot();
+        const results: string[] = [];
+        const sources: string[] = [];
+        for (const spelling of generator.SPELLINGS) {
+          const xml = generator.serialize(abstract, spelling, cutBeforeEnd);
+          sources.push(xml);
+          results.push(await outcome(xml));
+        }
+        generator.resume(saved);
+        if (results[0] !== '') nonEmpty += 1;
+        const odd = results.findIndex((result) => result !== results[0]);
+        if (odd !== -1) disagreements.push(`${JSON.stringify(results[0])} vs ${JSON.stringify(results[odd])}\n${sources[0]}\n${sources[odd]}`);
+      }
+      expect(disagreements).toEqual([]);
+      // The generator must produce documents with text, or agreement would prove nothing.
+      expect(nonEmpty).toBeGreaterThan(100);
+    }, 60_000);
   });
 });
