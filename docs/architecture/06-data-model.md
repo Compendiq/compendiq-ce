@@ -187,7 +187,7 @@ erDiagram
         timestamptz edited_at "nullable; real Confluence edit time (migration 077)"
         text author "nullable; Confluence author display name (migration 077)"
         text message "nullable; Confluence version comment (migration 077)"
-        text source_storage_sha256 "nullable (migration 167, #2146): sha256 of the storage stored beside body_html; CHECK 64 hex, source = confluence, body present"
+        text source_storage_sha256 "nullable (migration 167, #2146): sha256 of the storage stored beside body_html; CHECK (NOT VALID) 64 hex, source = confluence, body present"
     }
 
     page_restore_recovery_inputs {
@@ -1554,7 +1554,13 @@ together, which matters most for #1114's query-side prefix.
 - **Restore recovery inputs (migration 167, #2146).**
   `page_versions.source_storage_sha256` identifies, by content, the storage a
   Confluence snapshot's HTML was stored with; every row that existed before
-  the migration keeps NULL and is restored as saved. A Confluence-mode restore
+  the migration keeps NULL and is restored as saved. The column is added
+  nullable without a default and its CHECK
+  (`page_versions_source_storage_sha256_check`) `NOT VALID`: the migration
+  changes the catalog only and does not scan `page_versions` under its
+  ACCESS EXCLUSIVE lock, and the check is enforced for every row inserted or
+  updated afterwards. No `VALIDATE CONSTRAINT` runs: every existing row holds
+  NULL, which satisfies the check. A Confluence-mode restore
   inserts one `page_restore_recovery_inputs` row in the transaction that
   reserves its `page.version_restore` intent: the live storage and task shape
   it derived from, and, only when carriers were recovered, the evidence

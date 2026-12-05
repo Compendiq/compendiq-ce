@@ -1762,6 +1762,18 @@ the acknowledgment and retries only observation/local publication, never PUT.
 Committed local changes and hard deletes also retain cache-publication work
 through Redis outages; the worker retries it after Redis returns.
 
+Migration 167 of this release adds a nullable column to `page_versions` and
+its CHECK constraint (`page_versions_source_storage_sha256_check`) as
+`NOT VALID`: the upgrade takes its exclusive lock on the history table for a
+catalog change only and does not scan the table, however much history there
+is, and the check applies to every row written afterwards. Nothing is
+validated later and nothing needs to be: every row that existed before the
+upgrade holds NULL, which satisfies the check. The constraint therefore
+shows as not validated in `pg_constraint`. An operator who wants it marked
+valid can run `ALTER TABLE page_versions VALIDATE CONSTRAINT
+page_versions_source_storage_sha256_check` at a quiet time; that scans the
+table once without blocking reads or writes.
+
 The complete activation, storage, canonical digest, capacity, API, recovery,
 and backup procedure is
 [`docs/runbooks/immutable-page-baselines.md`](runbooks/immutable-page-baselines.md).

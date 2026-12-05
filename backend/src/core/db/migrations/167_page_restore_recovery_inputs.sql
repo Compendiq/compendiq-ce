@@ -11,10 +11,18 @@
 --    same bytes whatever the live row holds by then. The evidence columns are
 --    filled only when recovery changed the HTML. The table holds page content
 --    at rest; the row is removed when its intent leaves `pending`.
+--
+-- Locks: the column is nullable with no default, so adding it changes the
+-- catalog only. Its CHECK is added NOT VALID: PostgreSQL enforces it for
+-- every row inserted or updated from here on and does not scan the existing
+-- rows under the ACCESS EXCLUSIVE lock this statement takes on
+-- `page_versions`. No VALIDATE CONSTRAINT follows: every existing row holds
+-- NULL, which satisfies the check, so a scan would prove nothing new.
 
-ALTER TABLE page_versions ADD COLUMN source_storage_sha256 TEXT
+ALTER TABLE page_versions ADD COLUMN source_storage_sha256 TEXT;
+ALTER TABLE page_versions ADD CONSTRAINT page_versions_source_storage_sha256_check
   CHECK (source_storage_sha256 IS NULL OR (source_storage_sha256 ~ '^[a-f0-9]{64}$'
-         AND source = 'confluence' AND body_html IS NOT NULL));
+         AND source = 'confluence' AND body_html IS NOT NULL)) NOT VALID;
 
 CREATE TABLE page_restore_recovery_inputs (
   intent_id                   UUID PRIMARY KEY REFERENCES page_write_intents(id) ON DELETE CASCADE,

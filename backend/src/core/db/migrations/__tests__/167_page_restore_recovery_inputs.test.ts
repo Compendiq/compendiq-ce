@@ -82,6 +82,23 @@ describe.skipIf(!available)('migration 167 page restore recovery inputs (#2146)'
     expect(stored.rows).toEqual([{ source_storage_sha256: null }]);
   });
 
+  it('adds the digest CHECK under its own name without validating the existing rows, and enforces it for new and updated ones', async () => {
+    // NOT VALID: adding it did not scan `page_versions` under the DDL lock. Every older row holds NULL and satisfies it.
+    const check = await query<{ convalidated: boolean }>(
+      `SELECT convalidated FROM pg_constraint
+        WHERE conrelid = 'page_versions'::regclass AND conname = 'page_versions_source_storage_sha256_check'`,
+    );
+    expect(check.rows).toEqual([{ convalidated: false }]);
+
+    await expect(insertSnapshot('local', '<p>x</p>', DIGEST))
+      .rejects.toMatchObject({ code: '23514', constraint: 'page_versions_source_storage_sha256_check' });
+    await expect(insertSnapshot('confluence', '<p>x</p>', null)).resolves.toMatchObject({ rowCount: 1 });
+    await expect(query(`UPDATE page_versions SET source_storage_sha256 = 'not a digest' WHERE page_id = $1`, [pageId]))
+      .rejects.toMatchObject({ code: '23514', constraint: 'page_versions_source_storage_sha256_check' });
+    await expect(query('UPDATE page_versions SET source_storage_sha256 = $2 WHERE page_id = $1', [pageId, DIGEST]))
+      .resolves.toMatchObject({ rowCount: 1 });
+  });
+
   it('accepts a digest only as 64 lower-case hex digits on a Confluence snapshot that has a body', async () => {
     await expect(insertSnapshot('confluence', '<p>x</p>', 'A'.repeat(64))).rejects.toMatchObject({ code: '23514' });
     await expect(insertSnapshot('confluence', '<p>x</p>', 'a'.repeat(63))).rejects.toMatchObject({ code: '23514' });
