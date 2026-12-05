@@ -450,10 +450,28 @@ image-only page with descriptive alt text).
    words, a limit on words, not characters; punctuation at the excerpt's edges
    can be clipped), including a partial or no highlight when the page matched
    through its title.
-3. **Limitation: keyword full-text snippets omit text PostgreSQL's parser
-   treats as a tag.** For the page text `Use <br> for a line break` the
-   snippet is `Use   for a <mark>line</mark> break`, and words inside such text
-   are not indexed, so the page is not found by `br` alone. Typo-tolerant
+3. **Tag-shaped text inside the passage is shown as text.** For the page text
+   `Use <br> for a line break` searched for `line`, the snippet is
+   `Use &lt;br&gt; for a <mark>line</mark> break`. This is a best-effort step
+   after the search itself: it is limited to 400 ms and never fails a search
+   or changes its rows, their order or the total. The snippet omits such text
+   as before (`Use   for a <mark>line</mark> break`) when the text cannot be
+   placed with certainty (the same passage text occurs twice in the page, the
+   page text is longer than 65,536 bytes or contains U+0001 or U+0002, the
+   passage is longer than 4,096 UTF-16 code units, or it holds more than 64
+   such tags or more than 4,096 bytes of them), when the page was trashed or
+   hidden from the caller in the meantime, when it was changed so that the
+   passage or its highlights for the query differ, or when the step does not
+   finish. A change that leaves passage and highlights identical is shown with
+   the page's current tag text; the result row itself is the one the search
+   found and is not searched again. Marks inside such text appear only for
+   queries made of plain terms (no `-`, no quotes, no compound words such as
+   `my-widget`).
+4. **Words inside tag-shaped text are not indexed.** A page showing `<br>` is
+   not found by `br` alone and is not excluded by `-br`. A mark inside such
+   text means the word is in the shown text, not that the page matched through
+   it: `br OR line` finds that page through `line` and shows
+   `Use &lt;<mark>br</mark>&gt; for a <mark>line</mark> break`. Typo-tolerant
    title snippets (the first 300 characters of the page text) and semantic and
    hybrid snippets (the first 300 characters of the matched chunk, flattened
    from Markdown) can display such text when it falls in the excerpt, but never
