@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { request } from 'undici';
 import { createWriteStream } from 'fs';
 import { pipeline } from 'stream/promises';
@@ -5,7 +6,7 @@ import { unlink } from 'fs/promises';
 import { validateUrl, addAllowedBaseUrl, resolveConfluenceUrl } from '../../../core/utils/ssrf-guard.js';
 import { logger } from '../../../core/utils/logger.js';
 import { confluenceDispatcher } from '../../../core/utils/tls-config.js';
-import { acquireToken } from './confluence-rate-limiter.js';
+import { acquireToken, tryAcquireToken } from './confluence-rate-limiter.js';
 
 interface ConfluenceSpace {
   key: string;
@@ -111,16 +112,96 @@ interface ConfluenceClientOptions {
   retry?: RetryOptions;
 }
 
+/**
+ * How one storage evidence read ended (#2146). Fixed classes: the answer of a
+ * read never carries a response body, a header or an error message.
+ */
+export type StorageEvidenceClass =
+  | 'ok'
+  | 'quota_exhausted'
+  | 'unauthorized'
+  | 'forbidden'
+  | 'not_found'
+  | 'http_error'
+  | 'timeout'
+  | 'transport'
+  | 'too_large'
+  | 'malformed'
+  | 'identity_mismatch';
+
+export type StorageEvidence =
+  | { class: 'ok'; storage: string }
+  | { class: Exclude<StorageEvidenceClass, 'ok'> };
+
+export interface StorageEvidenceOptions {
+  /** The version is the one Confluence currently serves, which Data Center does not answer as `historical`. */
+  current: boolean;
+  /** The longest storage the caller can use, in UTF-16 code units. */
+  maxStorageUnits: number;
+  /** One deadline for the whole read, from entry. */
+  deadlineMs?: number;
+  /** The most response bytes read before the read is abandoned. */
+  maxResponseBytes?: number;
+}
+
+export const STORAGE_EVIDENCE_DEADLINE_MS = 10_000;
+export const STORAGE_EVIDENCE_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The REST resource a destination identity is derived over (#2146). A pending
+ * restore intent stores the identity, so this literal, the JSON array of the
+ * two routes (stored, then effective) and its UTF-8 sha256 are frozen: another
+ * form would refuse the recovery of every outstanding intent.
+ */
+const DESTINATION_IDENTITY_RESOURCE = '/rest/api/content/42';
+
+/**
+ * Where a request for the fixed resource goes for one base, built as the
+ * client builds every request: trailing slashes trimmed from the raw base,
+ * the resource appended, then parsed. Origin and whole path, so `/wiki` and
+ * `/wiki//.` stay apart. Null for a base that carries a query, a fragment or
+ * userinfo, is not http(s) or does not parse.
+ */
+function destinationRoute(rawBase: string): string | null {
+  if (rawBase.includes('?') || rawBase.includes('#')) return null;
+  let url: URL;
+  try {
+    url = new URL(`${rawBase.replace(/\/+$/, '')}${DESTINATION_IDENTITY_RESOURCE}`);
+  } catch {
+    return null;
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username !== '' || url.password !== '') return null;
+  return `${url.origin}${url.pathname}`;
+}
+
+/**
+ * The identity of a Confluence destination (#2146): the stored connection URL
+ * and the base requests are actually sent to. No credential is an input. It is
+ * name-level: a DNS change behind the same name is not detected.
+ */
+export function confluenceDestinationId(storedUrl: string, effectiveBase: string): string | null {
+  const stored = destinationRoute(storedUrl);
+  const effective = destinationRoute(effectiveBase);
+  if (stored === null || effective === null) return null;
+  return createHash('sha256').update(JSON.stringify([stored, effective]), 'utf8').digest('hex');
+}
+
 export class ConfluenceClient {
   private baseUrl: string;
   private pat: string;
   private retryOpts: RetryOptions;
+  /**
+   * {@link confluenceDestinationId} of this client; null when the connection
+   * URL has no identity. Not a secret, but never logged or returned to a user.
+   */
+  readonly destinationId: string | null;
 
   constructor(baseUrl: string, pat: string, options?: ConfluenceClientOptions) {
     // Remove trailing slash; rewrite localhost for Docker networking
     this.baseUrl = resolveConfluenceUrl(baseUrl).replace(/\/+$/, '');
     this.pat = pat;
     this.retryOpts = options?.retry ?? {};
+    this.destinationId = confluenceDestinationId(baseUrl, this.baseUrl);
 
     // Register the base URL so the SSRF guard allows requests to this
     // Confluence instance even when it lives on a private network (#480).
@@ -1018,6 +1099,93 @@ export class ConfluenceClient {
       `/rest/api/content/${encodeURIComponent(pageId)}?status=historical&version=${version}&expand=body.storage,version`,
       { method: 'GET' },
     );
+  }
+
+  /**
+   * Read the storage of one exact version as restore evidence (#2146). One
+   * request under one deadline from entry: no retry, and no wait for a rate
+   * limit token (none free answers `quota_exhausted` without a request). The
+   * response is read up to a cap and admitted only for the requested id and
+   * version. Never throws and never logs: the generic request path writes a
+   * response excerpt into its errors and log lines, and this one must not.
+   */
+  async readStorageEvidence(
+    pageId: string,
+    version: number,
+    options: StorageEvidenceOptions,
+  ): Promise<StorageEvidence> {
+    if (!tryAcquireToken()) return { class: 'quota_exhausted' };
+    const maxBytes = options.maxResponseBytes ?? STORAGE_EVIDENCE_MAX_RESPONSE_BYTES;
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), options.deadlineMs ?? STORAGE_EVIDENCE_DEADLINE_MS);
+    let responseBody: { destroy(): unknown } | undefined;
+    // The deadline also covers a body that stalls after the headers. undici
+    // ends such a body on the signal itself; destroying it here keeps the
+    // deadline from depending on a dispatcher watching the signal that long.
+    const abandonBody = (): void => { responseBody?.destroy(); };
+    deadline.signal.addEventListener('abort', abandonBody, { once: true });
+    try {
+      const url = `${this.baseUrl}/rest/api/content/${encodeURIComponent(pageId)}`
+        + `?${options.current ? '' : `status=historical&version=${version}&`}expand=body.storage,version`;
+      validateUrl(url);
+      const { statusCode, headers, body } = await request(url, {
+        method: 'GET',
+        headers: { 'Authorization': `Bearer ${this.pat}`, 'Accept': 'application/json' },
+        signal: deadline.signal,
+        dispatcher: confluenceDispatcher,
+      } as Parameters<typeof request>[1]);
+      responseBody = body;
+      // A body destroyed before its end emits an error; unheard, it would be an
+      // uncaught exception. The read loop below sees it through its own iterator.
+      body.on('error', () => undefined);
+      if (deadline.signal.aborted) {
+        body.destroy();
+        return { class: 'timeout' };
+      }
+      if (statusCode !== 200) {
+        body.destroy();
+        return {
+          class: statusCode === 401 ? 'unauthorized'
+            : statusCode === 403 ? 'forbidden'
+              : statusCode === 404 ? 'not_found'
+                : 'http_error',
+        };
+      }
+      const declared = headers['content-length'];
+      if (typeof declared === 'string' && Number(declared) > maxBytes) {
+        body.destroy();
+        return { class: 'too_large' };
+      }
+      const chunks: Buffer[] = [];
+      let received = 0;
+      for await (const chunk of body as AsyncIterable<Buffer>) {
+        received += chunk.length;
+        if (received > maxBytes) {
+          body.destroy();
+          return { class: 'too_large' };
+        }
+        chunks.push(chunk);
+      }
+      if (deadline.signal.aborted) return { class: 'timeout' };
+      let page: { id?: unknown; version?: { number?: unknown }; body?: { storage?: { value?: unknown } } } | null;
+      try {
+        page = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof page;
+      } catch {
+        return { class: 'malformed' };
+      }
+      if (page === null || typeof page !== 'object') return { class: 'malformed' };
+      if (page.id !== pageId || page.version?.number !== version) return { class: 'identity_mismatch' };
+      const storage = page.body?.storage?.value;
+      // PostgreSQL text cannot hold U+0000, so such a storage could not be pinned.
+      if (typeof storage !== 'string' || storage.includes('\u0000')) return { class: 'malformed' };
+      if (storage.length > options.maxStorageUnits) return { class: 'too_large' };
+      return { class: 'ok', storage };
+    } catch {
+      return { class: deadline.signal.aborted ? 'timeout' : 'transport' };
+    } finally {
+      clearTimeout(timer);
+      deadline.signal.removeEventListener('abort', abandonBody);
+    }
   }
 
   /** #722: fetch a historical version's storage-format body (read-only). */

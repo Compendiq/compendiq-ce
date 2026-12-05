@@ -1,0 +1,339 @@
+import { createHash } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// The logger is captured, not silenced: a read must write nothing at all.
+vi.mock('../../../core/utils/logger.js', () => {
+  const logger = { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn(), trace: vi.fn(), fatal: vi.fn() };
+  return { logger: { ...logger, child: () => logger } };
+});
+
+import { logger } from '../../../core/utils/logger.js';
+import {
+  ConfluenceClient,
+  confluenceDestinationId,
+  STORAGE_EVIDENCE_DEADLINE_MS,
+  STORAGE_EVIDENCE_MAX_RESPONSE_BYTES,
+} from './confluence-client.js';
+import { acquireToken, getRateLimit, resetRateLimiter, setRateLimit, tryAcquireToken } from './confluence-rate-limiter.js';
+
+/** A value that must never leave the read: it stands in every response body below. */
+const SENTINEL = 'SENTINEL-2146-authored-content';
+const MAX_UNITS = 2_097_152;
+
+type Handler = (request: IncomingMessage, response: ServerResponse) => void;
+
+/**
+ * #2146 — `readStorageEvidence` against a real loopback HTTP server (undici
+ * is not mocked): what it asks for, how each answer is classified, and that
+ * the deadline and the cap end a response that never ends on its own.
+ */
+describe('ConfluenceClient.readStorageEvidence (#2146)', () => {
+  let server: Server;
+  let baseUrl = '';
+  let handler: Handler = () => undefined;
+  const requests: Array<{ url: string; authorization: string | undefined }> = [];
+  /** Sockets the server saw close before it had ended its response. */
+  let abandoned = 0;
+
+  beforeAll(async () => {
+    server = createServer((request, response) => {
+      requests.push({ url: request.url ?? '', authorization: request.headers.authorization });
+      response.on('close', () => { if (!response.writableEnded) abandoned += 1; });
+      handler(request, response);
+    });
+    await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => { server.close(() => resolve()); });
+  });
+
+  beforeEach(() => {
+    requests.length = 0;
+    abandoned = 0;
+    handler = () => undefined;
+    vi.clearAllMocks();
+    setRateLimit(600);
+    resetRateLimiter();
+  });
+
+  afterEach(() => {
+    // No class, not even a failure, writes a line; so no body text can be in one.
+    // (The limiter's own line about the rate these tests set is not the read's.)
+    const lines = Object.values(logger)
+      .flatMap((method) => (vi.isMockFunction(method) ? method.mock.calls : []))
+      .filter((call) => call[1] !== 'Confluence rate limit updated');
+    expect(JSON.stringify(lines)).toBe('[]');
+    resetRateLimiter();
+    setRateLimit(60);
+  });
+
+  const client = (): ConfluenceClient => new ConfluenceClient(baseUrl, 'evidence-pat');
+  const read = (options: { current?: boolean; deadlineMs?: number; maxResponseBytes?: number; maxStorageUnits?: number } = {}) =>
+    client().readStorageEvidence('42', 7, { current: false, maxStorageUnits: MAX_UNITS, ...options });
+  const page = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+    id: '42',
+    title: SENTINEL,
+    version: { number: 7 },
+    body: { storage: { value: `<p>${SENTINEL}</p>` } },
+    ...overrides,
+  });
+  const json = (status: number, body: unknown): Handler => (_request, response) => {
+    response.writeHead(status, { 'content-type': 'application/json' });
+    response.end(typeof body === 'string' ? body : JSON.stringify(body));
+  };
+
+  it('reads one exact historical version with the actor’s token, once', async () => {
+    handler = json(200, page());
+    await expect(read()).resolves.toEqual({ class: 'ok', storage: `<p>${SENTINEL}</p>` });
+    expect(requests).toEqual([{
+      url: '/rest/api/content/42?status=historical&version=7&expand=body.storage,version',
+      authorization: 'Bearer evidence-pat',
+    }]);
+  });
+
+  it('asks for the current version without the historical status, and still checks its number', async () => {
+    handler = json(200, page());
+    await expect(read({ current: true })).resolves.toMatchObject({ class: 'ok' });
+    expect(requests.map((request) => request.url)).toEqual(['/rest/api/content/42?expand=body.storage,version']);
+    handler = json(200, page({ version: { number: 8 } }));
+    await expect(read({ current: true })).resolves.toEqual({ class: 'identity_mismatch' });
+  });
+
+  it('admits an empty storage and a storage of exactly the unit bound', async () => {
+    handler = json(200, page({ body: { storage: { value: '' } } }));
+    await expect(read()).resolves.toEqual({ class: 'ok', storage: '' });
+    handler = json(200, page({ body: { storage: { value: 'x'.repeat(64) } } }));
+    await expect(read({ maxStorageUnits: 64 })).resolves.toMatchObject({ class: 'ok' });
+    await expect(read({ maxStorageUnits: 63 })).resolves.toEqual({ class: 'too_large' });
+  });
+
+  it.each([
+    [401, 'unauthorized'],
+    [403, 'forbidden'],
+    [404, 'not_found'],
+    [429, 'http_error'],
+    [500, 'http_error'],
+    [503, 'http_error'],
+    [302, 'http_error'],
+  ] as const)('classifies HTTP %i as %s after one request, without a retry', async (status, expected) => {
+    handler = json(status, { statusCode: status, message: SENTINEL });
+    await expect(read()).resolves.toEqual({ class: expected });
+    expect(requests).toHaveLength(1);
+  });
+
+  it.each([
+    ['another page id', page({ id: '43' })],
+    ['a numeric page id', page({ id: 42 })],
+    ['another version', page({ version: { number: 6 } })],
+    ['a version number as text', page({ version: { number: '7' } })],
+    ['no version', page({ version: undefined })],
+  ])('refuses %s as an identity mismatch', async (_name, body) => {
+    handler = json(200, body);
+    await expect(read()).resolves.toEqual({ class: 'identity_mismatch' });
+  });
+
+  it.each([
+    ['a body that is not JSON', `<html>${SENTINEL}</html>`],
+    ['an empty body', ''],
+    ['JSON null', 'null'],
+    ['a page without storage', page({ body: {} })],
+    ['a storage that is not text', page({ body: { storage: { value: 7 } } })],
+    ['a storage holding U+0000', page({ body: { storage: { value: `<p>${SENTINEL}\u0000</p>` } } })],
+  ])('classifies %s as malformed', async (_name, body) => {
+    handler = json(200, body);
+    await expect(read()).resolves.toEqual({ class: 'malformed' });
+  });
+
+  it('refuses a declared length past the cap without reading the body', async () => {
+    let wrote = 0;
+    handler = (_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json', 'content-length': '4096' });
+      const feed = setInterval(() => { wrote += 1; response.write(SENTINEL); }, 5);
+      response.on('close', () => clearInterval(feed));
+    };
+    await expect(read({ maxResponseBytes: 1024 })).resolves.toEqual({ class: 'too_large' });
+    expect(wrote).toBeLessThan(40);
+    await vi.waitFor(() => expect(abandoned).toBe(1));
+  });
+
+  it('stops reading a chunked reply without a length once it passes the cap', async () => {
+    let wrote = 0;
+    handler = (_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      // Endless: only the reader can end this response.
+      const feed = setInterval(() => { wrote += 1; response.write(SENTINEL.repeat(8)); }, 2);
+      response.on('close', () => clearInterval(feed));
+    };
+    const started = Date.now();
+    await expect(read({ maxResponseBytes: 2048 })).resolves.toEqual({ class: 'too_large' });
+    expect(Date.now() - started).toBeLessThan(STORAGE_EVIDENCE_DEADLINE_MS / 2);
+    await vi.waitFor(() => expect(abandoned).toBe(1));
+    const atClose = wrote;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(wrote).toBe(atClose);
+  });
+
+  it('ends at the deadline when the headers never arrive', async () => {
+    handler = () => undefined;
+    const started = Date.now();
+    await expect(read({ deadlineMs: 150 })).resolves.toEqual({ class: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(requests).toHaveLength(1);
+    await vi.waitFor(() => expect(abandoned).toBe(1));
+  });
+
+  it('ends at the same deadline when the body stalls after the headers', async () => {
+    handler = (_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.write(`{"id":"42","title":"${SENTINEL}"`);
+    };
+    const started = Date.now();
+    await expect(read({ deadlineMs: 150 })).resolves.toEqual({ class: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    await vi.waitFor(() => expect(abandoned).toBe(1));
+  });
+
+  it('counts the deadline from entry: a slow trickle of a valid body does not extend it', async () => {
+    handler = (_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      const feed = setInterval(() => response.write(' '), 20);
+      response.on('close', () => clearInterval(feed));
+    };
+    const started = Date.now();
+    await expect(read({ deadlineMs: 200 })).resolves.toEqual({ class: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it('classifies a dropped connection as a transport failure, once', async () => {
+    handler = (request) => { request.socket.destroy(); };
+    await expect(read()).resolves.toEqual({ class: 'transport' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('sends nothing and queues nothing when no rate limit token is free', async () => {
+    handler = json(200, page());
+    while (tryAcquireToken()) { /* take every token */ }
+    await expect(read()).resolves.toEqual({ class: 'quota_exhausted' });
+    expect(requests).toHaveLength(0);
+    expect(getRateLimit().queueDepth).toBe(0);
+    // One token interval at 600 rpm is 100 ms: nothing was parked to be sent later.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(requests).toHaveLength(0);
+    expect(getRateLimit().queueDepth).toBe(0);
+  });
+
+  it('does not overtake a request that is already waiting for a token', async () => {
+    handler = json(200, page());
+    setRateLimit(1);
+    resetRateLimiter();
+    expect(tryAcquireToken()).toBe(true);
+    const waiter = acquireToken();
+    expect(getRateLimit().queueDepth).toBe(1);
+    await expect(read()).resolves.toEqual({ class: 'quota_exhausted' });
+    expect(requests).toHaveLength(0);
+    expect(getRateLimit().queueDepth).toBe(1);
+    resetRateLimiter();
+    await waiter;
+  });
+
+  it('takes exactly one token for a read that is sent', async () => {
+    handler = json(200, page());
+    setRateLimit(2);
+    resetRateLimiter();
+    await expect(read()).resolves.toMatchObject({ class: 'ok' });
+    expect(tryAcquireToken()).toBe(true);
+    expect(tryAcquireToken()).toBe(false);
+  });
+
+  it('has bounds that hold the largest storage it may admit', () => {
+    // A storage of the unit bound is at most three bytes per unit, and JSON may double it.
+    expect(STORAGE_EVIDENCE_MAX_RESPONSE_BYTES).toBeGreaterThanOrEqual(MAX_UNITS * 3 * 2);
+    expect(STORAGE_EVIDENCE_DEADLINE_MS).toBe(10_000);
+  });
+});
+
+/**
+ * #2146 — the destination identity is pinned with admitted evidence and
+ * compared by a later runtime, so its exact form is frozen.
+ */
+describe('ConfluenceClient.destinationId (#2146)', () => {
+  const id = (stored: string, dockerHost?: string): string | null => {
+    if (dockerHost === undefined) vi.stubEnv('CONFLUENCE_DOCKER_HOST', '');
+    else vi.stubEnv('CONFLUENCE_DOCKER_HOST', dockerHost);
+    try {
+      return new ConfluenceClient(stored, 'pat').destinationId;
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  };
+  const GOLDEN = 'c5611ecd4eb333efa04d0546dc9cb34441246646d81631126495b4a0514a613a';
+  const DOT_SEGMENT = 'dfdd7e7aab5d30fe3a20bc7b4ad356b97dc045073c8b74f216c3e63a674bc578';
+
+  it('is the frozen digest of the stored and the effective route of the fixed resource', () => {
+    expect(id('https://example.invalid/wiki')).toBe(GOLDEN);
+    // The form itself: UTF-8 JSON array, stored route then effective route.
+    const route = 'https://example.invalid/wiki/rest/api/content/42';
+    expect(createHash('sha256').update(JSON.stringify([route, route]), 'utf8').digest('hex')).toBe(GOLDEN);
+    expect(confluenceDestinationId('https://example.invalid/wiki', 'https://example.invalid/wiki')).toBe(GOLDEN);
+  });
+
+  it.each([
+    'https://example.invalid/wiki/',
+    'https://example.invalid/wiki//',
+    'https://EXAMPLE.invalid/wiki',
+    'https://example.invalid:443/wiki',
+  ])('keeps the identity for another spelling of the same route: %s', (stored) => {
+    expect(id(stored)).toBe(GOLDEN);
+  });
+
+  it('does not depend on the token', () => {
+    expect(new ConfluenceClient('https://example.invalid/wiki', 'rotated-pat').destinationId).toBe(GOLDEN);
+  });
+
+  it.each([
+    ['a dot segment after a doubled slash', 'https://example.invalid/wiki//.', DOT_SEGMENT],
+    ['its percent-encoded form', 'https://example.invalid/wiki//%2e', DOT_SEGMENT],
+  ])('tells %s apart from the plain path: requests go to another path', (_name, stored, expected) => {
+    expect(id(stored)).toBe(expected);
+    expect(expected).not.toBe(GOLDEN);
+  });
+
+  it.each([
+    ['another port', 'https://example.invalid:8443/wiki'],
+    ['another scheme', 'http://example.invalid/wiki'],
+    ['another host', 'https://other.invalid/wiki'],
+    ['another context path', 'https://example.invalid/confluence'],
+    ['no context path', 'https://example.invalid'],
+  ])('differs for %s', (_name, stored) => {
+    const other = id(stored);
+    expect(other).toMatch(/^[a-f0-9]{64}$/);
+    expect(other).not.toBe(GOLDEN);
+  });
+
+  it.each([
+    ['a query', 'https://example.invalid/wiki?tenant=one'],
+    ['a bare question mark', 'https://example.invalid/wiki?'],
+    ['a fragment', 'https://example.invalid/wiki#x'],
+    ['a bare hash', 'https://example.invalid/wiki#'],
+    ['userinfo', 'https://user:pw@example.invalid/wiki'],
+    ['a user name only', 'https://user@example.invalid/wiki'],
+    ['a value that is not a URL', 'example.invalid/wiki'],
+    ['a scheme that is not HTTP', 'ftp://example.invalid/wiki'],
+  ])('has no identity for a connection URL with %s', (_name, stored) => {
+    expect(id(stored)).toBeNull();
+  });
+
+  it('binds the route requests are actually sent to: one stored localhost URL, three destinations', () => {
+    const stored = 'http://localhost:8090/wiki';
+    const ids = [id(stored), id(stored, 'wiki-a.invalid'), id(stored, 'wiki-b.invalid')];
+    expect(new Set(ids).size).toBe(3);
+    for (const value of ids) expect(value).toMatch(/^[a-f0-9]{64}$/);
+    // A URL the rewrite does not touch keeps its identity whatever the Docker host is.
+    expect(id('https://example.invalid/wiki', 'wiki-a.invalid')).toBe(GOLDEN);
+  });
+});
