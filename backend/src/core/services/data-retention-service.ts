@@ -714,9 +714,11 @@ export async function runPageVersionsRetention(): Promise<number> {
   let byCount = 0;
   let pagesBusy = 0;
   let partial = false;
+  let pageId: number | null = null;
   try {
     let cursor = 0;
     for (;;) {
+      pageId = null;
       const chunk = await getPool().query<{ id: number; candidate: boolean }>(`
         WITH page_chunk AS MATERIALIZED (
           SELECT id FROM pages WHERE id > $1 ORDER BY id LIMIT 500
@@ -739,6 +741,7 @@ export async function runPageVersionsRetention(): Promise<number> {
       `, [cursor, maxVersions, cutoff]);
       for (const page of chunk.rows) {
         if (!page.candidate) continue;
+        pageId = page.id;
         for (;;) {
           let deleted: { total: number; by_count: number };
           try {
@@ -805,9 +808,17 @@ export async function runPageVersionsRetention(): Promise<number> {
       if (chunk.rows.length < 500) break;
       cursor = chunk.rows[chunk.rows.length - 1]!.id;
     }
-  } catch {
+  } catch (error) {
     partial = true;
-    logger.error('Page versions retention cleanup failed');
+    const code = (error as { code?: unknown } | null)?.code;
+    const sqlState = typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : undefined;
+    logger.error({ pageId, sqlState }, 'Page versions retention cleanup failed');
+  }
+  if (total > 0) {
+    logger.info(
+      { deleted: total, maxVersions, retentionDays: days },
+      'Page versions retention cleanup completed',
+    );
   }
   await logAuditEvent(null, 'RETENTION_PRUNED', 'table', 'page_versions', {
     table: 'page_versions',
