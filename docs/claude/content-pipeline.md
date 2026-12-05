@@ -137,8 +137,8 @@ of its resource as XML does (`keepXmlLinkValues`: the storage reader finds the
 tags; `&lang;`/`&rang;`, C1 numeric references and literal TAB/LF/CR are spelled
 so HTML reads XML's value); text and the #1748 kinds keep the HTML values, as
 before #1955. Where the reading of a stored link of the five kinds still differs
-(a literal `/>` in a quoted value, folded attribute names, a panel re-parsing
-its body so CR becomes LF), a write that would publish it with another target
+(folded attribute names, a panel re-parsing its body so CR becomes LF; a
+literal `/>` in a quoted value only without #2147's `empty-elements`), a write that would publish it with another target
 than the stored XML one is refused before any effect (422 `changed-link-target`,
 owner decisions D19/D21, coordinator decision D20). The verdict is the real
 forward pass's: the writer runs it over the stored storage with the tags the
@@ -414,6 +414,67 @@ Every other writer passes no set and derives with all features. The digest
 proves the derived storage and the effective title, not the historical row: the
 route compares the row's id, title and HTML before the provider PUT.
 
+**A restore pins its inputs, and two names say so (#2146, migration 167).**
+`pinned-inputs` and `restore-carriers` gate no step of `htmlToConfluence`; they
+say where a replay takes its inputs from. Every new Confluence-mode restore
+records `pinned-inputs` and inserts one `page_restore_recovery_inputs` row
+(`previous_storage`, `legacy_tasks`) in the transaction that reserves the
+intent; a failed insert rolls both back (503, no dispatch) and the
+process-local reservation is released only because no COMMIT was sent
+(`releaseRolledBackPageWriteIntent`), never after a COMMIT that failed.
+`publishConfluencePagePut` then derives from the snapshot row and the pin
+(`deriveRestoreStorageFromInputs`), whatever the live row holds; shared
+admission still refuses a changed local revision. An intent that records
+neither name takes the path it always took, from the live row, and reads no
+pin. `restore-carriers` is recorded, and the evidence columns filled, only
+when recovery changed the HTML; without `pinned-inputs` it is
+`intent_recovery_metadata_invalid`. Replay with a missing pin: an as-saved
+intent is published only if the live row still derives the exact reserved
+bytes, otherwise 409 `intent_restore_evidence_unavailable`; a recovered one
+is refused with that reason before any provider read. Settlement removes the
+pin (trigger on `page_write_intents.status`). **Because inputs are pinned, not
+bytes, the carrier matcher (`confluence-carrier-reconcile.ts`) and the
+forward conversion it runs are replay-critical for an intent that records
+`restore-carriers`: a change to what either produces from the same inputs
+must be a new storage-derivation feature**, gated on the recorded set that
+`reconcileRestoreCarriers` passes on.
+
+**Self-closing tags are expanded as HTML lexes them (#2147, feature
+`empty-elements`).** Every forward pass rewrites each non-void self-closing
+tag `<x …/>` as `<x …></x>` (`expandEmptyElements`, one linear pass following
+the HTML tokenizer) so the HTML parser reads the empty element the storage
+reader reads: a quoted value may hold `/>`, and a self-closing toc, `<p/>` or
+any other name no longer swallows its siblings. Comments, `<?…>`/`<!…>`, end
+tags and raw-text/RCDATA content are copied as they are, including script data's
+escaped/double-escaped transitions (a double-escaped `</script>` does not close
+the element); `plaintext` is never expanded (the scan stops there). Tree equality
+is claimed only for the grammar of `docs/architecture/11-content-pipeline.md` (no svg/math/plaintext, HTML
+names only where their content model allows them); elsewhere it is best effort
+and the reading comparisons decide. A restore recorded without the feature
+uses `legacyExpandLinear`, the old seven-name expansion made linear with
+identical bytes (the old expression was cubic on white space after a name).
+With the feature and a stored storage (`previousStorage`/`linkOrigin`), every
+outgoing link of all eight kinds is checked against the stored page's two
+readings, per stored `ac:link` occurrence (design r3): only when some pass's
+two expansions of its own input differ is every `ac:link` the reader reads
+marked and the storage read again with the legacy expansion; a legacy carrier
+of an occurrence is unsafe unless today's reading of that occurrence emits
+exactly it, and one tied to no occurrence (a link HTML reads inside a
+processing instruction, storage the reader cannot read or stopped at a limit)
+is unsafe too. An outgoing unsafe carrier is refused with `changed-link-target`
+(logged `ambiguous` when today's reading also emits it). So `body_html` a
+pre-#2147 reading cut is refused until the page is re-synced; a value unsafe
+for one occurrence and faithful for another stays refused (edit the link in
+Confluence). D19 is unchanged and independent of this check. Page relocation
+and version restore also set `refuseUnverifiedLinkTargets`: a page, attachment
+or anchor link whose primary target holds its own element's closing tag
+(`></ri:page>`, `></ri:attachment>`, `></ac:link>`) is refused
+(`unverified-link-target`) unless today's reading of the live storage emits
+that link; a genuine target spelled so is refused too (conservative). Create
+and Enterprise AI review do not set it. Not healed: blocks a pre-fix reading
+already swallowed from `body_html` (after a self-closing toc, say) are still
+missing there, and a save before the next sync deletes them upstream.
+
 **Carrier recovery matcher (#1953).** A page synced
 before #1748/#1749/#1750 has a `body_html` without link targets, macro
 parameters and emoticons while its `body_storage` holds them.
@@ -435,8 +496,9 @@ that ends in another block excepted), with a key unique in each document, and
 the target element holds no carrier of its own. Everything else abstains and
 is counted by kind and reason, names and numbers only; the function logs
 nothing and never throws. What it cannot recover, by design: storage the two
-readings read differently anywhere (a self-closing toc, `<p/>`, a #1955 link
-kind or a page link whose title holds `/` with a body), task lists that are
+readings read differently anywhere (a #1955 link kind with a body; and, kept by
+#2147 decision D3-B, storage whose legacy expansion reads otherwise, such as a
+self-closing toc, `<p/>` or a page link whose title holds `/`), task lists that are
 not flat, a container whose child blocks changed, white space the target
 changed around an emoticon, repeated blocks, emoticon-only blocks outside an
 unchanged table grid, and the #1955 link
@@ -463,7 +525,8 @@ confirms the attributes applied per ordinal. A writable room load of a
 missing document seeds the recovered HTML and the `confluenceCarriers` meta
 key in the same update, unless a pending intent names the page; the key lists
 only the kinds evaluated with no skipped record, is written by the seed only
-and is never evidence. Version restore never recovers (D9 R1); a
+and is never evidence. A version restore never recovers from the live row
+(D9 R1); it has evidence of its own (#2146, below). A
 collaborative Save from a room without the key writes what the room holds and
 logs `collab.commit_carriers_unproven` (D9 R2); an existing lineage is never
 replaced (D9 R3). Logs (`Confluence carriers reconciled (#1953)`) carry page
@@ -509,8 +572,64 @@ unchanged pages). Before that, the first PUT, remote draft publish, remote AI
 Improve Apply or newly seeded room of a lockstep page recovers them from
 `body_storage` where the matcher proves them (#1953, above); every other save
 of such a page (a locally edited row, one with a collaborative document or a
-draw.io wrapper, a room created before v0.10.0, a version restore, or a
-carrier the matcher skips) still drops them.
+draw.io wrapper, a room created before v0.10.0, or a carrier the matcher
+skips) still drops them.
+
+**A version restore recovers from Confluence's storage of the selected
+version, or not at all (#2146).** The gates are separate and all must hold;
+the first that does not sends the version as saved and answers
+`carrierWarning` (`RestoreCarrierWarningSchema`): (1) the snapshot is a
+Confluence one stored with `source_storage_sha256`, the sha256 of the storage
+that stood beside its HTML when it was written
+(`coResidentStorageDigest`: Confluence row, storage, no local modification, no
+collaborative document, that exact HTML; written by a sync version jump, draft
+publish, a restore's own publication, a local restore of a synced row and the
+lazy history fill; NULL for rows that existed before, Local rows, the Local
+overwrite helper and Enterprise archive re-inserts) → else `no_provenance`;
+(2) the body is within the reconcile bound and holds no draw.io wrapper (the
+preview writer rewrites that HTML without its storage) → `too_large`,
+`unsupported_content`; (3) the actor's client has a `destinationId` →
+`evidence_unavailable`; (4) `ConfluenceClient.readStorageEvidence` answers
+`ok`: one request, one 10 s deadline from entry, a free rate-limit token or
+none (`tryAcquireToken` never queues), a 16 MiB read cap, the requested id and
+version, no retry, no log line and no response excerpt → `too_large`,
+`evidence_unavailable`; (5) its sha256 equals the digest →
+`provenance_mismatch`; (6) the matcher, run with the snapshot as stored body
+and target and `requireExplainedTarget`, finds the snapshot's DOM equal, node
+for node, to the legacy projection of today's conversion of that storage
+(template content included, namespace-aware, charged to the work budget; an
+empty snapshot is compared too) → `target_unexplained` answers
+`provenance_mismatch`, a bound or reading abstention `evidence_unreadable`;
+(7) the write-back accepts the recovered HTML, else the version as saved must
+derive on its own (`evidence_unreadable`), and an as-saved refusal still fails
+with 422 before the intent. `partial` / `unmatched` counts, per kind, the
+records the matcher skipped for a reason other than `carried`; `unverified`
+never names a kind or a count. The digest says which storage; the comparison
+says the HTML is that storage's conversion; neither says who wrote it, and an
+HTML-only edit that removes every carrier of one kind and nothing else is the
+legacy shape itself (stated limit). Nothing is reconstructed from the live
+page. The evidence destination (`destinationId`: sha256 of the JSON array of
+the stored and the effective route of `/rest/api/content/42`, built as the
+client builds a request; frozen, no credential in it; none for a URL with a
+query, fragment or userinfo) is pinned with admitted evidence and must be the
+actor's connection again at dispatch and readback (409
+`confluence_connection_changed`) and in recovery (409
+`intent_restore_destination_changed`, before any provider read). The audit
+entry and the one log line carry `carriers` (evidence class, outcome, per-kind
+counts). What this feature adds — the evidence storage, the snapshot's storage
+digest (`source_storage_sha256`), the destination identity and everything the
+pin holds — and credentials appear in no log, audit row, effect or response.
+The effect keeps the intended-state digest (`intendedStateDigest`) it held
+before this feature; that digest is not new and is deliberately retained.
+Every statement that binds `source_storage_sha256` rejects through
+`rethrowWithoutRowContent` (`core/db/sanitized-database-error.ts`): an error
+the server reported leaves the writer as a `SanitizedDatabaseError` with the
+SQLSTATE and the constraint name only, because the DETAIL of a constraint
+failure is the row; driver and socket errors pass unchanged, so the
+connection class is still recognized. A new writer of the column does the
+same. A restore that stays local (standalone page or
+integration off) reads nothing, the lazy fill of a body-less row included,
+and answers no warning.
 
 **AI Improve keeps code-block title and options (#1958).** With `layoutTokens`
 an annotated `pre` that can travel (one `code` child without elements, not in

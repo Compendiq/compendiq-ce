@@ -58,6 +58,20 @@ describe.skipIf(!dbAvailable)('version-backfill (#722)', () => {
     expect(r.rows[0]!.body_html).toContain('old');
   });
 
+  it('getHistoricalBody records the digest of the storage it converted, not of the HTML (#2146)', async () => {
+    const pageId = await seedConfluencePage('c-2146');
+    await upsertVersionMetadata(pageId, 1, 'T', { editedAt: null, author: null, message: null });
+    const storage = '<p>Grüße 😀</p><ac:structured-macro ac:name="toc"/>';
+    const client = { getHistoricalPageBody: vi.fn().mockResolvedValue(storage) };
+    const body = await getHistoricalBody(pageId, 'c-2146', 1, client as never);
+    expect(body.bodyHtml).not.toBe(storage);
+    const r = await query<{ source_storage_sha256: string | null }>(
+      `SELECT source_storage_sha256 FROM page_versions WHERE page_id=$1 AND version_number=1`,
+      [pageId],
+    );
+    expect(r.rows[0]!.source_storage_sha256).toBe(createHash('sha256').update(storage, 'utf8').digest('hex'));
+  });
+
   it('stores the pre-#1957 conversion of a version whose task lists nest past the limit (#1957)', async () => {
     const pageId = await seedConfluencePage('c-3');
     await upsertVersionMetadata(pageId, 1, 'T', { editedAt: null, author: null, message: null });

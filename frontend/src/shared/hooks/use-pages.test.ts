@@ -12,9 +12,16 @@ import {
   useRequalityPage,
   useCreatePage,
   useUpdatePage,
+  usePage,
+  editBaseAfterSave,
+  pageEditBaseState,
+  type PageDetail,
+  type PageEditBaseState,
   type PinnedPage,
 } from './use-pages';
 import type { PageFilters } from './use-pages';
+import { ApiError } from '../lib/api';
+import type * as ApiModule from '../lib/api';
 
 // Mock auth store
 vi.mock('../../stores/auth-store', () => ({
@@ -26,9 +33,11 @@ vi.mock('../../stores/auth-store', () => ({
   ),
 }));
 
-// Mock apiFetch for all tests
+// The hoisted mock loads the real module through Vitest so ApiError retains
+// its identity while only the request implementation is replaced.
 const apiFetchMock = vi.fn();
-vi.mock('../lib/api', () => ({
+vi.mock('../lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof ApiModule>()),
   apiFetch: (...args: unknown[]) => apiFetchMock(...args),
 }));
 
@@ -615,5 +624,220 @@ describe('useUpdatePage response contract (#1746)', () => {
     expect(result.current.error?.message).toBe(
       'The server did not confirm which version was saved. Reload the page before saving again.',
     );
+  });
+});
+
+/**
+ * #2175: the reply's `editBase` is for the session that sent the write; the
+ * cached detail is never given a base that does not describe its own title
+ * and body. Between a save and the next detail read the entry is
+ * `unconfirmed`, and no failure turns that into `unprotected`, the state of a
+ * server that predates the field.
+ */
+describe('useUpdatePage edit base (#2175)', () => {
+  const BASE_A = { contentRevision: '20', contentDigest: 'a'.repeat(64) };
+  const BASE_B = { contentRevision: '21', contentDigest: 'b'.repeat(64) };
+  const DETAIL_A = { id: '42', title: 'Title A', bodyHtml: '<p>A</p>', version: 13, labels: [], editBase: BASE_A };
+  const SUBMIT = { id: '42', title: ' Title  B ', bodyHtml: '<p>My colour</p>', version: 13, editBase: BASE_A };
+  // What Confluence stored for that submission: its own form of both.
+  const DETAIL_B = { ...DETAIL_A, title: 'Title B', bodyHtml: '<p>My color</p>', version: 14, editBase: BASE_B };
+  const REPLY_B = { id: 42, title: SUBMIT.title, version: 14, source: 'confluence', editBase: BASE_B };
+  const UNCONFIRMED: PageEditBaseState = { status: 'unconfirmed' };
+
+  /** `reads` answers the detail GETs in order; once it is exhausted a read never settles. */
+  function mount(reads: Array<() => Promise<unknown>>, put: () => Promise<unknown>) {
+    const puts: unknown[] = [];
+    apiFetchMock.mockImplementation((path: string, init?: RequestInit) => {
+      if (path === '/pages/42' && init?.method === 'PUT') {
+        puts.push(JSON.parse(String(init.body)));
+        return put();
+      }
+      if (path === '/pages/42') return (reads.shift() ?? (() => new Promise(() => {})))();
+      return Promise.resolve({});
+    });
+    const { queryClient, wrapper } = createQueryClientAndWrapper();
+    const hook = renderHook(() => ({ update: useUpdatePage(), page: usePage('42') }), { wrapper });
+    const cached = () => queryClient.getQueryData<PageDetail>(['pages', '42'])!;
+    return { puts, cached, ...hook };
+  }
+
+  async function loaded(view: ReturnType<typeof mount>) {
+    await waitFor(() => expect(view.result.current.page.data).toBeDefined());
+  }
+
+  it('sends the edit base with the save and returns the successor the reply names', async () => {
+    const view = mount([() => Promise.resolve(DETAIL_A)], () => Promise.resolve(REPLY_B));
+    await loaded(view);
+
+    const saved = await act(() => view.result.current.update.mutateAsync(SUBMIT));
+
+    expect(view.puts).toEqual([{ title: SUBMIT.title, bodyHtml: SUBMIT.bodyHtml, version: 13, editBase: BASE_A }]);
+    expect(saved).toEqual({ version: 14, editBase: { status: 'protected', base: BASE_B } });
+  });
+
+  it.each<[string, Record<string, unknown>, PageEditBaseState]>([
+    ['no edit base (a previous-release pod)', {}, { status: 'unprotected' }],
+    ['a numeric revision', { editBase: { ...BASE_B, contentRevision: 21 } }, UNCONFIRMED],
+    ['an unknown key', { editBase: { ...BASE_B, version: 14 } }, UNCONFIRMED],
+    ['null', { editBase: null }, UNCONFIRMED],
+  ])('accepts a reply with %s and reports what it says about the next base', async (_case, extra, expected) => {
+    const view = mount([() => Promise.resolve(DETAIL_A)], () =>
+      Promise.resolve({ id: 42, title: 'Title B', version: 14, source: 'standalone', ...extra }));
+    await loaded(view);
+
+    const saved = await act(() => view.result.current.update.mutateAsync(SUBMIT));
+
+    expect(saved).toEqual({ version: 14, editBase: expected });
+  });
+
+  it('marks the cached detail unconfirmed while the save is in flight', async () => {
+    const put = Promise.withResolvers<unknown>();
+    const view = mount([() => Promise.resolve(DETAIL_A)], () => put.promise);
+    await loaded(view);
+    expect(pageEditBaseState(view.cached())).toEqual({ status: 'protected', base: BASE_A });
+
+    act(() => { view.result.current.update.mutate(SUBMIT); });
+
+    await waitFor(() => expect(view.cached().bodyHtml).toBe(SUBMIT.bodyHtml));
+    // The submitted bytes never travel with the base of the content they replaced.
+    expect(view.cached().editBase).toBeUndefined();
+    expect(pageEditBaseState(view.cached())).toEqual(UNCONFIRMED);
+    put.resolve(REPLY_B);
+    await waitFor(() => expect(view.result.current.update.isSuccess).toBe(true));
+  });
+
+  it('keeps it unconfirmed after a valid successor, until the detail read delivers what the provider stored', async () => {
+    const reread = Promise.withResolvers<unknown>();
+    const view = mount([() => Promise.resolve(DETAIL_A), () => reread.promise], () => Promise.resolve(REPLY_B));
+    await loaded(view);
+
+    await act(() => view.result.current.update.mutateAsync(SUBMIT));
+
+    // BASE_B describes the provider's form, not the submitted bytes still cached.
+    expect(view.cached()).toMatchObject({ title: SUBMIT.title, bodyHtml: SUBMIT.bodyHtml });
+    expect(pageEditBaseState(view.cached())).toEqual(UNCONFIRMED);
+
+    await act(async () => { reread.resolve(DETAIL_B); });
+    await waitFor(() => expect(view.cached()).toEqual(DETAIL_B));
+    expect(pageEditBaseState(view.cached())).toEqual({ status: 'protected', base: BASE_B });
+  });
+
+  it.each<[string, unknown]>([
+    ['a valid successor', REPLY_B],
+    ['no successor', { id: 42, title: 'Title B', version: 14, source: 'standalone' }],
+    ['a malformed successor', { ...REPLY_B, editBase: { contentRevision: 21 } }],
+  ])('stays unconfirmed, never unprotected, when the re-read fails after %s', async (_case, reply) => {
+    const view = mount(
+      [() => Promise.resolve(DETAIL_A), () => Promise.reject(new Error('offline'))],
+      () => Promise.resolve(reply),
+    );
+    await loaded(view);
+
+    await act(() => view.result.current.update.mutateAsync(SUBMIT));
+    await waitFor(() => expect(view.result.current.page.isError).toBe(true));
+
+    expect(view.cached().bodyHtml).toBe(SUBMIT.bodyHtml);
+    expect(pageEditBaseState(view.cached())).toEqual(UNCONFIRMED);
+  });
+
+  it('rolls back to exactly the entry it replaced on a transport failure, also when the re-read fails', async () => {
+    const put = () => Promise.reject(new TypeError('Failed to fetch'));
+    const view = mount([() => Promise.resolve(DETAIL_A), () => Promise.reject(new Error('offline'))], put);
+    await loaded(view);
+
+    await act(() => view.result.current.update.mutateAsync(SUBMIT).catch(() => undefined));
+    await waitFor(() => expect(view.result.current.page.isError).toBe(true));
+
+    // Title, body and base are the ones one detail read delivered together.
+    expect(view.cached()).toEqual(DETAIL_A);
+    expect(pageEditBaseState(view.cached())).toEqual({ status: 'protected', base: BASE_A });
+  });
+
+  it.each([
+    ['a 2xx named no version', () => Promise.resolve({ id: 42, title: 'Title B' })],
+    ['a successful response was unreadable', () => Promise.reject(new ApiError(200, 'Malformed JSON'))],
+  ])('keeps the cache unconfirmed when %s and the re-read fails', async (_case, put) => {
+    const view = mount([() => Promise.resolve(DETAIL_A), () => Promise.reject(new Error('offline'))], put);
+    await loaded(view);
+
+    await act(() => view.result.current.update.mutateAsync(SUBMIT).catch(() => undefined));
+    await waitFor(() => expect(view.result.current.page.isError).toBe(true));
+
+    expect(view.cached()).toMatchObject({ title: SUBMIT.title, bodyHtml: SUBMIT.bodyHtml });
+    expect(pageEditBaseState(view.cached())).toEqual(UNCONFIRMED);
+  });
+
+  it.each([
+    [409, undefined],
+    [409, 'confluence_modified'],
+    [503, undefined],
+  ])('keeps a real HTTP %s rejection (%s) and its pre-write tuple intact', async (status, code) => {
+    const error = new ApiError(status, 'Save refused', code);
+    const view = mount(
+      [() => Promise.resolve(DETAIL_A), () => Promise.reject(new Error('offline'))],
+      () => Promise.reject(error),
+    );
+    await loaded(view);
+
+    await act(() => view.result.current.update.mutateAsync(SUBMIT).catch(() => undefined));
+    await waitFor(() => expect(view.result.current.page.isError).toBe(true));
+
+    expect(view.result.current.update.error).toBe(error);
+    expect(view.cached()).toEqual(DETAIL_A);
+  });
+
+  it('rolls an entry that was already unconfirmed back to unconfirmed', async () => {
+    const first = Promise.withResolvers<unknown>();
+    let call = 0;
+    const view = mount([() => Promise.resolve(DETAIL_A)], () => {
+      call += 1;
+      return call === 1 ? first.promise : Promise.reject(new TypeError('Failed to fetch'));
+    });
+    await loaded(view);
+    act(() => { view.result.current.update.mutate(SUBMIT); });
+    await waitFor(() => expect(view.cached().bodyHtml).toBe(SUBMIT.bodyHtml));
+
+    // A second writer starts from the first one's optimistic entry and fails.
+    await act(() => view.result.current.update
+      .mutateAsync({ ...SUBMIT, bodyHtml: '<p>second</p>' }).catch(() => undefined));
+
+    expect(view.cached().bodyHtml).toBe(SUBMIT.bodyHtml);
+    expect(pageEditBaseState(view.cached())).toEqual(UNCONFIRMED);
+    first.resolve(REPLY_B);
+  });
+});
+
+describe('pageEditBaseState (#2175)', () => {
+  const base = { contentRevision: '20', contentDigest: 'a'.repeat(64) };
+
+  it.each<[string, object, PageEditBaseState]>([
+    ['no edit base: a server that predates it', { title: 'T' }, { status: 'unprotected' }],
+    ['a valid edit base', { editBase: base }, { status: 'protected', base }],
+    ['a numeric revision', { editBase: { ...base, contentRevision: 20 } }, { status: 'unconfirmed' }],
+    ['an upper-case digest', { editBase: { ...base, contentDigest: 'A'.repeat(64) } }, { status: 'unconfirmed' }],
+    ['null', { editBase: null }, { status: 'unconfirmed' }],
+    ['the optimistic marker beside a valid base', { editBase: base, editBaseUnconfirmed: true }, { status: 'unconfirmed' }],
+    ['the optimistic marker alone', { editBaseUnconfirmed: true }, { status: 'unconfirmed' }],
+  ])('%s', (_case, page, expected) => {
+    expect(pageEditBaseState(page)).toEqual(expected);
+  });
+});
+
+describe('editBaseAfterSave (#2175)', () => {
+  const sent: PageEditBaseState = { status: 'protected', base: { contentRevision: '20', contentDigest: 'a'.repeat(64) } };
+  const successor: PageEditBaseState = { status: 'protected', base: { contentRevision: '21', contentDigest: 'b'.repeat(64) } };
+  const unprotected: PageEditBaseState = { status: 'unprotected' };
+  const unconfirmed: PageEditBaseState = { status: 'unconfirmed' };
+
+  it.each<[string, PageEditBaseState, PageEditBaseState, PageEditBaseState]>([
+    ['protected + valid successor: the successor', sent, successor, successor],
+    // Never back on the base from before its own write, never unprotected.
+    ['protected + no successor: unconfirmed', sent, unprotected, unconfirmed],
+    ['protected + malformed successor: unconfirmed', sent, unconfirmed, unconfirmed],
+    ['unprotected + no successor: still the old server', unprotected, unprotected, unprotected],
+    ['unprotected + valid successor: protected from now on', unprotected, successor, successor],
+    ['unprotected + malformed successor: unconfirmed', unprotected, unconfirmed, unconfirmed],
+  ])('%s', (_case, before, reply, expected) => {
+    expect(editBaseAfterSave(before, reply)).toEqual(expected);
   });
 });

@@ -1114,4 +1114,341 @@ describe.skipIf(!canRun)('#1772 version-jump sync honours the local-edit conflic
       await setAiPolicyEnforcementForTest(false);
     }
   });
+
+  // #2091 — the same page state (6 local, 5 remote) reached without an upstream
+  // version change: the incremental window re-fetches an upstream edit for 24 h,
+  // a full walk after a standalone period, and the draw.io retry on every run.
+  describe('#2091 version-unchanged overwrite', () => {
+    const FIVE_STORAGE = '<p>Confluence five, edited upstream</p>';
+    const SENTINEL = 'SENTINEL-2091-MUST-NOT-BE-LOGGED';
+
+    function upstreamV5(confluenceId: string, storage = FIVE_STORAGE, title = 'Runbook'): ConfluencePage {
+      return { ...upstreamPage(confluenceId, 5, title), body: { storage: { value: storage } } };
+    }
+
+    async function historyRows(pageId: number) {
+      const r = await query<{ source: string; version_number: number; title: string | null; body_html: string | null; body_text: string | null }>(
+        'SELECT source, version_number, title, body_html, body_text FROM page_versions WHERE page_id = $1 ORDER BY source, version_number',
+        [pageId],
+      );
+      return r.rows;
+    }
+
+    /** The page row without the restriction mirror stamp, which a held page legitimately gains. */
+    async function heldBytes(pageId: number): Promise<string> {
+      const r = await query<{ bytes: string }>(
+        `SELECT (to_jsonb(p) - 'restrictions_synced_at')::text AS bytes FROM pages p WHERE id = $1`, [pageId],
+      );
+      return r.rows[0]!.bytes;
+    }
+
+    async function restrictionsMirrored(pageId: number): Promise<boolean> {
+      const r = await query<{ done: boolean }>('SELECT restrictions_synced_at IS NOT NULL AS done FROM pages WHERE id = $1', [pageId]);
+      return r.rows[0]!.done;
+    }
+
+    async function aiPolicy(pageId: number): Promise<string> {
+      return (await query<{ ai_policy: string }>('SELECT ai_policy FROM pages WHERE id = $1', [pageId])).rows[0]!.ai_policy;
+    }
+
+    /** All logger output of one action, serialized the way a log sink sees it (errors with every own field). */
+    async function loggedDuring(action: () => Promise<unknown>): Promise<{ text: string; calls: unknown[][] }> {
+      const spies = (['trace', 'debug', 'info', 'warn', 'error', 'fatal'] as const).map((level) => vi.spyOn(logger, level));
+      try {
+        await action();
+        const calls = spies.flatMap((spy) => spy.mock.calls as unknown[][]);
+        const text = JSON.stringify(calls, (_key, value: unknown) => (
+          value instanceof Error
+            ? { name: value.name, message: value.message, stack: value.stack, ...value }
+            : value
+        ));
+        return { text, calls };
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
+    }
+
+    it('confluence-wins saves the local edit as Local history and moves the live version past it', async () => {
+      await usePolicy('confluence-wins');
+      const page = upstreamV5('vu-overwrite');
+      const id = await seedSyncedV5(page.id);
+      await bobSavesLocally(id);
+      await seedCollabDoc(id);
+      expect(await row(id)).toMatchObject({ version: 6, remote_version: 5 });
+
+      const counts = await runSync(page, RUN_1);
+
+      expect(await row(id)).toMatchObject({
+        body_html: expect.stringContaining('Confluence five'),
+        version: 7, remote_version: 5, local_modified_at: null, local_modified_by: null, conflict_pending: false,
+      });
+      expect(await historyRows(id)).toEqual([
+        { source: 'local', version_number: 6, title: 'Runbook', body_html: BOB_HTML, body_text: BOB_TEXT },
+      ]);
+      expect(counts).toEqual({ pagesCreated: 0, pagesUpdated: 1, pagesDeleted: 0 });
+      expect(await collabDocStored(id)).toBe(false);
+      const audits = await syncAudits(id);
+      expect(audits.map((a) => a.action)).toEqual(['SYNC_OVERWROTE_LOCAL_EDITS']);
+      expect(audits[0]!.metadata).toMatchObject({ confluence_id: page.id, policy: 'confluence-wins', sync_run_id: RUN_1 });
+      expect(requestedPaths).toContain(restrictionFetch(page.id));
+
+      const app = Fastify();
+      try {
+        await app.register(sensible);
+        app.decorateRequest('userId', '');
+        app.decorate('authenticate', async (request: { userId: string }) => { request.userId = actorId; });
+        await query('UPDATE user_settings SET confluence_enabled = FALSE WHERE user_id = $1', [actorId]);
+        await app.register(pagesVersionRoutes, { prefix: '/api' });
+        const list = await app.inject({ url: `/api/pages/${id}/versions` });
+        expect(list.statusCode).toBe(200);
+        expect(list.json().versions).toContainEqual(expect.objectContaining({ versionNumber: 6, source: 'local', isCurrent: false }));
+        const detail = await app.inject({ url: `/api/pages/${id}/versions/6?source=local` });
+        expect(detail.json()).toMatchObject({ title: 'Runbook', bodyHtml: BOB_HTML, bodyText: BOB_TEXT, isCurrent: false });
+      } finally {
+        await app.close();
+      }
+      // An editor that loaded version 6 now sends a stale version: the route's
+      // `version < current` refusal (pages-crud) applies. The PUT itself is
+      // covered by the epic's combined scenario, not here.
+    });
+
+    it('stores the title the local edit had, not the upstream one', async () => {
+      await usePolicy('confluence-wins');
+      const page = upstreamV5('vu-title', FIVE_STORAGE, 'Upstream title');
+      const id = await seedSyncedV5(page.id);
+      await bobSavesLocally(id);
+      await query(`UPDATE pages SET title = 'Bob title' WHERE id = $1`, [id]);
+
+      await runSync(page, RUN_1);
+
+      expect(await row(id)).toMatchObject({ title: 'Upstream title', version: 7 });
+      expect(await snapshotTitles(id)).toEqual([{ version_number: 6, title: 'Bob title' }]);
+    });
+
+    it('claims an unlinked body-less local:6 placeholder', async () => {
+      await usePolicy('confluence-wins');
+      const page = upstreamV5('vu-claim');
+      const id = await seedSyncedV5(page.id);
+      await bobSavesLocally(id);
+      const snapshotId = await seedHistory(id, 6, 'v6', null, null);
+
+      await runSync(page, RUN_1);
+
+      const claimed = await historyRow(snapshotId);
+      expect(claimed).toMatchObject({ title: 'Runbook', body_html: BOB_HTML, body_text: BOB_TEXT });
+      expect(claimed.synced_at.getTime()).toBeGreaterThan(Date.parse('2020-01-01'));
+      expect(await row(id)).toMatchObject({ version: 7, remote_version: 5 });
+    });
+
+    it('accepts an identical existing local:6 without touching it', async () => {
+      await usePolicy('confluence-wins');
+      const page = upstreamV5('vu-identical');
+      const id = await seedSyncedV5(page.id);
+      await bobSavesLocally(id);
+      const snapshotId = await seedHistory(id, 6, 'Runbook', BOB_HTML, BOB_TEXT);
+      const snapshot = await historyRow(snapshotId);
+
+      expect((await runSync(page, RUN_1)).pagesUpdated).toBe(1);
+
+      expect(await historyRow(snapshotId)).toEqual(snapshot);
+      expect(await snapshots(id)).toHaveLength(1);
+      expect(await row(id)).toMatchObject({ version: 7, remote_version: 5 });
+    });
+
+    it('holds a divergent local:6, counts one page failure, still restricts, and the walk continues', async () => {
+      await usePolicy('confluence-wins');
+      const page = upstreamV5('vu-divergent');
+      const sibling = upstreamV5('vu-sibling', '<p>Sibling confluence five</p>');
+      upstreamPages.set(page.id, page);
+      upstreamPages.set(sibling.id, sibling);
+      const id = await seedSyncedV5(page.id);
+      const siblingId = await seedSyncedV5(sibling.id);
+      await bobSavesLocally(id);
+      const snapshotId = await seedHistory(id, 6, 'Other title', BOB_HTML, BOB_TEXT);
+      const before = await heldBytes(id);
+      const snapshot = await historyRow(snapshotId);
+
+      const logs = await loggedDuring(() => __internal.syncSpace(client, actorId, SPACE, undefined, new Date(), new Map(), RUN_1));
+
+      expect(logs.calls).toContainEqual([
+        expect.objectContaining({ pageId: page.id, localVersion: 6, reason: 'local_edit_snapshot_conflict' }),
+        expect.any(String),
+      ]);
+      expect(logs.calls).toContainEqual([expect.objectContaining({ pagesFailed: 1, total: 2 }), expect.any(String)]);
+      expect(await heldBytes(id)).toBe(before);
+      expect(await row(id)).toMatchObject({ body_html: BOB_HTML, version: 6, local_modified_by: bobId });
+      expect(await historyRow(snapshotId)).toEqual(snapshot);
+      expect(await syncAudits(id)).toEqual([]);
+      expect(await row(siblingId)).toMatchObject({ body_html: expect.stringContaining('Sibling confluence five'), version: 5 });
+      expect(requestedPaths).toContain(restrictionFetch(page.id));
+      expect(await restrictionsMirrored(id)).toBe(true);
+    });
+
+    it('holds a body-less placeholder linked to a baseline the same way', async () => {
+      await usePolicy('confluence-wins');
+      const page = upstreamV5('vu-baseline');
+      const id = await seedSyncedV5(page.id);
+      await bobSavesLocally(id);
+      const snapshotId = await seedHistory(id, 6, 'v6', null, null);
+      await linkBaseline(id, snapshotId);
+      const before = await heldBytes(id);
+      const snapshot = await historyRow(snapshotId);
+
+      await expect(runSync(page, RUN_1)).rejects.toMatchObject({ reason: 'local_edit_snapshot_conflict' });
+
+      expect(await heldBytes(id)).toBe(before);
+      expect(await historyRow(snapshotId)).toEqual(snapshot);
+      expect(await syncAudits(id)).toEqual([]);
+      expect(requestedPaths).toContain(restrictionFetch(page.id));
+    });
+
+    it('a refusal still publishes the restrictive AI policy of this walk', async () => {
+      await usePolicy('confluence-wins');
+      await setAiPolicyEnforcementForTest(true);
+      try {
+        const page: ConfluencePage = { ...upstreamV5('vu-policy'), metadata: { labels: { results: [{ name: 'no-ai' }] } } };
+        const id = await seedSyncedV5(page.id);
+        await bobSavesLocally(id);
+        await seedHistory(id, 6, 'Other title', BOB_HTML, BOB_TEXT);
+
+        await expect(runSync(page, RUN_1)).rejects.toMatchObject({ reason: 'local_edit_snapshot_conflict' });
+
+        expect(await aiPolicy(id)).toBe('none');
+        expect(await row(id)).toMatchObject({ body_html: BOB_HTML, version: 6 });
+        expect(requestedPaths).toContain(restrictionFetch(page.id));
+      } finally {
+        await setAiPolicyEnforcementForTest(false);
+      }
+    });
+
+    it.each(['claim', 'insert'] as const)(
+      'a SQL failure of the snapshot (%s) holds the page, keeps restriction sync and logs only a fixed class',
+      async (operation) => {
+        await usePolicy('confluence-wins');
+        const page = upstreamV5('vu-sql-failure');
+        const id = await seedSyncedV5(page.id);
+        await bobSavesLocally(id, `<p>${SENTINEL}</p>`, SENTINEL);
+        const snapshotId = operation === 'claim' ? await seedHistory(id, 6, 'v6', null, null) : null;
+        const before = await heldBytes(id);
+        const snapshot = snapshotId ? await historyRow(snapshotId) : null;
+        await query('ALTER TABLE page_versions ADD CONSTRAINT reject_snapshot_2091 CHECK (version_number <> 6) NOT VALID');
+        try {
+          // The database error itself quotes the row: the test is meaningless if it did not.
+          await expect(query(
+            `INSERT INTO page_versions (page_id, source, version_number, title, body_html) VALUES ($1, 'confluence', 6, 't', $2)`,
+            [id, SENTINEL],
+          )).rejects.toMatchObject({ code: '23514', detail: expect.stringContaining(SENTINEL) });
+
+          let failure: unknown;
+          const logs = await loggedDuring(async () => {
+            failure = await runSync(page, RUN_1).catch((err: unknown) => err);
+            requestedPaths.length = 0;
+            await __internal.syncSpace(client, actorId, SPACE, undefined, new Date(), new Map(), RUN_2);
+          });
+
+          expect(failure).toMatchObject({ reason: 'local_edit_snapshot_failed' });
+          expect(String((failure as Error).message)).not.toContain(SENTINEL);
+          expect(logs.calls).toContainEqual([
+            { pageId: page.id, localVersion: 6, reason: 'local_edit_snapshot_failed', sqlState: '23514' },
+            expect.any(String),
+          ]);
+          expect(logs.text).not.toContain(SENTINEL);
+          expect(requestedPaths).toContain(restrictionFetch(page.id));
+        } finally {
+          await query('ALTER TABLE page_versions DROP CONSTRAINT reject_snapshot_2091');
+        }
+        expect(await heldBytes(id)).toBe(before);
+        if (snapshot) expect(await historyRow(snapshotId!)).toEqual(snapshot);
+        else expect(await snapshots(id)).toEqual([]);
+        expect(await syncAudits(id)).toEqual([]);
+      },
+    );
+
+    it.each(['claim', 'insert'] as const)(
+      'a failure of the overwrite after the snapshot (%s) rolls the history back with the page',
+      async (operation) => {
+        await usePolicy('confluence-wins');
+        const page = upstreamV5('vu-rollback');
+        const id = await seedSyncedV5(page.id);
+        await bobSavesLocally(id);
+        const snapshotId = operation === 'claim' ? await seedHistory(id, 6, 'v6', null, null) : null;
+        const before = await heldBytes(id);
+        const snapshot = snapshotId ? await historyRow(snapshotId) : null;
+        await query('ALTER TABLE pages ADD CONSTRAINT reject_overwrite_2091 CHECK (version <> 7) NOT VALID');
+        try {
+          await expect(runSync(page, RUN_1)).rejects.toMatchObject({ code: '23514', constraint: 'reject_overwrite_2091' });
+        } finally {
+          await query('ALTER TABLE pages DROP CONSTRAINT reject_overwrite_2091');
+        }
+        expect(await heldBytes(id)).toBe(before);
+        if (snapshot) expect(await historyRow(snapshotId!)).toEqual(snapshot);
+        else expect(await snapshots(id)).toEqual([]);
+        expect(await syncAudits(id)).toEqual([]);
+      },
+    );
+
+    it('without a local edit the overwrite stays a routine update: no history, level counter, no audit', async () => {
+      await usePolicy('confluence-wins');
+      const page = upstreamV5('vu-routine');
+      const id = await seedSyncedV5(page.id);
+
+      const counts = await runSync(page, RUN_1);
+
+      expect(await row(id)).toMatchObject({ body_html: expect.stringContaining('Confluence five'), version: 5, remote_version: 5 });
+      expect(await snapshots(id)).toEqual([]);
+      expect(await syncAudits(id)).toEqual([]);
+      expect(counts.pagesUpdated).toBe(1);
+    });
+
+    it('an equal body with a local rename is unchanged: title kept, no history, nothing updated', async () => {
+      await usePolicy('confluence-wins');
+      const page = upstreamV5('vu-rename', '<p>A v5</p>');
+      const id = await seedSyncedV5(page.id);
+      await query(
+        `UPDATE pages SET title = 'Bob local title', version = version + 1,
+                local_modified_at = last_synced + INTERVAL '1 second', local_modified_by = $2 WHERE id = $1`,
+        [id, bobId],
+      );
+
+      const counts = await runSync(page, RUN_1);
+
+      expect(await row(id)).toMatchObject({ title: 'Bob local title', version: 6 });
+      expect(await snapshots(id)).toEqual([]);
+      expect(counts.pagesUpdated).toBe(0);
+    });
+
+    it.each(['compendiq-wins', 'manual-review'] as const)('%s with a local edit takes no snapshot', async (policy) => {
+      await usePolicy(policy);
+      const page = upstreamV5(`vu-${policy}`);
+      const id = await seedSyncedV5(page.id);
+      await bobSavesLocally(id);
+
+      await runSync(page, RUN_1);
+
+      expect(await row(id)).toMatchObject({ body_html: BOB_HTML, version: 6 });
+      expect(await snapshots(id)).toEqual([]);
+    });
+
+    it('a frozen page is held, never overwritten or snapshotted', async () => {
+      await usePolicy('confluence-wins');
+      const page = upstreamV5('vu-frozen');
+      const id = await seedSyncedV5(page.id);
+      await bobSavesLocally(id);
+      const snapshotId = await seedHistory(id, 5, 'Runbook', '<p>A v5</p>', 'A v5');
+      await linkBaseline(id, snapshotId);
+      await query(
+        `UPDATE pages p SET baseline_id = b.id, frozen_version = p.version, frozen_at = NOW(),
+                frozen_by_name = 'Test', freeze_reason = 'Fixture',
+                freeze_provenance = 'authenticated_approval', freeze_reported_signatories = '[]'
+          FROM page_baselines b WHERE p.id = $1 AND b.page_id = p.id`, [id],
+      );
+      const before = await row(id);
+
+      await runSync(page, RUN_1);
+
+      expect(await row(id)).toEqual(before);
+      expect(await snapshots(id)).toEqual([{ version_number: 5, body_html: '<p>A v5</p>' }]);
+      expect(await syncAudits(id)).toEqual([]);
+    });
+  });
 });

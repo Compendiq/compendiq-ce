@@ -163,6 +163,39 @@ not trash; a concurrent loser refuses instead of producing a live orphan.
 `missingSpaceKey` only for actual rehome; padded URL resource identity stays
 raw. Audit restoredCount uses actual updated rows, not a new response field.
 
+### Version restore (#2146)
+
+`POST /api/pages/:id/versions/:version/restore?source=local|confluence`
+answers `{ id, title, version, restoredFrom, source, pushedToConfluence }`
+(`RestoreVersionResponseSchema`). A restore that was sent to Confluence may
+add `carrierWarning`; a local restore never does, and an older backend never
+sends it.
+
+```json
+{ "status": "partial", "reason": "unmatched",
+  "details": [{ "kind": "link", "count": 2 }] }
+```
+
+- `partial` / `unmatched`: the version's own Confluence storage was read and
+  some details could not be attached. `details` lists, per kind (`macro.code`,
+  `macro.status`, `macro.toc`, `link`, `emoticon`), how many were left as
+  saved.
+- `unverified`: the version was sent exactly as saved because it could not be
+  checked. `details` is always empty. `reason` is one of `no_provenance` (the
+  snapshot was stored without a record of its storage, which includes every
+  snapshot from before this release and every Local one),
+  `provenance_mismatch`, `evidence_unavailable`, `evidence_unreadable`,
+  `too_large`, `unsupported_content`.
+
+The restore succeeded in every case; the field describes what the restored
+content may lack. A restore whose inputs are known not to have been recorded,
+because the failure came before the reservation was committed, answers 503
+`The restore could not be prepared. Nothing was changed; try again.` When the
+commit of that reservation itself fails, the server cannot tell whether it
+was recorded: the request gets the ordinary 500 `Internal Server Error`,
+which does not establish that a retry is safe. This route answers 500 for
+other failures as well.
+
 ### Duplicate lookup
 
 `GET /api/pages/:id/duplicates` accepts a standalone page's internal numeric ID
@@ -369,6 +402,56 @@ routes keep counting unique pages plus rejected inputs.
 curl http://localhost:3051/api/pages/<page-id> \
   -H "Authorization: Bearer <access-token>"
 ```
+
+The reply carries `editBase`, which describes the `title` and `bodyHtml` of
+that same reply:
+
+```json
+{ "editBase": { "contentRevision": "20", "contentDigest": "<64 lowercase hex characters>" } }
+```
+
+`contentRevision` is the row's content revision as a decimal string (a 64-bit
+counter, never a JSON number). `contentDigest` is the SHA-256 of the UTF-8
+title, one zero byte, and the UTF-8 `bodyHtml`. The separate top-level
+`contentRevision` of the lifecycle fields is read later and is not a
+substitute.
+
+### Update a Page
+
+```bash
+curl -X PUT http://localhost:3051/api/pages/<page-id> \
+  -H "Authorization: Bearer <access-token>" -H "Content-Type: application/json" \
+  -d '{"title":"Runbook","bodyHtml":"<p>New text</p>","version":13,
+       "editBase":{"contentRevision":"20","contentDigest":"<from the read>"}}'
+```
+
+`version` and `editBase` are both optional and say what the edit was based on.
+The save answers **409** `Page has been modified since you loaded it. Please
+refresh and try again.` when
+
+- `version` is lower than the page's current version, or
+- `editBase` is sent, the page's content revision differs from
+  `editBase.contentRevision` **and** its title or body differs from the digest
+  (#2175).
+
+The second rule catches a Confluence sync or Re-sync that replaced the content
+without raising the local version. A write that moved only the revision (tags,
+icon, attachments) is not a conflict, and content that was changed back saves.
+A request without `editBase` is tested on the version alone, as before. With
+`editBase`, access to the page is decided before either conflict is reported,
+so a caller the page denies gets that denial (403) and never a 409. A
+malformed `editBase` is a 400.
+`editBase` is compared, never trusted: it grants nothing.
+
+A successful reply is `{ id, title, version, source, editBase }`. Its
+`editBase` describes the row as stored, which for a Confluence page can differ
+from the submitted title and body (Confluence's own form is stored), and it is
+the base to send with the next save of the same editing session. A client that
+sent `editBase` and receives a success without a valid one (a backend replica
+of the previous release during a rolling update), or cannot read the
+successful response body, must read the page again and start a new editing
+session before it saves again. The write may already have committed; keep the
+draft rather than retrying from its pre-save base.
 
 ### Article Connections
 

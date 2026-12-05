@@ -40,7 +40,9 @@ import {
 } from '../../../../core/services/storage-derivation.js';
 import type { StorageDerivationBaseEntry } from '../../../../core/services/__fixtures__/storage-derivation-base-corpus.js';
 import { encryptPat } from '../../../../core/utils/crypto.js';
+import { hasOnlyUncarriedTasks } from '../../../../core/services/content-converter.js';
 import { ConfluenceHttpFixture } from '../../../../routes/knowledge/confluence-http-fixture.test-helpers.js';
+import { ConfluenceClient } from '../confluence-client.js';
 import { setRateLimit } from '../confluence-rate-limiter.js';
 import {
   confluencePagePutDigest,
@@ -64,6 +66,20 @@ export interface SeededRestore {
   intentId: string;
   pageId: number;
   confluenceId: string;
+}
+
+/**
+ * The inputs a restore pins beside its intent (#2146, `page_restore_recovery_inputs`). The evidence columns are
+ * written only for a set that records `restore-carriers`.
+ */
+export interface RestorePinSeed {
+  previousStorage?: string | null;
+  legacyTasks?: boolean;
+  /** Confluence's storage of the target version. Default: empty, which carries nothing and recovers nothing. */
+  evidenceStorage?: string;
+  evidenceSpaceKey?: string | null;
+  /** Default: the destination of the harness's Confluence. */
+  evidenceDestination?: string;
 }
 
 /** Who owns an intent and what recovery has recorded on it. */
@@ -103,12 +119,22 @@ export interface RestoreDerivationHarness {
    * `recordedFeatures` (`undefined`: no key, a restore reserved before the
    * first feature). Confluence accepted the PUT and holds `remoteStorage`
    * (default: what was reserved) at the conditional version.
+   *
+   * A recorded set that names `pinned-inputs` gets its pin as the restore
+   * route writes it: the live row's storage and task shape, and for
+   * `restore-carriers` evidence that carries nothing. Neither name gates a
+   * step of the write-back, so the contract of every other feature reads the
+   * same with them. `pin` states other inputs; `null` seeds no pin.
    */
   seedRestore(input: RestoreDerivationInput & {
     reservedStorage: string;
     recordedFeatures?: unknown;
     remoteStorage?: string;
+    pin?: RestorePinSeed | null;
   }): Promise<SeededRestore>;
+  /** The destination identity of the harness's Confluence, as a restore pins it. */
+  readonly destinationId: string;
+  pin(intentId: string): Promise<Record<string, unknown> | undefined>;
   /** Run the operator recovery of the intent. */
   recover(intentId: string): Promise<{ intentId: string; status: string }>;
   intentStatus(intentId: string): Promise<string>;
@@ -189,6 +215,17 @@ export function useRestoreDerivationHarness(): RestoreDerivationHarness {
     get confluence() { return confluence; },
     get actorId() { return actorId; },
     get adminId() { return adminId; },
+    get destinationId() { return new ConfluenceClient(confluence.url, 'restore-derivation-pat').destinationId!; },
+
+    async pin(intentId) {
+      const result = await query<Record<string, unknown>>(
+        `SELECT previous_storage, legacy_tasks, evidence_version, evidence_storage, evidence_destination_sha256,
+                evidence_space_key
+           FROM page_restore_recovery_inputs WHERE intent_id = $1`,
+        [intentId],
+      );
+      return result.rows[0];
+    },
 
     async seedPage(input) {
       sequence += 1;
@@ -287,6 +324,26 @@ export function useRestoreDerivationHarness(): RestoreDerivationHarness {
             : { [STORAGE_DERIVATION_EFFECT_KEY]: input.recordedFeatures }),
         },
       });
+      const recorded: unknown[] = Array.isArray(input.recordedFeatures) ? input.recordedFeatures : [];
+      if (input.pin !== null && recorded.includes('pinned-inputs')) {
+        const pin = input.pin ?? {};
+        const evidence = recorded.includes('restore-carriers');
+        await query(
+          `INSERT INTO page_restore_recovery_inputs
+             (intent_id, previous_storage, legacy_tasks,
+              evidence_version, evidence_storage, evidence_destination_sha256, evidence_space_key)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            intentId,
+            pin.previousStorage === undefined ? input.previousStorage ?? null : pin.previousStorage,
+            pin.legacyTasks ?? hasOnlyUncarriedTasks(input.storedBodyHtml),
+            evidence ? TARGET_VERSION : null,
+            evidence ? pin.evidenceStorage ?? '' : null,
+            evidence ? pin.evidenceDestination ?? harness.destinationId : null,
+            evidence ? (pin.evidenceSpaceKey === undefined ? 'REC' : pin.evidenceSpaceKey) : null,
+          ],
+        );
+      }
       confluence.addPage({
         id: confluenceId,
         title: RESTORED_TITLE,

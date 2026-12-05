@@ -904,7 +904,7 @@ function recoveryIntentFromRow(row: IntentRow): PageWriteRecoveryIntent {
   };
 }
 
-async function inTransaction<T>(operation: (client: PoolClient) => Promise<T>): Promise<T> {
+export async function inTransaction<T>(operation: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await getPool().connect();
   let discard: Error | undefined;
   let began = false;
@@ -1955,6 +1955,25 @@ export async function cancelPageWriteIntentBeforeEffect(intent: PageWriteIntent)
   } finally {
     finishLocalOperation();
   }
+}
+
+/**
+ * Forget a reservation whose transaction is known to have rolled back (#2146).
+ * The caller reserved with {@link reservePageWriteIntentInTransaction} and its
+ * transaction ended without COMMIT ever being sent, so no intent row exists
+ * and nothing else would remove the process-local entries. Never call this
+ * after a COMMIT that failed: its outcome is unknown and the durable intent
+ * may exist. An intent in any other local state is left alone.
+ */
+export function releaseRolledBackPageWriteIntent(intent: PageWriteIntent): void {
+  if (localIntentEffects.get(intent.id) !== 'reserved_uncommitted') return;
+  deleteLocalIntentEffect(intent.id);
+  localIntentRecoveryModes.delete(intent.id);
+}
+
+/** Tests: the intents this process holds a local entry for. */
+export function _localIntentEntriesForTest(): { effects: Record<string, string>; recoveryModes: string[] } {
+  return { effects: Object.fromEntries(localIntentEffects), recoveryModes: [...localIntentRecoveryModes.keys()] };
 }
 
 /**
