@@ -1342,11 +1342,20 @@ describe('PagesPage', () => {
           marks: ['br'],
         },
         {
-          // Keyword full-text rows omit tag-shaped text, as PostgreSQL does.
+          // A keyword full-text row that kept PostgreSQL's own snippet (a
+          // #2111 fallback): tag-shaped text is omitted there.
           title: 'Tag Omitted',
           snippet: '<mark>Example</mark>:  alert(&quot;x&quot;)  is blocked',
           text: 'Example:  alert("x")  is blocked',
           marks: ['Example'],
+        },
+        {
+          // #2111: a keyword full-text row with the tag-shaped text of its
+          // passage restored as text, and a mark inside it.
+          title: 'Tag Restored',
+          snippet: 'Use &lt;<mark>br</mark>&gt; for a <mark>line</mark> break',
+          text: 'Use <br> for a line break',
+          marks: ['br', 'line'],
         },
         {
           // Fuzzy-title, semantic and hybrid rows show it as text.
