@@ -82,8 +82,12 @@ const server = createServer(async (request, response) => {
 
 const P = { confluenceId: '9101', title: 'Page P', base: '<p>P v8</p>', upstream: '<p>P upstream v9</p>' };
 const STALE_EDIT = '<p>EDITOR TEXT BASED ON v8</p>';
-/** Syntactically valid, and describes no row. */
-const FOREIGN_BASE: PageEditBase = { contentRevision: '0', contentDigest: 'a'.repeat(64) };
+/**
+ * Syntactically valid, and describes no row: a revision no fixture reaches
+ * (a new row starts at 0, so '0' would equal it and never be stale) and a
+ * digest of nothing.
+ */
+const FOREIGN_BASE: PageEditBase = { contentRevision: '9007199254740993', contentDigest: 'a'.repeat(64) };
 
 interface PageRow {
   title: string;
@@ -476,6 +480,8 @@ describe.skipIf(!dbAvailable)('PUT /pages/:id edit-base fence (#2175)', () => {
         ['a stale version and a stale edit base', { version: 1, editBase: FOREIGN_BASE }],
       ])('is answered 403 for %s, never a conflict', async (_case, base) => {
         const before = await observable(pId);
+        // The base is stale for this row: without the early authorization the answer would be the 409.
+        expect(before.row.content_revision).not.toBe(FOREIGN_BASE.contentRevision);
 
         const denied = await put(pId, { title: P.title, bodyHtml: STALE_EDIT, ...base });
 
