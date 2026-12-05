@@ -519,18 +519,18 @@ setting. A failed save keeps the typed value and shows the server's reason.
 If the settings cannot be read, the section says so and offers **Retry**
 instead of showing defaults. The section sits above, and is independent of,
 the Enterprise per-table policy matrix, and is available in Community mode too.
-Age-based removal is applied only on a Community server. The API reports this
-as `pageVersionsAgeRule: "active"`; it does not report whether the last sweep
-succeeded. An inactive note explains when the saved value has no effect:
-Enterprise switches off age-based removal, a failed Enterprise package load
-requires checking the backend log, or the server has not finished starting.
-Only the per-page limit removes versions while age-based removal is switched
-off. The API supplies the reason as `pageVersionsAgeRuleReason`. An older
+This retention window applies age-based removal only on a Community server.
+The API reports this as `pageVersionsAgeRule: "active"`; it does not report
+whether the last sweep succeeded. On Enterprise, the age of page versions is
+governed by the Page Versions policy under Data Retention Policies (a licensed
+feature); this value is saved but has no effect, and the per-page limit still
+applies. Other inactive notes explain a failed Enterprise package load that
+requires checking the backend log, or a server that has not finished starting.
+The API supplies the reason as `pageVersionsAgeRuleReason`. An older
 server without these fields is shown as not supporting age-based removal,
 not as a default 90. Saving is confirmed only when PUT echoes the submitted
 value in `applied.pageVersionsRetentionDays`; an older server's “No changes”
-is not success. Enterprise age archival is separate from this Community
-removal rule; the existing per-page limit still runs there.
+is not success.
 
 ### LLM Request Queue
 

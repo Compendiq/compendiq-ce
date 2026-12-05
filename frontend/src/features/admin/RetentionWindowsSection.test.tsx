@@ -39,7 +39,7 @@ describe('page version retention row (#2118)', () => {
     expect(screen.getByText(/Local versions are included and cannot be recovered once removed/)).toBeInTheDocument();
   });
   it.each([
-    ['enterprise', 'Not applied on Enterprise: age-based removal is switched off there, so only the per-page limit removes versions. The value is saved but has no effect.'],
+    ['enterprise', 'Not applied on Enterprise: the age of page versions is governed by the Page Versions policy under Data Retention Policies (a licensed feature). This value is saved but has no effect; the per-page limit still applies.'],
     ['enterprise_load_failed', 'Not applied: the Enterprise package failed to load on this server, so age-based removal is switched off. Check the backend log. Only the per-page limit removes versions until this is fixed.'],
     ['edition_unknown', 'Not applied yet: this server has not finished starting, so age-based removal is switched off for now.'],
   ])('describes the input with its inactive %s note', async (reason, copy) => {
