@@ -443,8 +443,10 @@ A successful reply is `{ id, title, version, source, editBase }`. Its
 from the submitted title and body (Confluence's own form is stored), and it is
 the base to send with the next save of the same editing session. A client that
 sent `editBase` and receives a success without a valid one (a backend replica
-of the previous release during a rolling update) must read the page again
-before it saves again.
+of the previous release during a rolling update), or cannot read the
+successful response body, must read the page again and start a new editing
+session before it saves again. The write may already have committed; keep the
+draft rather than retrying from its pre-save base.
 
 ### Article Connections
 

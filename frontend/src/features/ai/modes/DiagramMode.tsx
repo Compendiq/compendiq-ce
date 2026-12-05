@@ -7,11 +7,10 @@ import { ThinkToggle } from '../ThinkToggle';
 import { AI_HOME_ACTIONS } from '../assistant-actions';
 import { MermaidDiagram } from '../../../shared/components/diagrams/MermaidDiagram';
 import { cn } from '../../../shared/lib/cn';
-import { apiFetch } from '../../../shared/lib/api';
 import { Button } from '../../../shared/components/Button';
 import { toast } from 'sonner';
 import { useAutoGrowTextarea } from '../../../shared/hooks/use-auto-grow-textarea';
-import { pageEditBaseState } from '../../../shared/hooks/use-pages';
+import { pageEditBaseState, useUpdatePage } from '../../../shared/hooks/use-pages';
 import { useArticleViewStore } from '../../../stores/article-view-store';
 import { AssistantAttachmentsScope, useAssistantAttachments } from '../AssistantAttachments';
 
@@ -84,6 +83,7 @@ export function DiagramTypeSelector() {
 export function DiagramPreview() {
   const { page, pageId, isStreaming, queryClient, diagramCode, isInsertingDiagram, setIsInsertingDiagram } = useAiContext();
   const editing = useArticleViewStore((s) => s.editing);
+  const { mutateAsync: updatePage } = useUpdatePage();
 
   const handleInsertDiagram = useCallback(async () => {
     if (!diagramCode || !page || !pageId || isInsertingDiagram || editing) return;
@@ -100,23 +100,20 @@ export function DiagramPreview() {
     try {
       const diagramHtml = `\n<pre><code class="language-mermaid">${escapeHtml(diagramCode)}</code></pre>\n`;
       const updatedHtml = page.bodyHtml + diagramHtml;
-      await apiFetch(`/pages/${pageId}`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          title: page.title,
-          bodyHtml: updatedHtml,
-          version: page.version,
-          ...(base.status === 'protected' ? { editBase: base.base } : {}),
-        }),
+      await updatePage({
+        id: pageId,
+        title: page.title,
+        bodyHtml: updatedHtml,
+        version: page.version,
+        ...(base.status === 'protected' ? { editBase: base.base } : {}),
       });
       toast.success('Diagram inserted into page');
-      queryClient.invalidateQueries({ queryKey: ['pages', pageId] });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to insert diagram');
     } finally {
       setIsInsertingDiagram(false);
     }
-  }, [diagramCode, page, pageId, isInsertingDiagram, editing, queryClient, setIsInsertingDiagram]);
+  }, [diagramCode, page, pageId, isInsertingDiagram, editing, queryClient, setIsInsertingDiagram, updatePage]);
 
   if (!diagramCode || isStreaming) return null;
 

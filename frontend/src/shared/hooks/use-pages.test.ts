@@ -20,6 +20,8 @@ import {
   type PinnedPage,
 } from './use-pages';
 import type { PageFilters } from './use-pages';
+import { ApiError } from '../lib/api';
+import type * as ApiModule from '../lib/api';
 
 // Mock auth store
 vi.mock('../../stores/auth-store', () => ({
@@ -31,9 +33,11 @@ vi.mock('../../stores/auth-store', () => ({
   ),
 }));
 
-// Mock apiFetch for all tests
+// The hoisted mock loads the real module through Vitest so ApiError retains
+// its identity while only the request implementation is replaced.
 const apiFetchMock = vi.fn();
-vi.mock('../lib/api', () => ({
+vi.mock('../lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof ApiModule>()),
   apiFetch: (...args: unknown[]) => apiFetchMock(...args),
 }));
 
@@ -736,10 +740,8 @@ describe('useUpdatePage edit base (#2175)', () => {
     expect(pageEditBaseState(view.cached())).toEqual(UNCONFIRMED);
   });
 
-  it.each<[string, () => Promise<unknown>]>([
-    ['the request failed without an answer', () => Promise.reject(new TypeError('Failed to fetch'))],
-    ['a 2xx named no version', () => Promise.resolve({ id: 42, title: 'Title B' })],
-  ])('rolls back to exactly the entry it replaced when %s, also when the re-read fails', async (_case, put) => {
+  it('rolls back to exactly the entry it replaced on a transport failure, also when the re-read fails', async () => {
+    const put = () => Promise.reject(new TypeError('Failed to fetch'));
     const view = mount([() => Promise.resolve(DETAIL_A), () => Promise.reject(new Error('offline'))], put);
     await loaded(view);
 
@@ -749,6 +751,39 @@ describe('useUpdatePage edit base (#2175)', () => {
     // Title, body and base are the ones one detail read delivered together.
     expect(view.cached()).toEqual(DETAIL_A);
     expect(pageEditBaseState(view.cached())).toEqual({ status: 'protected', base: BASE_A });
+  });
+
+  it.each([
+    ['a 2xx named no version', () => Promise.resolve({ id: 42, title: 'Title B' })],
+    ['a successful response was unreadable', () => Promise.reject(new ApiError(200, 'Malformed JSON'))],
+  ])('keeps the cache unconfirmed when %s and the re-read fails', async (_case, put) => {
+    const view = mount([() => Promise.resolve(DETAIL_A), () => Promise.reject(new Error('offline'))], put);
+    await loaded(view);
+
+    await act(() => view.result.current.update.mutateAsync(SUBMIT).catch(() => undefined));
+    await waitFor(() => expect(view.result.current.page.isError).toBe(true));
+
+    expect(view.cached()).toMatchObject({ title: SUBMIT.title, bodyHtml: SUBMIT.bodyHtml });
+    expect(pageEditBaseState(view.cached())).toEqual(UNCONFIRMED);
+  });
+
+  it.each([
+    [409, undefined],
+    [409, 'confluence_modified'],
+    [503, undefined],
+  ])('keeps a real HTTP %s rejection (%s) and its pre-write tuple intact', async (status, code) => {
+    const error = new ApiError(status, 'Save refused', code);
+    const view = mount(
+      [() => Promise.resolve(DETAIL_A), () => Promise.reject(new Error('offline'))],
+      () => Promise.reject(error),
+    );
+    await loaded(view);
+
+    await act(() => view.result.current.update.mutateAsync(SUBMIT).catch(() => undefined));
+    await waitFor(() => expect(view.result.current.page.isError).toBe(true));
+
+    expect(view.result.current.update.error).toBe(error);
+    expect(view.cached()).toEqual(DETAIL_A);
   });
 
   it('rolls an entry that was already unconfirmed back to unconfirmed', async () => {

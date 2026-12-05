@@ -1042,6 +1042,93 @@ describe("PageViewPage ordinary Save carries the editing session's edit base (#2
       expect(await editableBody()).toHaveTextContent('B EDIT');
     });
 
+    it.each(['malformed JSON', 'failed body read'])(
+      'after a committed PUT answers 200 with %s, until explicitly reseeded',
+      async (failure) => {
+        const { client } = renderPage();
+        await startEditing();
+        await typeText('COMMITTED DRAFT');
+        await act(async () => { await vi.advanceTimersByTimeAsync(AUTO_SAVE_DELAY_MS + 500); });
+        const release = holdPageReads();
+        nextPutOverride = () => {
+          // Commit first; only the successful HTTP response is broken.
+          const submitted = puts[0]!;
+          remoteSave(submitted.bodyHtml, { title: submitted.title });
+          if (failure === 'malformed JSON') {
+            return new Response('{"version":', { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response(new ReadableStream({
+            start(controller) { controller.error(new TypeError('Connection lost while reading body')); },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        };
+        await clickSave();
+        await waitForPuts(1);
+        await waitFor(() => expect(toast.error).toHaveBeenCalledWith(
+          'The server did not confirm which version was saved. Reload the page before saving again.',
+        ));
+        expect(serverPage.version).toBe(2);
+        expect(serverPage.bodyHtml).toContain('COMMITTED DRAFT');
+        expect(pageEditBaseState(cachedPage(client))).toEqual({ status: 'unconfirmed' });
+        expect(await editableBody()).toHaveTextContent('COMMITTED DRAFT');
+        expect(labelPuts).toEqual([]);
+        expect(toast.success).not.toHaveBeenCalled();
+        // Keep a genuinely unsaved draft distinct from the committed body,
+        // so Reload must offer Restore draft rather than an identical edit.
+        await typeText('UNSAVED AFTER REPLY');
+        await act(async () => { await vi.advanceTimersByTimeAsync(AUTO_SAVE_DELAY_MS + 500); });
+
+        await clickSave();
+        await waitFor(() => expect(conflictToasts()).toHaveLength(1));
+        expect(puts).toHaveLength(1);
+        release();
+        await waitFor(() => expect(pageEditBaseState(cachedPage(client)).status).toBe('protected'));
+        // A background confirmation is not a new editing session.
+        await clickSave();
+        await waitFor(() => expect(conflictToasts()).toHaveLength(2));
+        expect(puts).toHaveLength(1);
+
+        const [, options] = conflictToasts()[1]!;
+        const { action } = options as { action: { onClick: (event: unknown) => void } };
+        act(() => { action.onClick(new MouseEvent('click')); });
+        await editorClosed();
+        await startEditing();
+        expect(await screen.findByText('Restore draft?')).toBeInTheDocument();
+        fireEvent.click(screen.getByTestId('confirm-dialog-confirm'));
+        expect(await editableBody()).toHaveTextContent('COMMITTED DRAFT');
+        expect(await editableBody()).toHaveTextContent('UNSAVED AFTER REPLY');
+        await typeText('AFTER RESEED');
+        const fresh = serverEditBase();
+        await clickSave();
+        await waitForPuts(2);
+        expect(puts[1]).toMatchObject({ version: 2, editBase: fresh });
+        await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Page saved.'));
+        expect(serverPage.bodyHtml).toContain('AFTER RESEED');
+      },
+    );
+
+    it('keeps the session version and edit base after a transport failure, even if the PUT committed', async () => {
+      const base = serverEditBase();
+      renderPage();
+      await startEditing();
+      await typeText('UNKNOWN OUTCOME');
+      nextPutOverride = () => {
+        remoteSave(puts[0]!.bodyHtml);
+        throw new TypeError('Failed to fetch');
+      };
+      await clickSave();
+      await waitForPuts(1);
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Failed to fetch'));
+      expect(serverPage.version).toBe(2);
+      expect(await editableBody()).toHaveTextContent('UNKNOWN OUTCOME');
+
+      await typeText('LATER EDIT');
+      await clickSave();
+      await waitForPuts(2);
+      expect(puts[1]).toMatchObject({ version: 1, editBase: base });
+      await waitFor(() => expect(conflictToasts()).toHaveLength(1));
+      expect(serverPage.version).toBe(2);
+    });
+
     // The label write succeeds here, so the session ends normally whatever
     // the content reply said about its successor; the next session is then
     // seeded from a cache entry that still holds the submitted body.

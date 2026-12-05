@@ -346,8 +346,8 @@ export function editBaseAfterSave(sent: PageEditBaseState, reply: PageEditBaseSt
 }
 
 /**
- * A 2xx `PUT /pages/:id` whose reply names no usable version: the write may
- * have landed, and this tab cannot tell what it wrote.
+ * A 2xx `PUT /pages/:id` whose reply cannot confirm a usable version: the
+ * write may have landed, and this tab cannot tell what it wrote.
  */
 export class PageSaveUnconfirmedError extends Error {
   constructor() {
@@ -377,10 +377,21 @@ export function useUpdatePage() {
     mutationFn: async ({ id, ...data }: {
       id: string; title: string; bodyHtml: string; version?: number; editBase?: PageEditBase;
     }): Promise<SavedPage> => {
-      const reply: unknown = await apiFetch(`/pages/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify(data),
-      });
+      let reply: unknown;
+      try {
+        reply = await apiFetch(`/pages/${id}`, {
+          method: 'PUT',
+          body: JSON.stringify(data),
+        });
+      } catch (error) {
+        // apiFetch also rejects when a successful response cannot be decoded.
+        // That is not a refusal: the old session base must not be reused.
+        // Real rejections and transport failures keep the #1746 error path.
+        if (error instanceof ApiError && error.statusCode >= 200 && error.statusCode < 300) {
+          throw new PageSaveUnconfirmedError();
+        }
+        throw error;
+      }
       const saved = SavedPageVersionSchema.safeParse(reply);
       // Without a usable version this tab cannot tell what it wrote: report the
       // save as unconfirmed instead of guessing the next base.
@@ -402,10 +413,12 @@ export function useUpdatePage() {
       );
       return { previous };
     },
-    onError: (_err, variables, context) => {
-      // Back to exactly the entry the server last described (or one that was
-      // already unconfirmed): its title, body and base still belong together,
-      // and if the write landed after all its version refuses a save.
+    onError: (err, variables, context) => {
+      // A successful but unreadable/unusable reply may have committed. Keep
+      // the optimistic entry unconfirmed until a detail read replaces it.
+      if (err instanceof PageSaveUnconfirmedError) return;
+      // A rejection or transport failure keeps the exact pre-write tuple
+      // and the session's #1746 version fence, never an invented successor.
       if (context?.previous) {
         queryClient.setQueryData(['pages', variables.id], context.previous);
       }

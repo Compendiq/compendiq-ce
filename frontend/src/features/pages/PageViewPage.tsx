@@ -1090,8 +1090,8 @@ export function PageViewPage() {
             ...(base.status === 'protected' ? { editBase: base.base } : {}),
           });
         } catch (saveError) {
-          // A 2xx without a usable version may have written: a protected
-          // session then has no base that describes the page (#2175).
+          // A 2xx with an unreadable reply or no usable version may have
+          // written: a protected session has no confirmed next base (#2175).
           if (saveError instanceof PageSaveUnconfirmedError && base.status === 'protected'
               && editSessionRef.current === session) {
             editBaseRef.current = UNCONFIRMED_EDIT_BASE;

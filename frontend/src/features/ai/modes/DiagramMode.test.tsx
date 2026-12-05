@@ -67,7 +67,7 @@ describe('DiagramMode', () => {
       role: 'user',
     });
 
-    apiFetchMock.mockImplementation((path: string) => {
+    apiFetchMock.mockImplementation((path: string, init?: RequestInit) => {
       if (path === '/settings') {
         return Promise.resolve({ llmProvider: 'ollama', ollamaModel: 'llama3', openaiModel: null });
       }
@@ -76,6 +76,9 @@ describe('DiagramMode', () => {
       }
       if (path === '/llm/conversations') {
         return Promise.resolve([]);
+      }
+      if (path === '/pages/p1' && init?.method === 'PUT') {
+        return Promise.resolve({ version: 3 });
       }
       return Promise.resolve([]);
     });
@@ -276,6 +279,7 @@ describe('DiagramMode', () => {
         );
         expect(put, 'expected a PUT to /pages/p1').toBeDefined();
       });
+      await waitFor(() => expect(toastSuccessMock).toHaveBeenCalledWith('Diagram inserted into page'));
     });
 
     // #2175: this PUT is written straight from the cached detail, outside the
