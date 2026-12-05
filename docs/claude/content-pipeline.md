@@ -616,8 +616,12 @@ actor's connection again at dispatch and readback (409
 `confluence_connection_changed`) and in recovery (409
 `intent_restore_destination_changed`, before any provider read). The audit
 entry and the one log line carry `carriers` (evidence class, outcome, per-kind
-counts); storage, digests, the destination and credentials appear in no log,
-audit row, effect or response. A restore that stays local (standalone page or
+counts). What this feature adds — the evidence storage, the snapshot's storage
+digest (`source_storage_sha256`), the destination identity and everything the
+pin holds — and credentials appear in no log, audit row, effect or response.
+The effect keeps the intended-state digest (`intendedStateDigest`) it held
+before this feature; that digest is not new and is deliberately retained. A
+restore that stays local (standalone page or
 integration off) reads nothing, the lazy fill of a body-less row included,
 and answers no warning.
 
