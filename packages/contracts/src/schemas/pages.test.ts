@@ -3,9 +3,13 @@ import {
   BatchExportBodySchema,
   ConnectionEventSchema,
   PageConnectionsSchema,
+  PageDetailSchema,
+  PageEditBaseSchema,
   RestorePageBodySchema,
   TrashItemSchema,
   TrashListResponseSchema,
+  UpdatePageResponseSchema,
+  UpdatePageSchema,
 } from './pages.js';
 
 // Mirrors the exact wire shape of GET /api/pages/trash (backend serializes
@@ -301,4 +305,47 @@ describe('#1739 existing page-ID contract consumers', () => {
       expect(BatchExportBodySchema.safeParse({ pageIds: [1, invalid] }).success).toBe(false);
     });
   }
+});
+
+describe('PageEditBaseSchema and its three carriers (#2175)', () => {
+  // Above 2^53: a JSON number would round it, which is why it travels as text.
+  const base = { contentRevision: '9007199254740993', contentDigest: 'a'.repeat(64) };
+  const update = { title: 'Runbook', bodyHtml: '<p>x</p>', version: 13 };
+  const reply = { id: 42, title: 'Runbook', version: 14, source: 'confluence' };
+
+  it('accepts a decimal revision and a lowercase SHA-256 unchanged', () => {
+    expect(PageEditBaseSchema.parse(base)).toEqual(base);
+    expect(PageEditBaseSchema.parse({ ...base, contentRevision: '0' })).toEqual({ ...base, contentRevision: '0' });
+  });
+
+  it.each([
+    ['a numeric revision', { ...base, contentRevision: 20 }],
+    ['a signed revision', { ...base, contentRevision: '-1' }],
+    ['a zero-padded revision', { ...base, contentRevision: '020' }],
+    ['an upper-case digest', { ...base, contentDigest: 'A'.repeat(64) }],
+    ['a short digest', { ...base, contentDigest: 'a'.repeat(63) }],
+    ['a missing digest', { contentRevision: '20' }],
+    ['an unknown key', { ...base, version: 13 }],
+    ['null', null],
+  ])('rejects %s', (_case, value) => {
+    expect(PageEditBaseSchema.safeParse(value).success).toBe(false);
+  });
+
+  it('is optional on the update request: absent stays absent, present is kept', () => {
+    expect(UpdatePageSchema.parse(update)).toEqual(update);
+    expect(UpdatePageSchema.parse({ ...update, editBase: base })).toEqual({ ...update, editBase: base });
+  });
+
+  it('refuses the whole update request when the edit base is malformed', () => {
+    expect(UpdatePageSchema.safeParse({ ...update, editBase: { ...base, contentRevision: 20 } }).success).toBe(false);
+    expect(UpdatePageSchema.safeParse({ ...update, editBase: null }).success).toBe(false);
+  });
+
+  it('is optional on the update reply and on the page detail', () => {
+    expect(UpdatePageResponseSchema.parse(reply)).toEqual(reply);
+    expect(UpdatePageResponseSchema.parse({ ...reply, editBase: base })).toEqual({ ...reply, editBase: base });
+    expect(UpdatePageResponseSchema.safeParse({ ...reply, editBase: { ...base, contentDigest: 'x' } }).success).toBe(false);
+    expect(PageDetailSchema.shape.editBase.parse(undefined)).toBeUndefined();
+    expect(PageDetailSchema.shape.editBase.parse(base)).toEqual(base);
+  });
 });

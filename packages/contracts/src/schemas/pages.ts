@@ -4,6 +4,7 @@ import { PagePrimaryKeySchema } from './page-id.js';
 import {
   PageFreezeDetailFieldsSchema,
   PageFreezeSummaryFieldsSchema,
+  PageRevisionSchema,
 } from './page-baselines.js';
 import {
   AiPolicyFilterSchema,
@@ -143,6 +144,22 @@ export const PageSummarySchema = z.object({
   ...PageAiPolicyWorkerFieldsSchema.shape,
 });
 
+/**
+ * The content an editor's work is based on (#2175): the row's
+ * `content_revision` and the SHA-256 of `utf8(title) ‖ 0x00 ‖ utf8(bodyHtml)`
+ * of the title and body in the same reply. `GET /pages/:id` and a successful
+ * `PUT /pages/:id` answer it; the editor sends it back with its next save. A
+ * save is refused only when the revision moved AND the digest differs, so a
+ * label, icon or attachment write between read and save is not a conflict.
+ * It is an optimistic check and never authority. The revision is a decimal
+ * string: a 64-bit counter does not survive a JSON number.
+ */
+export const PageEditBaseSchema = z.object({
+  contentRevision: PageRevisionSchema,
+  contentDigest: z.string().regex(/^[a-f0-9]{64}$/, 'Expected a lowercase SHA-256 digest'),
+}).strict();
+export type PageEditBase = z.infer<typeof PageEditBaseSchema>;
+
 export const PageDetailSchema = PageSummarySchema.extend({
   bodyHtml: z.string(),
   renderedBodyHtml: z.string().nullable(),
@@ -178,6 +195,8 @@ export const PageDetailSchema = PageSummarySchema.extend({
     baselineId: true,
     frozenVersion: true,
   }).shape,
+  /** Describes `title` and `bodyHtml` of this reply (#2175). Absent on a server that predates it. */
+  editBase: PageEditBaseSchema.optional(),
   /** Article AI policy (#280): `aiPolicy`, `aiPolicyRevision`, `canChangeAiPolicy`, `aiPolicyActivation`. */
   ...PageAiPolicyDetailFieldsSchema.shape,
 });
@@ -212,6 +231,11 @@ export const UpdatePageSchema = z.object({
   title: z.string().min(1).max(500),
   bodyHtml: z.string(),
   version: z.number().int().positive().optional(),
+  /**
+   * The `editBase` the editor's content is based on (#2175). Absent keeps the
+   * version fence only, for clients and sessions that predate the field.
+   */
+  editBase: PageEditBaseSchema.optional(),
   visibility: PageVisibilityEnum.optional(),
   /**
    * Explicit article AI policy change applied in the same transaction as the
@@ -226,6 +250,20 @@ export const UpdatePageSchema = z.object({
   aiPolicy: AiPolicyInputSchema.optional(),
   expectedRevision: z.number().int().nonnegative().optional(),
 });
+
+/**
+ * Reply of a successful `PUT /api/pages/:id`. `editBase` describes the title
+ * and body the row holds after the write, which a Confluence save may have
+ * normalized; it is the base of the editor's next save (#2175).
+ */
+export const UpdatePageResponseSchema = z.object({
+  id: z.number().int(),
+  title: z.string(),
+  version: z.number().int().positive(),
+  source: PageSourceEnum,
+  editBase: PageEditBaseSchema.optional(),
+});
+export type UpdatePageResponse = z.infer<typeof UpdatePageResponseSchema>;
 
 /** True when `aiPolicy` and `expectedRevision` are both present or both absent. */
 export function isAiPolicyUpdatePaired(value: { aiPolicy?: unknown; expectedRevision?: unknown }): boolean {
