@@ -652,8 +652,9 @@ describe('rtfToText', () => {
   it('skips \\uc fallback units, across a wrapped line, until a brace ends them', () => {
     expect(rtfFromSource("{\\rtf1\\ansi\\ansicpg932\\uc2 \\u12354\\'82\\'a0\\u12356\\'82\\'a2}")).toBe('あい');
     expect(rtfFromSource('{\\rtf1\\uc3 \\u1055abcd}')).toBe('Пd');
-    // A source line break is not a fallback unit.
-    expect(rtfFromSource('{\\rtf1\\uc2 \\u1055\r\nabc}')).toBe('П\nc');
+    // A source line break is not a fallback unit, and writes nothing: a raw
+    // line break is not text (#2112).
+    expect(rtfFromSource('{\\rtf1\\uc2 \\u1055\r\nabc}')).toBe('Пc');
     expect(rtfFromSource('{\\rtf1\\uc2 {\\u1055}x}')).toBe('Пx');
   });
 
@@ -742,11 +743,84 @@ describe('rtfToText', () => {
     expect(rtfFromSource('{\\rtf1 a\\\rb}')).toBe('a\nb');
     // CRLF is one break, not two.
     expect(rtfFromSource('{\\rtf1 a\\\r\nb}')).toBe('a\nb');
-    // An escaped break followed by a raw source newline matches its \par twin.
-    expect(rtfFromSource('{\\rtf1 a\\\n\nb}')).toBe('a\n\nb');
+    // A raw source newline after an escaped break writes nothing (#2112), so it
+    // matches its \par twin.
+    expect(rtfFromSource('{\\rtf1 a\\\n\nb}')).toBe('a\nb');
     expect(rtfFromSource('{\\rtf1 a\\\n\nb}')).toBe(rtfFromSource('{\\rtf1 a\\par\nb}'));
     // Three or more still collapse to a blank line.
     expect(rtfFromSource('{\\rtf1 a\\\n\\\n\\\n\\\nb}')).toBe('a\n\nb');
+  });
+
+  describe('a raw CR or LF writes nothing (#2112)', () => {
+    const lineBreaks = [['LF', '\n'], ['CR', '\r'], ['CRLF', '\r\n']] as const;
+    // Each source is written with the line break under test; the text is the same for all three.
+    const states: Array<[string, (nl: string) => string, string]> = [
+      ['plain text', (nl) => `{\\rtf1 abc${nl}def}`, 'abcdef'],
+      ['plain text, space before the break', (nl) => `{\\rtf1 abc ${nl}def}`, 'abc def'],
+      ['plain text, space after the break', (nl) => `{\\rtf1 abc${nl} def}`, 'abc def'],
+      ['plain text, blank source line', (nl) => `{\\rtf1 abc${nl}${nl}def}`, 'abcdef'],
+      ['only breaks between words', (nl) => `{\\rtf1 one${nl}two${nl}three${nl}four}`, 'onetwothreefour'],
+      ['a control word it delimits', (nl) => `{\\rtf1 a\\b${nl}bc}`, 'abc'],
+      ['a control word, its space, then the break', (nl) => `{\\rtf1 a\\b ${nl}bc}`, 'abc'],
+      ['a control word, the break, then a space', (nl) => `{\\rtf1 a\\b${nl} bc}`, 'a bc'],
+      ['a control word with a parameter', (nl) => `{\\rtf1 a\\fs24${nl}bc}`, 'abc'],
+      ['\\par then a break', (nl) => `{\\rtf1 a\\par${nl}b}`, 'a\nb'],
+      ['\\par, a space, then a break', (nl) => `{\\rtf1 a\\par ${nl}b}`, 'a\nb'],
+      ['a break, then \\par', (nl) => `{\\rtf1 a${nl}\\par b}`, 'a\nb'],
+      ['\\line then a break', (nl) => `{\\rtf1 a\\line${nl}b}`, 'a\nb'],
+      ['\\tab then a break', (nl) => `{\\rtf1 a\\tab${nl}b}`, 'a\tb'],
+      ['after the control symbol \\~', (nl) => `{\\rtf1 a\\~${nl}b}`, 'a b'],
+      ['after the control symbol \\_', (nl) => `{\\rtf1 a\\_${nl}b}`, 'a-b'],
+      ['after an escaped brace', (nl) => `{\\rtf1 a\\}${nl}b}`, 'a}b'],
+      ['after an escaped backslash', (nl) => `{\\rtf1 a\\\\${nl}b}`, 'a\\b'],
+      ['after a finished \\\'hh run', (nl) => `{\\rtf1\\ansi caf\\'e9${nl}!}`, 'café!'],
+      ['inside a pending \\\'hh byte run', (nl) => `{\\rtf1\\ansi\\ansicpg932 \\'82${nl}\\'a0\\'81${nl}B}`, 'あ。'],
+      ['inside a \\ucN fallback, which it does not count', (nl) => `{\\rtf1\\uc2 \\u1055${nl}abc}`, 'Пc'],
+      ['a \\uc1 fallback after a break', (nl) => `{\\rtf1 \\u1055${nl}?b}`, 'Пb'],
+      ['a \\uc1 fallback, a break, a space', (nl) => `{\\rtf1 \\u1055${nl} b}`, 'Пb'],
+      ['a \\uc1 fallback, then a \\\'hh byte after a break', (nl) => `{\\rtf1\\ansi\\ansicpg1251 \\u1055${nl}\\'cfx}`, 'Пx'],
+      ['a \\uc2 fallback with units separated by a break', (nl) => `{\\rtf1\\uc2 \\u1055a${nl}bc}`, 'Пc'],
+      ['a \\uc1 fallback ended by \\par after a break', (nl) => `{\\rtf1 \\u1055${nl}\\par b}`, 'П\nb'],
+      ['a backslash and a line break', (nl) => `{\\rtf1 a\\${nl}b}`, 'a\nb'],
+      ['a backslash and a break, then a raw break', (nl) => `{\\rtf1 a\\${nl}${nl}b}`, 'a\nb'],
+      ['a raw break, then a backslash and a break', (nl) => `{\\rtf1 a${nl}\\${nl}b}`, 'a\nb'],
+      ['inside a skipped destination', (nl) => `{\\rtf1 a{\\fonttbl x${nl}y${nl}z}b}`, 'ab'],
+      ['inside a skipped ignorable destination', (nl) => `{\\rtf1 a{\\*\\x 1${nl}2}b}`, 'ab'],
+      ['after {', (nl) => `{\\rtf1 a{${nl}b}c}`, 'abc'],
+      ['before }', (nl) => `{\\rtf1 a{b${nl}}c}`, 'abc'],
+      ['after }', (nl) => `{\\rtf1 a{b}${nl}c}`, 'abc'],
+      ['between groups, with spaces in the text', (nl) => `{\\rtf1 {one }${nl}{two}${nl}{ three}}`, 'one two three'],
+      ['the text of the #2112 report', (nl) =>
+        `{\\rtf1\\ansi\\pard\\plain{${nl}Second paragraph with a }{{\\field{\\*\\fldinst HYPERLINK "https://example.com/x" }` +
+        `{\\fldrslt {\\ul${nl}fixture link}{}}}${nl} inside.}${nl}\\par}`,
+      'Second paragraph with a fixture link inside.'],
+    ];
+
+    describe.each(lineBreaks)('%s', (_name, nl) => {
+      it.each(states)('%s', (_state, source, expected) => {
+        expect(rtfFromSource(source(nl))).toBe(expected);
+      });
+    });
+
+    it('still breaks once for \\par, \\line and a backslash before a line break, with a raw break before or after', () => {
+      for (const nl of ['\n', '\r', '\r\n']) {
+        for (const source of [
+          `{\\rtf1 a\\par b}`, `{\\rtf1 a\\par${nl}b}`, `{\\rtf1 a${nl}\\par b}`,
+          `{\\rtf1 a\\line b}`, `{\\rtf1 a\\line${nl}b}`, `{\\rtf1 a${nl}\\line b}`,
+          `{\\rtf1 a\\${nl}b}`, `{\\rtf1 a${nl}\\${nl}b}`,
+        ]) {
+          expect(rtfFromSource(source)).toBe('a\nb');
+        }
+      }
+    });
+
+    it('still writes explicit line-break characters', () => {
+      expect(rtfFromSource("{\\rtf1 a\\'0d\\'0ab\\u13?\\u10?c}")).toBe('a\nb\nc');
+    });
+
+    it('reads \\binN data holding raw line breaks as data', () => {
+      expect(rtfFromSource('{\\rtf1 a\\bin4 \r\n\r\nb}')).toBe('ab');
+    });
   });
 
   it('extracts a TextEdit-shaped document the same with backslash-newline as with \\par (#1966)', () => {
@@ -915,11 +989,10 @@ describe('rtfToText', () => {
     });
 
     it.each(rawLineBreaks)('keeps a text box whose header wraps after \\* (%s)', (_name, nl) => {
-      // The group is kept, so its raw line breaks are body line breaks, as before.
-      const lineBreak = nl === '\r' ? '\r' : '\n';
-      for (const [header, count] of [[`{\\*${nl}\\shpinst`, 1], [`{${nl}\\*${nl}\\shpinst`, 2]] as const) {
+      // The group is kept; a raw line break in its header is not text (#2112).
+      for (const header of [`{\\*${nl}\\shpinst`, `{${nl}\\*${nl}\\shpinst`]) {
         const shape = `{\\shp${header}\\shpleft0{\\sp{\\sn shapeType}{\\sv 202}}{\\shptxt Box text}}}`;
-        expect(rtfFromSource(`{\\rtf1 A${shape}B}`)).toBe(`A${lineBreak.repeat(count)}Box textB`);
+        expect(rtfFromSource(`{\\rtf1 A${shape}B}`)).toBe('ABox textB');
       }
     });
 
@@ -928,8 +1001,8 @@ describe('rtfToText', () => {
       expect(rtfFromSource('{\\rtf1 A{\\* \\shptxt Box}B}')).toBe('AB');
       expect(rtfFromSource('{\\rtf1 A{\\*\\\nshptxt Box}B}')).toBe('AB');
       expect(rtfFromSource('{\\rtf1 A{\\*\n junk}B}')).toBe('AB');
-      // A plain group past a wrap keeps the plain rule.
-      expect(rtfFromSource('{\\rtf1 A{\n\\fonttbl{\\f0 Arial;}}{\n\\x plain}B}')).toBe('A\nplainB');
+      // A plain group past a wrap keeps the plain rule; the wrap writes nothing (#2112).
+      expect(rtfFromSource('{\\rtf1 A{\n\\fonttbl{\\f0 Arial;}}{\n\\x plain}B}')).toBe('AplainB');
     });
 
     it('reads wrapped group headers in linear time', () => {
@@ -994,11 +1067,10 @@ describe('rtfToText', () => {
         '{\\*\\bkmkstart wordmark}{\\rtlch\\fcs1 \\af31507 \\ltrch\\fcs0 \\insrsid1405817 Third paragraph ends}{\\*\\bkmkend wordmark}{\\rtlch\\fcs1 \\af31507 \\ltrch\\fcs0 \\insrsid1405817  the Word-shaped case.}{\\shp{\\*\\shpinst\\shpleft0\\shptop0\\shpright3600\\shpbottom1440\\shpbxcolumn\\shpbxignore\\shpbypara\\shpbyignore\\shpwr3\\shpwrk0\\shpz0\\shplid1026{\\sp{\\sn shapeType}{\\sv 202}}{\\sp{\\sn fFlipH}{\\sv 0}}{\\sp{\\sn lTxid}{\\sv 65536}}{\\shptxt \\ltrpar \\pard\\plain \\ltrpar\\ql {\\rtlch\\fcs1 \\af31507 \\ltrch\\fcs0 \\insrsid1405817 Box text of the Word-shaped case.\\par }}}{\\shprslt{\\*\\do\\dobxcolumn\\dobypara\\dodhgt8193\\dptxbx\\dptxlrtb{\\dptxbxtext\\pard\\plain {\\insrsid1405817 Box text of the Word-shaped case.\\par }}\\dpx0\\dpy0\\dpxsize3600\\dpysize1440}}}{\\rtlch\\fcs1 \\af31507 \\ltrch\\fcs0 \\insrsid1405817 \\par }',
         '{\\*\\themedata 504b030414000600}{\\*\\colorschememapping 3c3f786d6c}{\\*\\latentstyles\\lsdstimax376{\\lsdlockedexcept \\lsdqformat1 Normal;}}{\\*\\datastore 0105000002000000}}',
       ].join('\r\n');
+      // Source lines are joined with CR LF, which is not text (#2112).
       expect(rtfFromSource(word)).toBe([
         'First paragraph of the Word-shaped case.',
-        '',
         'Second paragraph with a fixture link inside.',
-        '',
         'Third paragraph ends the Word-shaped case.',
         'Box text of the Word-shaped case.',
       ].join('\n'));
@@ -1088,21 +1160,16 @@ describe('rtfToText', () => {
       expect(source).toContain('{\\shptxt');
 
       const { text } = await extractDocumentText(rtf, 'libreoffice-26.8.rtf');
-      // LibreOffice wraps source lines inside a paragraph, and the scanner
-      // keeps a raw source line break as a line break, so two paragraphs span
-      // three lines each.
+      // LibreOffice wraps source lines inside a paragraph; a raw source line
+      // break is not text (#2112), so each paragraph extracts on one line.
       expect(text).toBe([
         'First paragraph of the Compendiq LibreOffice fixture.',
         '',
-        'Second paragraph with a',
-        'fixture link',
-        'inside.',
+        'Second paragraph with a fixture link inside.',
         '',
         'Text box line of the LibreOffice fixture.',
         '',
-        'Third paragraph',
-        'ends',
-        'the LibreOffice fixture.',
+        'Third paragraph ends the LibreOffice fixture.',
       ].join('\n'));
       // The words of each paragraph, in order, and the text box once.
       expect(text.replace(/\s+/g, ' ')).toBe(
@@ -1135,18 +1202,13 @@ describe('rtfToText', () => {
       expect(source).toContain('{\\shptxt');
 
       const { text } = await extractDocumentText(rtf, 'libreoffice-26.8-from-docx.rtf');
-      // Raw source line breaks inside a paragraph are kept, as in the fixture above.
+      // Raw source line breaks inside a paragraph are not text (#2112), as in the fixture above.
       expect(text).toBe([
         'Opening paragraph of the Compendiq DOCX round trip.',
         '',
-        'Middle paragraph carrying a',
-        'round trip link',
-        'for readers.',
+        'Middle paragraph carrying a round trip link for readers.',
         '',
-        'Closing paragraph',
-        'marks',
-        'the DOCX round trip.',
-        '',
+        'Closing paragraph marks the DOCX round trip.',
         'Framed note of the DOCX round trip.',
       ].join('\n'));
       // The words of each paragraph, in order, and the text box once.

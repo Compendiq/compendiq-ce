@@ -763,7 +763,9 @@ fallback, `\'hh` bytes decode through `TextDecoder` in the `\ansicpgN` code page
 when absent or unsupported; 932/936/949/950 as double-byte runs, 949 as full Windows cp949, whose `C9`/`FE` rows decode to the private-use area U+E000–U+E0BB;
 per-font `\fcharsetN` is not read), `\binN` data is skipped (inside skipped groups too), a backslash followed by a line break (`\`+LF, CR or CRLF as
 one break, as TextEdit and `textutil` write every paragraph) is kept as a paragraph break like `\par`
-(silent in a skipped group), and malformed input never throws.
+(silent in a skipped group), a raw CR or LF without a backslash writes nothing (#2112: RTF ignores a
+line break except as a control-word delimiter, so a source line wrap never becomes a line break or a
+space; `\par`, `\line` and the backslash form still break), and malformed input never throws.
 Destination groups (#1967) drop whole with everything nested in them, under one decision table:
 an ignorable `{\*\name …}` group is **dropped** unless `name` is `shpinst` or `shptxt` (so bookmarks,
 `\fldinst` field codes such as `HYPERLINK "url"`, `\expandedcolortbl`, `\panose`, `\listtext`, rsid

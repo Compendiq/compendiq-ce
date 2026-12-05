@@ -1159,8 +1159,6 @@ const RTF_CONTROL_WORD = /\\([a-zA-Z]+)(-?\d+)? ?/y;
 const RTF_HEX_BYTE = /\\'[0-9a-fA-F]{2}/y;
 /** Plain text up to the next backslash, brace or source line break. */
 const RTF_TEXT_RUN = /[^\\{}\r\n]+/y;
-/** A run of source line breaks. */
-const RTF_LINE_BREAKS = /[\r\n]+/y;
 /** A raw byte outside ASCII: RTF escapes those, but some writers emit UTF-8. */
 const RTF_RAW_BYTE = /[\x80-\xff]/;
 
@@ -1259,10 +1257,16 @@ function isSkippedGroup(rtf: string, i: number): boolean {
  *   word this reader acts on (`\uN`, `\ucN`, `\ansicpgN`, `\par`, `\line`,
  *   `\pard`, `\tab`) can never be a fallback, so it ends the skip instead: a
  *   writer that left the fallback out keeps its next character or break.
+ * - A raw CR or LF (a source line wrap, #2112) writes nothing, in every state:
+ *   outside a skipped group as inside one, in a pending `\'hh` run (which it
+ *   does not flush) and in a `\ucN` fallback (where it is not counted). RTF
+ *   ignores a line break except that it can end a control word; `\par`,
+ *   `\line` and `\` plus a line break still break.
  * - `\'hh` bytes collect into one run, decoded in the `\ansicpgN` code page
  *   once other text is written, so double-byte pages decode. The character
  *   written right after the run joins it, because a trail byte may be written
- *   unescaped, and a source line break inside the run is ignored. Per-font
+ *   unescaped, and a raw line break inside the run is ignored (one instance of
+ *   the rule above). Per-font
  *   charsets (`\fcharsetN`) are not read: bytes in a font whose charset
  *   differs from the document's decode wrongly, and on a double-byte page a
  *   letter after such a byte can be swallowed as its trail byte.
@@ -1344,12 +1348,7 @@ function scanRtf(rtf: string): string {
     }
 
     if (char === '\r' || char === '\n') {
-      RTF_LINE_BREAKS.lastIndex = i;
-      RTF_LINE_BREAKS.test(rtf);
-      // Kept as line breaks, except inside a byte run, where a wrapped
-      // source line would split a double-byte character.
-      if (skippedDepth === 0 && bytes.length === 0) write(rtf.slice(i, RTF_LINE_BREAKS.lastIndex));
-      i = RTF_LINE_BREAKS.lastIndex;
+      i = skipRawLineBreaks(rtf, i);
       continue;
     }
 
