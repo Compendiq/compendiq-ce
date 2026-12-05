@@ -38,7 +38,7 @@ afterEach(() => {
   useAuthStore.getState().clearAuth();
 });
 
-function mount(failure: 'malformed JSON' | 'failed body read' | '409' | 'confluence_modified') {
+function mount(failure: 'malformed JSON' | 'failed body read' | 'failed octet-stream body read' | '409' | 'confluence_modified') {
   let page = PAGE;
   let failReads = false;
   const puts: Array<{ title: string; bodyHtml: string; version: number; editBase: typeof BASE }> = [];
@@ -59,7 +59,8 @@ function mount(failure: 'malformed JSON' | 'failed body read' | '409' | 'conflue
       }
       return new Response(new ReadableStream({
         start(controller) { controller.error(new TypeError('Body connection lost')); },
-      }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }), { status: 200, headers: { 'content-type': failure === 'failed octet-stream body read'
+        ? 'application/octet-stream' : 'application/json' } });
     }
     if (path === '/api/pages/42') {
       if (failReads) throw new TypeError('Detail unavailable');
@@ -88,7 +89,7 @@ function mount(failure: 'malformed JSON' | 'failed body read' | '409' | 'conflue
 }
 
 describe('DiagramPreview successful response confirmation (#2175)', () => {
-  it.each(['malformed JSON', 'failed body read'] as const)(
+  it.each(['malformed JSON', 'failed body read', 'failed octet-stream body read'] as const)(
     'keeps the diagram and sends no second PUT after a committed 200 with %s until a detail reseeds it',
     async (failure) => {
       const { client, puts, allowReads, stored } = mount(failure);

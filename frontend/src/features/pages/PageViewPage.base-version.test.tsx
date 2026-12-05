@@ -1042,9 +1042,45 @@ describe("PageViewPage ordinary Save carries the editing session's edit base (#2
       expect(await editableBody()).toHaveTextContent('B EDIT');
     });
 
-    it.each(['malformed JSON', 'failed body read'])(
-      'after a committed PUT answers 200 with %s, until explicitly reseeded',
-      async (failure) => {
+    it.each<[string, () => Response]>([
+      ['malformed JSON', () => new Response('{"version":', {
+        status: 200, headers: { 'content-type': 'application/json' },
+      })],
+      ['failed body read', () => new Response(new ReadableStream({
+        start(controller) { controller.error(new TypeError('Connection lost while reading body')); },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })],
+      ['failed octet-stream body read', () => new Response(new ReadableStream({
+        start(controller) { controller.error(new TypeError('Connection lost while reading binary body')); },
+      }), { status: 200, headers: { 'content-type': 'application/octet-stream' } })],
+      // A Blob is not a JSON save reply even when its bytes contain valid JSON.
+      ['a decoded octet-stream blob', () => new Response('{"version":2}', {
+        status: 200, headers: { 'content-type': 'application/octet-stream' },
+      })],
+      ['an empty octet-stream body', () => new Response(null, {
+        status: 200, headers: { 'content-type': 'application/octet-stream' },
+      })],
+      ['an empty JSON body', () => new Response('', {
+        status: 200, headers: { 'content-type': 'application/json' },
+      })],
+      ['JSON null', () => json(null)],
+      ['a JSON array', () => json([])],
+      ['a JSON string', () => json('{"version":2}')],
+      ['plain text', () => new Response('saved', {
+        status: 200, headers: { 'content-type': 'text/plain' },
+      })],
+      ['an unreadable HTML body', () => new Response(new ReadableStream({
+        start(controller) { controller.error(new TypeError('HTML body connection lost')); },
+      }), { status: 200, headers: { 'content-type': 'text/html' } })],
+      ['no content type', () => new Response(new TextEncoder().encode('{"version":2}'), { status: 200 })],
+      ['no body (HTTP 204)', () => new Response(null, {
+        status: 204, headers: { 'content-type': 'application/json' },
+      })],
+      ['no body (HTTP 205)', () => new Response(null, {
+        status: 205, headers: { 'content-type': 'application/octet-stream' },
+      })],
+    ])(
+      'after a committed PUT answers 2xx with %s, until explicitly reseeded',
+      async (_failure, response) => {
         const { client } = renderPage();
         await startEditing();
         await typeText('COMMITTED DRAFT');
@@ -1054,12 +1090,7 @@ describe("PageViewPage ordinary Save carries the editing session's edit base (#2
           // Commit first; only the successful HTTP response is broken.
           const submitted = puts[0]!;
           remoteSave(submitted.bodyHtml, { title: submitted.title });
-          if (failure === 'malformed JSON') {
-            return new Response('{"version":', { status: 200, headers: { 'content-type': 'application/json' } });
-          }
-          return new Response(new ReadableStream({
-            start(controller) { controller.error(new TypeError('Connection lost while reading body')); },
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
+          return response();
         };
         await clickSave();
         await waitForPuts(1);
