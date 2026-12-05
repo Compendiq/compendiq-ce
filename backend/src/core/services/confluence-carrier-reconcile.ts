@@ -1037,14 +1037,31 @@ function treeItem(start: ChildNode | null, work: Work): { text: string | null; n
   return { text: null, node, next: node === null ? null : node.nextSibling };
 }
 
-/** The same element identity (namespace and local name) and the same attributes: identity and value, any order. */
+/**
+ * The same element identity (namespace and local name) and the same attributes: identity and value, any order.
+ * The attributes of `b` are indexed once by namespace and local name, so no attribute list is searched once per
+ * attribute. An index entry is charged its name, a lookup its name and the value it compares.
+ */
 function sameElement(a: Element, b: Element, work: Work): boolean {
   if (a.namespaceURI !== b.namespaceURI || a.localName !== b.localName) return false;
-  if (a.attributes.length !== b.attributes.length) return false;
-  for (const attribute of a.attributes) {
+  const attributesA = a.attributes;
+  const attributesB = b.attributes;
+  if (attributesA.length !== attributesB.length) return false;
+  if (attributesA.length === 0) return true;
+  const index = new Map<string | null, Map<string, string>>();
+  for (const attribute of attributesB) {
+    work.charge(attribute.localName.length + 1);
+    let names = index.get(attribute.namespaceURI);
+    if (names === undefined) {
+      names = new Map();
+      index.set(attribute.namespaceURI, names);
+    }
+    names.set(attribute.localName, attribute.value);
+  }
+  for (const attribute of attributesA) {
     work.charge(attribute.localName.length + attribute.value.length + 1);
     // An element holds an attribute identity at most once, so equal counts and this make the sets equal.
-    if (b.getAttributeNS(attribute.namespaceURI, attribute.localName) !== attribute.value) return false;
+    if (index.get(attribute.namespaceURI)?.get(attribute.localName) !== attribute.value) return false;
   }
   return true;
 }

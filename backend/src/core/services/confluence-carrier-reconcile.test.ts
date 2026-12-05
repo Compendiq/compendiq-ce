@@ -1593,5 +1593,84 @@ describe('requireExplainedTarget: the whole target must be explained (#2146)', (
       expect(same(long, long)).toBe(true);
       expect(_sameTreeForTest(body(long), body(long), 5_000)).toBe('bound');
     });
+
+    describe('an element with many attributes (review C02)', () => {
+      const COUNT = 2_000;
+      /** Names of one length, so the charge is a closed form. */
+      const names = Array.from({ length: COUNT }, (_, index) => `data-n${String(index).padStart(4, '0')}`);
+      const NAME_LENGTH = names[0]!.length;
+      const paragraph = (order: readonly string[]): string => `<p ${order.map((name) => `${name}="v"`).join(' ')}></p>`;
+      /** The element itself, one index entry (name + 1) and one lookup (name + value + 1) per attribute. */
+      const charge = (count: number, nameLength: number, valueLength: number): number =>
+        1 + count * (nameLength + 1) + count * (nameLength + valueLength + 1);
+      /** Every call that searches an element's attribute list for one name. */
+      function attributeSearches(tree: HTMLElement) {
+        const view = tree.ownerDocument.defaultView!;
+        return [
+          vi.spyOn(view.Element.prototype, 'getAttribute'),
+          vi.spyOn(view.Element.prototype, 'getAttributeNS'),
+          vi.spyOn(view.Element.prototype, 'getAttributeNode'),
+          vi.spyOn(view.Element.prototype, 'getAttributeNodeNS'),
+          vi.spyOn(view.Element.prototype, 'hasAttribute'),
+          vi.spyOn(view.Element.prototype, 'hasAttributeNS'),
+          vi.spyOn(view.NamedNodeMap.prototype, 'getNamedItem'),
+          vi.spyOn(view.NamedNodeMap.prototype, 'getNamedItemNS'),
+        ];
+      }
+
+      it.each([
+        ['the same order', names],
+        ['the reverse order', [...names].reverse()],
+      ])('charges work linear in their number in %s and searches neither attribute list by name', (_order, order) => {
+        const a = body(paragraph(names));
+        const b = body(paragraph(order));
+        const searches = [...attributeSearches(a), ...attributeSearches(b)];
+        const exact = charge(COUNT, NAME_LENGTH, 1);
+
+        expect(_sameTreeForTest(a, b, exact)).toBe(true);
+        expect(_sameTreeForTest(a, b, exact - 1)).toBe('bound');
+        for (const search of searches) expect(search).not.toHaveBeenCalled();
+      });
+
+      it('finds one differing value, one renamed attribute and one emptied value among them', () => {
+        const other = (index: number, attribute: string): string => {
+          const list = names.map((name) => `${name}="v"`);
+          list[index] = attribute;
+          return `<p ${list.join(' ')}></p>`;
+        };
+        expect(same(paragraph(names), other(COUNT - 1, `${names[COUNT - 1]}="w"`))).toBe(false);
+        expect(same(paragraph(names), other(0, 'data-other="v"'))).toBe(false);
+        expect(same(paragraph(names), other(COUNT / 2, `${names[COUNT / 2]}=""`))).toBe(false);
+      });
+
+      it('keeps the same local names of two namespaces apart, in any order, at the same linear charge', () => {
+        const ONE = 'urn:compendiq:test:one';
+        const TWO = 'urn:compendiq:test:two';
+        const local = names.slice(0, COUNT / 2);
+        /** `groups` in order: every local name once per namespace, with that namespace's value. */
+        const tree = (...groups: Array<readonly [namespace: string | null, value: string]>): HTMLElement => {
+          const root = body('<p></p>');
+          const element = root.firstElementChild!;
+          for (const [namespace, value] of groups) {
+            for (const name of local) element.setAttributeNS(namespace, namespace === null ? name : `x:${name}`, value);
+          }
+          return root;
+        };
+        const a = tree([ONE, 'one'], [TWO, 'two']);
+        expect(a.firstElementChild!.attributes).toHaveLength(COUNT);
+        expect(a.firstElementChild!.attributes[0]!.localName).toBe(local[0]);
+        const reordered = tree([TWO, 'two'], [ONE, 'one']);
+        const searches = [...attributeSearches(a), ...attributeSearches(reordered)];
+        const exact = charge(COUNT, NAME_LENGTH, 3);
+
+        expect(_sameTreeForTest(a, reordered, exact)).toBe(true);
+        expect(_sameTreeForTest(a, reordered, exact - 1)).toBe('bound');
+        // The values of the two namespaces exchanged, one namespace replaced, and one replaced by no namespace.
+        expect(_sameTreeForTest(a, tree([ONE, 'two'], [TWO, 'one']), 1_000_000)).toBe(false);
+        expect(_sameTreeForTest(a, tree([ONE, 'one'], ['urn:compendiq:test:three', 'two']), 1_000_000)).toBe(false);
+        expect(_sameTreeForTest(a, tree([ONE, 'one'], [null, 'two']), 1_000_000)).toBe(false);
+        for (const search of searches) expect(search).not.toHaveBeenCalled();
+      });
+    });
   });
 });
