@@ -3,7 +3,10 @@ import { render, screen, fireEvent, waitFor, act, within } from '@testing-librar
 import { MemoryRouter } from 'react-router-dom';
 import { LazyMotion, domAnimation } from 'framer-motion';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { toast } from 'sonner';
+import type { RestoreCarrierWarning } from '@compendiq/contracts';
 import { VersionHistory } from './VersionHistory';
+import { restoreCarrierWarningText } from './restore-carrier-warning';
 import { useAuthStore } from '../../stores/auth-store';
 
 // #1623: the panel reads `confluenceEnabled` off the ['settings'] query, so the
@@ -1274,5 +1277,119 @@ describe('VersionHistory', () => {
     fireEvent.click(screen.getAllByTitle('Preview version')[1]!);
     await screen.findByText('Version 2 Preview · Local');
     expect(screen.queryByTitle('Restore this version')).not.toBeInTheDocument();
+  });
+});
+
+// #2146: a restore sent to Confluence may be missing details Confluence held for that version.
+describe('VersionHistory restore warning (#2146)', () => {
+  beforeEach(() => {
+    settingsRef.current = { confluenceUrl: 'https://confluence.example.com', confluenceEnabled: true };
+    useAuthStore.getState().setAuth('test-token', { id: '1', username: 'testuser', role: 'user' });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    useAuthStore.getState().clearAuth();
+  });
+
+  async function restoreWith(carrierWarning: unknown) {
+    const success = vi.spyOn(toast, 'success').mockImplementation(() => 'toast');
+    const warning = vi.spyOn(toast, 'warning').mockImplementation(() => 'toast');
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (!url.includes('/restore')) return Promise.resolve(mockVersionsResponse());
+      return Promise.resolve(new Response(
+        JSON.stringify({
+          id: 1, title: 'Page v2', version: 4, restoredFrom: 2, source: 'confluence', pushedToConfluence: true,
+          ...(carrierWarning === undefined ? {} : { carrierWarning }),
+        }),
+        { headers: { 'Content-Type': 'application/json' } },
+      ));
+    });
+    render(<VersionHistory pageId="page-1" model="qwen3.5" />, { wrapper: createWrapper() });
+    fireEvent.click(screen.getByText('History'));
+    await waitFor(() => expect(screen.getByText('v2')).toBeInTheDocument());
+    fireEvent.click(screen.getAllByTitle('Restore this version')[0]!);
+    fireEvent.click(await screen.findByTestId('confirm-dialog-confirm'));
+    await waitFor(() => expect(success.mock.calls.length + warning.mock.calls.length).toBe(1));
+    return { success, warning };
+  }
+
+  const HEADLINE = 'Restored v2 as v4 (pushed to Confluence).';
+
+  it('keeps the plain success toast when the reply carries no warning', async () => {
+    const { success, warning } = await restoreWith(undefined);
+    expect(success.mock.calls).toEqual([[HEADLINE]]);
+    expect(warning).not.toHaveBeenCalled();
+  });
+
+  it('shows one warning toast that still states the restore result, and names what was left out with its count', async () => {
+    const { success, warning } = await restoreWith({
+      status: 'partial', reason: 'unmatched', details: [{ kind: 'link', count: 2 }, { kind: 'macro.code', count: 1 }],
+    });
+    expect(success).not.toHaveBeenCalled();
+    expect(warning.mock.calls).toEqual([[HEADLINE, {
+      description: 'Some details Confluence holds for this version could not be matched to it and were left as saved: '
+        + 'link targets (2), code block titles and options (1). Check them in Confluence.',
+      duration: 20_000,
+      closeButton: true,
+      classNames: { description: 'text-foreground!' },
+    }]]);
+  });
+
+  it('claims no kind and no count when the version could not be checked', async () => {
+    const { success, warning } = await restoreWith({ status: 'unverified', reason: 'no_provenance', details: [] });
+    expect(success).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledTimes(1);
+    const [headline, options] = warning.mock.calls[0]!;
+    expect(headline).toBe(HEADLINE);
+    const description = String((options as { description: string }).description);
+    expect(description).toBe(
+      'This version was saved without a record of its Confluence source, so it could not be checked. '
+      + 'It was restored exactly as saved. If an older sync left out macro options, emoticons or link targets, '
+      + 'they are missing; compare the page in Confluence.',
+    );
+    expect(description).not.toMatch(/\d/);
+  });
+
+  it('still shows one honest toast for a reason or a kind a newer backend sends', async () => {
+    const unknownReason = await restoreWith({ status: 'unverified', reason: 'checked_elsewhere', details: [] });
+    expect(String((unknownReason.warning.mock.calls[0]![1] as { description: string }).description))
+      .toMatch(/^This version could not be checked against Confluence\. It was restored exactly as saved\./);
+  });
+});
+
+describe('restoreCarrierWarningText (#2146)', () => {
+  it.each([
+    ['no_provenance', 'saved without a record of its Confluence source'],
+    ['provenance_mismatch', 'differs from what Confluence holds for it'],
+    ['evidence_unavailable', 'could not be read'],
+    ['evidence_unreadable', 'could not be used to check it'],
+    ['too_large', 'too large to check'],
+    ['unsupported_content', 'draw.io diagram'],
+  ] as const)('gives %s its own first sentence and the same consequence, without a number', (reason, phrase) => {
+    const text = restoreCarrierWarningText({ status: 'unverified', reason, details: [] });
+    expect(text).toContain(phrase);
+    expect(text).toContain('It was restored exactly as saved.');
+    expect(text).not.toMatch(/\d/);
+  });
+
+  it('names every kind in the user’s words, in the order given', () => {
+    const warning: RestoreCarrierWarning = {
+      status: 'partial',
+      reason: 'unmatched',
+      details: [
+        { kind: 'macro.code', count: 1 }, { kind: 'macro.status', count: 2 }, { kind: 'macro.toc', count: 3 },
+        { kind: 'link', count: 4 }, { kind: 'emoticon', count: 5 },
+      ],
+    };
+    expect(restoreCarrierWarningText(warning)).toContain(
+      'code block titles and options (1), status options (2), table of contents options (3), link targets (4), emoticons (5).',
+    );
+  });
+
+  it('counts a kind it does not know under a plain name instead of dropping it', () => {
+    const warning = { status: 'partial', reason: 'unmatched', details: [{ kind: 'macro.panel', count: 2 }] } as unknown as RestoreCarrierWarning;
+    expect(restoreCarrierWarningText(warning)).toContain('other details (2)');
   });
 });
