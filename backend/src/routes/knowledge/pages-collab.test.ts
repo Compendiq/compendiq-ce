@@ -1020,6 +1020,89 @@ describe.skipIf(!canRun)('live transport heartbeat (#2168)', () => {
     await Promise.all(received);
   }
 
+  async function joinedTransport() {
+    const { pageId, open } = await fixture();
+    const peer = await open(false);
+    await syncPeer(peer);
+    const server = getDefaultCollabRuntime()!.getRoom(pageId)!.sockets.values().next().value!.ws;
+    return { peer, server };
+  }
+
+  // Deliver one real ping but let the test decide when its write callback
+  // fires. No socket buffers or unrelated peers need to be stalled.
+  function holdWriteCompletion(server: NodeWs) {
+    const send = server.ping.bind(server);
+    const completion = Promise.withResolvers<(error?: Error) => void>();
+    const writes = vi.spyOn(server, 'ping').mockImplementationOnce((data, mask, cb) => {
+      if (!cb) throw new Error('missing live ping callback');
+      completion.resolve(cb as (error?: Error) => void); // ws passes no error on success.
+      send(data, mask);
+    });
+    onTestFinished(() => { writes.mockRestore(); });
+    return { writes, completion: completion.promise };
+  }
+
+  it('leaves the first pending interval open, then closes on the second despite a pong; late success cannot rearm', async () => {
+    const { peer, server } = await joinedTransport();
+    const { writes, completion } = holdWriteCompletion(server);
+    await nextProbes(peer);
+    const complete = await completion;
+    vi.advanceTimersByTime(COLLAB_PING_INTERVAL_MS);
+    peer.pong();
+    await syncPeer(peer);
+    vi.advanceTimersByTime(COLLAB_PING_INTERVAL_MS - 1);
+    await syncPeer(peer);
+    expect(writes).toHaveBeenCalledTimes(1);
+    const closed = once(peer, 'close', { signal: AbortSignal.timeout(5_000) });
+    vi.advanceTimersByTime(1);
+    expect(await closed).toEqual([1006, Buffer.alloc(0)]);
+    const timers = vi.getTimerCount();
+    complete();
+    expect(vi.getTimerCount()).toBe(timers);
+    vi.advanceTimersByTime(3 * COLLAB_PING_INTERVAL_MS);
+    expect(writes).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])('grants delayed success a full reply interval (pong during write: %s)', async (answered) => {
+    const { peer, server } = await joinedTransport();
+    await nextProbes(peer); // One unanswered probe already.
+    const { completion } = holdWriteCompletion(server);
+    await nextProbes(peer);
+    vi.advanceTimersByTime(2 * COLLAB_PING_INTERVAL_MS - 1);
+    if (answered) {
+      peer.pong();
+      await syncPeer(peer);
+    }
+    (await completion)();
+    if (answered) {
+      // The pong cleared the earlier miss and answered the in-flight probe.
+      await nextProbes(peer);
+      await nextProbes(peer);
+    }
+    vi.advanceTimersByTime(COLLAB_PING_INTERVAL_MS - 1);
+    await syncPeer(peer);
+    const closed = once(peer, 'close', { signal: AbortSignal.timeout(5_000) });
+    vi.advanceTimersByTime(1);
+    expect(await closed).toEqual([1006, Buffer.alloc(0)]);
+  });
+
+  it.each(['callback error', 'synchronous throw'])('ends a failed post-attach write immediately: %s', async (failure) => {
+    const { peer, server } = await joinedTransport();
+    const error = new Error('test write failed');
+    const closed = once(peer, 'close', { signal: AbortSignal.timeout(5_000) });
+    if (failure === 'callback error') {
+      const { completion } = holdWriteCompletion(server);
+      await nextProbes(peer);
+      peer.pong();
+      await syncPeer(peer);
+      (await completion)(error);
+    } else {
+      vi.spyOn(server, 'ping').mockImplementationOnce(() => { throw error; });
+      vi.advanceTimersByTime(COLLAB_PING_INTERVAL_MS);
+    }
+    expect(await closed).toEqual([1006, Buffer.alloc(0)]); // No further tick or retry.
+  });
+
   it('evicts only the silent peer; the responding writer still syncs, renews membership and excludes writes', async () => {
     const { pageId, open } = await fixture();
     const healthy = await open(true);

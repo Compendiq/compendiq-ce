@@ -1265,9 +1265,12 @@ Subscribe (and queue) **before** the BYTEA load. Pub/sub does not replay.
 refreshed on pings (15 s), pongs and inbound frames. Yjs state is not
 stored in Redis. Pings sent before `attachSocket` returns do not count
 against a slow join, including while `goLive` has gated the frame chain.
-After handoff, each successfully written ping gets a full interval for a
-reply. Any pong resets that socket's count. After two unanswered probes the
-gateway terminates only that transport instead of sending a third ping.
+After handoff, only one ping write can be pending per socket. If it fails
+or is still pending two intervals after dispatch, the gateway terminates
+that transport. A pong does not extend this write deadline. A successful
+write gets a full interval from completion for its reply, even if delayed.
+Any pong resets the unanswered count. After two unanswered, successfully
+written probes the gateway disconnects the peer rather than sending a third.
 This is a transport disconnect, not a permission refusal: normal reconnect
 and detach apply, and a responding sibling keeps its membership.
 

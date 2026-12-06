@@ -161,6 +161,10 @@ LIMIT 10;
 
 Use the repository-local Lighthouse CI with the locked dependencies. Reports
 are written to `.lighthouseci/reports/` (ignored by Git), not published.
+All three targets (`/`, `/ai`, `/settings`) are visited anonymously. They
+redirect to sign-in, so all three reports score the sign-in page, not the
+authenticated workflows. Keep credentials out of Lighthouse configuration
+and reports; use signed-in Playwright tests for those workflows.
 
 ```bash
 # Install the locked workspace dependencies from the repository root
