@@ -120,8 +120,7 @@ function remedyFor(item: BodyTextBackfillPageOutcome): ReactNode {
           </span>{' '}
           Version retention is not per page:{' '}
           <code className="font-mono">RETENTION_VERSIONS_MAX</code> and, on Community Edition, the age window{' '}
-          <code className="font-mono">page_versions_retention_days</code> each apply to the whole installation, so
-          lowering either removes older versions of every page. After retention has run, the next pass checks this
+          <code className="font-mono">page_versions_retention_days</code>. These settings apply to the whole installation. Lowering either can remove eligible versions on other pages, not just this one. After retention has run, the next pass checks this
           page again.
         </>
       );

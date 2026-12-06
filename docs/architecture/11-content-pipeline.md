@@ -1851,8 +1851,8 @@ transaction takes it) is left to the next sweep. The page is
 then repaired whole if its eligible copies are inside both limits and no
 other reason applies; otherwise it is listed again with the reason found
 then. What this does not reach: the count and the window are each one value
-for the whole installation, so lowering either removes older versions of
-every page, and a page whose eligible copies are over a limit at the values
+for the whole installation, so lowering either can remove eligible versions
+on other pages, not just this one, and a page whose eligible copies are over a limit at the values
 in force (under the default count: over the byte limit with at most 52
 eligible copies) has no per-page remedy. It stays listed, and the state
 short of `done`, until its history shrinks.

@@ -523,7 +523,7 @@ describe('list rows (T4.4)', () => {
       'Checking stopped at 201 affected copies and 3.1 MiB of corrected text (limits: 200 copies, 64 MiB). Copies after that point were not checked.',
     );
     expect(remedy).toHaveTextContent(
-      'Version retention is not per page: RETENTION_VERSIONS_MAX and, on Community Edition, the age window page_versions_retention_days each apply to the whole installation, so lowering either removes older versions of every page.',
+      'Version retention is not per page: RETENTION_VERSIONS_MAX and, on Community Edition, the age window page_versions_retention_days. These settings apply to the whole installation. Lowering either can remove eligible versions on other pages, not just this one.',
     );
     expect(remedy).toHaveTextContent('the next pass checks this page again');
   });
