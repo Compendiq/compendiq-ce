@@ -2,10 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
-import { toast } from 'sonner';
 import { UserMenu } from './UserMenu';
 
-const mockLogoutApi = vi.fn().mockResolvedValue(undefined);
+const mockRequestSignOut = vi.fn();
 const mockApiFetch = vi.fn();
 const mockNavigate = vi.fn();
 
@@ -36,15 +35,16 @@ vi.mock('../../../stores/keyboard-shortcuts-store', () => ({
     }),
 }));
 
+// The sign-out request, its refusal and the notice that shows it live in the
+// sign-out store (#2182); the menu only hands it the confirmed account.
+vi.mock('../../../stores/sign-out-incomplete-store', () => ({
+  requestSignOut: (...args: unknown[]) => mockRequestSignOut(...args),
+}));
+
 vi.mock('../../lib/api', () => ({
-  logoutApi: (...args: unknown[]) => mockLogoutApi(...args),
   // #1402: "Getting Started Guide" reopens the checklist through
   // `PUT /settings`. Network boundary only.
   apiFetch: (...args: unknown[]) => mockApiFetch(...args),
-}));
-
-vi.mock('sonner', () => ({
-  toast: { success: vi.fn(), error: vi.fn() },
 }));
 
 function renderUserMenu() {
@@ -63,30 +63,9 @@ function renderUserMenu() {
   return { ...result, rerenderMenu: () => result.rerender(tree()) };
 }
 
-/** Opens the menu, chooses Sign out and confirms it. */
-async function confirmSignOut() {
-  const trigger = screen.getByRole('button');
-  fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
-  await vi.waitFor(() => {
-    expect(trigger).toHaveAttribute('data-state', 'open');
-  });
-  fireEvent.click(screen.getByText('Sign out'));
-  await screen.findByTestId('confirm-dialog');
-  fireEvent.click(screen.getByTestId('confirm-dialog-confirm'));
-}
-
-/** Clicks the Retry action of the first error toast. */
-function clickToastRetry() {
-  const action = vi.mocked(toast.error).mock.calls[0]![1]?.action;
-  if (!action || typeof action !== 'object' || !('onClick' in action)) throw new Error('toast offers no retry');
-  // The handler ignores its click event.
-  const click = new MouseEvent('click') as unknown as Parameters<typeof action.onClick>[0];
-  action.onClick(click);
-}
-
 describe('UserMenu', () => {
   beforeEach(() => {
-    mockLogoutApi.mockClear();
+    mockRequestSignOut.mockClear();
     mockApiFetch.mockReset();
     mockApiFetch.mockResolvedValue({});
     mockNavigate.mockClear();
@@ -213,7 +192,8 @@ describe('UserMenu', () => {
     });
   });
 
-  it('asks before signing out, and only then calls logoutApi', async () => {
+  it('asks before signing out, and only then hands the confirmed account to the sign-out store', async () => {
+    mockUser = { id: 'user-a', username: 'testuser' };
     renderUserMenu();
     const trigger = screen.getByRole('button');
     fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
@@ -223,67 +203,21 @@ describe('UserMenu', () => {
     });
 
     fireEvent.click(screen.getByText('Sign out'));
-    expect(mockLogoutApi).not.toHaveBeenCalled();
+    expect(mockRequestSignOut).not.toHaveBeenCalled();
 
     const dialog = await screen.findByTestId('confirm-dialog');
     expect(dialog).toHaveTextContent('Sign out?');
     fireEvent.click(screen.getByTestId('confirm-dialog-confirm'));
 
     await vi.waitFor(() => {
-      expect(mockLogoutApi).toHaveBeenCalled();
+      expect(mockRequestSignOut).toHaveBeenCalledTimes(1);
     });
+    expect(mockRequestSignOut).toHaveBeenCalledWith('user-a');
   });
 
-  it('tells the user sign-out did not complete and retries from the toast for the same account', async () => {
-    vi.mocked(toast.error).mockClear();
-    mockUser = { id: 'user-a', username: 'testuser' };
-    mockLogoutApi
-      .mockRejectedValueOnce(new Error('Sign-out did not complete. Please try again.'))
-      .mockResolvedValueOnce('signed_out');
+  it('marks its trigger so the notice can hand focus back to it', () => {
     renderUserMenu();
-    await confirmSignOut();
-
-    await vi.waitFor(() => {
-      expect(toast.error).toHaveBeenCalledWith(
-        'Sign-out did not complete. Please try again.',
-        expect.objectContaining({ action: expect.objectContaining({ label: 'Retry' }) }),
-      );
-    });
-    clickToastRetry();
-
-    await vi.waitFor(() => {
-      expect(mockLogoutApi).toHaveBeenCalledTimes(2);
-    });
-    expect(mockLogoutApi.mock.calls).toEqual([['user-a'], ['user-a']]);
-    expect(toast.error).toHaveBeenCalledTimes(1);
-  });
-
-  // #2154: the refusal's Retry stays bound to the account that confirmed. If
-  // another account reached the tab meanwhile, the Retry still names the
-  // first one, so logoutApi sends and clears nothing for the account shown.
-  it("binds the toast's Retry to the account that confirmed, not to an account that reached the tab later", async () => {
-    vi.mocked(toast.error).mockClear();
-    mockUser = { id: 'user-a', username: 'alice' };
-    mockLogoutApi
-      .mockRejectedValueOnce(new Error('Sign-out did not complete. Please try again.'))
-      .mockResolvedValueOnce('account_changed');
-    const { rerenderMenu } = renderUserMenu();
-    await confirmSignOut();
-    await vi.waitFor(() => {
-      expect(toast.error).toHaveBeenCalledTimes(1);
-    });
-
-    mockUser = { id: 'user-b', username: 'bob' };
-    rerenderMenu();
-    expect(screen.getByRole('button', { name: 'bob menu' })).toBeInTheDocument();
-    clickToastRetry();
-
-    await vi.waitFor(() => {
-      expect(mockLogoutApi).toHaveBeenCalledTimes(2);
-    });
-    expect(mockLogoutApi.mock.calls).toEqual([['user-a'], ['user-a']]);
-    // A void attempt is not a failure: no second toast.
-    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'testuser menu' })).toHaveAttribute('data-session-menu-trigger');
   });
 
   it('does not sign out when the confirm is cancelled', async () => {
@@ -296,7 +230,7 @@ describe('UserMenu', () => {
     fireEvent.click(screen.getByText('Sign out'));
     await screen.findByTestId('confirm-dialog');
     fireEvent.click(screen.getByTestId('confirm-dialog-cancel'));
-    expect(mockLogoutApi).not.toHaveBeenCalled();
+    expect(mockRequestSignOut).not.toHaveBeenCalled();
   });
 
   // /admin/analytics is mounted at App.tsx:165 but no UI links to it.
