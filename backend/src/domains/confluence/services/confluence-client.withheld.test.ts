@@ -16,7 +16,7 @@ vi.mock('../../../core/utils/logger.js', () => {
 import { logger } from '../../../core/utils/logger.js';
 import { SsrfError } from '../../../core/utils/ssrf-guard.js';
 import { ConfluenceClient, isTransientError } from './confluence-client.js';
-import { resetRateLimiter, setRateLimit } from './confluence-rate-limiter.js';
+import { getRateLimit, resetRateLimiter, setRateLimit } from './confluence-rate-limiter.js';
 import { ConfluenceRedirectError, withoutDriverText } from './confluence-withheld-error.js';
 
 /** Stands in every reply below for a value a restore recovered from the evidence and sent. */
@@ -404,8 +404,10 @@ describe('ConfluenceClient: the requests of a restore follow no redirect (#2146)
         received.push({ server, method: request.method ?? '', path, body: Buffer.concat(chunks).toString('utf8') });
         const redirect = server === 'A' ? /^\/rest\/api\/content\/r(\d{3})([xs])(?:\?|$)/.exec(path) : null;
         if (!redirect) {
-          response.writeHead(200, { 'content-type': 'application/json' });
-          response.end(landed);
+          // `s<status>` answers that status; every other resource answers the landed page.
+          const plain = /^\/rest\/api\/content\/s(\d{3})(?:\?|$)/.exec(path);
+          response.writeHead(plain ? Number(plain[1]) : 200, { 'content-type': 'application/json' });
+          response.end(plain ? JSON.stringify({ message: MARKER }) : landed);
           return;
         }
         const location = `${redirect[2] === 'x' ? bUrl : ''}/rest/api/content/landed?from=${MARKER}`;
@@ -477,19 +479,67 @@ describe('ConfluenceClient: the requests of a restore follow no redirect (#2146)
       it.each([
         ['the withheld connection', true],
         ['the ordinary connection', false],
-      ] as const)('the evidence read on %s answers http_error, and the target receives nothing', async (_name, withheld) => {
+      ] as const)('the evidence read on %s answers redirect, and the target receives nothing', async (_name, withheld) => {
         const id = redirecting(status, target);
         const client = new ConfluenceClient(aUrl, 'pat');
 
         const evidence = await (withheld ? client.withResponseTextWithheld() : client)
           .readStorageEvidence(id, 3, { current: false, maxStorageUnits: 1_000 });
 
-        expect(evidence).toEqual({ class: 'http_error' });
+        expect(evidence).toEqual({ class: 'redirect' });
         expect(received.map((request) => [request.server, request.method, request.path.split('?')[0]]))
           .toEqual([['A', 'GET', `/rest/api/content/${id}`]]);
         expect(loggedLines()).toEqual([]);
       });
+
+      it.each([
+        ['the withheld connection', true],
+        ['the ordinary connection', false],
+      ] as const)('the probe on %s answers that the address redirects, and the target receives nothing', async (_name, withheld) => {
+        const id = redirecting(status, target);
+        const client = new ConfluenceClient(aUrl, 'pat');
+
+        const redirected = await (withheld ? client.withResponseTextWithheld() : client).answersWithRedirect(id);
+
+        expect(redirected).toBe(true);
+        // One GET of the resource the PUT goes to, without an expansion; nothing is logged.
+        expect(received.map((request) => [request.server, request.method, request.path])).toEqual([['A', 'GET', `/rest/api/content/${id}`]]);
+        expect(loggedLines()).toEqual([]);
+      });
     });
+  });
+
+  it.each([200, 401, 403, 404, 429, 500, 503])('the probe answers false for a %i, after one request and without a line', async (status) => {
+    const client = new ConfluenceClient(aUrl, 'pat').withResponseTextWithheld();
+
+    await expect(client.answersWithRedirect(status === 200 ? 'landed' : `s${status}`)).resolves.toBe(false);
+
+    // Not retried, whatever the status; the body, which holds the marker, is never read.
+    expect(received).toHaveLength(1);
+    expect(loggedLines()).toEqual([]);
+  });
+
+  it('the probe answers false when no answer arrives: a refused connection, and a deadline', async () => {
+    await expect(new ConfluenceClient('http://localhost:1', 'pat').withResponseTextWithheld().answersWithRedirect('42')).resolves.toBe(false);
+
+    const hanging = createServer(() => undefined);
+    await new Promise<void>((resolve) => { hanging.listen(0, '127.0.0.1', resolve); });
+    try {
+      const url = `http://127.0.0.1:${(hanging.address() as AddressInfo).port}`;
+      const started = Date.now();
+      await expect(new ConfluenceClient(url, 'pat').withResponseTextWithheld().answersWithRedirect('42', 150)).resolves.toBe(false);
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      hanging.closeAllConnections();
+      await new Promise<void>((resolve) => { hanging.close(() => resolve()); });
+    }
+    expect(loggedLines()).toEqual([]);
+  });
+
+  it('the probe takes one rate-limit token, as every request does', async () => {
+    const before = getRateLimit().availableTokens;
+    await new ConfluenceClient(aUrl, 'pat').withResponseTextWithheld().answersWithRedirect('landed');
+    expect(getRateLimit().availableTokens).toBe(before - 1);
   });
 
   it('control: the ordinary connection follows the redirect as before, and a PUT takes its body along', async () => {
@@ -539,6 +589,7 @@ for (const id of input.ids) {
     () => client.getPage(id),
     () => client.getHistoricalPage(id, 5),
     () => client.readStorageEvidence(id, 3, { current: false, maxStorageUnits: 1000 }),
+    () => client.answersWithRedirect(id).then((redirected) => ({ class: redirected ? 'probe:redirect' : 'probe:other' })),
   ]) {
     outcomes.push(await run().then((value) => value?.class ?? 'resolved', (error) => error.name));
   }
@@ -579,21 +630,21 @@ process.stdout.write('\\nPROBE-RESULT ' + JSON.stringify({ outcomes, spans }) + 
     const { stdout, outcomes, urls } = await spanProbe(true, ids);
 
     expect(outcomes).toEqual(ids.flatMap(() => [
-      'ConfluenceRedirectError', 'ConfluenceRedirectError', 'ConfluenceRedirectError', 'http_error',
+      'ConfluenceRedirectError', 'ConfluenceRedirectError', 'ConfluenceRedirectError', 'redirect', 'probe:redirect',
     ]));
-    // Four requests per id, each to A for that id; no span names B or the redirect's path.
-    expect(urls).toHaveLength(ids.length * 4);
+    // Five requests per id, each to A for that id; no span names B or the redirect's path.
+    expect(urls).toHaveLength(ids.length * 5);
     for (const url of urls) expect(url.startsWith(`${aUrl}/rest/api/content/r`), url).toBe(true);
     for (const hidden of [MARKER, bUrl, 'landed']) expect(stdout).not.toContain(hidden);
     expect(received.filter((request) => request.server === 'B' || request.path.includes('landed'))).toEqual([]);
-    expect(received).toHaveLength(ids.length * 4);
+    expect(received).toHaveLength(ids.length * 5);
   }, 120_000);
 
   it('control: on the ordinary connection the followed redirect is exported as a request span of its own', async () => {
     const { urls, outcomes } = await spanProbe(false, [redirecting(302, 'another origin')]);
 
-    // The PUT, the readback and the observation land on B; the evidence read does not follow on any connection.
-    expect(outcomes).toEqual(['resolved', 'resolved', 'resolved', 'http_error']);
+    // The PUT, the readback and the observation land on B; the evidence read and the probe follow on no connection.
+    expect(outcomes).toEqual(['resolved', 'resolved', 'resolved', 'redirect', 'probe:redirect']);
     expect(urls.filter((url) => url.startsWith(bUrl))).toHaveLength(3);
     expect(urls.filter((url) => url.includes(MARKER))).toHaveLength(3);
   }, 120_000);

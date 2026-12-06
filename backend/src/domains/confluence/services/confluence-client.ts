@@ -165,6 +165,8 @@ const WITHHELD_TRANSFER_REFUSAL =
 /**
  * How one storage evidence read ended (#2146). Fixed classes: the answer of a
  * read never carries a response body, a header or an error message.
+ * `redirect` is a 3xx: the read follows none, and its caller refuses the
+ * restore instead of sending anything to an address that redirects.
  */
 export type StorageEvidenceClass =
   | 'ok'
@@ -172,6 +174,7 @@ export type StorageEvidenceClass =
   | 'unauthorized'
   | 'forbidden'
   | 'not_found'
+  | 'redirect'
   | 'http_error'
   | 'timeout'
   | 'transport'
@@ -1210,6 +1213,38 @@ export class ConfluenceClient {
   }
 
   /**
+   * Whether the destination answers a request for the page's own resource
+   * with a redirect (#2146): the question a restore asks before it reserves
+   * anything when no other request of it has been answered yet. One GET of
+   * the resource the PUT goes to, without an expansion, after the ordinary
+   * rate-limit admission, under one deadline, never retried and never
+   * followed. Only the status is looked at: the body is abandoned unread and
+   * nothing of the answer is kept, logged or returned. Every answer that is
+   * not a 3xx, and every failure to get one, answers `false`: the restore
+   * then meets it on its own requests, as before. Never throws.
+   */
+  async answersWithRedirect(pageId: string, deadlineMs = STORAGE_EVIDENCE_DEADLINE_MS): Promise<boolean> {
+    await acquireToken();
+    try {
+      const url = `${this.baseUrl}/rest/api/content/${encodeURIComponent(pageId)}`;
+      validateUrl(url);
+      const { statusCode, body } = await request(url, {
+        method: 'GET',
+        headers: { 'Authorization': `Bearer ${this.pat}`, 'Accept': 'application/json' },
+        signal: AbortSignal.timeout(deadlineMs),
+        dispatcher: confluenceDispatcher,
+        ...NO_REDIRECTS,
+      } as Parameters<typeof request>[1]);
+      // An abandoned body reports an error of its own.
+      body.on('error', () => undefined);
+      body.destroy();
+      return statusCode >= 300 && statusCode < 400;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Read the storage of one exact version as restore evidence (#2146). One
    * request under one deadline from entry: no retry, and no wait for a rate
    * limit token (none free answers `quota_exhausted` without a request). The
@@ -1241,7 +1276,7 @@ export class ConfluenceClient {
         headers: { 'Authorization': `Bearer ${this.pat}`, 'Accept': 'application/json' },
         signal: deadline.signal,
         dispatcher: confluenceDispatcher,
-        // The evidence is what the checked destination stores: a redirect is answered `http_error`, not followed.
+        // The evidence is what the checked destination stores: a redirect is answered `redirect`, not followed.
         ...NO_REDIRECTS,
       } as Parameters<typeof request>[1]);
       responseBody = body;
@@ -1258,7 +1293,8 @@ export class ConfluenceClient {
           class: statusCode === 401 ? 'unauthorized'
             : statusCode === 403 ? 'forbidden'
               : statusCode === 404 ? 'not_found'
-                : 'http_error',
+                : statusCode >= 300 && statusCode < 400 ? 'redirect'
+                  : 'http_error',
         };
       }
       const declared = headers['content-length'];

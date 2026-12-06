@@ -14,6 +14,7 @@ import { visiblePagesPredicate } from '../../core/services/page-visibility.js';
 import { isConfluenceEnabled } from '../../core/services/confluence-integration.js';
 import { getClientForUser } from '../../domains/confluence/services/sync-service.js';
 import { type ConfluenceClient } from '../../domains/confluence/services/confluence-client.js';
+import { ConfluenceRedirectError } from '../../domains/confluence/services/confluence-withheld-error.js';
 import { CONFLUENCE_DISABLED_MESSAGE } from '../../domains/confluence/services/standalone-mode.js';
 import {
   AS_SAVED_RESTORE_DERIVATION_FEATURES,
@@ -101,6 +102,33 @@ function throwPublicRestoreError(fastify: FastifyInstance, error: unknown): neve
     throw fastify.httpErrors.conflict(RESTORE_STALE_MESSAGE);
   }
   throw error;
+}
+
+/**
+ * The answer to a restore whose Confluence address redirects (#2146). Fixed:
+ * where the redirect points is received data and is never read.
+ */
+const RESTORE_REDIRECT_MESSAGE =
+  'The Confluence address stored for this connection answers with a redirect. Version restores do not follow '
+  + 'redirects, so nothing was sent or changed. The connection must be set to the final Confluence address; '
+  + 'ask an administrator if you cannot change it.';
+
+/**
+ * Refuse a restore that learned, before it reserved anything, that its
+ * destination redirects (#2146). A redirect met later, on the PUT or after
+ * it, leaves a dispatched intent of unknown outcome; met here it leaves
+ * nothing. `request` names which request of the restore was answered 3xx.
+ */
+function refuseRedirectedRestore(
+  fastify: FastifyInstance,
+  pageId: number,
+  request: 'lazy_fill' | 'evidence' | 'probe',
+): never {
+  logger.warn(
+    { pageId, request, responseClass: 'redirect' },
+    'Version restore refused: the Confluence address answers with a redirect',
+  );
+  throw fastify.httpErrors.conflict(RESTORE_REDIRECT_MESSAGE);
 }
 
 /**
@@ -227,6 +255,12 @@ interface RestoreCarrierPlan {
   evidence: { storage: string; destinationId: string } | null;
   warning: RestoreCarrierWarning | null;
   summary: RestoreCarrierSummary;
+  /**
+   * Whether the evidence read reached Confluence: `not_sent` (a gate before
+   * it, or no rate-limit token), `sent` (any answer or failure that is not a
+   * redirect) or `redirect` (answered 3xx; the restore is refused).
+   */
+  evidenceRead: 'not_sent' | 'sent' | 'redirect';
 }
 
 /**
@@ -251,11 +285,16 @@ async function planRestoreCarriers(input: {
   sourceStorageSha256: string | null;
 }): Promise<RestoreCarrierPlan> {
   const { targetHtml } = input;
-  const asSaved = (reason: Parameters<typeof unverifiedRestoreWarning>[0], evidence: string): RestoreCarrierPlan => ({
+  const asSaved = (
+    reason: Parameters<typeof unverifiedRestoreWarning>[0],
+    evidence: string,
+    evidenceRead: RestoreCarrierPlan['evidenceRead'] = 'not_sent',
+  ): RestoreCarrierPlan => ({
     html: targetHtml,
     evidence: null,
     warning: unverifiedRestoreWarning(reason),
     summary: restoreCarrierSummary(evidence, null, false),
+    evidenceRead,
   });
   const exclusion = restoreEvidenceExclusion({
     source: input.targetSource,
@@ -269,8 +308,16 @@ async function planRestoreCarriers(input: {
     current: input.targetIsRemoteCurrent,
     maxStorageUnits: CARRIER_RECONCILE_MAX_UNITS,
   });
-  if (read.class !== 'ok') return asSaved(read.class === 'too_large' ? 'too_large' : 'evidence_unavailable', read.class);
-  if (utf8Sha256(read.storage) !== input.sourceStorageSha256) return asSaved('provenance_mismatch', 'digest_mismatch');
+  // A redirect is for the caller to refuse; this plan of it is never used.
+  if (read.class === 'redirect') return asSaved('evidence_unavailable', read.class, 'redirect');
+  if (read.class !== 'ok') {
+    return asSaved(
+      read.class === 'too_large' ? 'too_large' : 'evidence_unavailable',
+      read.class,
+      read.class === 'quota_exhausted' ? 'not_sent' : 'sent',
+    );
+  }
+  if (utf8Sha256(read.storage) !== input.sourceStorageSha256) return asSaved('provenance_mismatch', 'digest_mismatch', 'sent');
   const reconciled = reconcileRestoreCarriers({
     targetHtml,
     evidenceStorage: read.storage,
@@ -283,6 +330,7 @@ async function planRestoreCarriers(input: {
     evidence: reconciled.changed ? { storage: read.storage, destinationId } : null,
     warning: restoreCarrierWarning(reconciled.report),
     summary: restoreCarrierSummary('ok', reconciled.report, reconciled.changed),
+    evidenceRead: 'sent',
   };
 }
 
@@ -610,11 +658,18 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
     // a request already committed to local mode could contact Confluence
     // when the integration is switched on in between.
     const targetBody = staysLocal ? null : await getVersion(ctx.id, targetVersion, { source: targetSource });
+    // Whether a request of this restore reached Confluence before the reservation (#2146).
+    let lazyFillSent = false;
     if (targetBody?.bodyHtml === null && targetSource === 'confluence' && ctx.source === 'confluence' && ctx.confluenceId) {
       const historyClient = await getClientForUser(userId);
       if (historyClient) {
         // #2146: as for the PUT below, the answer of this read is not reported.
-        await getHistoricalBody(ctx.id, ctx.confluenceId, targetVersion, historyClient.withResponseTextWithheld());
+        await getHistoricalBody(ctx.id, ctx.confluenceId, targetVersion, historyClient.withResponseTextWithheld())
+          .catch((error: unknown) => {
+            if (error instanceof ConfluenceRedirectError) refuseRedirectedRestore(fastify, ctx.id, 'lazy_fill');
+            throw error;
+          });
+        lazyFillSent = true;
       }
     }
 
@@ -689,6 +744,17 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
         targetHtml: intendedHistorical.bodyHtml,
         sourceStorageSha256: intendedHistorical.sourceStorageSha256,
       });
+      // #2146: an address that redirects is refused here, before anything is
+      // reserved or sent. The lazy fill above and the evidence read have
+      // asked already when they were sent; a restore that sent neither asks
+      // once, for the resource its PUT goes to.
+      if (plan.evidenceRead === 'redirect') refuseRedirectedRestore(fastify, ctx.id, 'evidence');
+      if (
+        !lazyFillSent && plan.evidenceRead === 'not_sent'
+        && await evidenceClient.withResponseTextWithheld().answersWithRedirect(ctx.confluenceId)
+      ) {
+        refuseRedirectedRestore(fastify, ctx.id, 'probe');
+      }
       // #1953: the intent records the storage-derivation features in force
       // here, and publication derives with that record. `restore-carriers` is
       // recorded, and the evidence pinned, only when recovery changed the HTML.
@@ -708,6 +774,7 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
       carriers = recoveredStorage !== null || !plan.evidence
         ? plan
         : {
+          ...plan,
           html: intendedHistorical.bodyHtml,
           evidence: null,
           warning: unverifiedRestoreWarning('evidence_unreadable'),

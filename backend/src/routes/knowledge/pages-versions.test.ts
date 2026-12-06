@@ -483,7 +483,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     const restored = await app.inject({ method: 'POST', url: `${url}?source=local`, headers, payload: { version: 6 } });
     expect(restored.statusCode, restored.body).toBe(200);
     expect(restored.json()).toMatchObject({ title: 'Local six', version: 7, pushedToConfluence: enabled });
-    expect(confluenceRequests.map(({ method }) => method)).toEqual(enabled ? ['PUT'] : []);
+    // #2146: a snapshot without a digest asks once whether the address redirects, then sends the PUT.
+    expect(confluenceRequests.map(({ method }) => method)).toEqual(enabled ? ['GET', 'PUT'] : []);
     expect((await query(
       'SELECT source, title FROM page_versions WHERE page_id = $1 AND version_number = 6 ORDER BY source', [pageId],
     )).rows).toEqual([{ source: 'confluence', title: 'Current title' }, { source: 'local', title: 'Local six' }]);
@@ -825,8 +826,9 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     expect(response.json()).toMatchObject({ title, version: 7, pushedToConfluence: true });
     // #2146: a row filled in this request is stored with the digest of its storage, so the restore
     // then reads that version once more as evidence, and has nothing to warn about. A row that was
-    // stored before the feature has no digest and is sent as saved without a read.
-    expect(confluenceRequests.map(({ method }) => method)).toEqual(lazy ? ['GET', 'GET', 'PUT'] : ['PUT']);
+    // stored before the feature has no digest and is sent as saved without an evidence read; its one
+    // GET is the redirect probe.
+    expect(confluenceRequests.map(({ method }) => method)).toEqual(lazy ? ['GET', 'GET', 'PUT'] : ['GET', 'PUT']);
     expect(response.json().carrierWarning).toEqual(lazy
       ? undefined
       : { status: 'unverified', reason: 'no_provenance', details: [] });
@@ -889,7 +891,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     });
 
     expect(stale.statusCode).toBe(409);
-    expect(confluenceRequests).toEqual([]);
+    // Only the redirect probe (#2146), which precedes the reservation: no PUT.
+    expect(confluenceRequests.map(({ method }) => method)).toEqual(['GET']);
     expect((await query('SELECT version, remote_version FROM pages WHERE id = $1', [pageId])).rows)
       .toEqual([{ version: 6, remote_version: 5 }]);
   });
@@ -923,7 +926,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
         error: 'Historical version changed before restore could begin',
         reason: 'restore_target_changed',
       });
-      expect(confluenceRequests).toEqual([]);
+      // Only the redirect probe (#2146), which precedes the reservation: no PUT.
+      expect(confluenceRequests.map(({ method }) => method)).toEqual(['GET']);
       expect((await query(
         `SELECT status, remote_effect_started_at FROM page_write_intents
           WHERE kind = 'page.version_restore' AND page_ids = ARRAY[$1]::integer[]`,
@@ -997,7 +1001,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     expect(intent.rows[0]?.status).toBe('completed');
     expect(Buffer.byteLength(JSON.stringify(intent.rows[0]?.remote_terminal_result))).toBeLessThan(1024);
     expect(JSON.stringify(intent.rows[0]?.remote_terminal_result)).not.toContain(restoredText.slice(0, 128));
-    expect(confluenceRequests.map((entry) => entry.method)).toEqual(['PUT']);
+    expect(confluenceRequests.map((entry) => entry.method)).toEqual(['GET', 'PUT']);
   });
 
   it('restores a Confluence version that holds new tasks (#1751)', async () => {
@@ -1042,8 +1046,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
       [pageId],
     );
     expect(intent.rows.map((row) => row.status)).toEqual(['completed']);
-    expect(confluenceRequests.map((entry) => entry.method)).toEqual(['PUT']);
-    expect(confluenceRequests[0]?.body?.body.storage.value).toBe(
+    expect(confluenceRequests.map((entry) => entry.method)).toEqual(['GET', 'PUT']);
+    expect(confluenceRequests[1]?.body?.body.storage.value).toBe(
       '<ac:task-list>'
       + '<ac:task><ac:task-id>1</ac:task-id><ac:task-status>complete</ac:task-status>'
       + '<ac:task-body><p>Ship it</p></ac:task-body></ac:task>'
@@ -1079,9 +1083,10 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
 
     expect(response.statusCode, response.body).toBe(200);
     // The live row is never evidence for another version, and this snapshot has none of its own:
-    // nothing is read, the version is sent as saved, and the answer says it was not verified.
-    expect(confluenceRequests.map(({ method }) => method)).toEqual(['PUT']);
-    expect(confluenceRequests[0]?.body?.body.storage.value).toBe(
+    // no evidence is read (the GET is the redirect probe), the version is sent as saved, and the
+    // answer says it was not verified.
+    expect(confluenceRequests.map(({ method }) => method)).toEqual(['GET', 'PUT']);
+    expect(confluenceRequests[1]?.body?.body.storage.value).toBe(
       '<p>Intro</p><ac:structured-macro ac:name="code"><ac:parameter ac:name="language">java</ac:parameter>'
       + '<ac:plain-text-body><![CDATA[class A {}]]></ac:plain-text-body></ac:structured-macro>',
     );
@@ -1126,7 +1131,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
 
     // Publication re-derives the storage with the same stored storage, so the digests match.
     expect(response.statusCode, response.body).toBe(200);
-    const sent = confluenceRequests[0]?.body?.body.storage.value ?? '';
+    const sent = confluenceRequests[1]?.body?.body.storage.value ?? '';
     expect([...sent.matchAll(/<ac:task-id>([^<]*)<\/ac:task-id>/g)].map((match) => match[1])).toEqual(['794464', '794465']);
   });
 
@@ -1168,7 +1173,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
 
       // The publication decides as the request did, so the digests match.
       expect(response.statusCode, response.body).toBe(200);
-      const sent = confluenceRequests[0]?.body?.body.storage.value ?? '';
+      const sent = confluenceRequests[1]?.body?.body.storage.value ?? '';
       return [...sent.matchAll(/<ac:task-id>([^<]*)<\/ac:task-id>/g)].map((match) => match[1]!);
     }
 
@@ -1527,7 +1532,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
 
       const response = await pending;
       expect(response.statusCode).toBe(403);
-      expect(confluenceRequests).toEqual([]);
+      // Only the redirect probe (#2146), which precedes the reservation: no PUT.
+      expect(confluenceRequests.map(({ method }) => method)).toEqual(['GET']);
       expect((await query(
         `SELECT status FROM page_write_intents
           WHERE kind = 'page.version_restore' AND page_ids = ARRAY[$1]::integer[]`,
@@ -1582,6 +1588,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
         method: entry.method,
         authorization: entry.authorization,
       }))).toEqual([
+        // #2146: the redirect probe precedes the reservation, with the credentials of that moment.
+        { method: 'GET', authorization: 'Bearer restore-original-pat' },
         { method: 'PUT', authorization: 'Bearer restore-dispatch-pat' },
         { method: 'GET', authorization: 'Bearer restore-readback-pat' },
       ]);

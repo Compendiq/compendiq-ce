@@ -305,6 +305,15 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
   const evidenceReads = (fixture = confluence): HistoryFixtureRequest[] =>
     fixture.sent('GET').filter((request) => request.query.get('expand') === 'body.storage,version');
 
+  /**
+   * The only read before the PUT was the redirect probe (#2146): the resource the PUT goes to, without an
+   * expansion. No evidence was read and nothing else was asked.
+   */
+  function expectOnlyTheProbe(confluenceId: string): void {
+    expect(confluence.sent('GET').map((request) => [request.path, request.query.toString()]))
+      .toEqual([[`/rest/api/content/${confluenceId}`, '']]);
+  }
+
   async function snapshot(pageId: number, version: number, source = 'confluence') {
     const result = await query<{ body_html: string | null; source_storage_sha256: string | null; title: string }>(
       'SELECT body_html, source_storage_sha256, title FROM page_versions WHERE page_id = $1 AND version_number = $2 AND source = $3',
@@ -640,7 +649,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       const response = await restore(pageId, 3, 'confluence', 4);
 
       await expectAsSaved(pageId, response, 'no_provenance', 'no_provenance');
-      expect(confluence.sent('GET')).toEqual([]);
+      expectOnlyTheProbe('pre-feature');
     });
 
     it('a Local snapshot is never evidence-backed, whatever Confluence holds at its number', async () => {
@@ -651,7 +660,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       const response = await restore(pageId, 3, 'local', 4);
 
       await expectAsSaved(pageId, response, 'no_provenance', 'no_provenance');
-      expect(confluence.sent('GET')).toEqual([]);
+      expectOnlyTheProbe('local-target');
     });
 
     it('Confluence serving another storage for that version is a provenance mismatch: its title is not borrowed', async () => {
@@ -722,10 +731,10 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
 
       const response = await restore(pageId, 3, 'confluence', 4);
 
-      // The version is sent as saved: the PUT waited for its token on the real bucket.
+      // The version is sent as saved: the probe and the PUT waited for their tokens on the real bucket.
       await expectAsSaved(pageId, response, 'evidence_unavailable', 'quota_exhausted');
       expect(asked).toBe(1);
-      expect(confluence.sent('GET')).toEqual([]);
+      expectOnlyTheProbe('no-quota');
       expect(getRateLimit().queueDepth).toBe(0);
     });
 
@@ -738,7 +747,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
 
       expect(response.statusCode, response.body).toBe(200);
       expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'unsupported_content', details: [] });
-      expect(confluence.sent('GET')).toEqual([]);
+      expectOnlyTheProbe('drawio');
       expect((await restoreAudit(pageId))!.carriers).toEqual({ evidence: 'unsupported_content', recovered: {}, unrecovered: {} });
     });
 
@@ -1813,26 +1822,125 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
         return all[0]!.id;
       };
 
-      it.each(CASES)('the evidence read answered %i to %s: the version is sent as saved, to A only', async (status, target) => {
-        const pageId = await seedMarkedEvidence('redirected-evidence');
-        const production = await productionApp();
-        const logged = captureLogs();
-        confluence.intercept = (request) => (isEvidenceRead(request) ? redirect(status, target, 'redirected-evidence') : undefined);
+      describe('an address that redirects every request is refused before anything is reserved', () => {
+        const REFUSAL = 'The Confluence address stored for this connection answers with a redirect. Version restores do not '
+          + 'follow redirects, so nothing was sent or changed. The connection must be set to the final Confluence address; '
+          + 'ask an administrator if you cannot change it.';
 
-        const response = await production.restore(pageId, 3, 4);
+        /** The three targets a restore can be asked for, by what it asks Confluence first. */
+        const SNAPSHOTS = {
+          'a snapshot with a digest': {
+            first: 'evidence', version: 3, requests: [['GET', 'body.storage,version'], ['PUT', null]],
+            seed: (id: string) => seedMarkedEvidence(id),
+          },
+          'a snapshot without a digest': {
+            first: 'probe', version: 3, requests: [['GET', null], ['PUT', null]],
+            seed: async (id: string) => {
+              const pageId = await seedSyncedPage({ confluenceId: id, version: 4, storage: codeStorage('Version two'), html: LEGACY_CODE_HTML });
+              confluence.setVersion(id, 3, { title: 'Runbook', storage: codeStorage('Version one') });
+              await seedSnapshot(pageId, 3, LEGACY_CODE_HTML);
+              return pageId;
+            },
+          },
+          'a snapshot without a body': {
+            // The fill stores the digest of what it converted, so the evidence read follows it; no probe is needed.
+            first: 'lazy_fill', version: 2, requests: [['GET', 'body.storage'], ['GET', 'body.storage,version'], ['PUT', null]],
+            seed: async (id: string) => {
+              const pageId = await seedSyncedPage({ confluenceId: id, version: 4, storage: codeStorage('Version two'), html: LEGACY_CODE_HTML });
+              confluence.setVersion(id, 2, { title: 'Runbook', storage: codeStorage('Version zero') });
+              await query(`INSERT INTO page_versions (page_id, source, version_number, title) VALUES ($1, 'confluence', 2, 'v2')`, [pageId]);
+              return pageId;
+            },
+          },
+        } as const;
 
-        // A redirect is no evidence: as for every other answer that is not the version, nothing is recovered.
-        expect(response.statusCode, response.body).toBe(200);
-        expect(response.json()).toMatchObject({ carrierWarning: { status: 'unverified', reason: 'evidence_unavailable', details: [] } });
-        expect((await restoreAudit(pageId))!.carriers).toEqual({ evidence: 'http_error', recovered: {}, unrecovered: {} });
-        expect(evidenceReads()).toHaveLength(1);
-        expect(confluence.sent('PUT')).toHaveLength(1);
-        expect(titleOf(confluence.updates()[0]!)).not.toBe(MARKER);
-        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['completed']);
-        // The evidence read logs nothing, and nothing of the redirect is anywhere else.
-        expect(logged.filter((line) => line[1] === 'Confluence API error')).toEqual([]);
-        await expectRedirectUnreported(pageId, logged, response.body);
-        expectNoSecondReceiver();
+        const history = async (pageId: number) => (await query(
+          `SELECT source, version_number, title, body_html, body_text, source_storage_sha256
+             FROM page_versions WHERE page_id = $1 ORDER BY source, version_number`,
+          [pageId],
+        )).rows;
+        /** The requests A received: the method and the expansion that tells its reads apart. */
+        const requestsToA = (): Array<[string, string | null]> =>
+          confluence.requests.map((request) => [request.method, request.query.get('expand')]);
+
+        describe.each(Object.entries(SNAPSHOTS))('%s', (_kind, target) => {
+          it.each(CASES)('answered %i to %s: refused with one request, and the same restore succeeds once A answers itself', async (status, where) => {
+            const pageId = await target.seed('redirecting');
+            const before = { page: await page(pageId), history: await history(pageId), reservations: _localIntentEntriesForTest() };
+            const production = await productionApp();
+            const logged = captureLogs();
+            confluence.intercept = () => redirect(status, where, 'redirecting');
+
+            const response = await production.restore(pageId, target.version, 4);
+
+            expect(response.statusCode, response.body).toBe(409);
+            expect(response.json()).toMatchObject({ message: REFUSAL, statusCode: 409 });
+            // One request, the first this restore makes, to A; nothing to B or to the other path.
+            expect(requestsToA()).toEqual([target.requests[0]]);
+            expectNoSecondReceiver();
+            // Nothing was reserved or sent, and nothing changed.
+            expect(_localIntentEntriesForTest()).toEqual(before.reservations);
+            expect((await query('SELECT id FROM page_write_intents')).rows).toEqual([]);
+            expect(await pins()).toEqual([]);
+            expect(confluence.sent('PUT')).toEqual([]);
+            expect(await page(pageId)).toEqual(before.page);
+            expect(await history(pageId)).toEqual(before.history);
+            expect(await restoreAudit(pageId)).toBeUndefined();
+            // The operator's line names the request and the class; nothing of the redirect is anywhere.
+            expect(logged.filter((line) => String(line[1]).startsWith('Version restore refused'))).toEqual([[
+              { pageId, request: target.first, responseClass: 'redirect' },
+              'Version restore refused: the Confluence address answers with a redirect',
+            ]]);
+            expect((await query('SELECT id FROM error_log')).rows).toEqual([]);
+            await expectRedirectUnreported(pageId, logged, response.body);
+
+            // The same restore, once the address answers for itself.
+            confluence.intercept = null;
+            const again = await production.restore(pageId, target.version, 4);
+            expect(again.statusCode, again.body).toBe(200);
+            expect(again.json()).toMatchObject({ pushedToConfluence: true, restoredFrom: target.version });
+            expect(confluence.sent('PUT')).toHaveLength(1);
+            expect(await page(pageId)).toMatchObject({ version: 5, remote_version: 5 });
+            expectNoSecondReceiver();
+          });
+
+          it('control: an address that does not redirect receives these requests and no other', async () => {
+            const pageId = await target.seed('answering');
+
+            const response = await restore(pageId, target.version, 'confluence', 4);
+
+            expect(response.statusCode, response.body).toBe(200);
+            expect(requestsToA()).toEqual(target.requests);
+            // The probe, where there is one, asks for the resource the PUT goes to and nothing more.
+            const probes = confluence.sent('GET').filter((request) => request.query.toString() === '');
+            expect(probes.map((request) => request.path)).toEqual(target.first === 'probe' ? ['/rest/api/content/answering'] : []);
+          });
+        });
+
+        it('a redirect on the probe alone is enough: the PUT is never sent', async () => {
+          const pageId = await SNAPSHOTS['a snapshot without a digest'].seed('probe-only');
+          const production = await productionApp();
+          confluence.intercept = (request) => (request.method === 'GET' ? redirect(302, 'another origin', 'probe-only') : undefined);
+
+          const response = await production.restore(pageId, 3, 4);
+
+          expect(response.statusCode, response.body).toBe(409);
+          expect(confluence.requests.map((request) => request.method)).toEqual(['GET']);
+          expect(await intents(pageId)).toEqual([]);
+          expectNoSecondReceiver();
+        });
+
+        it('an evidence read that is refused for another reason still sends the version as saved', async () => {
+          const pageId = await seedMarkedEvidence('evidence-forbidden');
+          confluence.intercept = (request) => (isEvidenceRead(request) ? { status: 403, body: { message: 'forbidden' } } : undefined);
+
+          const response = await restore(pageId, 3, 'confluence', 4);
+
+          expect(response.statusCode, response.body).toBe(200);
+          expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'evidence_unavailable', details: [] });
+          // The read was answered, so the address does not redirect: no probe follows it.
+          expect(requestsToA()).toEqual([['GET', 'body.storage,version'], ['PUT', null]]);
+        });
       });
 
       it.each(CASES)('the PUT answered %i to %s is no receipt: one PUT, to A only, and the intent stays pending', async (status, target) => {
@@ -1932,24 +2040,6 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
         expect(confluence.sent('PUT')).toHaveLength(1);
         expect(await page(pageId)).toMatchObject({ version: 5, remote_version: 5 });
         expectNoSecondReceiver();
-      });
-
-      it('the lazy fill of a body-less target answered with a redirect fills nothing and reaches no second receiver', async () => {
-        const pageId = await seedSyncedPage({ confluenceId: 'redirected-fill', version: 4, storage: codeStorage('Version two'), html: LEGACY_CODE_HTML });
-        confluence.setVersion('redirected-fill', 2, { title: 'Runbook', storage: codeStorage(MARKER) });
-        await query(`INSERT INTO page_versions (page_id, source, version_number, title) VALUES ($1, 'confluence', 2, 'v2')`, [pageId]);
-        const production = await productionApp();
-        const logged = captureLogs();
-        confluence.intercept = (request) => (request.method === 'GET' && request.query.get('expand') === 'body.storage'
-          ? redirect(302, 'another origin', 'redirected-fill')
-          : undefined);
-
-        const response = await production.restore(pageId, 2, 4);
-
-        await expectRedirectRefused(pageId, logged, response, 302, 'redirected-fill');
-        expect(confluence.sent('GET')).toHaveLength(1);
-        expect(await intents(pageId)).toEqual([]);
-        expect((await snapshot(pageId, 2))?.body_html ?? null).toBeNull();
       });
 
       it('control: an ordinary page save still follows the redirect, and B receives the PUT with its body', async () => {
@@ -2092,7 +2182,9 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
 
       expect(response.statusCode, response.body).toBe(200);
       expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'evidence_unavailable', details: [] });
-      expect(confluence.requests.filter((request) => request.method === 'GET')).toEqual([]);
+      // No evidence read; the one GET is the redirect probe, which this base also sends to `/`.
+      expect(evidenceReads()).toEqual([]);
+      expect(confluence.requests.filter((request) => request.method === 'GET').map((request) => request.path)).toEqual(['/']);
       expect((await restoreAudit(pageId))!.carriers).toEqual({ evidence: 'no_destination', recovered: {}, unrecovered: {} });
       const sent = confluence.requests.filter((request) => request.method === 'PUT').map((request) => request.json as { body: { storage: { value: string } } });
       expect(sent).toHaveLength(1);

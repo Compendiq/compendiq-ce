@@ -119,7 +119,10 @@ describe('ConfluenceClient.readStorageEvidence (#2146)', () => {
     [429, 'http_error'],
     [500, 'http_error'],
     [503, 'http_error'],
-    [302, 'http_error'],
+    [300, 'redirect'],
+    [302, 'redirect'],
+    [304, 'redirect'],
+    [308, 'redirect'],
   ] as const)('classifies HTTP %i as %s after one request, without a retry', async (status, expected) => {
     handler = json(status, { statusCode: status, message: SENTINEL });
     await expect(read()).resolves.toEqual({ class: expected });
