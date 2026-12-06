@@ -2347,6 +2347,77 @@ match the pages:
 The list does not refresh by itself: each answer carries the time it was
 read, and a row can be overtaken while it is on screen.
 
+### What to do about a listed page
+
+No action here corrects a page directly, and none writes search text. Each
+one changes the page in an ordinary way; the next pass then checks the page
+again and decides on what it finds. It may correct the page, or list it
+again, for the same reason or another.
+
+| Listed as | What changes the page | If you do nothing |
+|---|---|---|
+| `page_too_large` | Keep fewer versions (see *The two limits* below) | The page stays listed, the job does not reach *complete* and checks the page again once a day |
+| `paired_exempt`, held by a baseline-linked version | Nothing makes the job correct it: a published baseline cannot be deleted, a newer baseline does not release the older version, and retention keeps a linked version. To make the page findable, open it and save it: the save stores the published text correctly. The linked version keeps its text | Stays as it is while the page exists |
+| `paired_exempt`, held by a text-only version | Nothing to do. It ends if version retention removes that version | Stays as it is |
+| `paired_exempt`, held by the text of a frozen page | Nothing while the page is frozen. Thawing does not end it, because freezing linked a version with the same text; the page is then the baseline-linked case | Stays as it is |
+| `paired_exempt`, held by another copy of the page | Save the page or the draft that holds that copy, or let version retention remove that version | Stays as it is |
+| `identity_conflict` (Confluence pages) | Open the page and save it | Stays as it is; it also ends when the next sync overwrites the page |
+| `unindexable` | Shorten the published text of the page | Permanent |
+
+Two more outcomes concern single copies, not whole pages. They are counted in
+the status (`oversized`, `unevaluable`) and never listed per page: a column
+above 32 MiB is never loaded, and a copy the parser could not evaluate is
+skipped. The job never repairs such a copy. The other copies of the page are
+corrected, and the job still reaches *complete*. The copy changes only when
+an ordinary save replaces it or version retention removes that version; a
+copy that could not be evaluated is not certain to be repairable afterwards.
+
+**The two limits.** A page is `page_too_large` with more than 200 copies to
+correct or more than 64 MiB of corrected text. Both numbers are fixed; there
+is no setting. They count what the job would write: the published text, the
+draft and the versions that are not linked to a baseline. A baseline-linked
+version is never counted.
+
+The only remedy is version retention, and it is not per page.
+`RETENTION_VERSIONS_MAX` (default 50, minimum 1) is one value for the whole
+installation: the daily retention run deletes all but the newest that many
+versions of **every** page. It never deletes a version that a baseline is
+linked to, although such a version still takes one of the kept places. After
+retention has run, the next pass checks the page again. It is corrected whole
+only if its remaining copies are then inside both limits and no other reason
+applies; this is not promised.
+
+A page whose remaining copies are still over a limit at the retention count
+in force has no remedy of its own. Under the default count that is a page
+with more than 64 MiB of corrected text in at most 52 copies. It stays
+listed, and the job stays short of *complete*, until its history shrinks.
+
+### Requesting a pass
+
+The job starts a full pass by itself: a day after a pass that listed a
+`page_too_large` page, a day after its first completion, and every 30 days
+after later ones. To have a page checked again sooner, an administrator can
+request a pass (`POST /api/admin/body-text-backfill/pass`). The backend that
+receives the request starts the pass itself and answers what became of its
+own attempt. The request is written to the audit log
+(`ADMIN_ACTION`, resource `body_text_backfill`).
+
+| Answer | Meaning |
+|---|---|
+| `202`, `started` with a pass number | This request started that pass. It says nothing about how the pass ends: read the status |
+| `409 pass_not_started`, `lease_held` | No new pass was started: the job was claimed by a run. Request again when the status shows it has finished |
+| `409 pass_not_started`, `local_run_active` | No new pass was started: this backend is inside a run of the job (an hourly run that has nothing to do is over within milliseconds). Request again |
+| `409 pass_not_started`, `state_invalid` | The stored job state is not valid; see *What the job is* above |
+| `409 pass_not_started`, `parent_heap_limit` | The backend has less than 224 MiB of free JavaScript heap. Nothing was started; the failed attempt is listed in the status |
+| `409 pass_not_started`, `claim_failed` | The database refused the attempt. Nothing was started; see the backend log |
+| `503 pass_not_started` with another reason | The attempt was interrupted (the backend is shutting down, no database connection, a lock or statement deadline, a lost connection). Nothing was started |
+| `503 pass_unknown` | The backend could not confirm whether a pass started. The status shows what happened. Do not request again while a pass is shown as running; if a pass started and no backend is running it, its lease ends within 15 minutes and the first hourly run after that takes it over |
+
+No answer says which backend holds the job, and none says that a pass is
+running: that is what the status is for. The backend repeats nothing by
+itself, and a request is never queued, so with several replicas the pass
+runs in the replica that answered `202`.
+
 ## Managing Users
 
 Admins manage the full user lifecycle from **Settings → Governance → Access Control → Users**. All mutations are audit-logged under `ADMIN_ACTION` events and rate-limited the same as other admin endpoints. Under the hood each action maps to one of the per-user admin endpoints (`POST|PUT|DELETE /api/admin/users/...`) so EE bulk tooling (#116) can compose the same primitives.

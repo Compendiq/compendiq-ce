@@ -1457,9 +1457,9 @@ transient list (`busy`, `changed`) → hourly retries of exactly those owners
 (plus the daily pass when a too-large owner exists); an overflowing list →
 `waiting` with a 1 h → 24 h doubling backoff (the daily cadence when a
 too-large owner exists). `status` is never `done` while a page is over the D12
-limit. **Clearing a blocked page** means reducing its history (retention,
-`RETENTION_VERSIONS_MAX`) or raising the limit in code; the daily full pass
-re-examines it. An explicit restart before a stored, still-future re-check
+limit. **Clearing a blocked page** means reducing its history (*Resolution
+paths* below); the daily full pass, or a requested one, checks it again. An
+explicit restart before a stored, still-future re-check
 keeps it: a too-large checkpoint stores the earlier of that time and
 `passStartedAt + 24 h`, and the release keeps the earlier of it and its own
 next time, also after the restarted pass is interrupted. A trigger that is due
@@ -1700,6 +1700,81 @@ cursor were repaired or purged since the cursor was issued. A title and
 space key are returned for pages that are not in the trash (the
 administrator-only, corpus-wide precedent of the analytics routes); a trashed
 page is listed by id with `trashed: true`.
+
+**Resolution paths (#2116).** No path corrects one copy alone and none adds a
+writer: every way out is an existing ordinary write of the page (a versioned
+save, a draft save, the retention sweep) or the job's own whole-page
+transaction on a later pass. No statement was added that writes `body_text`,
+`draft_body_text` or `page_versions.body_text`. Nothing here promises a
+repair: each row names what changes the page, and the next pass decides
+again on what it then finds.
+
+| Reason, and what it rests on | What changes the page | If nothing is done |
+|---|---|---|
+| `page_too_large` | Fewer versions through the existing retention (`RETENTION_VERSIONS_MAX`, one value for the whole installation; an age rule when #2118 ships). The next pass checks the page again | listed; the state stays short of `done`; checked again daily |
+| `paired_exempt`, the witness is a baseline-linked snapshot | Nothing through the job. A published baseline cannot be deleted (`protect_page_baseline_row`), a newer baseline does not unlink the older snapshot, and retention never deletes a linked snapshot. For search, an ordinary save rewrites the published text with the current converter; the linked snapshot keeps its text by design. No unlink or delete action exists | stays as it is while the page exists |
+| `paired_exempt`, the witness is a text-only snapshot | Nothing to do. It ends if the installation-wide count rule of retention removes that row; there is no targeted deletion | stays as it is |
+| `paired_exempt`, the witness is a frozen page's own text | Nothing while the page is frozen. A thaw does not end it: the freeze linked a snapshot with the same text, so the page is then the baseline-linked case | stays as it is |
+| `paired_exempt`, the witness is another copy (a diverged, current or no-`&` copy, a copy whose html is over the ceiling), or two affected copies share one stored text | An ordinary write of that column, or retention of that history row | stays as it is |
+| `identity_conflict` (Confluence pages only) | Open the page and save it: the save makes the published text current and clears the local-edit marker, and the next pass corrects the rest. It also ends at the next sync overwrite | stays as it is |
+| `unindexable` | An ordinary edit that shortens the published text to what PostgreSQL can index | permanent |
+| `oversized`, `unevaluable` (single copies: counted, never listed per page) | Never repaired by the job. The copy changes only when an ordinary write replaces that column or retention removes that history row. This is not a claim that every `unevaluable` copy becomes repairable | permanent; the other copies of the page are repaired, and the state still reaches `done` |
+
+*The two limits are fixed*: 200 affected copies and 64 MiB of corrected text
+per page (`BODY_TEXT_BACKFILL_LIMITS` in `packages/contracts`, the one place
+the job and the admin panel read them from). There is no setting and no write
+route: a backend at the minimum container already peaks close to its memory
+limit on a page at these limits, so a raised limit has no measured budget.
+They count the copies the job would write: the published text, the draft and
+versions that are not baseline-linked. A baseline-linked version is never
+counted (the scan counts it `baseline_referenced`); it can only be the
+witness of a `paired_exempt` decision, which does not keep the state from
+`done`. The remedy is fewer versions: the daily retention sweep keeps the
+newest `RETENTION_VERSIONS_MAX` versions of every page (default 50, minimum
+1) and spares baseline-linked ones, which still use up a rank. The page is
+then repaired whole if its eligible copies are inside both limits and no
+other reason applies; otherwise it is listed again with the reason found
+then. What this does not reach: the count is one value for the whole
+installation, so lowering it removes older versions of every page, and a
+page whose eligible copies are over a limit at the count in force (under the
+default count: over the byte limit with at most 52 eligible copies) has no
+per-page remedy. It stays listed, and the state short of `done`, until its
+history shrinks.
+
+*Requesting a pass.* So that "the next pass" is not up to 30 days away,
+`POST /api/admin/body-text-backfill/pass` (admin-only, the shared admin rate
+limit, audited) calls `requestBodyTextBackfillPass()`. It enqueues nothing:
+it starts one invocation with the job's explicit-restart option in the
+backend process that received the request, and answers what became of that
+invocation's own claim. BullMQ, Redis and job ids are not involved, so both
+queue modes behave the same and no queued request exists that another
+process could consume. There is no check before the claim: `started` comes
+only from the request's own claim transaction under the state row lock.
+
+| Result | Established by | Answer |
+|---|---|---|
+| `started` | the request's claim committed a fresh pass, also when its uncertain COMMIT was reconciled as its own | 202 `{ started: true, pass }` |
+| `not_started` | no claim of the request committed: `local_run_active` (this process is already inside a run of the job; no claim was attempted and no statement sent), `lease_held` (the claim found the job owned under a lease that had not run out when the claim's transaction began, and rolled back), `state_invalid`, `parent_heap_limit`, `claim_failed` | 409 `{ code: 'pass_not_started', reason }` |
+| `not_started` | the same, interrupted or refused: `stopped`, `pool_unavailable`, `state_timeout`, `connection_lost`, `claim_transaction_refused`, `claim_acknowledgment_lost` | 503 `{ code: 'pass_not_started', reason }` |
+| `unknown` | the claim wrote the state row and whether it committed is not known: `reconciliation_failed` (the reconciliation read ended without a verdict), `state_moved` (that read found a row that is neither this claim's nor the one it replaced), or `still_deciding` (the claim had not settled within 60 s) | 503 `{ code: 'pass_unknown', reason }` |
+
+No answer says who holds the lease now. `lease_held` is in the past tense on
+purpose: the claim judges the lease against the start of its own
+transaction, which precedes any wait for the row lock, so the answer is true
+also when the lease runs out during that wait; whether a pass is running now
+is the status read's to say. After `reconciliation_failed` the pass either
+was not claimed (state unchanged) or was claimed under the invocation's id
+while this process has ended the run: the lease then runs out and a later
+tick resumes that fresh pass, as after a crash. A claim answered
+`still_deciding` is not cancelled: when it settles, its run proceeds as if
+202 had been sent, or ends. The server repeats nothing. Every answer writes
+an audit row (`ADMIN_ACTION` / `body_text_backfill`, action
+`request_body_text_backfill_pass`, with a request id, the result and the
+pass number or the fixed reason); a claim that settles after a
+`still_deciding` answer writes a second one,
+`request_body_text_backfill_pass_settled`, with the same request id (absent
+if the process ends first). A stored future re-check is kept by the restart's
+existing carry rule; no schedule field and no state field was added.
 
 **Consequences of a write.** Published text: `content_revision + 1`, `tsv`
 rebuilt (049), relationship-dirty marker (111), summary and quality operation

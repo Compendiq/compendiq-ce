@@ -205,6 +205,12 @@ updates the one list-coverage row, so a state write by a backend that does not m
 the list shows as `unknown`; and a failed attempt records itself afterwards in its own
 transaction (the ten latest by the failing process's own clock), which only the status
 read reads and which never decides anything. Neither admin read returns page text.
+A page left unrepaired has no remedy that writes text (#2116): an ordinary write or
+retention changes the page and the next pass decides again; the two D12 limits are
+constants. `POST /api/admin/body-text-backfill/pass` starts one invocation with the
+explicit-restart option in the receiving backend (nothing is enqueued) and answers what
+became of that request's own claim (`started`, `pass_not_started` with a reason,
+`pass_unknown`), never who holds the lease.
 Design and limits: `docs/architecture/11-content-pipeline.md`.
 
 PDF tables split tall rows at wrapped-line boundaries across pages, retaining

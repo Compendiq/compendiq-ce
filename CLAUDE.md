@@ -172,7 +172,13 @@ records itself in a transaction of its own after it has ended, under its own
 advisory lock; only the status read reads the record, which never decides or
 describes the state or the lease. Records are kept per attempt (the ten
 latest), ordered by the failure time the failing process reported, stored as
-given; nothing orders a record against the state.
+given; nothing orders a record against the state. No way out for an
+unrepaired page writes text (#2116): each is an ordinary write or the
+retention sweep, after which the next pass decides again, and the two D12
+limits stay constants. A requested pass (`POST
+/api/admin/body-text-backfill/pass`) is claimed by the backend that receives
+the request and nothing is enqueued; its answer says what became of that
+request's own claim and never who holds the lease.
 
 Backup archive members are connected with callback `pipeline`, never `.pipe()`
 (#1709): a source error must reach the archive, not crash the process. Compose

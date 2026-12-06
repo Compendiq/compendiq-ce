@@ -245,6 +245,27 @@ a time rather than combine two.
 - `title` and `spaceKey` are returned for pages that are not in the trash. A
   page in the trash is listed with `trashed: true` and both `null`.
 
+**`POST /api/admin/body-text-backfill/pass`** (#2116; no body; the same
+refusals and rate limit, audited) requests a new full pass. Nothing is
+queued: the backend that receives the request starts the pass itself and
+answers what became of **this request's own claim**. It writes no page text
+by itself and repeats nothing; a client sends it once and does not repeat it
+on any answer.
+
+| Status | Body | Meaning |
+|---|---|---|
+| `202` | `{ "started": true, "pass": 4 }` | The request's claim of fresh pass 4 committed. Nothing about how the pass ends |
+| `409` | `{ "code": "pass_not_started", "reason": … }` | No claim of the request committed: `lease_held` (the claim found the job owned under a lease that had not run out when the claim began), `local_run_active` (this backend process is already inside a run of the job; nothing was attempted), `state_invalid`, `parent_heap_limit`, `claim_failed` |
+| `503` | `{ "code": "pass_not_started", "reason": … }` | The same, interrupted or refused: `stopped`, `pool_unavailable`, `state_timeout`, `connection_lost`, `claim_transaction_refused`, `claim_acknowledgment_lost` |
+| `503` | `{ "code": "pass_unknown", "reason": … }` | Whether a pass started is not known: `reconciliation_failed`, `state_moved`, or `still_deciding` (the claim had not settled within 60 seconds; it is not cancelled) |
+
+No answer says who holds the job now, and none reports a running pass.
+`lease_held` and `local_run_active` state what the request found, not what
+is true afterwards: read `GET /api/admin/body-text-backfill` after every
+answer. After `pass_unknown`, do not request again while the status shows a
+running pass; a pass that started and that no backend is running is taken
+over by an hourly run once its 15-minute lease has ended.
+
 ## Example Requests
 
 ### Health Check
