@@ -198,7 +198,14 @@ column above 4 MiB is streamed to it inside one `REPEATABLE READ READ ONLY` tran
 corrected texts are taken only after the D12 limits admitted their announced sizes, a parser
 request is published whole or not at all, and history texts are bound as plain parameters
 (never an array). A pass is claimed only with 224 MiB of free V8 heap in the backend
-(`parent_heap_limit`). Design and limits: `docs/architecture/11-content-pipeline.md`.
+(`parent_heap_limit`). Administrators can read what the job is and what it left
+unrepaired (#2115, migration 164): a whole-page outcome row is written or removed only in
+the fenced transaction that records the decision; every state write of the job also
+updates the one list-coverage row, so a state write by a backend that does not maintain
+the list shows as `unknown`; and a failed attempt records itself afterwards in its own
+transaction (the ten latest by the failing process's own clock), which only the status
+read reads and which never decides anything. Neither admin read returns page text.
+Design and limits: `docs/architecture/11-content-pipeline.md`.
 
 PDF tables split tall rows at wrapped-line boundaries across pages, retaining
 column positions and borders. A fitting first header row repeats on continuation

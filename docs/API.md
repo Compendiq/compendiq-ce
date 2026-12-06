@@ -173,6 +173,78 @@ Standalone rows' historical Confluence IDs are not source identifiers.
 `GET /api/admin/duplicates` scans the same caller-visible corpus, but its
 pair cap and average-to-average scoring differ from the per-page candidate scan.
 
+### Search text repair status (#2115)
+
+Two read-only routes for administrators (`401` without a token, `403` for
+other users, the shared admin rate limit). They describe the background job
+that corrects search text stored by versions before 0.10.0. Neither starts,
+claims or repairs anything, and neither returns page text.
+
+**`GET /api/admin/body-text-backfill`** returns
+
+| Field | Content |
+|---|---|
+| `serverTime` | the database's clock at the read |
+| `condition` | what the job is, from its stored state alone: `not_started`, `running`, `stalled` (claimed, and no progress reported for 15 minutes), `paused` (a pass is unfinished and continues at the next hourly run), `retrying` (the pass is retrying pages that were busy), `waiting`, `done`, or `invalid` (the stored state is not valid; the job does not run) |
+| `state` | `null` when no state is stored or it is invalid; otherwise `status`, `pass`, `phase`, `passStartedAt`, `firstCompletedAt`, `completedAt`, `nextFullPassAfter`, `progress { cursor, highWater }` (page ids), `unresolved { count, overflow, sample }` (at most 20 page ids), `tooLarge`, `passTotals` and `totals` (17 counters each), and `heartbeatAt` and `leaseExpiresAt`, both `null` unless `status` is `running` |
+| `failedAttempts` | at most ten records, the latest reported failure first: `attemptId`, `code` and `phase` (fixed identifiers), `failedAt`, `recordedAt` |
+| `schedule` | `intervalMinutes` (60) and `leaseMinutes` (15) |
+
+`condition` and `failedAttempts` are two separate observations. No field
+relates a record to the state or says which is newer: a failed attempt can be
+listed beside a later healthy state, and beside `running`. `failedAt` is the
+failing backend's own clock and `recordedAt` the database's; both are
+returned as stored, and `failedAt` can be the later one when a backend clock
+runs ahead. The records are ordered by `failedAt` as reported, also after a
+clock adjustment and across backends whose clocks differ. An empty array does
+not mean that no attempt failed: a failure whose record could not be written
+is in the backend log alone.
+
+**`GET /api/admin/body-text-backfill/pages`** lists the pages a pass left
+unrepaired as a whole. Query: `reason` (`paired_exempt`, `identity_conflict`,
+`unindexable` or `page_too_large`), `cursor` (a page id: rows after it) and
+`limit` (1 to 100, default 50); any other value or parameter is a `400`.
+
+```json
+{
+  "items": [{
+    "pageId": 4711, "reason": "page_too_large", "pass": 3, "copies": 201, "correctedBytes": 3250585,
+    "basis": { "kind": "size", "affectedCopies": 201, "correctedBytes": 3250585 },
+    "decidedAt": "2026-12-05T14:02:10.114Z", "current": true,
+    "trashed": false, "title": "Release notes", "spaceKey": "DOCS"
+  }],
+  "nextCursor": 4711,
+  "total": 312,
+  "coverage": { "status": "complete", "sincePass": 2, "scannedPass": 3 },
+  "serverTime": "2026-12-05T14:02:11.120Z"
+}
+```
+
+One response is complete in itself: its rows, `total`, `coverage` and
+`serverTime` come from one snapshot, and a client should show one response at
+a time rather than combine two.
+
+- `total` counts the rows of the filter whatever the cursor. A response with
+  no `items` and a `total` above 0 is not an empty list: the rows after the
+  cursor were repaired or removed since the cursor was issued. A request
+  without a cursor shows the rows that remain.
+- `coverage.status` says whether the list is known to match the pages:
+  `complete`, `partial` (a pass is rebuilding the list) or `unknown` (no pass
+  of this version has run yet, or a backend of an older version has run the
+  job since the list was written). `sincePass` and `scannedPass` are the
+  stored pass numbers behind it and are meaningful only when the status is
+  not `unknown`. A row with `current: false` was decided before the series of
+  passes that the coverage describes and may be out of date.
+- For `page_too_large`, `copies` and `correctedBytes` are where the check of
+  the page stopped (the first copy over a limit included), not the page's
+  totals. For the other reasons `correctedBytes` is `null`.
+- `basis` names what the decision rests on, by copy name (`published`,
+  `draft` or a history row id) and size only: `witness` (with `witnessKind`
+  `baseline_snapshot`, `text_only_snapshot`, `frozen_page_text` or
+  `other_copy`), `equal_text_split`, `identity_slot`, `published_text`, `size`.
+- `title` and `spaceKey` are returned for pages that are not in the trash. A
+  page in the trash is listed with `trashed: true` and both `null`.
+
 ## Example Requests
 
 ### Health Check

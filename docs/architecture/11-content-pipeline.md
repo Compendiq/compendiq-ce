@@ -1276,8 +1276,11 @@ Rows written before #1735 hold the twice-decoded text of their own HTML (an
 escaped `&amp;lt;br&amp;gt;` stored as `<br>`), so FTS, snippets and restores
 keep the wrong text until the next write. `core/services/body-text-backfill.ts`
 repairs them: `pages.body_text`, `pages.draft_body_text` and
-`page_versions.body_text`, live and trashed pages alike. It adds no route, env
-var, migration or trigger bypass; every write is an ordinary protected write.
+`page_versions.body_text`, live and trashed pages alike. It adds no env var and
+no trigger bypass; every write is an ordinary protected write. Its three
+tables (migration 164) and its two admin-only read routes (#2115) hold and
+return no page text; they are described under *What administrators can read*
+below.
 
 **Predicate (per copy, in order, one counter each).** `no_text` (html or text
 NULL; history rows with a NULL column are outside the job and not counted) →
@@ -1574,8 +1577,8 @@ close, checkpoint: pass, phase, page id, step, bytes loaded, counter deltas);
 the claim, heartbeat and release are reported by the terminal line. Residual
 lines carry `kind`: `observation` for per-copy scan reasons as observed
 (`oversized`, `unevaluable`), `decision` for whole-page outcomes
-(`paired_exempt` with the witness and the matched member or the two rule-(b)
-members, `identity_conflict` with the occupied slot, `unindexable`,
+(`paired_exempt` with the witness, its `witnessKind` and the matched member, or
+the two rule-(b) members, `identity_conflict` with the occupied slot, `unindexable`,
 `page_too_large`), each logged only after the transaction recording it
 committed. Exactly one terminal line per invocation, including
 `already_running`, `already_completed`, `waiting`, interruptions and failures
@@ -1588,7 +1591,115 @@ streamed pair was handed over, and the largest text taken). The
 BullMQ processor returns a summary of at most 500 characters (stored in
 `job_history`; legacy mode stores nothing). Errors leaving the job carry a fixed
 code, phase and page id only — no page text and no raw parser or PostgreSQL
-error text.
+error text. Every invocation has one id, created before anything else: it is
+the claim's owner id and the `runId` of every summary and terminal line, a
+failure before the claim included.
+
+**What administrators can read (#2115).** Migration 164 adds three tables,
+none with a text column of a page, and
+`routes/foundation/admin-body-text-backfill.ts` two admin-only, read-only
+routes. Neither route bootstraps, claims or repairs anything.
+
+*Outcome rows* (`body_text_backfill_page_outcomes`, one row per page, `ON
+DELETE CASCADE`). A whole-page decision is stored in the body of the fenced
+transaction that counts it, after the state row lock and ownership check, so
+one COMMIT covers the state and the row, an uncertain COMMIT is settled for
+both by the existing reconciliation read, and a stale owner writes neither.
+A `write` decision and an empty close delete the row; `paired_exempt`,
+`identity_conflict` and `unindexable` upsert it with `copies` = the size of A
+and a `basis` of a closed shape (the witness with its `witnessKind`
+`baseline_snapshot` / `text_only_snapshot` / `frozen_page_text` /
+`other_copy`, taken from two booleans the witness lock statement returns; the
+two rule-(b) members; the occupied slot; `published_text`); a `page_too_large`
+checkpoint upserts it with the figures where the D12 check stopped, the
+crossing copy included (a page with 500 affected copies is stored with 201:
+nothing is scanned further to produce a total). `busy`, `changed` and `gone`
+write nothing: the page was not decided, and a row it had keeps its older
+`pass`. A new row's foreign-key check takes a key share lock on the page; if
+the page is held `FOR UPDATE` past the lock deadline the too-large checkpoint
+rolls back and is repeated as `busy`, and if the page is deleted meanwhile as
+`gone`. Lock order, extended at the end: … state row → page row → history
+rows → outcome row → coverage row.
+
+*List coverage* (`body_text_backfill_list_coverage`, one row). During a
+rolling upgrade, or with a replica left on an older version, a backend that
+does not know the tables can run a pass and writes only the state row: a
+listed page may since be repaired, and an empty list says nothing about the
+pages that backend refused. So every state write of this version (claim,
+every fenced transaction with the heartbeat, release) also stores the md5 of
+the state row it wrote, after the state write and under the same lock. The
+chain is intact when the stored md5 equals the md5 of the state row a
+transaction finds; a state write by anything else breaks it and is seen at
+the next read, not only at the next run. `since_pass` is the fresh pass whose
+claim began the unbroken series (kept by a later fresh claim of an intact
+series, cleared by any other write of a broken one); `scanned_pass` is the
+latest pass whose scan ended inside it. The list read reports `unknown` (no
+row, a broken chain, or no series: the list is historical; also the state
+after the upgrade until a pass of this version has run), `partial` (a series
+without a finished scan: a pass is rebuilding the list) or `complete`. Each
+row carries `current` = the chain is intact and `row.pass ≥ since_pass`; a
+row that is not current is shown as possibly out of date and is never deleted
+for that reason, so a partial pass cannot empty the list. A page that a pass
+of the series finds `busy` keeps its row: current if the row is from the
+series, marked if it is older.
+
+*Failed attempts* (`body_text_backfill_failed_attempts`, at most ten rows).
+An invocation has failed exactly when its terminal line says `failed`, in
+both queue modes. It then notes its process's clock (the time of that line,
+before any connection is asked for) and, after its release attempt and before
+it returns, stores the line's `code` and `failedPhase`, its id and that time
+in one transaction of its own: the recorders' transaction advisory lock
+(`BODY_TEXT_BACKFILL_FAILED_ATTEMPTS_LOCK_ID`), an insert that does nothing
+for an id already stored, and a delete of every row beyond the ten with the
+latest `failed_at`. The lock makes recorders run one after the other, so the
+table never holds more than ten rows after a commit. `failed_at` is stored as
+the process gave it and `recorded_at` is the database's clock beside it, so a
+record written late takes the place its failure time gives it and removes
+nothing later; either time can be the later one. The set and the routes use
+those reported times, also after a clock adjustment: the order is the order
+of the failures only where the reporting clocks are stable, advance and agree
+(one process is not enough if its clock is stepped back), nothing corrects
+for a difference, and two equal times have no known order (the attempt id
+only makes the kept one the same whoever records first). The record has no
+authority: it reads no other table and takes no lock on the state row, so it
+is written while another session holds that row and when no state row exists,
+and nothing in the claim, the lease, the release, the coverage or a later
+pass reads it. Only a failure writes; a completed run, a tick with nothing
+due, `already_running` and every `interrupted` outcome write nothing. It is
+tried once: a record known not to be written (no connection, a deadline, a
+refused statement, a COMMIT answered with an error) is logged
+`failure_record_failed` with the SQLSTATE; a COMMIT that got no answer may
+have committed or not and is logged `failure_record_unconfirmed`; neither is
+retried or reconciled, and the invocation's result is what it was. A process
+that dies first, and an older backend, leave no record: a failure can be in
+the log alone. The in-flight promise that a stop awaits includes this
+transaction.
+
+*`GET /api/admin/body-text-backfill`* is one statement, so the state row and
+the records come from one snapshot; it takes no row lock. `condition` comes
+from the state row and its lease alone: `invalid` (the stored document does
+not validate; the row is never rewritten), `not_started` (no row, or `new`),
+`running` / `stalled` (a running row whose lease, `updated_at` + 15 min on
+the database clock, is live or has run out), `paused` (`idle` in the scan
+phase), `retrying` (`idle` in the retry phase), `waiting`, `done`. The
+records are returned beside it, the latest reported failure first. The two
+are separate observations: no column, field or comparison relates a record
+to the state or says which is newer (the state row's `updated_at` is the
+start of its transaction and orders nothing), the lease state stays
+authoritative for what the job is, and a known failure stays visible with
+its own dates until ten later ones are recorded. Owner ids, `seq`, digests,
+anything about the list and anything about the answering process are not
+returned.
+
+*`GET /api/admin/body-text-backfill/pages`* reads the coverage, the count of
+the filter, the rows after the cursor and the time in one `REPEATABLE READ
+READ ONLY` transaction, so one response is complete in itself and needs no
+other answer to be read. `total` counts the rows of the filter whatever the
+cursor: a page without rows beside a `total` above 0 means the rows after the
+cursor were repaired or purged since the cursor was issued. A title and
+space key are returned for pages that are not in the trash (the
+administrator-only, corpus-wide precedent of the analytics routes); a trashed
+page is listed by id with `trashed: true`.
 
 **Consequences of a write.** Published text: `content_revision + 1`, `tsv`
 rebuilt (049), relationship-dirty marker (111), summary and quality operation

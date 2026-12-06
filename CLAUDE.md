@@ -163,7 +163,16 @@ only after the D12 limits admitted their announced sizes, and a parser
 request is published as a whole or not at all. History texts are bound as
 plain parameters, never as an array. The backend may run with
 `--max-old-space-size`; a pass is claimed only with 224 MiB of free V8 heap
-(`parent_heap_limit`, nothing claimed).
+(`parent_heap_limit`, nothing claimed). What a pass leaves unrepaired is
+stored for administrators (#2115, migration 164): outcome rows and the list
+coverage row are written only inside the job's fenced transactions, and every
+state write of the job updates the coverage row (a state write by anything
+else reads as `unknown`, and its rows as not current). A failed attempt
+records itself in a transaction of its own after it has ended, under its own
+advisory lock; only the status read reads the record, which never decides or
+describes the state or the lease. Records are kept per attempt (the ten
+latest), ordered by the failure time the failing process reported, stored as
+given; nothing orders a record against the state.
 
 Backup archive members are connected with callback `pipeline`, never `.pipe()`
 (#1709): a source error must reach the archive, not crash the process. Compose

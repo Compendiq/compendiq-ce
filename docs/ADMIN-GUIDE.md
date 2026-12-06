@@ -2254,6 +2254,99 @@ Compendiq logs user actions and system events. Query audit logs via the admin AP
 - Admin actions (role changes, settings updates)
 - Sync operations
 
+## Search text repair
+
+Versions before 0.10.0 stored the search text of some pages wrongly: text
+that a page shows as `<br>` was stored as a tag and could not be found. A
+background job corrects such pages by itself, hourly, a whole page with its
+drafts and version history at a time. Two administrator-only reads show what
+it is doing and which pages it left as they are
+(`GET /api/admin/body-text-backfill` and
+`GET /api/admin/body-text-backfill/pages`, see `docs/API.md`). Neither
+returns page text.
+
+### What the job is, and failed attempts
+
+The status has two parts, and they are separate observations.
+
+- **The condition** comes from the job's stored state alone: not started,
+  running, no progress (a pass is claimed and no backend has reported
+  progress for 15 minutes; the next hourly run takes it over), paused,
+  retrying, waiting, complete, or *not valid*. A state that is not valid is
+  never overwritten by the job, and the job does not run (every attempt fails
+  with `state_invalid`) until the stored row (`admin_settings`, key
+  `body_text_backfill_1735`) is repaired.
+- **Failed attempts** are records that a failed run writes about itself: a
+  fixed code, the phase, and two times. The ten latest are kept.
+
+Neither part says which is newer, and nothing compares them. A failed attempt
+can stand beside a state that says *running* (a run failed and could not
+release the job; the state says *running* until the 15-minute lease has run
+out) and beside a later *complete* state (the failure happened earlier and
+stays listed, with its date, until ten later failures have been recorded).
+Go by the date of the record.
+
+About the two times of a record:
+
+- The first is when the attempt failed, by the clock of the backend that
+  failed. The second is when the database stored the record, by the
+  database's clock. Both are shown as stored.
+- When a backend's clock runs ahead of the database's, the failure time is
+  the later of the two. Nothing corrects for this.
+- The ten kept records, and their order, follow the reported failure times.
+  That is the order in which the attempts failed only as far as the
+  reporting clocks are stable and agree: after a clock adjustment on one
+  backend, or between backends whose clocks differ, the order can differ from
+  the true one, and two failures with the same reported time have no known
+  order.
+
+A failure is in the backend log alone, and not in the status, when its
+record could not be written (the log line `body_text backfill failure
+record` with the code `failure_record_failed`), when the backend process
+died first, or when the failing backend runs an older version. The code
+`failure_record_unconfirmed` means that the record may or may not exist: the
+database connection ended before it confirmed the write. An empty list of
+failed attempts therefore does not prove that no attempt failed; the terminal
+log line `body_text backfill run finished` with `outcome: failed` is the
+complete record.
+
+### Pages left unrepaired
+
+A page is listed when a pass decided not to correct it as a whole. One row
+per page; the row is replaced when a later pass decides the page again and
+removed when a pass corrects the page, finds nothing left to correct, or the
+page is deleted. A page in the trash is listed by its id without its title.
+
+| Reason | Meaning |
+|---|---|
+| `paired_exempt` | Another copy of the page that the job never rewrites (for example a baseline-linked or text-only version, or the text of a frozen page) holds the same stored text as a copy it would correct. Correcting one and not the other would make them differ, so the page is left as it is |
+| `identity_conflict` | Correcting the published text would move the page's current version onto a version slot that is already occupied |
+| `unindexable` | The corrected published text is too long for the keyword index |
+| `page_too_large` | The page has more than 200 copies to correct, or more than 64 MiB of corrected text. Both limits are fixed. They count copies the job would write: the published text, the draft and versions that are not baseline-linked |
+
+For `page_too_large` the row's figures (copies and corrected bytes) are where
+the check of the page stopped, the first copy over a limit included. They are
+not the page's totals: a page with 500 affected versions is listed with 201,
+and the copies after that point were not checked.
+
+**What the list covers.** Each answer says whether the list is known to
+match the pages:
+
+- *complete*: every page has been visited by a pass of this version, and no
+  other backend has written the job's state since.
+- *partial*: such a pass is rebuilding the list. Rows from earlier passes are
+  marked as possibly out of date.
+- *unknown*: the list is historical. This is the state directly after the
+  upgrade, until a pass of this version has run, and again after a backend of
+  an older version has run the job (during a rolling upgrade, or with one
+  replica left on an older version). An empty list then means "not known",
+  not "no pages"; a listed page may have been repaired by the older backend,
+  and a page that backend left as it is may be missing. The next full pass of
+  this version rebuilds the list.
+
+The list does not refresh by itself: each answer carries the time it was
+read, and a row can be overtaken while it is on screen.
+
 ## Managing Users
 
 Admins manage the full user lifecycle from **Settings → Governance → Access Control → Users**. All mutations are audit-logged under `ADMIN_ACTION` events and rate-limited the same as other admin endpoints. Under the hood each action maps to one of the per-user admin endpoints (`POST|PUT|DELETE /api/admin/users/...`) so EE bulk tooling (#116) can compose the same primitives.
