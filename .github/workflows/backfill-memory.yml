@@ -3,8 +3,8 @@ name: Backfill Memory Evidence
 # Memory evidence of the body_text backfill (#2117): the production backend
 # image, native amd64, under the documented minimum memory limit of 1,024 MiB,
 # against seeded worst-case pages, with the backend started with and without
-# --max-old-space-size. A failed record fails the job. The records are kept
-# as an artifact.
+# --max-old-space-size. A failed or missing record fails the job. The records
+# are kept as an artifact; a run that leaves none fails at the upload too.
 on:
   pull_request:
     branches: [dev, main]
@@ -57,4 +57,4 @@ jobs:
         with:
           name: backfill-memory-records
           path: ${{ runner.temp }}/backfill-memory
-          if-no-files-found: warn
+          if-no-files-found: error

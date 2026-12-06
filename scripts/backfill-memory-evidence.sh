@@ -8,7 +8,13 @@
 # (no flag, --max-old-space-size=768, NODE_OPTIONS=--max-old-space-size=768).
 # Negative run: a parent heap below the job's need (--max-old-space-size=160)
 # must end `failed` / `parent_heap_limit` without claiming anything.
-# Exit status 0 only if every record is `pass`.
+# Exit status 0 only if every record exists and is `pass`. One outcome is
+# repeated once: a record that is `invalid_fixture` only because the job
+# reports the seeded large pair `unevaluable` (and that has no failure of its
+# own) is run again with a large pair of 8 MiB html. The repeat is stored
+# under its own name (`…-<input>-large8.json`) beside the first record, which
+# is kept; a failed record is never repeated or replaced. The final decision
+# is read back from the stored records, so a missing record fails the run.
 #
 # usage: scripts/backfill-memory-evidence.sh [options]
 #   --image <ref>        backend image to measure (default: built from this checkout)
@@ -87,6 +93,7 @@ if [ -z "$IMAGE" ]; then
 fi
 
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd -P)"
 docker network create --label "$LABEL" "$NETWORK" >/dev/null
 docker run -d --name "$PG" --label "$LABEL" --network "$NETWORK" -p 127.0.0.1::5432 \
   -e POSTGRES_USER=kb_user -e POSTGRES_PASSWORD="$PG_PASSWORD" -e POSTGRES_DB=postgres \
@@ -107,15 +114,24 @@ seed_tool() { # <database> <args…>
     LOG_LEVEL=silent npx tsx scripts/backfill-memory/seed.ts "$@")
 }
 
-# run_one <input> <configuration> <deadline seconds> [large html MiB] → exit status of the record
+# record_name <input> <configuration> → the name of that run's record (no directory, no extension)
+record_name() {
+  echo "M-$PHASE-$ARCH-$([ "$EMULATED" = true ] && echo emulated || echo native)-$2-$1"
+}
+
+# run_one <input> <configuration> <deadline seconds> [large html MiB] [record suffix] → exit status of the record
+# (0 pass, 3 repeat with the smaller large pair, anything else final)
 run_one() {
-  local input="$1" configuration="$2" deadline="$3" large="${4:-10}"
-  local database raw manifest record started result
+  local input="$1" configuration="$2" deadline="$3" large="${4:-10}" suffix="${5:-}"
+  local database raw manifest name record started result
   database="bfmem_$(echo "${input}_${configuration}" | tr '[:upper:]' '[:lower:]')"
-  raw="$WORK/$input-$configuration"
+  raw="$WORK/$input-$configuration$suffix"
   manifest="$raw/manifest.json"
-  record="$OUT/M-$PHASE-$ARCH-$([ "$EMULATED" = true ] && echo emulated || echo native)-$configuration-$input.json"
+  name="$(record_name "$input" "$configuration")$suffix"
+  record="$OUT/$name.json"
   rm -rf "$raw"; mkdir -p "$raw"
+  # A record left by an earlier invocation is no evidence of this one.
+  rm -f "$record" "${record%.json}.job.jsonl"
   psql_admin -c "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database"
   seed_tool "$database" seed "$input" "$manifest" "$large" >&2
   # A fresh queue: the startup kick of the job is deduplicated by its job id.
@@ -168,7 +184,7 @@ run_one() {
         [ -n "$n" ] && printf "%s\t%s\t%s\t%s\n" "$n" "${d#/proc/}" "$h" "$r"; done' > "$raw/processes.txt" 2>/dev/null || true
   fi
   cat > "$raw/meta.json" <<EOF
-{"phase":"$PHASE","arch":"$ARCH","emulated":$EMULATED,"configuration":"$configuration","image":"$IMAGE",
+{"record":"$name","phase":"$PHASE","arch":"$ARCH","emulated":$EMULATED,"configuration":"$configuration","image":"$IMAGE",
  "node":"$(docker exec "$BACKEND" node -v 2>/dev/null || echo unknown)","wait":"$result","elapsedSeconds":$(( $(date +%s) - started ))}
 EOF
   # The job has ended; stop the backend before its database is read and dropped.
@@ -180,22 +196,29 @@ EOF
 }
 
 FAILED=0
+EXPECTED=()
 for configuration in $CONFIGS; do
   for input in $INPUTS; do
+    EXPECTED+=("$(record_name "$input" "$configuration")")
     status=0
     run_one "$input" "$configuration" "$DEADLINE_SECONDS" || status=$?
     if [ "$status" -eq 3 ]; then
-      # The large pair was not evaluated as seeded: repeated once with 8 MiB of html (6.0 MiB corrected).
-      echo "$input/$configuration: invalid fixture, repeating with a large pair of 8 MiB html" >&2
+      # The job reported the seeded large pair unevaluable and the record has no failure of its own:
+      # repeated once with 8 MiB of html (6.0 MiB corrected), as a record of its own. The first record stays.
+      echo "$input/$configuration: the large pair was unevaluable, repeating with a large pair of 8 MiB html" >&2
       status=0
-      run_one "$input" "$configuration" "$DEADLINE_SECONDS" 8 || status=$?
+      run_one "$input" "$configuration" "$DEADLINE_SECONDS" 8 -large8 || status=$?
     fi
     [ "$status" -eq 0 ] || FAILED=1
   done
 done
 if [ "$NEGATIVE" -eq 1 ]; then
+  EXPECTED+=("$(record_name NEG argv160)")
   run_one NEG argv160 "$NEGATIVE_DEADLINE_SECONDS" || FAILED=1
 fi
+
+# The decision is taken from the stored records: every expected one must exist and have passed.
+(cd "$ROOT/backend" && LOG_LEVEL=silent npx tsx scripts/backfill-memory/seed.ts gate "$OUT" ${EXPECTED[@]+"${EXPECTED[@]}"}) >&2 || FAILED=1
 
 echo "records: $OUT" >&2
 [ "$FAILED" -eq 0 ] || { echo "backfill memory evidence: FAILED" >&2; exit 1; }

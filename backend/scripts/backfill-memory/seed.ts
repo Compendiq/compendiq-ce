@@ -5,12 +5,18 @@
  *
  *   POSTGRES_URL=… npx tsx scripts/backfill-memory/seed.ts seed <input> <manifest.json> [largeHtmlMib]
  *   POSTGRES_URL=… npx tsx scripts/backfill-memory/seed.ts record <manifest.json> <raw dir> <record.json>
+ *   npx tsx scripts/backfill-memory/seed.ts gate <records dir> <record name>…
  *
  * `seed` migrates the (empty) database, stores one input and writes a
  * manifest: the md5 every stored text must have after the pass, and the
  * whole-page result the pass must report. `record` reads what the harness
  * collected from the container, compares the database with the manifest and
- * writes one JSON record; it exits 0 only for the verdict `pass`.
+ * writes one JSON record; it exits 0 only for the verdict `pass`, 3 for the
+ * one outcome the harness may repeat with a smaller large pair (`repeat` in
+ * the record), 1 otherwise. `gate` decides a whole run from its stored
+ * records: it exits 0 only if every named record exists and passed (or was
+ * repeated under its own name and passed then). The verdicts themselves are
+ * in `verdict.ts`.
  *
  * Inputs (every text holds a typographic quote, so V8 keeps it as a two-byte
  * string; L = the 64 MiB byte limit, C = the 200 copy limit):
@@ -30,6 +36,10 @@ import { join } from 'node:path';
 import pg from 'pg';
 import { closePool, runMigrations } from '../../src/core/db/postgres.js';
 import { BODY_TEXT_BACKFILL_LIMITS, BODY_TEXT_BACKFILL_STATE_KEY } from '../../src/core/services/body-text-backfill.js';
+import {
+  INPUTS, LAST_KEY, MEMORY_LIMIT_BYTES, gate, judge,
+  type Input, type Manifest, type Receipt, type Verdict,
+} from './verdict.js';
 
 const MIB = 1024 * 1024;
 const BYTE_LIMIT = BODY_TEXT_BACKFILL_LIMITS.maxCorrectedBytes;
@@ -37,14 +47,6 @@ const COPY_LIMIT = BODY_TEXT_BACKFILL_LIMITS.maxAffectedCopies;
 const WINDOW_BYTES = BODY_TEXT_BACKFILL_LIMITS.windowBytes;
 const CEILING_BYTES = BODY_TEXT_BACKFILL_LIMITS.ceilingBytes;
 const LARGE_COLUMN_BYTES = BODY_TEXT_BACKFILL_LIMITS.largeColumnBytes;
-/** Container memory limit of the evidence and the share of it a native run may reach. */
-const MEMORY_LIMIT_BYTES = 1024 * MIB;
-const MEMORY_PEAK_MAX_BYTES = 0.9 * MEMORY_LIMIT_BYTES;
-const PARSER_HEAP_MIB = 304;
-const PARSER_HEAP_TOLERANCE_MIB = 16;
-const LAST_KEY = 'ffffffff-ffff-4fff-bfff-ffffffffffff';
-const INPUTS = ['W0', 'W1', 'W2', 'W3', 'W4a', 'W4b', 'W4c', 'W5', 'NEG'] as const;
-type Input = typeof INPUTS[number];
 
 interface Pair {
   html: string;
@@ -52,26 +54,6 @@ interface Pair {
   text: string;
   /** The text the job must store instead; equal to `text` for a pair it must not write. */
   fixed: string;
-}
-
-interface Manifest {
-  input: Input;
-  /** html size of the large evaluable pair, when the input has one. */
-  largeHtmlMib: number | null;
-  /** Every stored text of the seeded pages: `p:<page>`, `d:<page>` or `v:<uuid>`, with the md5 it must have after the pass. */
-  copies: { ref: string; md5: string }[];
-  expect: {
-    terminal: { outcome: string; code?: string };
-    /** The state document after the run: `status`, `pass`, `tooLarge` and the exact pass counters. */
-    state: { status: string; pass: number; tooLarge: number; passTotals: Record<string, number> };
-    parserStarted: boolean;
-    /** Corrected bytes that must be held when the last-key pair is handed to the parser. */
-    heldAtLargeTransferBytes: number | null;
-    /** UTF-8 bytes of the corrected text of the large evaluable pair. */
-    largeTextBytes: number | null;
-    /** Whether that text must have been taken (`equal`) or refused before any transfer (`below`). */
-    largeTextTaken: 'equal' | 'below' | null;
-  };
 }
 
 const bytes = (text: string): number => Buffer.byteLength(text, 'utf8');
@@ -316,111 +298,75 @@ function readRaw(dir: string, name: string): string {
   return existsSync(file) ? readFileSync(file, 'utf8').trim() : '';
 }
 
-type Verdict = 'pass' | 'fail' | 'timeout' | 'invalid_fixture' | 'invalid_negative_case';
-
-async function record(manifestPath: string, rawDir: string, recordPath: string): Promise<Verdict> {
+async function record(manifestPath: string, rawDir: string, recordPath: string): Promise<{ verdict: Verdict; repeat: boolean }> {
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Manifest;
   const meta = JSON.parse(readRaw(rawDir, 'meta.json')) as {
-    phase: string; arch: string; emulated: boolean; configuration: string; image: string; node: string;
+    record: string; phase: string; arch: string; emulated: boolean; configuration: string; image: string; node: string;
     wait: 'finished' | 'timeout' | 'container_exited'; elapsedSeconds: number;
   };
   const inspect = JSON.parse(readRaw(rawDir, 'inspect.json') || '{}') as { oomKilled?: boolean; restartCount?: number; exitCode?: number; running?: boolean };
   const events = Object.fromEntries(readRaw(rawDir, 'memory.events').split('\n').filter(Boolean)
     .map((line) => line.split(/\s+/)).map(([key, value]) => [key!, Number(value)]));
   const memoryPeakBytes = Number(readRaw(rawDir, 'memory.peak') || 'NaN');
-  const terminalLines = readRaw(rawDir, 'terminal.jsonl').split('\n').filter(Boolean)
+  const lines = (name: string) => readRaw(rawDir, name).split('\n').filter(Boolean)
     .map((line) => JSON.parse(line) as Record<string, unknown>);
+  const terminalLines = lines('terminal.jsonl');
   const terminal = terminalLines[0] ?? null;
   const { mismatches, state } = await compareDatabase(manifest);
-  const failures: string[] = [];
-  const invalid: string[] = [];
-  const check = (ok: boolean, message: string) => { if (!ok) failures.push(message); };
-  const negative = manifest.input === 'NEG';
-
-  const heap = (terminal?.parentHeap ?? null) as { limitMib: number; usedAtClaimMib: number | null; neededFreeMib: number } | null;
-  const parser = (terminal?.parser ?? null) as { starts: number; heapLimitMib: number | null } | null;
-  const held = (terminal?.held ?? null) as {
-    maxCorrectedBytes: number; maxCorrectedBytesAtLargeTransfer: number; largeTransfers: number; largestTextTakenBytes: number;
-  } | null;
-
-  check((events.oom_kill ?? Number.NaN) === 0, `oom_kill is ${events.oom_kill}`);
-  check(inspect.oomKilled === false, `OOMKilled is ${inspect.oomKilled}`);
-  check(inspect.restartCount === 0, `RestartCount is ${inspect.restartCount}`);
-  if (terminal) {
-    const want = manifest.expect.terminal;
-    check(terminal.outcome === want.outcome && (want.code === undefined || terminal.code === want.code),
-      `terminal line is ${String(terminal.outcome)}${terminal.code ? `/${String(terminal.code)}` : ''}, expected ${want.outcome}${want.code ? `/${want.code}` : ''}`);
-    check((parser?.starts ?? -1) > 0 === manifest.expect.parserStarted, `parser.starts is ${parser?.starts}`);
-    if (parser && parser.starts > 0) {
-      check(parser.heapLimitMib !== null && Math.abs(parser.heapLimitMib - PARSER_HEAP_MIB) <= PARSER_HEAP_TOLERANCE_MIB,
-        `the parser announced ${parser.heapLimitMib} MiB`);
-    }
-  }
-  // The whole-page result, copy by copy, and the state the pass left.
-  check(mismatches.length === 0, `stored texts differ from the expectation: ${mismatches.slice(0, 5).join(', ')}${mismatches.length > 5 ? ', …' : ''}`);
-  const wantState = manifest.expect.state;
-  const passTotals = (state?.passTotals ?? {}) as Record<string, number>;
-  const nonZero = Object.fromEntries(Object.entries(passTotals).filter(([, value]) => value !== 0));
-  check(state !== null && state.status === wantState.status && state.pass === wantState.pass
-    && state.tooLarge === wantState.tooLarge && state.owner === null
-    && JSON.stringify(Object.entries(nonZero).sort()) === JSON.stringify(Object.entries(wantState.passTotals).sort()),
-  `state is ${JSON.stringify(state && { status: state.status, pass: state.pass, tooLarge: state.tooLarge, owner: state.owner, passTotals })}`);
-  if (negative) check(state?.seq === 0, `the state row was written (seq ${String(state?.seq)})`);
-  if (!meta.emulated && !negative) {
-    check(memoryPeakBytes <= MEMORY_PEAK_MAX_BYTES, `memory.peak is ${(memoryPeakBytes / MIB).toFixed(1)} MiB, above 90 % of the limit`);
-  }
-
-  // A record is valid only if the job's own numbers show the intended load.
-  if (terminal && held && !negative) {
-    const intended = manifest.expect.heldAtLargeTransferBytes;
-    if (intended !== null && held.maxCorrectedBytesAtLargeTransfer < 0.98 * intended) {
-      invalid.push(`held ${held.maxCorrectedBytesAtLargeTransfer} bytes at the large transfer, intended ${intended}`);
-    }
-    const large = manifest.expect.largeTextBytes;
-    if (manifest.expect.largeTextTaken === 'equal' && held.largestTextTakenBytes !== large) {
-      invalid.push(`largest text taken is ${held.largestTextTakenBytes} bytes, the seeded large text has ${large}`);
-    }
-    if (manifest.expect.largeTextTaken === 'below' && large !== null && held.largestTextTakenBytes >= large) {
-      invalid.push(`a text of ${held.largestTextTakenBytes} bytes was taken although the large text had to be refused`);
-    }
-  }
-  if (negative && terminal) {
-    if (!heap || !(heap.limitMib < heap.neededFreeMib)) invalid.push(`the parent heap limit is ${heap?.limitMib} MiB, not below the need`);
-  }
-
-  let verdict: Verdict;
-  if (meta.wait === 'timeout') verdict = 'timeout';
-  else if (!terminal) verdict = negative ? 'invalid_negative_case' : 'fail';
-  else if (invalid.length > 0) verdict = negative ? 'invalid_negative_case' : 'invalid_fixture';
-  else verdict = failures.length === 0 ? 'pass' : 'fail';
-  if (!terminal) failures.push(`no terminal line of the job (container ${meta.wait}, exit code ${inspect.exitCode})`);
+  const { verdict, failures, invalid, repeat, parser, held, parentHeap } = judge({
+    input: manifest.input, largeHtmlMib: manifest.largeHtmlMib, expect: manifest.expect,
+    emulated: meta.emulated, wait: meta.wait, inspect, memoryEvents: events, memoryPeakBytes,
+    terminal, residual: lines('residual.jsonl'), mismatches, state,
+  });
 
   const processes = readRaw(rawDir, 'processes.txt').split('\n').filter(Boolean).map((line) => {
     const [name, pid, vmHwmKb, vmRssKb] = line.split('\t');
     return { name, pid: Number(pid), vmHwmKb: Number(vmHwmKb), vmRssKb: Number(vmRssKb) };
   });
+  const passTotals = (state?.passTotals ?? {}) as Record<string, number>;
   writeFileSync(recordPath, `${JSON.stringify({
-    record: `M-${meta.phase}-${meta.arch}-${meta.emulated ? 'emulated' : 'native'}-${meta.configuration}-${manifest.input}`,
-    verdict, failures, invalid,
+    record: meta.record,
+    verdict, failures, invalid, repeat,
     phase: meta.phase, input: manifest.input, largeHtmlMib: manifest.largeHtmlMib, configuration: meta.configuration,
     arch: meta.arch, emulated: meta.emulated, image: meta.image, node: meta.node,
     memoryLimitMib: MEMORY_LIMIT_BYTES / MIB, memoryPeakBytes, memoryPeakMib: Number((memoryPeakBytes / MIB).toFixed(1)),
     memoryEvents: events, inspect, processes, wait: meta.wait, elapsedSeconds: meta.elapsedSeconds,
     terminal: terminal && {
       outcome: terminal.outcome, code: terminal.code, failedPhase: terminal.failedPhase, pass: terminal.pass,
-      counts: terminal.counts, bytesLoaded: terminal.bytesLoaded, parentHeap: heap, parser, held,
+      counts: terminal.counts, bytesLoaded: terminal.bytesLoaded, parentHeap, parser, held,
     },
     terminalLines: terminalLines.length,
     state: state && { status: state.status, pass: state.pass, seq: state.seq, tooLarge: state.tooLarge, passTotals },
     copies: { seeded: manifest.copies.length, mismatched: mismatches.length },
     expect: manifest.expect,
   }, null, 1)}\n`);
-  process.stdout.write(`${JSON.stringify({ input: manifest.input, configuration: meta.configuration, verdict, memoryPeakMib: Number((memoryPeakBytes / MIB).toFixed(1)), failures, invalid })}\n`);
-  return verdict;
+  process.stdout.write(`${JSON.stringify({ record: meta.record, verdict, repeat, memoryPeakMib: Number((memoryPeakBytes / MIB).toFixed(1)), failures, invalid })}\n`);
+  return { verdict, repeat };
+}
+
+/** Decide a whole run from its stored records; false when one is missing or did not pass. */
+function decide(recordsDir: string, names: string[]): boolean {
+  const problems = gate(names, (name) => {
+    const file = join(recordsDir, `${name}.json`);
+    if (!existsSync(file)) return null;
+    try {
+      return JSON.parse(readFileSync(file, 'utf8')) as Receipt;
+    } catch {
+      return null;
+    }
+  });
+  process.stdout.write(`${JSON.stringify({ gate: problems.length === 0 ? 'pass' : 'fail', records: names.length, problems })}\n`);
+  return problems.length === 0;
 }
 
 async function main(): Promise<void> {
   const [action, ...rest] = process.argv.slice(2);
+  if (action === 'gate') {
+    const [recordsDir, ...names] = rest;
+    if (!recordsDir) throw new Error('usage: gate <records dir> <record name>…');
+    if (!decide(recordsDir, names)) process.exitCode = 1;
+    return;
+  }
   if (!process.env.POSTGRES_URL) throw new Error('POSTGRES_URL is required');
   if (action === 'seed') {
     const [input, manifestPath, large] = rest;
@@ -429,10 +375,11 @@ async function main(): Promise<void> {
   } else if (action === 'record') {
     const [manifestPath, rawDir, recordPath] = rest;
     if (!manifestPath || !rawDir || !recordPath) throw new Error('usage: record <manifest.json> <raw dir> <record.json>');
-    const verdict = await record(manifestPath, rawDir, recordPath);
-    if (verdict !== 'pass') process.exitCode = verdict === 'invalid_fixture' ? 3 : 1;
+    const { verdict, repeat } = await record(manifestPath, rawDir, recordPath);
+    // 3: the one outcome the harness repeats with the smaller large pair. Every other non-pass is final.
+    if (verdict !== 'pass') process.exitCode = repeat ? 3 : 1;
   } else {
-    throw new Error('usage: seed.ts <seed|record> …');
+    throw new Error('usage: seed.ts <seed|record|gate> …');
   }
 }
 
