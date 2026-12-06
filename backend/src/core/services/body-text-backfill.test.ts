@@ -610,6 +610,65 @@ describe('parser process (#2117, design B §4.1)', () => {
     });
   });
 
+  describe('streamed transfer: its deadline and the end of the process own it (PR review A2)', () => {
+    const WARM = [{ key: 'warm', html: '<p>plain</p>', text: 'plain' }];
+
+    it('the (scaled) transfer deadline ends the request while the transfer still waits: it is abandoned through its signal, the process is gone, what the transfer does later reaches nobody, and the next request gets a new process', async () => {
+      const client = parser({ transactionTimeoutMs: 100 });
+      expect(await client.classify(WARM)).not.toBeNull();
+      const pid = client.pid!;
+      let release!: () => void;
+      const withheld = new Promise<void>((resolve) => { release = resolve; });
+      let signal: AbortSignal | undefined;
+      let late = 'pending';
+      // Returns although the transfer is never released before it.
+      const outcome = await client.classifyStreamed('slow', async (sink, abandoned) => {
+        signal = abandoned;
+        await withheld;
+        late = await sink('html', '<p>late</p>').then(() => 'sent', (error: Error) => error.name);
+      });
+      expect(outcome).toBe('transfer_expired');
+      expect(signal!.aborted).toBe(true);
+      expect(late).toBe('pending');
+      expect(alive(pid)).toBe(false);
+      release();
+      await expect.poll(() => late).toBe('ParserFailure');
+      expect(await client.classify(WARM)).not.toBeNull();
+      expect(client.starts).toBe(2);
+    });
+
+    it('a stop does not wait for a transfer that never returns: the transfer is abandoned and the request ends with StopSignal', async () => {
+      const client = parser();
+      expect(await client.classify(WARM)).not.toBeNull();
+      const pid = client.pid!;
+      let signal: AbortSignal | undefined;
+      const pending = client.classifyStreamed('stuck', async (_sink, abandoned) => {
+        signal = abandoned;
+        await new Promise(() => undefined);
+      });
+      const settled = expect(pending).rejects.toMatchObject({ name: 'StopSignal' });
+      await expect.poll(() => signal).toBeDefined();
+      await stopBodyTextBackfill();
+      await client.terminate();
+      await settled;
+      expect(signal!.aborted).toBe(true);
+      expect(alive(pid)).toBe(false);
+    });
+
+    it('a transfer that fails by itself is not abandoned: its own error is rethrown once the process is discarded', async () => {
+      const client = parser();
+      expect(await client.classify(WARM)).not.toBeNull();
+      let signal: AbortSignal | undefined;
+      const refused = new Error('own failure of the transfer');
+      await expect(client.classifyStreamed('own', async (_sink, abandoned) => {
+        signal = abandoned;
+        await Promise.resolve();
+        throw refused;
+      })).rejects.toBe(refused);
+      expect(signal!.aborted).toBe(false);
+    });
+  });
+
   describe('T1.7 transport', () => {
     it('parts never divide a surrogate pair: for any mix of pairs and lone surrogates the parts join to the text and their UTF-8 lengths add up exactly', () => {
       let seed = 2117;

@@ -543,6 +543,89 @@ async function withLostCommitAcknowledgment(
   return { dropped: () => dropped };
 }
 
+/**
+ * Routes the pool through a proxy that withholds everything PostgreSQL
+ * answers on a connection from the moment that connection sends a statement
+ * containing `match`: the statement runs, and its answer does not arrive
+ * until `release` (if the client still has the connection by then); neither
+ * does the end of the session, should PostgreSQL end it (`transaction_timeout`).
+ * To the client this is an unanswered database operation that no server-side
+ * limit ends. `abandoned` counts the withheld connections the client closed
+ * itself before any release.
+ */
+async function withWithheldAnswer(
+  match: string,
+  operation: (held: { count: () => number; abandoned: () => number; release: () => void }) => Promise<void>,
+): Promise<void> {
+  const originalUrl = process.env.POSTGRES_URL!;
+  const upstreamUrl = new URL(originalUrl);
+  const sockets = new Set<Socket>();
+  const releases = new Set<() => void>();
+  let count = 0;
+  let abandoned = 0;
+  let released = false;
+  const proxy = createServer((downstream) => {
+    const upstream = createConnection({ host: upstreamUrl.hostname, port: Number(upstreamUrl.port || 5432) });
+    sockets.add(downstream);
+    sockets.add(upstream);
+    let withheld: Buffer[] | null = null;
+    let upstreamClosed = false;
+    const release = (): void => {
+      const chunks = withheld;
+      withheld = null;
+      releases.delete(release);
+      if (chunks && !downstream.destroyed) for (const chunk of chunks) downstream.write(chunk);
+      if (upstreamClosed) downstream.destroy();
+    };
+    downstream.on('data', (chunk: Buffer) => {
+      if (!released && withheld === null && chunk.includes(match)) {
+        withheld = [];
+        count += 1;
+        releases.add(release);
+      }
+      upstream.write(chunk);
+    });
+    upstream.on('data', (chunk: Buffer) => {
+      if (withheld) withheld.push(chunk);
+      else downstream.write(chunk);
+    });
+    downstream.on('error', () => upstream.destroy());
+    upstream.on('error', () => { if (!withheld) downstream.destroy(); });
+    downstream.on('close', () => {
+      if (withheld) abandoned += 1;
+      sockets.delete(downstream);
+      upstream.destroy();
+    });
+    upstream.on('close', () => {
+      sockets.delete(upstream);
+      upstreamClosed = true;
+      if (!withheld) downstream.destroy();
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    proxy.once('error', reject);
+    proxy.listen(0, '127.0.0.1', resolve);
+  });
+  const proxyUrl = new URL(originalUrl);
+  proxyUrl.hostname = '127.0.0.1';
+  proxyUrl.port = String((proxy.address() as AddressInfo).port);
+  const release = (): void => {
+    released = true;
+    for (const one of [...releases]) one();
+  };
+  try {
+    await closePool();
+    process.env.POSTGRES_URL = proxyUrl.toString();
+    await operation({ count: () => count, abandoned: () => abandoned, release });
+  } finally {
+    release();
+    await closePool();
+    process.env.POSTGRES_URL = originalUrl;
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve, reject) => { proxy.close((error) => error ? reject(error) : resolve()); });
+  }
+}
+
 /** Fresh module instances: a second replica with its own process state and pool. */
 async function replica(): Promise<{
   run: typeof runBodyTextBackfill; close: () => Promise<void>;
@@ -2773,6 +2856,109 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         expect(await openStreams()).toEqual([]);
         // `busy` is not a decision about the page either.
         expect(await outcomeRows()).toEqual([]);
+      }, 60_000);
+
+      it('T1.17 (h) (PR review A2): a slice read whose answer is withheld past the (scaled) transfer deadline does not hold the run: at expiry the checkout is destroyed with its transaction, the owner is busy, a later owner is repaired and the run has ended while the answer is still withheld; the late answer changes nothing and the next run repairs the pair', async () => {
+        const pair = streamedPair('br');
+        const slow = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const versionId = await insertVersion(slow, { version: 2, html: pair.html, text: pair.text });
+        const later = await insertPage();
+        const loaded: number[] = [];
+        // The slice statement of a history pair (the text of `openStreams` does not contain it).
+        await withWithheldAnswer('SELECT substr(pv.body_html', async (held) => {
+          const running = run({
+            // 3 s: every other transaction of the run (claim, reads, closes, release) must finish inside it.
+            limits: { ...STREAMED, transactionTimeoutMs: 3_000 },
+            hooks: { onLoad: (info) => { loaded.push(info.ownerId); } },
+          });
+          let timer: NodeJS.Timeout | undefined;
+          const first = await Promise.race([
+            running,
+            new Promise<'still_running'>((resolve) => { timer = setTimeout(() => { resolve('still_running'); }, 15_000); }),
+          ]);
+          clearTimeout(timer);
+          try {
+            // The run ended by itself: nothing was released yet.
+            expect(first).not.toBe('still_running');
+            const summary = first as BodyTextBackfillSummary;
+            expect(held.count()).toBe(1);
+            // The job closed the connection of the unanswered read itself (it was not rolled back and reused).
+            expect(held.abandoned()).toBe(1);
+            expect(counts(summary)).toMatchObject({ busy: 1, repaired: 1 });
+            expect(counts(summary).unevaluable ?? 0).toBe(0);
+            expect(summary.parser!.starts).toBe(2);
+            expect(loaded).toEqual([later]);
+            expect(summary.bytesLoaded).toBe(bytes(preFix().html) + bytes(preFix().text));
+            expect((await versionRow(versionId))!.body_text).toBe(pair.text);
+            expect((await pageRow(later)).body_text).toBe(preFix().fixed);
+            expect(await state()).toMatchObject({ status: 'idle', phase: 'retry', unresolved: { ids: [slow] } });
+            // The snapshot transaction went with its connection.
+            await expect.poll(openStreams, { timeout: 5_000, interval: 20 }).toEqual([]);
+            expect(await outcomeRows()).toEqual([]);
+          } finally {
+            held.release();
+            await running.catch(() => undefined);
+          }
+          // The answer that arrives now reaches nobody.
+          await new Promise((resolve) => { setTimeout(resolve, 200); });
+          expect(loaded).toEqual([later]);
+          expect((await versionRow(versionId))!.body_text).toBe(pair.text);
+        });
+        const second = await run({ limits: STREAMED });
+        expect(counts(second)).toMatchObject({ repaired: 1 });
+        expect((await versionRow(versionId))!.body_text).toBe(pair.fixed);
+      }, 90_000);
+
+      it('T1.17 (i) (PR review A2): a transfer step that completes only after the run has returned sends no statement, loads nothing and rejects nowhere', async () => {
+        const pair = streamedPair('br');
+        const slow = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const versionId = await insertVersion(slow, { version: 2, html: pair.html, text: pair.text });
+        const gate = pause();
+        const loaded: number[] = [];
+        const slices: number[] = [];
+        const rejections: unknown[] = [];
+        const onRejection = (reason: unknown): void => { rejections.push(reason); };
+        process.on('unhandledRejection', onRejection);
+        try {
+          const running = run({
+            limits: { ...STREAMED, transactionTimeoutMs: 3_000 },
+            hooks: {
+              onLoad: (info) => { loaded.push(info.ownerId); },
+              onStreamSlice: async (info) => {
+                slices.push(info.from);
+                // Withheld until the test releases it, after the run.
+                await gate.hook();
+              },
+            },
+          });
+          let timer: NodeJS.Timeout | undefined;
+          const first = await Promise.race([
+            running,
+            new Promise<'still_running'>((resolve) => { timer = setTimeout(() => { resolve('still_running'); }, 15_000); }),
+          ]);
+          clearTimeout(timer);
+          let statements: ReturnType<typeof vi.spyOn> | null = null;
+          try {
+            expect(first).not.toBe('still_running');
+            expect(counts(first as BodyTextBackfillSummary)).toEqual({ busy: 1 });
+            expect(await openStreams()).toEqual([]);
+            expect(await state()).toMatchObject({ status: 'idle', phase: 'retry', unresolved: { ids: [slow] } });
+            statements = vi.spyOn(pg.Client.prototype, 'query');
+          } finally {
+            gate.release();
+            await running.catch(() => undefined);
+          }
+          // The late step resumes now: it finds its transfer abandoned.
+          await new Promise((resolve) => { setTimeout(resolve, 200); });
+          expect(statements.mock.calls).toEqual([]);
+          statements.mockRestore();
+          expect(slices).toEqual([1]);
+          expect(loaded).toEqual([]);
+          expect(rejections).toEqual([]);
+          expect((await versionRow(versionId))!.body_text).toBe(pair.text);
+        } finally {
+          process.off('unhandledRejection', onRejection);
+        }
       }, 60_000);
 
       it('T1.17 (g): a page pair and a history pair above the statement budget (two statements each on dev) are streamed inside one snapshot each and repaired', async () => {

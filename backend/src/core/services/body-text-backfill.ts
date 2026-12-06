@@ -646,6 +646,39 @@ class ParserChild {
       };
     });
   }
+
+  /**
+   * Work that is only worth its result while the child lives (a transfer
+   * into it). It settles with `work`, or rejects with the child's failure
+   * the moment that occurs, whatever `work` awaits itself (a database answer
+   * that never arrives): `signal` is aborted in the same step, so `work`
+   * gives up what it holds, and whatever it settles with later is dropped.
+   */
+  during<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (this.failure) {
+        reject(this.failure);
+        return;
+      }
+      const abandon = new AbortController();
+      const fail = (error: Error) => {
+        this.waiting.delete(fail);
+        abandon.abort(error);
+        reject(error);
+      };
+      this.waiting.add(fail);
+      work(abandon.signal).then(
+        (value) => {
+          this.waiting.delete(fail);
+          resolve(value);
+        },
+        (error: Error) => {
+          this.waiting.delete(fail);
+          reject(error);
+        },
+      );
+    });
+  }
 }
 
 /** What a parser request reports while it runs; every callback is synchronous. */
@@ -660,6 +693,13 @@ export interface ParserProbe {
 
 /** Forwards one piece of a pair's html or stored text to the parser, in parts. */
 export type ParserSink = (field: 'html' | 'text', text: string) => Promise<void>;
+
+/**
+ * The transfer of one streamed pair. `abandoned` is aborted when the parser
+ * process fails while the transfer runs (its deadline, an exit, a stop): the
+ * transfer must then give up its connection at once and do nothing more.
+ */
+export type ParserTransfer = (sink: ParserSink, abandoned: AbortSignal) => Promise<void>;
 
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 
@@ -961,13 +1001,14 @@ export class BodyTextBackfillParser {
   /**
    * One pair that the caller forwards piece by piece through `transfer`'s
    * sink (the pair is never held here). Two deadlines: the transfer deadline
-   * covers `transfer` itself; its expiry returns `'transfer_expired'`, which
-   * says nothing about the pair. The request deadline then runs from
-   * `classify`. Whatever `transfer` throws is rethrown once the process is
-   * discarded.
+   * covers `transfer` itself, whatever it awaits; its expiry returns
+   * `'transfer_expired'`, which says nothing about the pair. The request
+   * deadline then runs from `classify`. A transfer is never awaited beyond
+   * the failure of its process: it is abandoned through its signal. Whatever
+   * `transfer` throws is rethrown once the process is discarded.
    */
   async classifyStreamed(
-    key: string, transfer: (sink: ParserSink) => Promise<void>, probe: ParserProbe = {},
+    key: string, transfer: ParserTransfer, probe: ParserProbe = {},
   ): Promise<PairResult[] | null | 'transfer_expired'> {
     this.assertUsable();
     const child = this.healthy && this.child ? this.child : await this.handshake();
@@ -976,13 +1017,13 @@ export class BodyTextBackfillParser {
     let index = 0;
     let disarm = this.arm(child, this.limits.transactionTimeoutMs, 'transfer_timeout');
     try {
-      await transfer(async (field, text) => {
+      await child.during((abandoned) => transfer(async (field, text) => {
         for (const data of textChunks(text)) {
           await child.send({ type: 'part', requestId, index, field, data });
           index += 1;
           units[field] += data.length;
         }
-      });
+      }, abandoned));
       disarm();
       disarm = this.arm(child, this.limits.requestTimeoutMs, 'timeout');
       const results = await this.settle(child, requestId, [{ key, htmlUnits: units.html, textUnits: units.text }], probe);
@@ -1067,10 +1108,17 @@ async function beginTx(client: PoolClient, mode: TxMode, limits: BodyTextBackfil
 /**
  * A checked-out client whose connection errors are recorded instead of
  * escaping as process events, released with `discard` when broken.
+ *
+ * With `abandoned`, the checkout ends the moment that signal is aborted,
+ * whatever the operation awaits: the client is destroyed (pg closes the
+ * socket under a statement in flight, and the session's transaction ends
+ * with it) and never goes back to the pool. The operation must check the
+ * signal after each of its own waits and not touch the client again.
  */
 async function withClient<T>(
   operation: (client: PoolClient, broken: () => boolean) => Promise<T>,
   admission?: () => void,
+  abandoned?: AbortSignal,
 ): Promise<T> {
   admission?.();
   let client: PoolClient;
@@ -1082,6 +1130,7 @@ async function withClient<T>(
   try {
     // A checkout may have waited: re-check admission before any statement.
     admission?.();
+    abandoned?.throwIfAborted();
   } catch (error) {
     client.release();
     throw error;
@@ -1089,6 +1138,13 @@ async function withClient<T>(
   let discard: Error | undefined;
   const onError = (error: Error) => { discard = error; };
   client.on('error', onError);
+  let released = false;
+  const abandon = (): void => {
+    // The destroyed client keeps its listener for whatever its socket still reports.
+    released = true;
+    client.release(new ConnectionLost('abandoned'));
+  };
+  abandoned?.addEventListener('abort', abandon, { once: true });
   try {
     return await operation(client, () => discard !== undefined);
   } catch (error) {
@@ -1098,8 +1154,11 @@ async function withClient<T>(
     }
     throw error;
   } finally {
-    client.off('error', onError);
-    client.release(discard);
+    abandoned?.removeEventListener('abort', abandon);
+    if (!released) {
+      client.off('error', onError);
+      client.release(discard);
+    }
   }
 }
 
@@ -1600,8 +1659,14 @@ class OwnerScan {
    * and delays no writer). Each statement repeats the row predicates of an
    * ordinary load; a row that does not match makes the owner `changed`. No
    * slice is kept after it was sent.
+   *
+   * `abandoned` ends the transfer from outside (its deadline, the end of the
+   * parser): the connection is destroyed with its transaction at that
+   * moment, also under a statement whose answer never arrives. Whatever this
+   * function still awaited then finds the signal aborted when it resumes and
+   * throws before it uses the connection, the sink or a hook again.
    */
-  private async stream(pair: PendingPair, sink: ParserSink): Promise<void> {
+  private async stream(pair: PendingPair, sink: ParserSink, abandoned: AbortSignal): Promise<void> {
     const { limits } = this.ctx;
     /** The slice statement of one column; its last two parameters are the position and the length. */
     const sliceOf = (field: 'html' | 'text'): { kind: string; sql: string; params: unknown[] } => {
@@ -1632,6 +1697,7 @@ class OwnerScan {
       await withClient(async (client) => {
         await beginTx(client, 'snapshot_read_only', limits, this.ctx.pgVersion);
         try {
+          abandoned.throwIfAborted();
           for (const field of ['html', 'text'] as const) {
             const { kind, sql, params } = sliceOf(field);
             const columnBytes = field === 'html' ? pair.htmlBytes : pair.textBytes;
@@ -1639,9 +1705,11 @@ class OwnerScan {
             for (let read = 0; read < columnBytes; from += limits.streamSliceChars) {
               // A slice statement detoasts its column: it is reported with the column's bytes.
               await this.statement(kind, columnBytes);
+              abandoned.throwIfAborted();
               const slice = (await client.query<{ slice: string | null }>(
                 sql, [...params, from, limits.streamSliceChars],
               )).rows[0]?.slice;
+              abandoned.throwIfAborted();
               if (!slice) throw new OwnerUnresolved('changed');
               const bytes = Buffer.byteLength(slice, 'utf8');
               read += bytes;
@@ -1649,15 +1717,18 @@ class OwnerScan {
               await this.ctx.hooks.onStreamSlice?.({
                 ownerId: this.ownerId, key: pair.key, field, from, units: slice.length, bytes,
               });
+              abandoned.throwIfAborted();
               await sink(field, slice);
+              abandoned.throwIfAborted();
             }
           }
           await client.query('COMMIT');
         } catch (error) {
-          await client.query('ROLLBACK').catch(() => undefined);
+          // An abandoned transfer has no connection any more: it went with its transaction.
+          if (!abandoned.aborted) await client.query('ROLLBACK').catch(() => undefined);
           throw error;
         }
-      }, assertNotStopped);
+      }, assertNotStopped, abandoned);
     } catch (error) {
       if (
         error instanceof OwnerUnresolved || error instanceof StopSignal || error instanceof RunInterrupted
@@ -1690,8 +1761,10 @@ class OwnerScan {
     if (this.correctedBytes > held.maxCorrectedBytesAtLargeTransfer) {
       held.maxCorrectedBytesAtLargeTransfer = this.correctedBytes;
     }
-    const results = await this.ctx.parser.classifyStreamed(pair.key, async (sink) => {
-      await this.stream(pair, sink);
+    const results = await this.ctx.parser.classifyStreamed(pair.key, async (sink, abandoned) => {
+      await this.stream(pair, sink, abandoned);
+      // Never for a transfer that was given up, however late it returns.
+      abandoned.throwIfAborted();
       this.loaded(pair);
     }, this.probe);
     if (results === 'transfer_expired') throw new OwnerUnresolved('busy');
