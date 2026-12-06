@@ -10,8 +10,10 @@
 # must end `failed` / `parent_heap_limit` without claiming anything.
 # Exit status 0 only if every record exists and is `pass`. One outcome is
 # repeated once: a record that is `invalid_fixture` only because the job
-# reports the seeded large pair `unevaluable` (and that has no failure of its
-# own) is run again with a large pair of 8 MiB html. The repeat is stored
+# reports the seeded large pair `unevaluable`, and that shows exactly the pass
+# without that pair (terminal line, state, every stored text, the load at its
+# transfer) with no failure of its own, is run again with a large pair of
+# 8 MiB html. The repeat is stored
 # under its own name (`…-<input>-large8.json`) beside the first record, which
 # is kept; a failed record is never repeated or replaced. The final decision
 # is read back from the stored records, so a missing record fails the run.
@@ -203,7 +205,7 @@ for configuration in $CONFIGS; do
     status=0
     run_one "$input" "$configuration" "$DEADLINE_SECONDS" || status=$?
     if [ "$status" -eq 3 ]; then
-      # The job reported the seeded large pair unevaluable and the record has no failure of its own:
+      # The job reported the seeded large pair unevaluable and the record is otherwise exactly the pass without it:
       # repeated once with 8 MiB of html (6.0 MiB corrected), as a record of its own. The first record stays.
       echo "$input/$configuration: the large pair was unevaluable, repeating with a large pair of 8 MiB html" >&2
       status=0

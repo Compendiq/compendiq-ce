@@ -199,7 +199,8 @@ const StateSchema = z.object({
 
 export type BodyTextBackfillState = z.infer<typeof StateSchema>;
 
-function initialState(): BodyTextBackfillState {
+/** The neutral document the bootstrap inserts before any claim. */
+export function initialBodyTextBackfillState(): BodyTextBackfillState {
   return {
     v: 1, status: 'new', owner: null, lastOwner: null, seq: 0, pass: 0, passStartedAt: null,
     highWater: 0, phase: 'scan', cursor: 0,
@@ -2663,7 +2664,7 @@ async function ensureStateRow(limits: BodyTextBackfillLimits): Promise<void> {
           await client.query(
             `INSERT INTO admin_settings (setting_key, setting_value, updated_at) VALUES ($1, $2, NOW())
              ON CONFLICT (setting_key) DO NOTHING`,
-            [BODY_TEXT_BACKFILL_STATE_KEY, JSON.stringify(initialState())],
+            [BODY_TEXT_BACKFILL_STATE_KEY, JSON.stringify(initialBodyTextBackfillState())],
           );
           await client.query('COMMIT');
         } catch (error) {

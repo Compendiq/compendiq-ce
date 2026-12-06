@@ -17,9 +17,15 @@
  *             about the budget (`invalid_fixture`, never a pass);
  *   repeat    the one `invalid` outcome the design lets the harness repeat
  *             with a smaller pair: the job itself reports the seeded large
- *             pair `unevaluable`. Only a record with no failure of its own
- *             is repeated, so a repeat never replaces an independent failure.
+ *             pair `unevaluable`. That is a result of its own, and it is
+ *             judged like any other: the terminal line, the state, every
+ *             stored text and the load measured before the parser answered
+ *             must be exactly those of the pass without that pair. Only the
+ *             text that was not taken is explained by it. A record is
+ *             repeated only if it shows that result and nothing else, so a
+ *             repeat never replaces a failure or another invalid load.
  */
+import { isDeepStrictEqual } from 'node:util';
 import { BODY_TEXT_BACKFILL_LIMITS } from '@compendiq/contracts';
 
 const MIB = 1024 * 1024;
@@ -37,16 +43,27 @@ export const REPEAT_SUFFIX = '-large8';
 export const INPUTS = ['W0', 'W1', 'W2', 'W3', 'W4a', 'W4b', 'W4c', 'W5', 'NEG'] as const;
 export type Input = typeof INPUTS[number];
 
+interface TerminalExpectation { outcome: string; code?: string }
+/** Of the state document after the run: `status`, `pass`, `tooLarge` and the exact pass counters. */
+interface StateExpectation { status: string; pass: number; tooLarge: number; passTotals: Record<string, number> }
+
 export interface Manifest {
   input: Input;
   /** html size of the large evaluable pair, when the input has one. */
   largeHtmlMib: number | null;
-  /** Every stored text of the seeded pages: `p:<page>`, `d:<page>` or `v:<uuid>`, with the md5 it must have after the pass. */
-  copies: { ref: string; md5: string }[];
+  /**
+   * Every stored text of the seeded pages: `p:<page>`, `d:<page>` or
+   * `v:<uuid>`, with the md5 it must have after the pass.
+   * `md5IfLargeUnevaluable`, where it differs: what the copy must hold after
+   * a pass whose parser could not evaluate the large pair (for a copy of
+   * that pair: could not evaluate this copy).
+   */
+  copies: { ref: string; md5: string; md5IfLargeUnevaluable?: string }[];
   expect: {
-    terminal: { outcome: string; code?: string };
-    /** The state document after the run: `status`, `pass`, `tooLarge` and the exact pass counters. */
-    state: { status: string; pass: number; tooLarge: number; passTotals: Record<string, number> };
+    terminal: TerminalExpectation;
+    state: StateExpectation;
+    /** The whole state document the run must leave, where the design names it (NEG: the neutral document of the bootstrap). */
+    stateDocument?: Record<string, unknown>;
     parserStarted: boolean;
     /** Corrected bytes that must be held when the last-key pair is handed to the parser. */
     heldAtLargeTransferBytes: number | null;
@@ -54,6 +71,13 @@ export interface Manifest {
     largeTextBytes: number | null;
     /** Whether that text must have been taken (`equal`) or refused before any transfer (`below`). */
     largeTextTaken: 'equal' | 'below' | null;
+    /**
+     * The copies of the seeded large evaluable pair, and the result of a
+     * pass whose parser could evaluate none of them; each one it did
+     * evaluate counts as `repaired` instead of `unevaluable`. Null when the
+     * input has no such pair.
+     */
+    largeUnevaluable: { refs: string[]; terminal: TerminalExpectation; state: StateExpectation } | null;
   };
 }
 
@@ -76,8 +100,10 @@ export interface Observed {
   terminal: Record<string, unknown> | null;
   /** The job's residual lines (`body_text backfill residual`). */
   residual: Record<string, unknown>[];
-  /** Stored texts that differ from the seed's expectation. */
-  mismatches: string[];
+  /** The seeded copies (`Manifest.copies`). */
+  copies: Manifest['copies'];
+  /** The md5 of every text now stored, by the same references; null for a text that is NULL. */
+  stored: Record<string, string | null>;
   /** The state document the run left; null when there is none. */
   state: Record<string, unknown> | null;
 }
@@ -94,6 +120,8 @@ export interface Judgement {
   invalid: string[];
   /** The record is `invalid_fixture` only because the job reports the seeded large pair `unevaluable`: repeat once with the smaller pair. */
   repeat: boolean;
+  /** Stored texts that differ from what the judged result names, and a differing number of copies. */
+  mismatches: string[];
   /** The typed numbers of the terminal line; null where they are absent or malformed. */
   parser: ParserNumbers | null;
   held: HeldNumbers | null;
@@ -143,6 +171,13 @@ function readHeap(value: unknown): HeapNumbers | null {
   };
 }
 
+/** The copy a residual line is about, as the manifest names it. */
+function copyRef(line: Record<string, unknown>): string | null {
+  if (typeof line.versionId === 'string') return `v:${line.versionId}`;
+  if (line.column === 'published' || line.column === 'draft') return `${line.column === 'published' ? 'p' : 'd'}:${String(line.pageId)}`;
+  return null;
+}
+
 export function judge(observed: Observed): Judgement {
   const { input, expect: want, terminal, residual, state } = observed;
   const negative = input === 'NEG';
@@ -187,61 +222,98 @@ export function judge(observed: Observed): Judgement {
     }
   }
 
-  // ── The one repeatable outcome: the job itself says the seeded large pair was unevaluable.
-  const largeUnevaluable = !negative && want.largeTextBytes !== null && residual.some((line) => (
-    line.kind === 'observation' && line.reason === 'unevaluable'
-    && (input === 'W5' ? line.column === 'published' || line.column === 'draft' : line.versionId === LAST_KEY)
-  ));
-  if (largeUnevaluable) {
-    invalid.push(`the large pair (${String(observed.largeHtmlMib)} MiB of html) came back unevaluable; its whole-page result and load were not judged`);
+  // ── Which result the pass must have left. The job itself may report copies
+  // of the seeded large pair `unevaluable`; the page then has a result of its
+  // own, which is judged in full: everything but those copies is as without them.
+  const large = negative ? null : want.largeUnevaluable;
+  const unevaluable = new Set(residual.flatMap((line) => {
+    const ref = line.kind === 'observation' && line.reason === 'unevaluable' ? copyRef(line) : null;
+    return ref !== null && large?.refs.includes(ref) ? [ref] : [];
+  }));
+  const without = large && unevaluable.size > 0 ? large : null;
+  const evaluatedLarge = without ? without.refs.length - unevaluable.size : 0;
+  const wantTerminal = without ? without.terminal : want.terminal;
+  const wantState = without
+    ? {
+      ...without.state,
+      passTotals: {
+        ...without.state.passTotals,
+        repaired: (without.state.passTotals.repaired ?? 0) + evaluatedLarge,
+        unevaluable: (without.state.passTotals.unevaluable ?? 0) - evaluatedLarge,
+      },
+    }
+    : want.state;
+
+  // ── The whole-page result, copy by copy, and the state the pass left.
+  if (terminal && (terminal.outcome !== wantTerminal.outcome || (wantTerminal.code !== undefined && terminal.code !== wantTerminal.code))) {
+    failures.push(`terminal line is ${String(terminal.outcome)}${terminal.code ? `/${String(terminal.code)}` : ''}, expected ${wantTerminal.outcome}${wantTerminal.code ? `/${wantTerminal.code}` : ''}`);
+  }
+  const mismatches = observed.copies.filter((copy) => {
+    // Without the pair: its unevaluable copies are untouched, and every other copy is as the manifest says for that pass.
+    const otherwise = without && (unevaluable.has(copy.ref) || !without.refs.includes(copy.ref));
+    return observed.stored[copy.ref] !== (otherwise ? copy.md5IfLargeUnevaluable ?? copy.md5 : copy.md5);
+  }).map((copy) => copy.ref);
+  const storedCopies = Object.keys(observed.stored).length;
+  if (storedCopies !== observed.copies.length) mismatches.push(`stored copies: ${storedCopies}, seeded: ${observed.copies.length}`);
+  if (mismatches.length > 0) {
+    failures.push(`stored texts differ from the expectation: ${mismatches.slice(0, 5).join(', ')}${mismatches.length > 5 ? ', …' : ''}`);
+  }
+  if (want.stateDocument !== undefined) {
+    // The document as a whole: a header that matches says nothing about the cursor, the phase or the owner history.
+    const document = want.stateDocument;
+    const differing = state && [...new Set([...Object.keys(document), ...Object.keys(state)])]
+      .filter((key) => !isDeepStrictEqual(document[key], state[key])).sort();
+    if (!differing) failures.push('there is no state row');
+    else if (differing.length > 0) failures.push(`the state document differs from the expected one in ${differing.join(', ')}`);
   } else {
-    // ── The whole-page result, copy by copy, and the state the pass left.
-    if (terminal) {
-      const wantTerminal = want.terminal;
-      if (terminal.outcome !== wantTerminal.outcome || (wantTerminal.code !== undefined && terminal.code !== wantTerminal.code)) {
-        failures.push(`terminal line is ${String(terminal.outcome)}${terminal.code ? `/${String(terminal.code)}` : ''}, expected ${wantTerminal.outcome}${wantTerminal.code ? `/${wantTerminal.code}` : ''}`);
-      }
-    }
-    const { mismatches } = observed;
-    if (mismatches.length > 0) {
-      failures.push(`stored texts differ from the expectation: ${mismatches.slice(0, 5).join(', ')}${mismatches.length > 5 ? ', …' : ''}`);
-    }
     const passTotals = (state?.passTotals ?? {}) as Record<string, unknown>;
     const nonZero = Object.entries(passTotals).filter(([, value]) => value !== 0).sort();
     if (
-      state === null || state.status !== want.state.status || state.pass !== want.state.pass
-      || state.tooLarge !== want.state.tooLarge || state.owner !== null
-      || JSON.stringify(nonZero) !== JSON.stringify(Object.entries(want.state.passTotals).sort())
+      state === null || state.status !== wantState.status || state.pass !== wantState.pass
+      || state.tooLarge !== wantState.tooLarge || state.owner !== null
+      || JSON.stringify(nonZero) !== JSON.stringify(Object.entries(wantState.passTotals).sort())
     ) {
       failures.push(`state is ${JSON.stringify(state && { status: state.status, pass: state.pass, tooLarge: state.tooLarge, owner: state.owner, passTotals })}`);
     }
-    if (negative && state?.seq !== 0) failures.push(`the state row was written (seq ${String(state?.seq)})`);
+  }
 
-    // ── A record is valid only if the job's own numbers show the intended load.
-    if (held) {
-      const intended = want.heldAtLargeTransferBytes;
-      if (intended !== null && (held.largeTransfers < 1 || held.maxCorrectedBytesAtLargeTransfer < 0.98 * intended)) {
-        invalid.push(`held ${held.maxCorrectedBytesAtLargeTransfer} bytes at the large transfer (${held.largeTransfers} large transfers), intended ${intended}`);
+  // ── A record is valid only if the job's own numbers show the intended load.
+  if (held) {
+    // Measured when the transfer begins, so whatever the parser answered afterwards.
+    const intended = want.heldAtLargeTransferBytes;
+    if (intended !== null && (held.largeTransfers < 1 || held.maxCorrectedBytesAtLargeTransfer < 0.98 * intended)) {
+      invalid.push(`held ${held.maxCorrectedBytesAtLargeTransfer} bytes at the large transfer (${held.largeTransfers} large transfers), intended ${intended}`);
+    }
+    const largeBytes = want.largeTextBytes;
+    if (want.largeTextTaken !== null && largeBytes === null) {
+      invalid.push('the manifest names no size for the large text');
+    } else if (without && evaluatedLarge === 0) {
+      // What an unevaluable pair explains is a text that was not taken, and nothing else.
+      if (largeBytes !== null && held.largestTextTakenBytes >= largeBytes) {
+        invalid.push(`a text of ${held.largestTextTakenBytes} bytes was taken although the large pair is reported unevaluable`);
       }
-      const large = want.largeTextBytes;
-      if (want.largeTextTaken !== null && large === null) {
-        invalid.push('the manifest names no size for the large text');
-      } else if (want.largeTextTaken === 'equal' && held.largestTextTakenBytes !== large) {
-        invalid.push(`largest text taken is ${held.largestTextTakenBytes} bytes, the seeded large text has ${String(large)}`);
-      } else if (want.largeTextTaken === 'below' && large !== null) {
-        if (held.largestTextTakenBytes >= large) {
-          invalid.push(`a text of ${held.largestTextTakenBytes} bytes was taken although the large text had to be refused`);
-        }
-        // "Not taken" alone does not show a refusal: D12 must have counted the announced text.
-        const refusedBytes = residual
-          .filter((line) => line.kind === 'decision' && line.reason === 'page_too_large')
-          .map((line) => count(line.correctedBytes))
-          .find((bytes) => bytes !== null && bytes > BYTE_LIMIT);
-        if (refusedBytes === undefined) {
-          invalid.push('no page_too_large decision counts corrected bytes above the limit: the large text was not refused by its announced size');
-        }
+    } else if ((without || want.largeTextTaken === 'equal') && held.largestTextTakenBytes !== largeBytes) {
+      invalid.push(`largest text taken is ${held.largestTextTakenBytes} bytes, the seeded large text has ${String(largeBytes)}`);
+    } else if (!without && want.largeTextTaken === 'below' && largeBytes !== null) {
+      if (held.largestTextTakenBytes >= largeBytes) {
+        invalid.push(`a text of ${held.largestTextTakenBytes} bytes was taken although the large text had to be refused`);
+      }
+      // "Not taken" alone does not show a refusal: D12 must have counted the announced text.
+      const refusedBytes = residual
+        .filter((line) => line.kind === 'decision' && line.reason === 'page_too_large')
+        .map((line) => count(line.correctedBytes))
+        .find((bytes) => bytes !== null && bytes > BYTE_LIMIT);
+      if (refusedBytes === undefined) {
+        invalid.push('no page_too_large decision counts corrected bytes above the limit: the large text was not refused by its announced size');
       }
     }
+  }
+
+  // ── The one repeatable outcome: this record shows the pass without the
+  // large pair, exactly, and nothing else is wrong with it.
+  const repeatable = without !== null && failures.length === 0 && invalid.length === 0;
+  if (without) {
+    invalid.push(`the large pair (${String(observed.largeHtmlMib)} MiB of html) came back unevaluable: the record shows the pass without it, not the intended load`);
   }
 
   let verdict: Verdict;
@@ -253,7 +325,7 @@ export function judge(observed: Observed): Judgement {
   if (!terminal) {
     failures.push(`no terminal line of the job (container ${observed.wait}, exit code ${String(observed.inspect.exitCode)})`);
   }
-  return { verdict, failures, invalid, repeat: verdict === 'invalid_fixture' && largeUnevaluable, parser, held, parentHeap };
+  return { verdict, failures, invalid, repeat: verdict === 'invalid_fixture' && repeatable, mismatches, parser, held, parentHeap };
 }
 
 /** What the gate reads of a stored record. */

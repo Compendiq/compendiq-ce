@@ -35,7 +35,9 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import pg from 'pg';
 import { closePool, runMigrations } from '../../src/core/db/postgres.js';
-import { BODY_TEXT_BACKFILL_LIMITS, BODY_TEXT_BACKFILL_STATE_KEY } from '../../src/core/services/body-text-backfill.js';
+import {
+  BODY_TEXT_BACKFILL_LIMITS, BODY_TEXT_BACKFILL_STATE_KEY, initialBodyTextBackfillState,
+} from '../../src/core/services/body-text-backfill.js';
 import {
   INPUTS, LAST_KEY, MEMORY_LIMIT_BYTES, gate, judge,
   type Input, type Manifest, type Receipt, type Verdict,
@@ -54,6 +56,8 @@ interface Pair {
   text: string;
   /** The text the job must store instead; equal to `text` for a pair it must not write. */
   fixed: string;
+  /** The text it must hold after a pass whose parser could not evaluate the page's large pair, where that is another one. */
+  ifLargeUnevaluable?: string;
 }
 
 const bytes = (text: string): number => Buffer.byteLength(text, 'utf8');
@@ -125,8 +129,8 @@ class Seeder {
        RETURNING id`,
       [body.html, body.text, draft?.html ?? null, draft?.text ?? null],
     )).rows[0]!.id;
-    this.copies.push({ ref: `p:${id}`, md5: md5(body.fixed) });
-    if (draft) this.copies.push({ ref: `d:${id}`, md5: md5(draft.fixed) });
+    this.copy(`p:${id}`, body);
+    if (draft) this.copy(`d:${id}`, draft);
     return id;
   }
 
@@ -137,7 +141,13 @@ class Seeder {
        VALUES ($1::uuid, $2, 'local', $3, $4, $5, $6)`,
       [id, pageId, this.versionNumber, `Snapshot ${this.versionNumber}`, pair.html, pair.text],
     );
-    this.copies.push({ ref: `v:${id}`, md5: md5(pair.fixed) });
+    this.copy(`v:${id}`, pair);
+  }
+
+  private copy(ref: string, pair: Pair): void {
+    const expected = md5(pair.fixed);
+    const otherwise = pair.ifLargeUnevaluable === undefined ? expected : md5(pair.ifLargeUnevaluable);
+    this.copies.push({ ref, md5: expected, ...(otherwise === expected ? {} : { md5IfLargeUnevaluable: otherwise }) });
   }
 
   /** `count` ordinary copies whose corrected texts total exactly `totalBytes`, ids from `firstId` on. */
@@ -151,18 +161,23 @@ class Seeder {
 }
 
 const unchanged = (pair: Pair): Pair => ({ ...pair, fixed: pair.text });
+/** A large evaluable pair the pass must repair: left as stored when the parser cannot evaluate it. */
+const repairedIfEvaluable = (pair: Pair): Pair => ({ ...pair, ifLargeUnevaluable: pair.text });
 
 /**
  * W4a–c: ordinary copies in the job's admission order — the second-to-last
  * fills a window (html + text just under 8 MiB), the last is 64 KiB — so that
  * only the small copy is still queued when the last-key pair is handed over.
+ * With `repairs` false the last pair makes the page too large: no copy is
+ * written, unless the parser cannot evaluate that pair, and then the
+ * ordinary copies fit and are repaired.
  */
 async function composed(
   seeder: Seeder, ordinaryTotal: number, last: Pair, repairs: boolean,
 ): Promise<{ copies: number; heldAtLargeTransferBytes: number }> {
   const pageId = await seeder.page(null);
   const standard = 190;
-  const keep = (pair: Pair): Pair => (repairs ? pair : unchanged(pair));
+  const keep = (pair: Pair): Pair => (repairs ? pair : { ...unchanged(pair), ifLargeUnevaluable: pair.fixed });
   const filler = ordinaryPair('fill', 4_150_000);
   const each = Math.floor((ordinaryTotal - bytes(filler.fixed) - 64 * 1024) / standard);
   const small = ordinaryPair('small', ordinaryTotal - each * standard - bytes(filler.fixed));
@@ -195,7 +210,7 @@ async function seed(input: Input, manifestPath: string, largeHtmlMib: number): P
     const done = (passTotals: Record<string, number>) => ({ status: 'done', pass: 1, tooLarge: 0, passTotals });
     const expect: Manifest['expect'] = {
       terminal: { outcome: 'done' }, state: done({}), parserStarted: true,
-      heldAtLargeTransferBytes: null, largeTextBytes: null, largeTextTaken: null,
+      heldAtLargeTransferBytes: null, largeTextBytes: null, largeTextTaken: null, largeUnevaluable: null,
     };
     let usedLarge: number | null = null;
     if (input === 'W0') {
@@ -222,23 +237,31 @@ async function seed(input: Input, manifestPath: string, largeHtmlMib: number): P
     } else if (input === 'W4b') {
       const large = largeEvaluablePair(largeHtmlMib, 'br');
       usedLarge = largeHtmlMib;
-      const { heldAtLargeTransferBytes } = await composed(seeder, BYTE_LIMIT - 3 * MIB, unchanged(large), false);
+      const { copies, heldAtLargeTransferBytes } = await composed(seeder, BYTE_LIMIT - 3 * MIB, unchanged(large), false);
       expect.terminal = { outcome: 'waiting' };
       expect.state = { status: 'waiting', pass: 1, tooLarge: 1, passTotals: { page_too_large: 1 } };
       expect.heldAtLargeTransferBytes = heldAtLargeTransferBytes;
       expect.largeTextBytes = bytes(large.fixed);
       expect.largeTextTaken = 'below';
+      expect.largeUnevaluable = {
+        refs: [`v:${LAST_KEY}`], terminal: { outcome: 'done' },
+        state: done({ no_text: 1, no_ampersand: 1, repaired: copies, unevaluable: 1, owners: 1 }),
+      };
     } else if (input === 'W4c') {
       const large = largeEvaluablePair(largeHtmlMib, 'br');
       usedLarge = largeHtmlMib;
-      const { copies, heldAtLargeTransferBytes } = await composed(seeder, BYTE_LIMIT - 8 * MIB, large, true);
+      const { copies, heldAtLargeTransferBytes } = await composed(seeder, BYTE_LIMIT - 8 * MIB, repairedIfEvaluable(large), true);
       expect.state = done({ no_text: 1, no_ampersand: 1, repaired: copies + 1, owners: 1 });
       expect.heldAtLargeTransferBytes = heldAtLargeTransferBytes;
       expect.largeTextBytes = bytes(large.fixed);
       expect.largeTextTaken = 'equal';
+      expect.largeUnevaluable = {
+        refs: [`v:${LAST_KEY}`], terminal: { outcome: 'done' },
+        state: done({ no_text: 1, no_ampersand: 1, repaired: copies, unevaluable: 1, owners: 1 }),
+      };
     } else if (input === 'W5') {
-      const published = largeEvaluablePair(largeHtmlMib, 'br');
-      const draft = largeEvaluablePair(largeHtmlMib, 'hr');
+      const published = repairedIfEvaluable(largeEvaluablePair(largeHtmlMib, 'br'));
+      const draft = repairedIfEvaluable(largeEvaluablePair(largeHtmlMib, 'hr'));
       usedLarge = largeHtmlMib;
       const pageId = await seeder.page(published, draft);
       const history = COPY_LIMIT - 10;
@@ -246,12 +269,17 @@ async function seed(input: Input, manifestPath: string, largeHtmlMib: number): P
       expect.state = done({ repaired: history + 2, owners: 1 });
       expect.largeTextBytes = bytes(published.fixed);
       expect.largeTextTaken = 'equal';
+      expect.largeUnevaluable = {
+        refs: [`p:${pageId}`, `d:${pageId}`], terminal: { outcome: 'done' },
+        state: done({ repaired: history, unevaluable: 2, owners: 1 }),
+      };
     } else {
       const small = ordinaryPair('neg', 4096);
       await seeder.page(unchanged(small));
-      // The bootstrap inserts the neutral document before the refused claim.
+      // The bootstrap inserts the neutral document before the refused claim: the row must be exactly that.
       expect.terminal = { outcome: 'failed', code: 'parent_heap_limit' };
       expect.state = { status: 'new', pass: 0, tooLarge: 0, passTotals: {} };
+      expect.stateDocument = initialBodyTextBackfillState();
       expect.parserStarted = false;
     }
     await client.query('DELETE FROM admin_settings WHERE setting_key = $1', [BODY_TEXT_BACKFILL_STATE_KEY]);
@@ -265,29 +293,27 @@ async function seed(input: Input, manifestPath: string, largeHtmlMib: number): P
 
 // ─── Verdict ─────────────────────────────────────────────────────────────────
 
-/** The stored texts and the state row, compared with the manifest. */
-async function compareDatabase(manifest: Manifest): Promise<{ mismatches: string[]; state: Record<string, unknown> | null }> {
+/** The md5 of every stored text, by the manifest's references, and the state row. */
+async function readDatabase(): Promise<{ stored: Record<string, string | null>; state: Record<string, unknown> | null }> {
   const client = new pg.Client({ connectionString: process.env.POSTGRES_URL });
   await client.connect();
   try {
-    const stored = new Map<string, string | null>();
+    const stored: Record<string, string | null> = {};
     for (const row of (await client.query<{ id: number; p: string | null; d: string | null }>(
       'SELECT id, md5(body_text) AS p, md5(draft_body_text) AS d FROM pages',
     )).rows) {
-      stored.set(`p:${row.id}`, row.p);
-      if (row.d !== null) stored.set(`d:${row.id}`, row.d);
+      stored[`p:${row.id}`] = row.p;
+      if (row.d !== null) stored[`d:${row.id}`] = row.d;
     }
     for (const row of (await client.query<{ id: string; t: string | null }>(
       'SELECT id::text AS id, md5(body_text) AS t FROM page_versions',
     )).rows) {
-      stored.set(`v:${row.id}`, row.t);
+      stored[`v:${row.id}`] = row.t;
     }
-    const mismatches = manifest.copies.filter((copy) => stored.get(copy.ref) !== copy.md5).map((copy) => copy.ref);
-    if (stored.size !== manifest.copies.length) mismatches.push(`stored copies: ${stored.size}, seeded: ${manifest.copies.length}`);
     const row = (await client.query<{ setting_value: string }>(
       'SELECT setting_value FROM admin_settings WHERE setting_key = $1', [BODY_TEXT_BACKFILL_STATE_KEY],
     )).rows[0];
-    return { mismatches, state: row ? JSON.parse(row.setting_value) as Record<string, unknown> : null };
+    return { stored, state: row ? JSON.parse(row.setting_value) as Record<string, unknown> : null };
   } finally {
     await client.end();
   }
@@ -312,11 +338,11 @@ async function record(manifestPath: string, rawDir: string, recordPath: string):
     .map((line) => JSON.parse(line) as Record<string, unknown>);
   const terminalLines = lines('terminal.jsonl');
   const terminal = terminalLines[0] ?? null;
-  const { mismatches, state } = await compareDatabase(manifest);
-  const { verdict, failures, invalid, repeat, parser, held, parentHeap } = judge({
+  const { stored, state } = await readDatabase();
+  const { verdict, failures, invalid, repeat, mismatches, parser, held, parentHeap } = judge({
     input: manifest.input, largeHtmlMib: manifest.largeHtmlMib, expect: manifest.expect,
     emulated: meta.emulated, wait: meta.wait, inspect, memoryEvents: events, memoryPeakBytes,
-    terminal, residual: lines('residual.jsonl'), mismatches, state,
+    terminal, residual: lines('residual.jsonl'), copies: manifest.copies, stored, state,
   });
 
   const processes = readRaw(rawDir, 'processes.txt').split('\n').filter(Boolean).map((line) => {
