@@ -106,18 +106,22 @@ function throwPublicRestoreError(fastify: FastifyInstance, error: unknown): neve
 
 /**
  * The answer to a restore whose Confluence address redirects (#2146). Fixed:
- * where the redirect points is received data and is never read.
+ * where the redirect points is received data and is never read. It claims
+ * what holds in every case: no update was sent and the live page is as it
+ * was. A history row known by its metadata only may have been filled by a
+ * first read that was answered before a later one met the redirect.
  */
 const RESTORE_REDIRECT_MESSAGE =
   'The Confluence address stored for this connection answers with a redirect. Version restores do not follow '
-  + 'redirects, so nothing was sent or changed. The connection must be set to the final Confluence address; '
-  + 'ask an administrator if you cannot change it.';
+  + 'redirects. No update was sent and the live page was not changed. The connection must be set to the final '
+  + 'Confluence address; ask an administrator if you cannot change it.';
 
 /**
  * Refuse a restore that learned, before it reserved anything, that its
  * destination redirects (#2146). A redirect met later, on the PUT or after
- * it, leaves a dispatched intent of unknown outcome; met here it leaves
- * nothing. `request` names which request of the restore was answered 3xx.
+ * it, leaves a dispatched intent of unknown outcome; met here it leaves no
+ * intent and no update. `request` names which request of the restore was
+ * answered 3xx.
  */
 function refuseRedirectedRestore(
   fastify: FastifyInstance,

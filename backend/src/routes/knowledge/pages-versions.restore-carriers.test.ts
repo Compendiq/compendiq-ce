@@ -1824,8 +1824,8 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
 
       describe('an address that redirects every request is refused before anything is reserved', () => {
         const REFUSAL = 'The Confluence address stored for this connection answers with a redirect. Version restores do not '
-          + 'follow redirects, so nothing was sent or changed. The connection must be set to the final Confluence address; '
-          + 'ask an administrator if you cannot change it.';
+          + 'follow redirects. No update was sent and the live page was not changed. The connection must be set to the '
+          + 'final Confluence address; ask an administrator if you cannot change it.';
 
         /** The three targets a restore can be asked for, by what it asks Confluence first. */
         const SNAPSHOTS = {

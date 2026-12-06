@@ -625,9 +625,11 @@ anything, from the first request it makes: the lazy fill
 (`ConfluenceRedirectError`), the evidence read (class `redirect`), or, when
 it sent neither (no digest, a gate before the read, no rate-limit token),
 one probe (`ConfluenceClient.answersWithRedirect`: a GET of the resource the
-PUT goes to, without an expansion, one deadline, ordinary rate-limit
-admission, never retried; only the status class is looked at and the body is
-abandoned unread). A 3xx on any of the three answers 409 with a fixed message
+PUT goes to, without an expansion, never retried; ordinary rate-limit
+admission, whose wait is unbounded, then one deadline for the network I/O
+only, so the call has no end-to-end bound; only the status class is looked
+at and the body is abandoned unread). A 3xx on any of the three answers 409
+with a fixed message
 and logs `Version restore refused…` with `responseClass: 'redirect'`: no
 intent, no pin, no PUT. Every other answer of the evidence read keeps
 `evidence_unavailable` (sent as saved), and every other answer of the probe,

@@ -2695,12 +2695,15 @@ time. Connection failures are logged as before.
 
 **How to recognise it.** The user sees: *The Confluence address stored for
 this connection answers with a redirect. Version restores do not follow
-redirects, so nothing was sent or changed. …* The backend log has
+redirects. No update was sent and the live page was not changed. …* The
+backend log has
 `Version restore refused: the Confluence address answers with a redirect`
 with `responseClass: "redirect"`, the page id and the request that was
 answered with the redirect (`lazy_fill`, `evidence` or `probe`). Nothing was
-reserved, sent or changed; the page is as it was. The log never shows where
-the redirect points.
+reserved, no update was sent and the live page is as it was. One thing can
+have changed: a version that was known by its metadata only may have had its
+body filled from Confluence, if that first read was answered before a later
+one met the redirect. The log never shows where the redirect points.
 
 **Remedy.** Store the final address. The owner of the connection opens
 **Settings → Confluence** and enters the URL Confluence actually answers on

@@ -844,7 +844,7 @@ version as saved and the reply carries `carrierWarning`. No request of a
 remote restore follows a redirect (the evidence read, the lazy fill, the PUT,
 the readback, the observations of recovery): a 3xx is not an answer of the
 checked destination. Before the reservation it refuses the restore (409,
-nothing reserved or sent): on the lazy fill, on the evidence read, or on the
+nothing reserved, no update sent): on the lazy fill, on the evidence read, or on the
 one probe of the PUT's resource that a restore makes when it sent neither.
 After it, on the PUT it is no receipt, and on a readback or an observation no
 observation, so the intent stays pending and nothing is sent anywhere else.

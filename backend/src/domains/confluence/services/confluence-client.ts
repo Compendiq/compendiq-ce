@@ -1216,9 +1216,11 @@ export class ConfluenceClient {
    * Whether the destination answers a request for the page's own resource
    * with a redirect (#2146): the question a restore asks before it reserves
    * anything when no other request of it has been answered yet. One GET of
-   * the resource the PUT goes to, without an expansion, after the ordinary
-   * rate-limit admission, under one deadline, never retried and never
-   * followed. Only the status is looked at: the body is abandoned unread and
+   * the resource the PUT goes to, without an expansion, never retried and
+   * never followed. It waits for a rate-limit token as every request does,
+   * and that wait has no bound of its own; `deadlineMs` bounds the network
+   * I/O after the token, not the whole call.
+   * Only the status is looked at: the body is abandoned unread and
    * nothing of the answer is kept, logged or returned. Every answer that is
    * not a 3xx, and every failure to get one, answers `false`: the restore
    * then meets it on its own requests, as before. Never throws.
