@@ -12,6 +12,7 @@ import {
   BodyTextBackfillPassStartedSchema,
   BodyTextBackfillReasonSchema,
   BodyTextBackfillStatusSchema,
+  bodyTextBackfillPassRefusedStatus,
 } from '../index.js';
 
 // T2.10 (#2115): the contracts of the backfill's admin reads and of the pass request.
@@ -268,6 +269,21 @@ describe('body_text backfill contracts (#2115)', () => {
       ['a refusal that names the lease holder', { code: 'pass_not_started', reason: 'lease_held', owner: UUID_A }],
     ])('rejects %s', (_label, value) => {
       expect(BodyTextBackfillPassRefusedSchema.safeParse(value).success).toBe(false);
+    });
+
+    it('every refusal has one HTTP status: 409 for the five stated facts, 503 for an interrupted attempt and for every unknown outcome', () => {
+      const statuses = (code: string, reasons: readonly string[]) => Object.fromEntries(reasons.map((reason) => [
+        reason, bodyTextBackfillPassRefusedStatus(BodyTextBackfillPassRefusedSchema.parse({ code, reason })),
+      ]));
+      const [notStarted, unknown] = BodyTextBackfillPassRefusedSchema.options;
+      expect(statuses('pass_not_started', notStarted.shape.reason.options)).toEqual({
+        local_run_active: 409, lease_held: 409, state_invalid: 409, parent_heap_limit: 409, claim_failed: 409,
+        stopped: 503, pool_unavailable: 503, state_timeout: 503, connection_lost: 503,
+        claim_transaction_refused: 503, claim_acknowledgment_lost: 503,
+      });
+      expect(statuses('pass_unknown', unknown.shape.reason.options)).toEqual({
+        reconciliation_failed: 503, state_moved: 503, still_deciding: 503,
+      });
     });
   });
 });

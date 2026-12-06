@@ -24,6 +24,7 @@ import {
   BodyTextBackfillPassRefusedSchema,
   BodyTextBackfillPassStartedSchema,
   BodyTextBackfillStatusSchema,
+  bodyTextBackfillPassRefusedStatus,
 } from '@compendiq/contracts';
 import { logAuditEvent } from '../../core/services/audit-service.js';
 import {
@@ -43,15 +44,6 @@ const ADMIN_RATE_LIMIT = {
     },
   },
 };
-
-/**
- * `pass_not_started` reasons answered 409: a stated fact that repeating the
- * request at once does not change. Every other reason is an interruption or
- * a refusal of the attempt and is answered 503.
- */
-const PASS_CONFLICT_REASONS: ReadonlySet<string> = new Set([
-  'local_run_active', 'lease_held', 'state_invalid', 'parent_heap_limit', 'claim_failed',
-]);
 
 type PassAnswer = BodyTextBackfillPassResult | { result: 'unknown'; reason: 'still_deciding' };
 
@@ -110,7 +102,7 @@ export async function adminBodyTextBackfillRoutes(fastify: FastifyInstance, opti
       const refusal = BodyTextBackfillPassRefusedSchema.parse({
         code: answer.result === 'unknown' ? 'pass_unknown' : 'pass_not_started', reason: answer.reason,
       });
-      return reply.code(answer.result === 'not_started' && PASS_CONFLICT_REASONS.has(answer.reason) ? 409 : 503).send(refusal);
+      return reply.code(bodyTextBackfillPassRefusedStatus(refusal)).send(refusal);
     },
   );
 }

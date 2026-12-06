@@ -168,6 +168,26 @@ describe('requestBodyTextBackfillPass sends the POST exactly once', () => {
     expect(to(sent, PASS_URL)).toHaveLength(1);
   });
 
+  it.each([
+    // The two pairings of the review, then the other ways a status and a refusal can disagree.
+    [503, { code: 'pass_not_started', reason: 'lease_held' }],
+    [409, { code: 'pass_unknown', reason: 'still_deciding' }],
+    [409, { code: 'pass_not_started', reason: 'pool_unavailable' }],
+    [409, { code: 'pass_unknown', reason: 'reconciliation_failed' }],
+    [500, { code: 'pass_not_started', reason: 'lease_held' }],
+    [502, { code: 'pass_unknown', reason: 'still_deciding' }],
+  ])('a refusal under a status the server never sends it with (HTTP %i %j) is not read as that refusal: one POST and the unrecognised-answer error (PR review R2-A4)', async (status, body) => {
+    const sent = network({
+      [SESSION_URL]: () => json(200, SETTINGS),
+      // A second POST would be accepted: the count below shows none was sent.
+      [PASS_URL]: (nth) => (nth === 0 ? json(status, body) : json(202, { started: true, pass: 4 })),
+    });
+    expect(await requestBodyTextBackfillPass()).toEqual({
+      kind: 'error', message: `The request failed (HTTP ${status}). Check the status before requesting again.`,
+    });
+    expect(to(sent, PASS_URL)).toHaveLength(1);
+  });
+
   it('the refresh on 401 of every other request is as it was', async () => {
     const sent = network({
       '/api/admin/body-text-backfill': (nth) => (nth === 0 ? new Response('Unauthorized', { status: 401 }) : json(200, { ok: true })),

@@ -3,6 +3,7 @@ import {
   BodyTextBackfillPassRefusedSchema,
   BodyTextBackfillPassStartedSchema,
   SettingsResponseSchema,
+  bodyTextBackfillPassRefusedStatus,
   type BodyTextBackfillPagesResponse,
   type BodyTextBackfillReason,
   type BodyTextBackfillStatus,
@@ -125,8 +126,10 @@ export async function requestBodyTextBackfillPass(): Promise<BackfillPassAnswer>
     if (status === 202 && started.success) return { kind: 'started', pass: started.data.pass };
     return { kind: 'error', message: 'The answer to the request could not be read. Check the status.' };
   }
+  // A refusal is read only under the status the server sends it with: the
+  // same body under another status is an answer outside the contract.
   const refusal = BodyTextBackfillPassRefusedSchema.safeParse(body);
-  if ((status === 409 || status === 503) && refusal.success) {
+  if (refusal.success && status === bodyTextBackfillPassRefusedStatus(refusal.data)) {
     return refusal.data.code === 'pass_unknown'
       ? { kind: 'unknown', reason: refusal.data.reason }
       : { kind: 'not_started', reason: refusal.data.reason };

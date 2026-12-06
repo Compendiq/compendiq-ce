@@ -852,10 +852,14 @@ describe('request a new pass (T4.6)', () => {
     expect(passCalls()).toHaveLength(1);
   });
 
-  it.each(['state_invalid', 'parent_heap_limit', 'claim_failed', 'stopped', 'pool_unavailable', 'connection_lost'])(
-    'the other not-started reason %s is an error',
-    async (reason) => {
-      api.pass = () => Promise.resolve(answer(reason === 'state_invalid' ? 409 : 503, { code: 'pass_not_started', reason }));
+  // Each reason under the status the server sends it with (a refusal under another status is not read as one).
+  it.each([
+    ['state_invalid', 409], ['parent_heap_limit', 409], ['claim_failed', 409],
+    ['stopped', 503], ['pool_unavailable', 503], ['connection_lost', 503],
+  ] as const)(
+    'the other not-started reason %s (HTTP %i) is an error',
+    async (reason, httpStatus) => {
+      api.pass = () => Promise.resolve(answer(httpStatus, { code: 'pass_not_started', reason }));
       renderPanel();
       await ready();
       fireEvent.click(request());

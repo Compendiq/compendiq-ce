@@ -213,3 +213,20 @@ export const BodyTextBackfillPassRefusedSchema = z.discriminatedUnion('code', [
   }).strict(),
 ]);
 export type BodyTextBackfillPassRefused = z.infer<typeof BodyTextBackfillPassRefusedSchema>;
+
+/** `pass_not_started` reasons that state a fact which repeating the request at once does not change. */
+const PASS_CONFLICT_REASONS: ReadonlySet<string> = new Set([
+  'local_run_active', 'lease_held', 'state_invalid', 'parent_heap_limit', 'claim_failed',
+]);
+
+/**
+ * The HTTP status a refusal is answered with: 409 for a `pass_not_started`
+ * that states such a fact; 503 for every other `pass_not_started` (the
+ * attempt was interrupted or refused) and for every `pass_unknown`. The
+ * server answers by this function, and a client reads a body as a refusal
+ * only under the status it gives: the same body under another status is an
+ * answer outside the contract.
+ */
+export function bodyTextBackfillPassRefusedStatus(refusal: BodyTextBackfillPassRefused): 409 | 503 {
+  return refusal.code === 'pass_not_started' && PASS_CONFLICT_REASONS.has(refusal.reason) ? 409 : 503;
+}
