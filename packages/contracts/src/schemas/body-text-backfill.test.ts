@@ -79,6 +79,35 @@ describe('body_text backfill contracts (#2115)', () => {
       expect(BodyTextBackfillOutcomeBasisSchema.parse(basis)).toEqual(basis);
     });
 
+    // PR review A3: `page_versions.id` is a PostgreSQL `uuid` with no rule on
+    // its version or variant bits; a snapshot reference is whatever
+    // `id::text` prints.
+    it.each([
+      '00000000-0000-0000-0000-000000000001', '12345678-9abc-def0-1234-56789abcdef0', 'ffffffff-ffff-ffff-ffff-fffffffffffe',
+      '00000000-0000-0000-0000-000000000000',
+    ])('accepts the history id %s in every position of a snapshot reference', (id) => {
+      for (const basis of [
+        { kind: 'witness', witness: id, witnessKind: 'text_only_snapshot', member: 'published' },
+        { kind: 'witness', witness: 'draft', witnessKind: 'other_copy', member: id },
+        { kind: 'equal_text_split', members: [id, 'published'] },
+        { kind: 'identity_slot', slot: id },
+      ]) expect(BodyTextBackfillOutcomeBasisSchema.parse(basis)).toEqual(basis);
+    });
+
+    it.each([
+      ['upper case (never printed by PostgreSQL)', '00000000-0000-0000-0000-00000000000A'],
+      ['no hyphens', '00000000000000000000000000000001'],
+      ['braces', '{00000000-0000-0000-0000-000000000001}'],
+      ['a short group', '00000000-0000-0000-0000-00000000001'],
+      ['a trailing line break', '00000000-0000-0000-0000-000000000001\n'],
+      ['text around an id', 'x00000000-0000-0000-0000-000000000001'],
+    ])('rejects a snapshot reference that is not the canonical output: %s', (_label, id) => {
+      expect(BodyTextBackfillOutcomeBasisSchema.safeParse({ kind: 'identity_slot', slot: id }).success).toBe(false);
+      expect(BodyTextBackfillOutcomeBasisSchema.safeParse({
+        kind: 'witness', witness: id, witnessKind: 'text_only_snapshot', member: 'published',
+      }).success).toBe(false);
+    });
+
     it.each([
       ['an unknown kind', { kind: 'note', text: 'free form' }],
       ['a free-form field beside a known shape', { kind: 'published_text', note: 'x' }],

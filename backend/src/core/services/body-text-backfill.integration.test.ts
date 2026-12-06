@@ -18,7 +18,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
 import sensible from '@fastify/sensible';
-import type { BodyTextBackfillStatus } from '@compendiq/contracts';
+import { BodyTextBackfillPagesResponseSchema, type BodyTextBackfillStatus } from '@compendiq/contracts';
 import pg, { type PoolClient } from 'pg';
 import { createClient, type RedisClientType } from 'redis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1130,6 +1130,50 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         const summary = await run();
         expect(counts(summary)).toMatchObject({ paired_exempt: 1 });
         expect({ page: await pageRow(pageId), versions: await versionRows(pageId) }).toEqual(before);
+      });
+
+      // PR review A3: `page_versions.id` is a PostgreSQL `uuid`; nothing
+      // constrains its version or variant bits (a restored or imported id).
+      const PLAIN = '00000000-0000-0000-0000-000000000001';
+
+      it('a text-only witness whose id is no RFC 4122 pattern is recorded like any other: the page is paired_exempt with that witness, the page after it is repaired in the same run, and the list returns the row', async () => {
+        const exempt = await insertPage({ html: pair.html, text: pair.text });
+        await insertVersion(exempt, { id: PLAIN, source: 'confluence', version: 8, html: null, text: pair.text });
+        const next = await insertPage();
+        const before = { page: await pageRow(exempt), versions: await versionRows(exempt) };
+        const summary = await run();
+        expect(summary.outcome).toBe('done');
+        expect(counts(summary)).toMatchObject({ paired_exempt: 1, repaired: 1, owners: 2 });
+        expect({ page: await pageRow(exempt), versions: await versionRows(exempt) }).toEqual(before);
+        expect((await pageRow(next)).body_text).toBe(preFix().fixed);
+        const basis = { kind: 'witness', witness: PLAIN, witnessKind: 'text_only_snapshot', member: 'published' };
+        expect((await query('SELECT page_id, reason, basis FROM body_text_backfill_page_outcomes')).rows).toEqual([
+          { page_id: exempt, reason: 'paired_exempt', basis },
+        ]);
+        const listed = BodyTextBackfillPagesResponseSchema.parse(await readBodyTextBackfillPages({ limit: 100 }));
+        expect(listed.items.map((item) => [item.pageId, item.basis])).toEqual([[exempt, basis]]);
+      });
+
+      it('an occupied identity slot whose id is no RFC 4122 pattern is recorded: identity_conflict with that slot, and the page after it is repaired in the same run', async () => {
+        const writer = await insertUser();
+        const conflicted = await insertPage({
+          title: 'Guide', html: pair.html, text: pair.text, source: 'confluence', spaceKey: 'REC', version: 7, remoteVersion: 7,
+          localModifiedBy: writer, localModifiedAt: null,
+        });
+        await insertVersion(conflicted, { id: PLAIN, source: 'local', version: 7, title: 'Guide', html: '<p>unrelated</p>', text: 'unrelated' });
+        const next = await insertPage();
+        const before = { page: await pageRow(conflicted), versions: await versionRows(conflicted) };
+        const summary = await run();
+        expect(summary.outcome).toBe('done');
+        expect(counts(summary)).toMatchObject({ identity_conflict: 1, repaired: 1, owners: 2 });
+        expect({ page: await pageRow(conflicted), versions: await versionRows(conflicted) }).toEqual(before);
+        expect((await pageRow(next)).body_text).toBe(preFix().fixed);
+        const basis = { kind: 'identity_slot', slot: PLAIN };
+        expect((await query('SELECT page_id, reason, basis FROM body_text_backfill_page_outcomes')).rows).toEqual([
+          { page_id: conflicted, reason: 'identity_conflict', basis },
+        ]);
+        const listed = BodyTextBackfillPagesResponseSchema.parse(await readBodyTextBackfillPages({ limit: 100 }));
+        expect(listed.items.map((item) => [item.pageId, item.basis])).toEqual([[conflicted, basis]]);
       });
 
       it('a witness in a later read window (window scaled to 2 rows, ids across the first hex digit) is found', async () => {

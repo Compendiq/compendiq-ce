@@ -58,8 +58,16 @@ export const BodyTextBackfillListCoverageSchema = z.object({
 }).strict();
 export type BodyTextBackfillListCoverage = z.infer<typeof BodyTextBackfillListCoverageSchema>;
 
+/**
+ * The id of a history row as PostgreSQL prints it (`page_versions.id::text`):
+ * 8-4-4-4-12 lower-case hex digits. The column is a `uuid` with no rule on
+ * its version or variant bits (a restored or imported row keeps its id), so
+ * this is deliberately not `z.uuid()`, which accepts RFC 4122 patterns only.
+ */
+const snapshotId = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+
 /** A copy of a page: one of its two page columns or a history row id. */
-const copyName = z.union([z.enum(['published', 'draft']), z.uuid()]);
+const copyName = z.union([z.enum(['published', 'draft']), snapshotId]);
 
 export const BodyTextBackfillWitnessKindSchema = z.enum([
   'baseline_snapshot', 'text_only_snapshot', 'frozen_page_text', 'other_copy',
@@ -72,7 +80,7 @@ export const BodyTextBackfillOutcomeBasisSchema = z.discriminatedUnion('kind', [
     kind: z.literal('witness'), witness: copyName, witnessKind: BodyTextBackfillWitnessKindSchema, member: copyName,
   }).strict(),
   z.object({ kind: z.literal('equal_text_split'), members: z.tuple([copyName, copyName]) }).strict(),
-  z.object({ kind: z.literal('identity_slot'), slot: z.uuid() }).strict(),
+  z.object({ kind: z.literal('identity_slot'), slot: snapshotId }).strict(),
   z.object({ kind: z.literal('published_text') }).strict(),
   z.object({ kind: z.literal('size'), affectedCopies: nonNegative, correctedBytes: nonNegative }).strict(),
 ]);
