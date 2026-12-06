@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { query } from '../../core/db/postgres.js';
 
-import { assertNoShadowMigration, getEmbeddingStatus, processDirtyPages, reEmbedAll, isProcessingUser, embedPage, resetFailedEmbeddings, getAdminChunkSettings } from '../../domains/llm/services/embedding-service.js';
+import { assertNoShadowMigration, getEmbeddingStatus, processDirtyPages, reEmbedAll, isProcessingUser, embedPage, resetFailedEmbeddings, getAdminChunkSettings, type ProcessDirtyPagesBackoff } from '../../domains/llm/services/embedding-service.js';
 import { isEmbeddingLocked } from '../../core/services/redis-cache.js';
 import { isConfluenceEnabled } from '../../core/services/confluence-integration.js';
 import { getClientForUser } from '../../domains/confluence/services/sync-service.js';
@@ -44,18 +44,45 @@ function embeddingProgress(reply: FastifyReply) {
   };
 }
 
+const BACKOFF_MESSAGES: Record<ProcessDirtyPagesBackoff, string> = {
+  lock_unavailable: 'Embedding processing did not start because its lock could not be acquired. A run may already be in progress. Try again later.',
+  reembed_all: 'A global re-embed is in progress — per-user triggers are temporarily disabled. Try again in a few minutes.',
+  other_lease: 'Another embedding lease is active. This request did not start a scan. Try again later.',
+};
+const NO_RESULT_MESSAGE = 'Embedding processing ended without a result';
+
 async function streamDirtyPages(reply: FastifyReply, userId: string, reset?: number) {
   const progress = embeddingProgress(reply);
+  // The one gate: exactly one terminal event reaches the wire, nothing after it.
+  let terminal = false;
+  const emit = <T extends { type: string }>(event: T) => {
+    if (terminal) {
+      if (event.type === 'complete' || event.type === 'error') {
+        logger.warn({ userId, droppedType: event.type }, 'Embedding stream terminal event dropped: stream already ended');
+      }
+      return;
+    }
+    progress.write(event);
+    // Recorded only after the write returned: a terminal whose write threw has
+    // not reached the wire, so the catch path may still write its own.
+    if (event.type === 'complete' || event.type === 'error') terminal = true;
+  };
   try {
     if (reset === undefined && progress.closed) return;
-    progress.write(reset === undefined
+    emit(reset === undefined
       ? { type: 'started', message: 'Embedding processing started' }
       : { type: 'started', message: `Reset ${reset} failed pages, reprocessing...`, reset });
     // A committed reset must launch its drain even if the observer has left.
-    await processDirtyPages(userId, progress.write);
+    const result = await processDirtyPages(userId, emit);
+    if (!terminal) {
+      const message = result.alreadyProcessing && result.backoff ? BACKOFF_MESSAGES[result.backoff] : undefined;
+      emit(message
+        ? { type: 'error', error: message, alreadyProcessing: true, done: true }
+        : { type: 'error', error: NO_RESULT_MESSAGE, done: true });
+    }
   } catch (err) {
     logger.error({ err, userId }, 'Embedding processing failed');
-    progress.write({ type: 'error', error: reset === undefined ? 'Embedding processing failed' : 'Retry processing failed', done: true });
+    emit({ type: 'error', error: reset === undefined ? 'Embedding processing failed' : 'Retry processing failed', done: true });
   } finally {
     progress.end();
   }

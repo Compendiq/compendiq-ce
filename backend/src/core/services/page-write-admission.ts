@@ -10,6 +10,7 @@ import { flushPageWriteInvalidations, withPagePublicationTransaction } from './p
 import { getRedisClient } from './redis-cache.js';
 import { PAGE_WRITER_ENFORCEMENT_VERSION } from './page-baseline-governance.js';
 import { AI_POLICY_ENFORCEMENT_VERSION } from './ai-policy-runtime-guard.js';
+import { lockDerivedAiPurgeGuard, PURGE_VECTOR_TABLES_LOCK } from './ai-policy-purge-guard.js';
 import {
   capturePageWriterDeploymentIdentity,
   verifyLocalPageWriterTermination,
@@ -420,6 +421,8 @@ export type PageWriteIntentPreflight = (intent: PageWriteRecoveryIntent) => void
 const intentReconcilers = new Map<IntentKind, PageWriteIntentReconciler>();
 const intentRepairers = new Map<IntentKind, PageWriteIntentRepairer>();
 const intentPreflights = new Map<IntentKind, PageWriteIntentPreflight>();
+/** Kinds whose verifier can purge derived AI state; their settlement takes the guard first (#2153). */
+const purgingIntentReconcilers = new Set<IntentKind>();
 let generatedLabelCompensator: PageWriteIntentRepairer | undefined;
 let canonicalLabelRepairer: PageWriteIntentRepairer | undefined;
 let committedPolicyLabelDispatcher: PageWriteIntentRepairer | undefined;
@@ -466,11 +469,15 @@ function isAcknowledgedGeneratedLabelIntent(row: IntentRow): boolean {
 /**
  * Register trusted server code for one closed intent kind. HTTP handlers must
  * never translate request bodies into proof objects or verifier callbacks.
+ * `mayPurgeDerivedAiState` declares that the verifier can reach the AI-policy
+ * primitive and so purge (#2153): its settlement transaction then takes the
+ * `page_embeddings` guard first. Other kinds keep their transaction unchanged.
  */
 export function registerPageWriteIntentReconciler(
   kind: IntentKind,
   reconciler: PageWriteIntentReconciler,
   repairer?: PageWriteIntentRepairer,
+  options: { mayPurgeDerivedAiState?: boolean } = {},
 ): void {
   const policy = INTENT_POLICIES[kind];
   if (repairer && policy.recoveryMode !== 'local_verified') {
@@ -481,6 +488,7 @@ export function registerPageWriteIntentReconciler(
   }
   intentReconcilers.set(kind, reconciler);
   if (repairer) intentRepairers.set(kind, repairer);
+  if (options.mayPurgeDerivedAiState) purgingIntentReconcilers.add(kind);
 }
 
 /** Register the {@link PageWriteIntentPreflight} of one closed intent kind. */
@@ -1355,22 +1363,29 @@ export async function lockPageWrites(
 }
 
 /**
- * The #1116 shadow-migration DDL order (`page_embeddings`, then `pages`), in
- * the mode embedding publication and settlement use (#1981). A local literal:
- * `core` must not import the domain's copy.
+ * The transaction helpers below take `mayPurgeDerivedAiState` (#2153): the
+ * caller's statement that its callback can reach `purgeDerivedAiState`
+ * (`applyAiPolicyOnClient`, `applyPageLabelsOnClient`,
+ * `publishIngestionPolicyOnClient`). The transaction then takes the
+ * `page_embeddings` guard as its first statement after BEGIN, before the
+ * runtime row and every advisory lock (`ai-policy-purge-guard.ts`). Off by
+ * default: a caller that does not opt in, including the Enterprise cascade on
+ * `withPageHierarchyWriteTransaction`, gets exactly the transaction it had.
  */
-const PURGE_VECTOR_TABLES_LOCK = 'LOCK TABLE page_embeddings, pages IN ROW EXCLUSIVE MODE';
 
 /** Policy-only supersession may obsolete an acknowledged generated label effect.
  * Ordinary writes and unacknowledged remote effects retain their existing fence.
  * Rebase only recovery's row token; the retained AI stage is never rewritten.
  *
- * `purgesDerivedAiState` is the caller's statement that this write can delete
- * the pages' derived AI state (a target policy of `none`). It then takes
- * `page_embeddings` before `pages`, right after the lifecycle locks and
- * before the first `pages` access, so the write never holds a `pages` lock
- * while queueing for `page_embeddings` behind the #1116 DDL (40P01). Other
- * writes skip it, so they never wait out a `CREATE INDEX` on the vectors.
+ * `purgesDerivedAiState` is the caller's statement that this write deletes
+ * the pages' derived AI state (a target policy of `none`, which purges
+ * whenever it commits). It then takes `page_embeddings` and `pages` in ROW
+ * EXCLUSIVE mode as the transaction's first lock (#1981, #2153), before the
+ * runtime row, the lifecycle locks and the AI-policy key: the write waits
+ * for the vectors holding nothing, so it never holds a `pages` lock while
+ * queueing behind the #1116 DDL (40P01), and a running index build does not
+ * make other work on the page wait for it. Other writes skip it, so they
+ * never wait out a `CREATE INDEX` on the vectors.
  */
 export async function withAiPolicyWriteTransaction<T>(
   pageIds: readonly number[], operation: (client: PoolClient) => Promise<T>,
@@ -1378,9 +1393,9 @@ export async function withAiPolicyWriteTransaction<T>(
 ): Promise<T> {
   const { replacesPolicyLabelDebt = false, purgesDerivedAiState = false } = options;
   return withPageWriterOperation(() => inTransaction(async (client) => {
+    if (purgesDerivedAiState) await client.query(PURGE_VECTOR_TABLES_LOCK);
     await lockPageWriterRuntime(client, processRuntimeId);
     await lockPageLifecycle(client, pageIds);
-    if (purgesDerivedAiState) await client.query(PURGE_VECTOR_TABLES_LOCK);
     assertEditable(await loadPageStates(client, pageIds));
     const pending = await client.query<IntentRow>(
       `SELECT * FROM page_write_intents WHERE status = 'pending' AND page_ids && $1::int[] FOR UPDATE`,
@@ -1426,12 +1441,19 @@ export async function withAiPolicyWriteTransaction<T>(
 export async function withPageWriteTransaction<T>(
   pageIds: readonly number[],
   operation: (client: PoolClient) => Promise<T>,
-  options: { intent?: PageWriteIntent; admission?: PageRuntimeAdmission; ownCollabCommit?: OwnCollabCommit } = {},
+  options: {
+    intent?: PageWriteIntent;
+    admission?: PageRuntimeAdmission;
+    ownCollabCommit?: OwnCollabCommit;
+    mayPurgeDerivedAiState?: boolean;
+  } = {},
 ): Promise<T> {
-  beginLocalOperation(options.intent !== undefined || options.admission !== undefined);
+  const { mayPurgeDerivedAiState = false, ...admission } = options;
+  beginLocalOperation(admission.intent !== undefined || admission.admission !== undefined);
   try {
     return await inTransaction(async (client) => {
-      await lockPageWrites(client, pageIds, options);
+      if (mayPurgeDerivedAiState) await lockDerivedAiPurgeGuard(client);
+      await lockPageWrites(client, pageIds, admission);
       return operation(client);
     });
   } finally {
@@ -1461,10 +1483,12 @@ export async function withPageLifecycleRead<T>(
  */
 export async function withPageHierarchyWriteTransaction<T>(
   operation: (client: PoolClient) => Promise<T>,
+  options: { mayPurgeDerivedAiState?: boolean } = {},
 ): Promise<T> {
   beginLocalOperation(false);
   try {
     return await inTransaction(async (client) => {
+      if (options.mayPurgeDerivedAiState) await lockDerivedAiPurgeGuard(client);
       await lockPageWriterRuntime(client, processRuntimeId);
       await client.query('SELECT pg_advisory_xact_lock($1)', [PAGE_HIERARCHY_LOCK_ID]);
       return operation(client);
@@ -1835,11 +1859,12 @@ export async function acknowledgedGeneratedLabelPrefix(
 export async function completePageWriteIntent<T>(
   intent: PageWriteIntent,
   operation: (client: PoolClient) => Promise<T>,
-  options?: { hierarchyExclusive?: boolean },
+  options?: { hierarchyExclusive?: boolean; mayPurgeDerivedAiState?: boolean },
 ): Promise<T> {
   beginLocalOperation(true);
   try {
     const result = await inTransaction(async (client) => {
+      if (options?.mayPurgeDerivedAiState) await lockDerivedAiPurgeGuard(client);
       await lockPageWrites(client, intent.pageIds, { intent, hierarchyExclusive: options?.hierarchyExclusive });
       const durable = await loadPendingIntentForUpdate(client, intent);
       const effectClass = durable.effect.effectClass;
@@ -3704,6 +3729,7 @@ export async function reconcilePageWriteIntent(
     // verifier publishes files. Original phase markers remain evidence, not
     // invented starts; recovery_started_at independently prevents a no-start fence.
     const verifyAndSettle = (attemptToken: PageWriteIntent) => inTransaction(async (client) => {
+      if (purgingIntentReconcilers.has(recoveryToken.kind as IntentKind)) await lockDerivedAiPurgeGuard(client);
       await lockPageWriterRuntime(client, currentRuntimeId);
       if (policyForIntent(recoveryToken.kind, recoveryToken.effect).recoveryHierarchy === 'exclusive') {
         // Recovery re-derives the complete affected component. Its topology

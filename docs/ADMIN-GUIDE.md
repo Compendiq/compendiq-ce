@@ -245,6 +245,26 @@ closed while it is off. Every transition records actor and time
 Details, failure handling and the bulk runtime-retirement loop:
 [`docs/architecture/article-ai-policy-activation.md`](architecture/article-ai-policy-activation.md).
 
+**Writes that can remove derived AI state wait for an embedding-model
+migration step.** A write that can delete a page's vectors and other derived
+AI state (a policy change to `none`, a page save that requests `none`, label
+writes, Confluence sync and re-sync, Notion import, and the recovery of such a
+write) locks the vectors table first, before it touches anything else (#2153).
+While a shadow re-embed start, swap, abort, rollback or cleanup holds or waits
+for its exclusive lock on the vectors, such a write waits at that first step.
+The migration step's five-second timeout applies per lock acquisition
+attempt; once the step obtains the lock, the write can wait until the step's
+transaction ends. Ordinary page saves (without an AI policy, or with `all` or
+`local_only`) and policy changes to `all` or `local_only` do not take this
+lock. An index build on the vectors (`CREATE INDEX`) does not block the first
+lock of a page save that requests `none`, a label write, sync, Notion import or
+recovery; such a write waits for the build only if it then deletes vectors.
+Two cases still wait for a running build: a policy change to `none` takes a
+stronger first lock and waits for the build before it checks the page or the
+user's authority, even when it is refused afterwards; and any of these writes
+that starts after a migration step has queued behind the build waits behind
+that step.
+
 ### Client inference (on-device editor model)
 
 Optional WebGPU SLM for ghost text and Improve, plus Hunspell EN/DE spell
@@ -2261,7 +2281,9 @@ Compendiq provides Kubernetes-compatible health probes:
 
 During a database outage, rate limits stay in force: each backend process keeps applying the rate limits it last loaded (or the built-in defaults if it never loaded any) and retries the settings read at most once every 10 seconds instead of on every request.
 
-Sign-in and session refresh answer `503 Service temporarily unavailable` while the backend has no database connection for the request (PostgreSQL stopped or unreachable, or the backend's connection pool exhausted). A signed-in user who reloads the page during the outage stays signed in: the page reports that the session could not be refreshed, and a reload after the database is back restores it without signing in again. The sign-in page shows "Cannot reach the server" for an attempt made during the outage. One limit remains: if the connection is lost at the instant a refresh is being committed, the server cannot know whether it committed, and that browser may be asked to sign in again on its next reload. Sign-out, registration, first-admin setup and SSO sign-in are not covered by this and keep their previous behaviour during an outage.
+Sign-in and session refresh answer `503 Service temporarily unavailable` while the backend has no database connection for the request (PostgreSQL stopped or unreachable, or the backend's connection pool exhausted). A signed-in user who reloads the page during the outage stays signed in: the page reports that the session could not be refreshed, and a reload after the database is back restores it without signing in again. The sign-in page shows "Cannot reach the server" for an attempt made during the outage. One limit remains: if the connection is lost at the instant a refresh is being committed, the server cannot know whether it committed, and that browser may be asked to sign in again on its next reload.
+
+Registration, first-admin setup (`POST /api/setup/admin`) and the setup status probe (`GET /api/health/setup-status`) answer the same `503` during an outage instead of `500` or a misleading "registration is disabled". That `503` does not say whether the account was created. If PostgreSQL committed the account before the connection was lost, the account exists: the person should try signing in, and registering again is refused as a duplicate (or as closed registration once an administrator exists). If it did not commit, nothing was created, and the same request succeeds once the database is back, as long as registration (or first-admin setup) is still allowed. A connection lost while waiting for the answer to the commit does not tell which happened, so the person should try signing in first. A failure while issuing the session after the account was created always leaves the account in place. The backend process keeps running when the database connection drops during a registration or setup request. Sign-out during an outage tells the user that sign-out did not finish, keeps them signed in and offers **Retry**; once the database is back, Retry signs them out (if the connection was lost exactly while the sign-out committed, the session may already be revoked, and the next refresh asks them to sign in). SSO sign-in is not changed. A refresh that fails for a server-side reason other than a lost connection now answers `500` instead of `401`, so it no longer signs the user out.
 
 Example response from `GET /api/health`:
 

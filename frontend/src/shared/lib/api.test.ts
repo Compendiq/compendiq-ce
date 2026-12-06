@@ -13,6 +13,16 @@ vi.mock('../../stores/auth-store', () => ({
   ),
 }));
 
+/** Runs while the auth-cookie lock is being awaited, before `logoutApi`'s locked work. */
+let duringLockWait: (() => void) | null = null;
+vi.mock('./auth-cookie-lock', () => ({
+  withAuthCookieLock: async <T,>(work: () => Promise<T>): Promise<T> => {
+    await Promise.resolve();
+    duringLockWait?.();
+    return work();
+  },
+}));
+
 // Import after mocks are set up
 const { apiFetch, logoutApi, ApiError, RefreshUnavailableError } = await import('./api');
 const { beginDraftEdit, persistDraft, readDraft } = await import('./editor-drafts');
@@ -656,6 +666,94 @@ describe('logoutApi', () => {
     expect(headers.has('Authorization')).toBe(false);
     expect(headers.get('X-Compendiq-Client-Protocol')).toBe('1');
     expect(mockClearAuth).toHaveBeenCalled();
+  });
+
+  // #2154: an attempt acts only while the tab still shows the account that
+  // asked. Another account can reach the tab while the lock is awaited or the
+  // response is read; nothing may then be sent or cleared for it.
+  describe('bound to the account that asked (#2154)', () => {
+    const ASKING = { id: '1', username: 'test', role: 'user' };
+    const OTHER = { id: '2', username: 'other', role: 'user' };
+    const showOtherAccount = () => {
+      storeState = { ...storeState, accessToken: 'other-token', user: OTHER };
+    };
+
+    beforeEach(() => {
+      localStorage.clear();
+      // The other account's local draft and recent search, as the tab holds them once it adopted it.
+      showOtherAccount();
+      const pending = beginDraftEdit('page-9');
+      if (!pending) throw new Error('expected a signed-in draft scope');
+      persistDraft(pending, () => '<p>other draft</p>');
+      rememberRecentSearch('other terms');
+      storeState = { ...storeState, accessToken: 'my-token', user: ASKING };
+    });
+
+    afterEach(() => {
+      duringLockWait = null;
+    });
+
+    function expectOtherAccountUntouched() {
+      expect(mockClearAuth).not.toHaveBeenCalled();
+      expect(storeState.user).toEqual(OTHER);
+      expect(readDraft('page-9')).toBe('<p>other draft</p>');
+      expect(readRecentSearches()).toEqual(['other terms']);
+    }
+
+    /** A response whose body is read asynchronously; the other account arrives during that read. */
+    function responseSwitchingAccountWhileRead(status: number, body: unknown): Response {
+      return {
+        status,
+        ok: status < 400,
+        json: async () => {
+          await Promise.resolve();
+          showOtherAccount();
+          if (body === undefined) throw new SyntaxError('Unexpected token <');
+          return body;
+        },
+      } as unknown as Response;
+    }
+
+    it('sends nothing and clears nothing when the other account arrived while the cookie lock was awaited', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+      duringLockWait = showOtherAccount;
+
+      await expect(logoutApi(ASKING.id)).resolves.toBe('account_changed');
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expectOtherAccountUntouched();
+    });
+
+    it('reports the attempt void, instead of the refusal, when the other account arrived while the marked 503 was read', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(responseSwitchingAccountWhileRead(503, {
+        statusCode: 503,
+        error: 'ServiceUnavailableError',
+        message: 'Sign-out did not complete. Please try again.',
+        code: 'logout_busy',
+      }));
+
+      await expect(logoutApi(ASKING.id)).resolves.toBe('account_changed');
+
+      expectOtherAccountUntouched();
+    });
+
+    it('clears nothing for the other account when it arrived while an unmarked 503 was read', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(responseSwitchingAccountWhileRead(503, undefined));
+
+      await expect(logoutApi(ASKING.id)).resolves.toBe('account_changed');
+
+      expectOtherAccountUntouched();
+    });
+
+    it('signs out when the tab still shows the account that asked', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+
+      await expect(logoutApi(ASKING.id)).resolves.toBe('signed_out');
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect((fetchSpy.mock.calls[0]?.[1]?.headers as Headers).get('Authorization')).toBe('Bearer my-token');
+      expect(mockClearAuth).toHaveBeenCalledTimes(1);
+    });
   });
 });
 
