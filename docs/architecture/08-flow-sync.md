@@ -352,7 +352,19 @@ Callers:
 
 - **Scheduled sync, version-unchanged branch**
   (`applyConflictPolicyForExistingPage`, its own transaction): `apply_incoming`
-  overwrites without a `page_versions` snapshot and heals `remote_version`. The local number stays level.
+  with a local edit first stores the locked local version in the Local
+  namespace through the shared helper (a `SAVEPOINT` taken after the decision's
+  lifecycle, AI-policy and row locks), then sets `remote_version = incoming` and
+  `version = GREATEST(version + 1, incoming)`; local 6, remote 5, incoming 5
+  ends at version 7 with `local:6` in history. Without a local edit it keeps
+  `GREATEST(version, incoming)` and writes no history.
+  - A refusal (collision with different content, baseline-linked placeholder,
+    or a SQL failure of the snapshot while the connection lives) rolls back
+    only the savepoint. The page is held like `kept_local`: content, title,
+    version, markers and history stay, the observation and tighten-only AI
+    policy are committed, no audit is written, restriction sync still runs,
+    and then the page counts as failed. The log carries a fixed `reason` and
+    at most a SQLSTATE, never the database error.
 - **Bulk refresh** (`POST /api/pages/bulk/sync`: a page's **Re-sync** and
   **Force re-sync**): inside `withPageWriteTransaction`, after
   `lockAiPolicyForPages` and `loadAuthorizedContentWriteState` re-checked the
@@ -434,12 +446,25 @@ body and title. **Keep local** and discard are unchanged and remain the way to
 drain refused rows. Conflicts queued before migration 163 stay refused for
 Take Confluence.
 
-**Local edit snapshots.** Bulk refresh and scheduled version jumps use
+**Local edit snapshots.** Bulk refresh, scheduled version jumps and scheduled version-unchanged overwrites use
 the same transactional snapshot helper (#2037, #1918). A baseline-linked
 placeholder is ineligible for reuse. Local edits saved by this helper appear
 as non-current Local history immediately, even when Confluence is at or below
-the edit's version number. The scheduled version-unchanged branch can still
-overwrite a local edit without saving history.
+the edit's version number. The scheduled version-unchanged branch uses it too
+(#2091), with the hold-and-fail refusal described above; a refused version jump
+rolls back instead.
+
+**Editor save fence (#2175).** An inbound write that saves no snapshot leaves
+the local `version` level whenever it is already at or above the incoming
+number: Bulk Re-sync and the scheduled version-unchanged write without a local
+edit, and a scheduled version jump whose routine snapshot finds its history
+slot taken. The version test of `PUT /api/pages/:id` cannot see such a write.
+The editor therefore returns the `editBase` it read with the page
+(`content_revision` plus a SHA-256 of title and `body_html`), and the save is
+refused with the same 409 when the revision moved and the digest differs.
+A write that moved only the revision (labels, icon, attachments, a
+counter-only observation) is not a conflict. A request without `editBase`
+keeps the version test alone.
 
 ### Counter-only observations for held and frozen pages (#1918)
 
@@ -800,6 +825,36 @@ the stored target title and body again before
 dispatch. Other snapshot titles are restored along with the body. Older
 rows already labeled `vN` use this same rule, since their original titles
 are unavailable.
+
+**Restore to Confluence: evidence, pin, replay (#2146).** A restore decides
+its mode once. A local one contacts nothing, the lazy fill of a body-less
+target included. A remote one runs in this order: lazy fill if the target has
+no body (the fill stores the digest of the storage it converted); read the
+snapshot and the live row (a moved `content_revision` answers 409); for a
+snapshot stored with `source_storage_sha256`, one bounded
+`readStorageEvidence` of exactly that version with the actor's client, before
+any lock; admit it by digest and by the matcher's whole-version comparison,
+recover carriers, derive the storage; in ONE transaction reserve the intent
+and insert its `page_restore_recovery_inputs` row; recheck actor, revisions,
+target row (digest included) and, when evidence was used, the connection's
+destination under the lifecycle lock; PUT; read back through a connection to
+the same destination; publish from the snapshot and the pin, which the
+settlement trigger then removes. Any gate that does not hold sends the
+version as saved and the reply carries `carrierWarning`. No request of a
+remote restore follows a redirect (the evidence read, the lazy fill, the PUT,
+the readback, the observations of recovery): a 3xx is not an answer of the
+checked destination. Before the reservation it refuses the restore (409,
+nothing reserved, no update sent): on the lazy fill, on the evidence read, or on the
+one probe of the PUT's resource that a restore makes when it sent neither.
+After it, on the PUT it is no receipt, and on a readback or an observation no
+observation, so the intent stays pending and nothing is sent anywhere else.
+Recovery of a
+dispatched restore reads no evidence from Confluence: it derives from the
+pin, and refuses a missing recovered pin or another destination before it
+observes the provider. Age retention (#2118) and a restore serialise on the
+page lifecycle lock: a pending restore intent makes the sweep skip the page;
+a sweep that removes the target first makes the locked recheck answer 409
+`restore_target_changed` before dispatch.
 
 ## Page relocate across the boundary (#1123)
 

@@ -67,10 +67,11 @@ credentials to do it.
 Turning the switch back on restores the credential form with your saved values
 and resumes sync with the space selection you already had; edits you made while
 standalone are reconciled by the normal sync conflict handling, exactly as a
-local edit between two syncs always was. A page's **Re-sync** follows the same
-conflict policy: depending on your administrator's setting it keeps your edit,
-queues the Confluence version for review, or replaces your edit after storing a
-copy of it. That copy appears immediately as **Local** in **Version history**,
+local edit between two syncs always was. The scheduled sync and a page's
+**Re-sync** follow the same conflict policy: depending on your administrator's
+setting they keep your edit, queue the Confluence version for review, or
+replace your edit after storing a copy of it. That copy appears immediately as
+**Local** in **Version history**,
 even when Confluence's version number is equal or lower. Restore it locally
 with the integration off, or publish the restore with the integration on.
 Entering credentials in the setup wizard turns the integration back on for you.
@@ -262,9 +263,11 @@ Skipped and unselected Notion items keep their Notion URLs in imported page bodi
 
 Changes to Confluence-synced pages can be pushed back to Confluence.
 
-When collaborative editing is off and someone else saves the page while you
-are editing it, **Save** is refused with *Version conflict detected* instead
-of overwriting their change, and it stays refused until you decide. Choose
+When collaborative editing is off and the page's title or text changes while
+you are editing it — someone else saved it, or a Confluence sync or Re-sync
+brought in a newer Confluence version — **Save** is refused with *Version
+conflict detected* instead of overwriting that change, and it stays refused
+until you decide. Choose
 **Reload** in that message: the current version opens and the text of your
 unsaved draft stays in this browser (title and tag changes are not kept).
 Press **Edit** again and choose **Restore draft** to continue with your text —
@@ -322,6 +325,19 @@ A restore normally restores both title and body. If the title is exactly
 the version label, such as `v6` on version 6, the restore keeps the page's
 current title and restores the body. This applies in both modes, even if
 the version originally had that exact title.
+
+Versions that Compendiq saved from a sync before v0.10.0 do not hold some
+details Confluence has for them: code block titles and options, status and
+table of contents options, emoticons and some link targets. When you restore
+such a version to Confluence, Compendiq reads that version from Confluence
+and puts back the details it can match with certainty. If it cannot check the
+version, or cannot place some details, the restore still completes and its
+notification says so: either which kinds of detail were left as saved and how
+many, or that the version was restored exactly as saved without a check.
+Versions saved before this release, and Local versions, are always restored
+as saved. To get the missing details back, compare the page in Confluence and
+edit it there, or use **Pull latest from Confluence…** if Confluence still
+holds the content you want.
 
 ### Tagging Pages
 

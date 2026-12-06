@@ -1087,3 +1087,21 @@ describe('attachment sweep contracts (#1349)', () => {
     expect(empty.stores).toBeNull();
   });
 });
+
+describe('page version retention contracts (#2118)', () => {
+  it.each([7, 90, 3650])('accepts %i on read, write and applied echo', days => {
+    expect(AdminSettingsSchema.parse({ ...validReadPayload, pageVersionsRetentionDays: days, pageVersionsAgeRule: 'active' }).pageVersionsRetentionDays).toBe(days);
+    expect(UpdateAdminSettingsSchema.parse({ pageVersionsRetentionDays: days }).pageVersionsRetentionDays).toBe(days);
+    expect(UpdateAdminSettingsResultSchema.parse({ message: 'Saved', applied: { pageVersionsRetentionDays: days } }).applied?.pageVersionsRetentionDays).toBe(days);
+  });
+  it.each([0, 6, 3651, 1.5, '90', null])('rejects invalid %j on each boundary', days => {
+    expect(AdminSettingsSchema.safeParse({ ...validReadPayload, pageVersionsRetentionDays: days }).success).toBe(false);
+    expect(UpdateAdminSettingsSchema.safeParse({ pageVersionsRetentionDays: days }).success).toBe(false);
+    expect(UpdateAdminSettingsResultSchema.safeParse({ message: 'Saved', applied: { pageVersionsRetentionDays: days } }).success).toBe(false);
+  });
+  it('keeps older read and write replies distinguishable from inactive and confirmed', () => {
+    expect(AdminSettingsSchema.parse(validReadPayload).pageVersionsAgeRule).toBeUndefined();
+    expect(UpdateAdminSettingsResultSchema.parse({ message: 'No changes' }).applied).toBeUndefined();
+    expect(AdminSettingsSchema.safeParse({ ...validReadPayload, pageVersionsAgeRuleReason: 'driver error' }).success).toBe(false);
+  });
+});

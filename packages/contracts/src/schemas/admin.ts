@@ -367,6 +367,10 @@ export const UpdateAdminSettingsResultSchema = z.object({
    * never as a failure.
    */
   ragConfidenceCalibrationWrite: RagConfidenceCalibrationWriteSchema.optional(),
+  /** Confirms storage even when an older replica would strip the new field. */
+  applied: z.object({
+    pageVersionsRetentionDays: z.number().int().min(7).max(3650),
+  }).optional(),
 });
 
 // AdminSettings is now scoped to non-LLM configuration only.
@@ -458,6 +462,10 @@ export const AdminSettingsSchema = z.object({
    * clamped to [7, 3650]. Unread notifications are never deleted.
    */
   notificationsReadRetentionDays: z.number().int().min(7).max(3650),
+  /** Row-clock age window; absent on an older backend means unsupported. */
+  pageVersionsRetentionDays: z.number().int().min(7).max(3650).optional(),
+  pageVersionsAgeRule: z.enum(['active', 'inactive']).optional(),
+  pageVersionsAgeRuleReason: z.enum(['enterprise', 'enterprise_load_failed', 'edition_unknown']).optional(),
   /**
    * Compendiq/compendiq-ee#113 Phase B-3 — cluster-wide LLM queue
    * concurrency. Persisted in `admin_settings.llm_concurrency` and
@@ -612,6 +620,7 @@ export const UpdateAdminSettingsSchema = z.object({
   jobHistoryRetentionDays: z.number().int().min(7).max(3650).optional(),
   /** #1760 — optional on update; omitted → leave unchanged. */
   notificationsReadRetentionDays: z.number().int().min(7).max(3650).optional(),
+  pageVersionsRetentionDays: z.number().int().min(7).max(3650).optional(),
   /**
    * Compendiq/compendiq-ee#113 Phase B-3 — optional on update; omitted →
    * leave the cluster-wide concurrency unchanged. Range mirrors the

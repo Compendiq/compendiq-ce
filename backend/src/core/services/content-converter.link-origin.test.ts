@@ -169,8 +169,13 @@ describe('content-converter: #1955 ri:url links are judged on the storage that i
 
     it('takes stored storage it cannot read for no evidence, and still saves', () => {
       const warn = vi.spyOn(logger, 'warn').mockImplementation(() => logger);
-      expect(htmlToConfluence(`<p>a ${carrier()} b</p>`, { previousStorage: `<p>a ${stored()} b` })).toBe('<p>a x b</p>');
+      // The stored link written expanded: both expansions read the unreadable string alike, so #2147 asks nothing.
+      expect(htmlToConfluence(`<p>a ${carrier()} b</p>`, { previousStorage: `<p>a ${written()} b` })).toBe('<p>a x b</p>');
       expect(warn).toHaveBeenCalledWith({ unproven: 1, ambiguous: 0, retarget: 0 }, 'Confluence URL links without a stored origin written as text (#1955)');
+    });
+
+    it('refuses a link of unreadable stored storage whose two expansions differ: no occurrence can be told (#2147 r3)', () => {
+      expect(refusal(`<p>a ${carrier()} b</p>`, { previousStorage: `<p>a ${stored()} b` })).toBe('changed-link-target');
     });
 
     it('logs counts once per write and no content', () => {
@@ -437,11 +442,13 @@ describe('content-converter: #1955 ri:url links are judged on the storage that i
     const mailto = (subject: string): string =>
       `<p>mail <ac:link><ri:url ri:value="mailto:a@example.com?subject=${subject}" /></ac:link> now</p>`;
 
+    // #2147: a literal `/>` in a quoted value no longer ends the tag in the forward pass, so the stored target is read
+    // and written back as XML reads it. Before #2147 the legacy reading cut the value and D19 refused it.
     it.each([
-      ['a literal `/>` in a blog link\'s section', blog('See /> here'), 'changed-link-target'],
+      ['a literal `/>` in a blog link\'s section', blog('See /> here'), null],
       ['that section with `>` escaped', blog('See /&gt; here'), null],
       ['two attribute names HTML folds into one', '<p><ac:link><ri:blog-post ri:content-title="Release notes" ri:CONTENT-TITLE="Draft notes" ri:space-key="ENG" /></ac:link></p>', 'changed-link-target'],
-      ['a literal `/>` in a mailto primary', mailto('Read/>notes'), 'changed-link-target'],
+      ['a literal `/>` in a mailto primary', mailto('Read/>notes'), null],
       ['that primary with `>` escaped', mailto('Read/&gt;notes'), null],
     ])('saves an unchanged page holding %s: refused on both Saves, or written with its XML target (D19)', (_name, storage, reason) => {
       const projected = yDocToHtml(htmlToYDoc(confluenceToHtml(storage)));
@@ -469,7 +476,8 @@ describe('content-converter: #1955 ri:url links are judged on the storage that i
       const link = '<p>see <ac:link><ri:blog-post ri:content-title="Ops&lang;guide" ri:space-key="OPS" /></ac:link> now</p>';
       const deep = `${link}${'<div>'.repeat(1_100)}x${'</div>'.repeat(1_100)}`;
       expect(refusal(() => htmlToConfluence(confluenceToHtml(deep), { previousStorage: deep }))).toBe('too-deep');
-      const malformed = `${link}<p>unclosed`;
+      // Written expanded, so the two expansions agree and only D19 judges (#2147 r3 asks nothing).
+      const malformed = '<p>see <ac:link><ri:blog-post ri:content-title="Ops&lang;guide" ri:space-key="OPS"></ri:blog-post></ac:link> now</p><p>unclosed';
       expect(refusal(() => htmlToConfluence(confluenceToHtml(malformed), { previousStorage: malformed }))).toBeNull();
     });
 

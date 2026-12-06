@@ -292,23 +292,21 @@ export async function apiFetch<T = unknown>(
   }
 
   const contentType = res.headers.get('content-type') ?? '';
-  if (contentType.includes('application/octet-stream') && !isBodyless(res.status)) {
-    return (await res.blob()) as T;
-  }
-
-  if (contentType.includes('application/json') && !isBodyless(res.status)) {
-    try {
-      return (await res.json()) as T;
-    } catch {
-      // A response that promises JSON and delivers nothing parseable. Left
-      // alone this rejects with a raw SyntaxError, which is not an ApiError —
-      // so every caller's `err instanceof ApiError` branch misses it and the
-      // user gets a parser message, or silence (#1178).
-      throw new ApiError(
-        res.status,
-        `The server returned an empty or malformed response (HTTP ${res.status}). Please try again.`,
-      );
+  try {
+    if (contentType.includes('application/octet-stream') && !isBodyless(res.status)) {
+      return (await res.blob()) as T;
     }
+    if (contentType.includes('application/json') && !isBodyless(res.status)) {
+      return (await res.json()) as T;
+    }
+  } catch {
+    // Headers already confirmed this HTTP status. Preserve it for every body
+    // decoder: a broken successful response is not a pre-response transport
+    // failure, and a page PUT may already have committed (#2175).
+    throw new ApiError(
+      res.status,
+      `The server returned an empty or malformed response (HTTP ${res.status}). Please try again.`,
+    );
   }
   return undefined as T;
 }

@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import { JSDOM } from 'jsdom';
 import type { PoolClient } from 'pg';
-import { htmlToText } from './content-converter.js';
+import { htmlToText, SILENT_PARSER_CONSOLE } from './content-converter.js';
 import { invalidateCollabDocAfterBodyWrite } from './collab-guard.js';
 import { safeAttachmentPath } from './attachment-store.js';
 import { isValidPngFile } from './valid-png.js';
@@ -10,7 +10,8 @@ import { isValidPngFile } from './valid-png.js';
 /** Resolve converted diagrams against cached bytes before publishing HTML. */
 export async function materializeDrawioPreviews(html: string, pageId: string): Promise<{ html: string; missing: string[]; missingSources: string[] }> {
   if (!html.includes('confluence-drawio')) return { html, missing: [], missingSources: [] };
-  const document = new JSDOM(`<body>${html}</body>`).window.document;
+  // Silent (#2146): a parser diagnostic quotes the body, which on a restore holds what was recovered from the evidence.
+  const document = new JSDOM(`<body>${html}</body>`, { virtualConsole: SILENT_PARSER_CONSOLE }).window.document;
   const missing: string[] = [];
   const missingSources: string[] = [];
   for (const diagram of document.querySelectorAll('.confluence-drawio')) {

@@ -17,6 +17,7 @@
  *   only the fully-unconfigured dev default falls back to console exporters.
  */
 
+import type { Span, Tracer, TracerProvider } from '@opentelemetry/api';
 import type { InstrumentationConfigMap } from '@opentelemetry/auto-instrumentations-node';
 import { logger } from './core/utils/logger.js';
 
@@ -64,12 +65,137 @@ const REDACTED_SERVER_QUERY_PARAMS = [
   'token',
 ];
 
+/** The pg and pg-pool instrumentation, under the name `getNodeAutoInstrumentations` gives it. */
+const PG_INSTRUMENTATION = '@opentelemetry/instrumentation-pg';
+
+/** `SpanStatusCode.ERROR`; a literal because nothing of OpenTelemetry is loaded while it is off. */
+const SPAN_STATUS_ERROR = 2;
+
+/**
+ * The status message of every PostgreSQL client span that ended in error
+ * (#2146). The driver's message is the server's text and can quote a row: a
+ * raised exception that names the value it refused, the pinned storage of a
+ * version restore. The instrumentation copies it into the span status before
+ * any application code sees the error, so it is replaced where the span is
+ * made. The status code stays ERROR, and the exception event the
+ * instrumentation records beside it still names the error type and the
+ * SQLSTATE.
+ */
+export const PG_SPAN_ERROR_STATUS = 'PostgreSQL error; the server text is not exported (SQLSTATE in the exception event)';
+
+/** What this module uses of an instrumentation `getNodeAutoInstrumentations` returns. */
+interface NamedInstrumentation {
+  readonly instrumentationName: string;
+  setTracerProvider(provider: TracerProvider): void;
+}
+
+/** A span of the PostgreSQL instrumentation: the real span, except for the text of an error. */
+class PgClientSpan implements Span {
+  constructor(private readonly span: Span) {}
+
+  setStatus(status: Parameters<Span['setStatus']>[0]): this {
+    this.span.setStatus(status.code === SPAN_STATUS_ERROR ? { code: status.code, message: PG_SPAN_ERROR_STATUS } : status);
+    return this;
+  }
+
+  /**
+   * The instrumentation records its own text, the error type and the SQLSTATE,
+   * as a string. An error object would export its message and stack, so
+   * anything but that string is recorded as the fixed status text.
+   */
+  recordException(exception: Parameters<Span['recordException']>[0], time?: Parameters<Span['recordException']>[1]): void {
+    this.span.recordException(typeof exception === 'string' ? exception : PG_SPAN_ERROR_STATUS, time);
+  }
+
+  spanContext(): ReturnType<Span['spanContext']> {
+    return this.span.spanContext();
+  }
+
+  setAttribute(...args: Parameters<Span['setAttribute']>): this {
+    this.span.setAttribute(...args);
+    return this;
+  }
+
+  setAttributes(...args: Parameters<Span['setAttributes']>): this {
+    this.span.setAttributes(...args);
+    return this;
+  }
+
+  addEvent(...args: Parameters<Span['addEvent']>): this {
+    this.span.addEvent(...args);
+    return this;
+  }
+
+  addLink(...args: Parameters<Span['addLink']>): this {
+    this.span.addLink(...args);
+    return this;
+  }
+
+  addLinks(...args: Parameters<Span['addLinks']>): this {
+    this.span.addLinks(...args);
+    return this;
+  }
+
+  updateName(...args: Parameters<Span['updateName']>): this {
+    this.span.updateName(...args);
+    return this;
+  }
+
+  end(...args: Parameters<Span['end']>): void {
+    this.span.end(...args);
+  }
+
+  isRecording(): boolean {
+    return this.span.isRecording();
+  }
+}
+
+/** The tracer of the PostgreSQL instrumentation: every span it starts is a {@link PgClientSpan}. */
+class PgClientTracer implements Tracer {
+  constructor(private readonly tracer: Tracer) {}
+
+  startSpan(...args: Parameters<Tracer['startSpan']>): Span {
+    return new PgClientSpan(this.tracer.startSpan(...args));
+  }
+
+  // Three overloads in the interface; the callback is always the last argument.
+  startActiveSpan<F extends (span: Span) => unknown>(name: string, ...rest: unknown[]): ReturnType<F> {
+    const fn = rest[rest.length - 1] as F;
+    const wrapped = (span: Span): unknown => fn(new PgClientSpan(span));
+    const start = this.tracer.startActiveSpan as (name: string, ...args: unknown[]) => ReturnType<F>;
+    return start.call(this.tracer, name, ...rest.slice(0, -1), wrapped);
+  }
+}
+
+/**
+ * Make every span of the PostgreSQL instrumentation export
+ * {@link PG_SPAN_ERROR_STATUS} in place of the driver's error text (#2146).
+ * One boundary for every statement, COMMIT and connect of the process, so no
+ * writer has to remember it. It replaces the instrumentation's tracer provider
+ * through the instrumentation's own `setTracerProvider`, so it must run after
+ * `NodeSDK.start()`, which sets the provider of every instrumentation; exporters,
+ * processors and sampling are whatever the SDK configured. Exported so the
+ * integration test runs what production runs. Without the instrumentation
+ * (disabled by `OTEL_NODE_DISABLED_INSTRUMENTATIONS`) there is no such span.
+ */
+export function withholdPgErrorText(instrumentations: readonly NamedInstrumentation[], provider: TracerProvider): void {
+  const pg = instrumentations.find((instrumentation) => instrumentation.instrumentationName === PG_INSTRUMENTATION);
+  pg?.setTracerProvider({
+    getTracer: (...args: Parameters<TracerProvider['getTracer']>) => new PgClientTracer(provider.getTracer(...args)),
+  });
+}
+
 /**
  * Configuration handed to `getNodeAutoInstrumentations()`. Exported so the
  * integration test exercises the exact config production runs with.
  *
  * HTTP, undici, pg and Redis are instrumented automatically. No Fastify
  * instrumentation is installed: requests appear as HTTP server spans.
+ *
+ * pg spans carry the statement text and never its bound values:
+ * `enhancedDatabaseReporting` is pinned off, because the values of a page
+ * write are the page (#2146). The text of a failed statement's error is
+ * withheld separately ({@link withholdPgErrorText}).
  */
 export function buildAutoInstrumentationConfig(): InstrumentationConfigMap {
   return {
@@ -77,6 +203,7 @@ export function buildAutoInstrumentationConfig(): InstrumentationConfigMap {
     '@opentelemetry/instrumentation-http': {
       redactedQueryParamsServer: REDACTED_SERVER_QUERY_PARAMS,
     },
+    '@opentelemetry/instrumentation-pg': { enhancedDatabaseReporting: false },
   };
 }
 
@@ -121,9 +248,10 @@ export async function startTelemetry(): Promise<void> {
     const serviceName = process.env.OTEL_SERVICE_NAME ?? 'compendiq-backend';
 
     // Build the SDK configuration
+    const instrumentations = getNodeAutoInstrumentations(buildAutoInstrumentationConfig());
     const sdkConfig: ConstructorParameters<typeof NodeSDK>[0] = {
       serviceName,
-      instrumentations: [getNodeAutoInstrumentations(buildAutoInstrumentationConfig())],
+      instrumentations: [instrumentations],
     };
 
     // Traces: same policy as the metrics block below (review r3 — the two
@@ -168,6 +296,8 @@ export async function startTelemetry(): Promise<void> {
     const sdk = new NodeSDK(sdkConfig);
     sdk.start();
     (globalThis as Record<string, unknown>)[SDK_KEY] = sdk;
+    // After start(): it hands every instrumentation the global tracer provider.
+    withholdPgErrorText(instrumentations, otelApi.trace.getTracerProvider());
 
     // Register a custom tracer for application-level spans
     const tracer = otelApi.trace.getTracer(serviceName);

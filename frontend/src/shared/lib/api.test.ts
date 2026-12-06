@@ -430,6 +430,42 @@ describe('apiFetch', () => {
 
       await expect(apiFetch('/pages/7')).rejects.toBeInstanceOf(ApiError);
     });
+
+    it.each([
+      [200, 'application/json'],
+      [201, 'application/json'],
+      [206, 'application/json'],
+      [200, 'application/octet-stream'],
+      [201, 'application/octet-stream'],
+      [206, 'application/octet-stream'],
+    ])('preserves HTTP %s when reading a %s body fails after headers', async (status, contentType) => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new ReadableStream({
+        start(controller) { controller.error(new TypeError('Body connection lost')); },
+      }), { status, headers: { 'Content-Type': contentType } }));
+
+      await expect(apiFetch('/pages/7', { method: 'PUT' })).rejects.toMatchObject({
+        name: 'ApiError',
+        statusCode: status,
+        message: `The server returned an empty or malformed response (HTTP ${status}). Please try again.`,
+      });
+    });
+
+    it('still returns the binary bytes when the octet-stream body is readable', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+        new Uint8Array([0, 255, 17, 128]),
+        { headers: { 'Content-Type': 'application/octet-stream' } },
+      ));
+
+      const blob = await apiFetch<Blob>('/models/client-assets/model/weights.bin');
+      expect(new Uint8Array(await blob.arrayBuffer())).toEqual(new Uint8Array([0, 255, 17, 128]));
+    });
+
+    it('does not attach a successful status to a pre-response transport failure', async () => {
+      const failure = new TypeError('Failed to fetch');
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(failure);
+
+      await expect(apiFetch('/pages/7', { method: 'PUT' })).rejects.toBe(failure);
+    });
   });
 
   describe('error path', () => {

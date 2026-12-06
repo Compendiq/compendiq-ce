@@ -425,7 +425,7 @@ describe('ConfluenceStorageRefusedError (#1955)', () => {
   it('carries a 422, its reason and a message that names no content', () => {
     const refusals = [
       'not-well-formed', 'too-large', 'too-deep', 'too-many-nodes', 'unapproved-link', 'changed-link-target',
-      'unapproved-code-macro',
+      'unverified-link-target', 'unapproved-code-macro',
     ] as const;
     for (const refusal of refusals) {
       const error = new ConfluenceStorageRefusedError(refusal);
