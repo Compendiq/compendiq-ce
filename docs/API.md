@@ -414,7 +414,7 @@ The refresh token travels in the HttpOnly `kb_refresh` cookie. Besides `200`
 
 | Status | Route | Meaning |
 |--------|-------|---------|
-| `400` | logout | The body is not a JSON object, or `expectedUserId` is not a UUID string (see [Logout request body](#logout-request-body)). Nothing was done. |
+| `400` | logout | A body was supplied that is not a JSON object (for example JSON `""`, a multipart form or non-empty text), or `expectedUserId` is not a UUID string (see [Logout request body](#logout-request-body)). Nothing was done. |
 | `401` | login | Wrong credentials or a deactivated account. |
 | `401` | refresh | No cookie (`No refresh token`), or the presented token is the reason (`Invalid refresh token`): it is not a well-formed compact JWT, fails verification (signature, expiry, issuer, algorithm other than HS256, not a refresh token, malformed `sub`/`jti`/`family`), or names an unknown, reused or revoked token, or a missing or deactivated user. Sign in again. |
 | `403` `registration_disabled` | register | Self-registration is closed. A read that lost its database connection never produces this answer. |
@@ -474,7 +474,7 @@ curl -X POST http://localhost:3051/api/auth/logout \
   -d '{ "expectedUserId": "0b9f8a3e-5c1d-4e2a-9f3b-7c6d5e4f3a2b" }'
 ```
 
-- **Unbound** (no body, an empty body, or a JSON object without
+- **Unbound** (no body, a zero-byte `text/plain` body, or a JSON object without
   `expectedUserId`): the legacy behaviour, unchanged. The subject is the
   valid bearer's account, else the refresh cookie's; all of its refresh
   tokens are revoked and the presented cookie is cleared. This keeps the
@@ -504,9 +504,15 @@ curl -X POST http://localhost:3051/api/auth/logout \
     unusable or absent cookie is still cleared; `200`.
   - The `logout_busy` and best-effort rules above apply to a bound request
     that is not refused.
-- Any other body (JSON `null`, an array, a string, a number, a non-empty text
-  body, or an `expectedUserId` that is not a UUID string): `400`, nothing
-  done. The web app never falls back to a second, unbound request.
+- Any other body: `400`, nothing done. Whether a body was supplied is read
+  from the request's framing and `Content-Type`, not from the decoded value.
+  A JSON body (`application/json`) must be an object, so JSON `null`, an
+  array, a string (`""` included) or a number is refused, as is an
+  `expectedUserId` that is not a UUID string. Non-empty text and every
+  `multipart/form-data` request (with or without fields, also an empty one)
+  are refused as well. A media type the server has no parser for is
+  answered with `415` before the route runs. The web app never falls back to
+  a second, unbound request.
 
 Bounds of the refusal:
 

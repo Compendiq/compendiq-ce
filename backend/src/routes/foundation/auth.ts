@@ -15,6 +15,7 @@ import {
   RegisterSchema,
   LoginSchema,
   LogoutRequestSchema,
+  type LogoutRequest,
   REFRESH_BUSY_CODE,
   LOGOUT_BUSY_CODE,
   LOGOUT_ACCOUNT_MISMATCH_CODE,
@@ -48,6 +49,7 @@ const REFRESH_MAX_AGE = 7 * 24 * 60 * 60; // 7 days in seconds
 const LOGOUT_INCOMPLETE_MESSAGE = 'Sign-out did not complete. Please try again.';
 // Fixed and account-free (#2179): it never says which account a credential names.
 const LOGOUT_ACCOUNT_MISMATCH_MESSAGE = 'Sign-out refused: a presented credential belongs to another account.';
+const LOGOUT_BODY_INVALID_MESSAGE = 'The sign-out body must be a JSON object.';
 
 import { getRateLimits } from '../../core/services/rate-limit-service.js';
 
@@ -326,11 +328,32 @@ export async function authRoutes(fastify: FastifyInstance) {
 
   fastify.post('/logout', async (request, reply) => {
     // #2179: an optional JSON object body may name the account the sign-out
-    // is for. No body (an empty text body included), or an object without the
-    // field, is the legacy unbound request; any other body is a 400 before
+    // is for. Whether a body was supplied and what it is are read from the
+    // request's framing and media type, never from the decoded value alone:
+    // a JSON `""` and a multipart body (its parser attaches nothing) must not
+    // look bodyless. Unbound: no body at all, a zero-byte text body (legacy),
+    // or a JSON object without the field. Every other body is a 400 before
     // anything is done.
-    const body = request.body === '' ? undefined : request.body;
-    const { expectedUserId } = body === undefined ? {} : LogoutRequestSchema.parse(body);
+    const contentType = request.headers['content-type'];
+    let logoutRequest: LogoutRequest;
+    if (contentType === undefined) {
+      const { 'content-length': contentLength, 'transfer-encoding': transferEncoding } = request.headers;
+      if (transferEncoding !== undefined || (contentLength !== undefined && contentLength !== '0')) {
+        throw fastify.httpErrors.badRequest(LOGOUT_BODY_INVALID_MESSAGE);
+      }
+      logoutRequest = {};
+    } else {
+      const mediaType = contentType.split(';')[0]!.trim().toLowerCase();
+      if (mediaType === 'application/json') {
+        logoutRequest = LogoutRequestSchema.parse(request.body);
+      } else if (mediaType === 'text/plain' && request.body === '') {
+        // The text parser yields the raw text, so '' is exactly zero bytes.
+        logoutRequest = {};
+      } else {
+        throw fastify.httpErrors.badRequest(LOGOUT_BODY_INVALID_MESSAGE);
+      }
+    }
+    const { expectedUserId } = logoutRequest;
     let userId: string | null = null;
     let presentedJti: string | null = null;
     // Sign-out is not confirmed: keep the cookie and answer the marked 503 so
