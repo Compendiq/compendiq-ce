@@ -24,13 +24,20 @@ export const AuthResponseSchema = z.object({
 });
 
 /**
- * `code` of the 503 bodies `POST /api/auth/refresh` and `POST /api/auth/logout`
- * send when the user's session lock stayed busy. The transaction rolled back
- * before anything was consumed or revoked, so the same request is safe to
- * repeat. Any other 503 (an edge proxy, a lost response) carries no such
- * guarantee.
+ * `code` of the 503 body `POST /api/auth/refresh` sends when the user's
+ * session lock stayed busy. The transaction rolled back before anything was
+ * consumed or revoked, so the same request is safe to repeat. Any other 503
+ * (an edge proxy, a lost response) carries no such guarantee.
  */
 export const REFRESH_BUSY_CODE = 'refresh_busy' as const;
+/**
+ * `code` of the 503 body `POST /api/auth/logout` sends when sign-out is not
+ * confirmed: the revocation hit its deadline (nothing was revoked) or lost its
+ * database connection (#2154; a connection lost at COMMIT may have revoked
+ * the session, and a later refresh then answers 401). The server kept the
+ * refresh cookie, so the client keeps its session and offers a manual retry;
+ * it does not promise a rollback.
+ */
 export const LOGOUT_BUSY_CODE = 'logout_busy' as const;
 
 /**

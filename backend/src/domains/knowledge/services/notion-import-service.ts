@@ -573,7 +573,7 @@ async function runLockedNotionImport(input: RunNotionImportInput): Promise<Notio
         // A concurrent completed row is existing, not a creation-default target.
         pageId, userId: input.userId, candidate: policyFromLabels(policyLabels(job)),
       });
-    });
+    }, { mayPurgeDerivedAiState: true });
   }
 
   // Record a refused snapshot before allocating a placeholder. The decision and
@@ -679,7 +679,7 @@ async function runLockedNotionImport(input: RunNotionImportInput): Promise<Notio
           labels: applyCanonicalAiPolicyLabel(job.database ? ['notion-import', 'database'] : wikiProps.labels, job.ingestionPolicy ?? 'all'),
           author: wikiProps.author,
           verifiedAt: wikiProps.verifiedAt,
-        }, client, []));
+        }, client, []), { mayPurgeDerivedAiState: true });
         job.expectedRevisions = { [localPageId]: revision };
       }
       job.localPageId = localPageId;
@@ -911,7 +911,7 @@ async function runLockedNotionImport(input: RunNotionImportInput): Promise<Notio
             [job.localPageId, bodyHtml, bodyText],
           );
         }
-      }, { hierarchyExclusive: finalHierarchyComponent });
+      }, { hierarchyExclusive: finalHierarchyComponent, mayPurgeDerivedAiState: true });
       // A row page carries its properties as a metadata callout, which is what
       // makes it an article rather than a bare page.
       const rowParent = isRecord(job.page.parent) ? job.page.parent : null;
@@ -1206,6 +1206,7 @@ async function notionParentPath(
   await assertPageHierarchyParentsAvailable(client, parents);
   return `/${segments.join('/')}`;
 }
+/** Publishes the ingestion policy and can purge, so its caller's transaction takes the `page_embeddings` guard first (#2153). */
 async function persistStandalonePage(opts: {
   id: number;
   reuse: boolean;

@@ -20,6 +20,7 @@ import {
   generateRefreshToken,
   rotateRefreshToken,
   RefreshSessionBusyError,
+  RefreshTokenRejectedError,
   verifyRefreshToken,
   revokeToken,
   revokeAllUserTokens,
@@ -28,14 +29,12 @@ import {
 import { logAuditEvent } from '../../core/services/audit-service.js';
 import { logger } from '../../core/utils/logger.js';
 import { getEffectiveRegistrationPolicy } from '../../core/services/registration-policy-service.js';
+import { databaseUnavailableAnswers } from './database-unavailable.js';
 
 const SALT_ROUNDS = 12;
 const REFRESH_COOKIE = 'kb_refresh';
 const REFRESH_MAX_AGE = 7 * 24 * 60 * 60; // 7 days in seconds
-// The whole public explanation of a database connection failure (#2013). The
-// global error handler sends a 503's message as it is, so the driver's text
-// (host, port, SQLSTATE) must never be put there.
-const DATABASE_UNAVAILABLE_MESSAGE = 'Service temporarily unavailable';
+const LOGOUT_INCOMPLETE_MESSAGE = 'Sign-out did not complete. Please try again.';
 
 import { getRateLimits } from '../../core/services/rate-limit-service.js';
 
@@ -43,20 +42,7 @@ import { getRateLimits } from '../../core/services/rate-limit-service.js';
 const AUTH_RATE_LIMIT = { config: { rateLimit: { max: async () => (await getRateLimits()).auth.max, timeWindow: '1 minute' } } };
 
 export async function authRoutes(fastify: FastifyInstance) {
-  /** The unmarked 503 for a route whose own database call got or kept no connection (#2013). */
-  const databaseUnavailable = (err: unknown, operation: string) => {
-    logger.warn({ err, operation }, 'Database connection unavailable');
-    return fastify.httpErrors.serviceUnavailable(DATABASE_UNAVAILABLE_MESSAGE);
-  };
-
-  /** Runs one database call of a route; only a connection-class failure changes into that 503. */
-  const orDatabaseUnavailable = async <T>(operation: string, call: () => Promise<T>): Promise<T> => {
-    try {
-      return await call();
-    } catch (err) {
-      throw isDatabaseConnectionUnavailableError(err) ? databaseUnavailable(err, operation) : err;
-    }
-  };
+  const { databaseUnavailable, orDatabaseUnavailable } = databaseUnavailableAnswers(fastify);
 
   fastify.post('/register', AUTH_RATE_LIMIT, async (request, reply) => {
     const body = RegisterSchema.parse(request.body);
@@ -67,7 +53,10 @@ export async function authRoutes(fastify: FastifyInstance) {
     // httpError) so the global error handler's `safeErrorName` does not
     // rewrite the machine-readable `registration_disabled` code. Bootstrap
     // (no real admin yet) is always allowed regardless of the stored mode.
-    const { allowRegistration } = await getEffectiveRegistrationPolicy();
+    // A connection failure of either policy read is an outage, never a
+    // fallback "closed" (#2154): it answers the 503 before any bcrypt work.
+    const { allowRegistration } = await orDatabaseUnavailable('registration policy', () =>
+      getEffectiveRegistrationPolicy(undefined, { propagateConnectionErrors: true }));
     if (!allowRegistration) {
       logger.warn({ username: body.username }, 'Registration blocked (registration_disabled)');
       return reply.code(403).send({
@@ -87,12 +76,14 @@ export async function authRoutes(fastify: FastifyInstance) {
       // closed deployment. The definitive policy check and role assignment
       // happen under the shared registration/setup bootstrap lock so a
       // concurrent setup request cannot create a second first administrator.
-      const creation = await createRegistrationUser({
+      // A connection failure there (including one lost at COMMIT, when the
+      // user may exist) is the same 503, never `registration_disabled`.
+      const creation = await orDatabaseUnavailable('registration user insert', () => createRegistrationUser({
         username: body.username,
         passwordHash,
         email,
         displayName,
-      });
+      }));
       if (creation.kind === 'registration_disabled') {
         logger.warn({ username: body.username }, 'Registration blocked after concurrent bootstrap');
         return reply.code(403).send({
@@ -107,11 +98,12 @@ export async function authRoutes(fastify: FastifyInstance) {
         username: user.username,
         role: user.role,
       });
-      const { token: refreshToken } = await generateRefreshToken({
-        sub: user.id,
-        username: user.username,
-        role: user.role,
-      });
+      const { token: refreshToken } = await orDatabaseUnavailable('registration refresh-token insert', () =>
+        generateRefreshToken({
+          sub: user.id,
+          username: user.username,
+          role: user.role,
+        }));
 
       await logAuditEvent(user.id, 'REGISTER', 'user', user.id, { username: user.username }, request);
 
@@ -307,20 +299,33 @@ export async function authRoutes(fastify: FastifyInstance) {
         // its session and does not present the cookie again in this document.
         throw databaseUnavailable(err, 'refresh rotation');
       }
-      logger.debug({ err }, 'Refresh token verification failed');
-      throw fastify.httpErrors.unauthorized('Invalid refresh token');
+      if (err instanceof RefreshTokenRejectedError) {
+        logger.debug({ err }, 'Refresh token verification failed');
+        throw fastify.httpErrors.unauthorized('Invalid refresh token');
+      }
+      // Not attributable to the presented token (#2154): a verifier or
+      // configuration fault, or a database error other than a lost
+      // connection. The global handler masks it as 500; no cookie is set or
+      // cleared and nothing is revoked or compensated here.
+      throw err;
     }
   });
 
   fastify.post('/logout', async (request, reply) => {
     let userId: string | null = null;
     let presentedJti: string | null = null;
-    // RefreshSessionBusyError means neither the locked revocation nor its
-    // bounded fallback ran: nothing was revoked. Report that instead of a
-    // logout, keep the cookie, and let the client retry.
-    const logoutIncomplete = (err: RefreshSessionBusyError) => {
-      logger.warn({ err, userId }, 'Logout revocation timed out; nothing was revoked');
-      return Object.assign(fastify.httpErrors.serviceUnavailable('Sign-out did not complete. Please try again.'), {
+    // Sign-out is not confirmed: keep the cookie and answer the marked 503 so
+    // the client keeps the session and offers a retry. For a deadline
+    // (RefreshSessionBusyError) nothing was revoked; for a lost connection
+    // (#2154) a revocation lost at COMMIT may have committed, and a later
+    // refresh then answers 401 by the reuse rule.
+    const logoutIncomplete = (err: unknown) => {
+      if (err instanceof RefreshSessionBusyError) {
+        logger.warn({ err, userId }, 'Logout revocation timed out; nothing was revoked');
+      } else {
+        logger.warn({ err, userId }, 'Logout lost its database connection; sign-out is not confirmed');
+      }
+      return Object.assign(fastify.httpErrors.serviceUnavailable(LOGOUT_INCOMPLETE_MESSAGE), {
         code: LOGOUT_BUSY_CODE,
       });
     };
@@ -347,9 +352,13 @@ export async function authRoutes(fastify: FastifyInstance) {
           presentedJti = payload.jti;
         }
       } catch (err) {
-        // A reused cookie whose family revocation timed out.
-        if (err instanceof RefreshSessionBusyError) throw logoutIncomplete(err);
-        // Refresh token also invalid — nothing to revoke
+        // A reused cookie whose family revocation timed out, or a lookup
+        // (or its reuse-driven family revocation) without a connection.
+        if (err instanceof RefreshSessionBusyError || isDatabaseConnectionUnavailableError(err)) {
+          throw logoutIncomplete(err);
+        }
+        // RefreshTokenRejectedError: the cookie names nothing to revoke. Any
+        // other fault keeps the legacy best effort and is treated the same.
       }
     }
 
@@ -367,9 +376,19 @@ export async function authRoutes(fastify: FastifyInstance) {
           request,
         );
       } catch (err) {
-        if (err instanceof RefreshSessionBusyError) throw logoutIncomplete(err);
-        // Best effort: at least revoke the verified cookie's JTI.
-        if (presentedJti) await revokeToken(presentedJti).catch(() => {});
+        if (err instanceof RefreshSessionBusyError || isDatabaseConnectionUnavailableError(err)) {
+          throw logoutIncomplete(err);
+        }
+        // Best effort: at least revoke the verified cookie's JTI. Only a
+        // connection failure of that step leaves sign-out unconfirmed; any
+        // other fault keeps the legacy answer.
+        if (presentedJti) {
+          try {
+            await revokeToken(presentedJti);
+          } catch (secondaryErr) {
+            if (isDatabaseConnectionUnavailableError(secondaryErr)) throw logoutIncomplete(secondaryErr);
+          }
+        }
       }
     }
 

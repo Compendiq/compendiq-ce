@@ -66,8 +66,11 @@ lookup and the refresh-token insert) to `503` with the fixed message
 `Service temporarily unavailable` (#2013); any other database error stays
 `500`, and the `401` answers and their `LOGIN_FAILED` audits are unchanged.
 The rate limiter keeps answering `429` during the outage because
-`getRateLimits()` soft-fails (#1755). Register, setup-admin, the OIDC exchange
-and logout keep their previous behaviour during an outage.
+`getRateLimits()` soft-fails (#1755). Register, setup-admin and setup-status
+answer the same `503` (#2154, below); logout answers its marked `503`
+`logout_busy`. The OIDC exchange handler is unchanged: for a legacy client
+the client-version guard already answers its fixed `503` when it cannot read
+its switch, and a current client's exchange needs no PostgreSQL.
 
 ### Token purpose (access vs refresh)
 
@@ -153,8 +156,7 @@ holds the user's row lock (`SELECT … FROM users … FOR NO KEY UPDATE`):
   queryable). It is about this operation's connection, not database health:
   an exhausted pool in front of a healthy server counts. The deadline codes
   above keep precedence and stay `refresh_busy`; authentication (class `28`)
-  and TLS failures, every other error, a bad token, a missing or deactivated
-  user, an unknown JTI and reuse stay `401`.
+  and TLS failures and every other error are not in it.
 
   This answer is deliberately not `refresh_busy`. That code promises "rolled
   back, safe to retry", and one answer here covers two outcomes the server
@@ -169,6 +171,22 @@ holds the user's row lock (`SELECT … FROM users … FOR NO KEY UPDATE`):
   on this path. The SPA handles it as any unmarked `5xx` (below): it keeps
   the session and does not present the cookie again in the same document; an
   explicit reload once the database is back starts a new attempt.
+- **No cookie (unchanged).** Once the request reaches the refresh handler, a
+  request without a `kb_refresh` cookie answers `401 No refresh token` before
+  rotation. (The client-version guard's `onRequest` hook runs earlier and can
+  answer `409` or `503` without reaching the handler.)
+- **Only a presented token is a reason for `401 Invalid refresh token`
+  (#2154).** The route answers it for `RefreshTokenRejectedError` alone: a
+  cookie that is not a well-formed compact JWS (three non-empty, unpadded
+  base64url segments; checked before the verifier, which would otherwise throw
+  a plain `TypeError` for non-ASCII input), a `jose` rejection of the verifier
+  (pinned to `HS256`), a `typ` other than `rt+jwt`, a `sub`, `jti` or `family`
+  that is not a UUID (checked before any query), an unknown JTI, a missing or
+  deactivated user, and reuse. Any other error (the secret cannot be obtained,
+  another verifier fault, a database error that is not a lost connection) is
+  rethrown and becomes the global handler's masked `500`; the route sets or
+  clears no cookie and revokes nothing (what the failed transaction committed
+  is governed by the unknown-commit caveat above).
 
 ### Client-side token refresh
 
@@ -307,8 +325,25 @@ sequenceDiagram
     else /setup/admin
         BE->>DB: COMMIT without a write
         BE-->>C: 409 admin already exists
+    else connection lost (policy read, insert, COMMIT or refresh-token insert)
+        Note over BE,DB: client error captured, client discarded,<br/>a user may exist if COMMIT reached the server
+        BE-->>C: 503 fixed message, no code, no cookie
     end
 ```
+
+The bootstrap transaction owns its client's connection errors for the whole
+checkout (#2154): pg-pool removes its idle `error` listener while a client is
+checked out, so without a listener of its own a lost socket would surface as an
+uncaught exception. A client whose connection failed, or that could not roll
+back, is released with an error and never reused. It rejects with a
+non-connection server error first (a `23505` stays `409`), else the captured
+connection error, which the routes answer with the unmarked `503`. The route
+preflight's two policy reads (mode and real-admin count) propagate a
+connection failure the same way, before any bcrypt work; every other read
+failure keeps its fallback (`closed`, "an admin exists"), and
+`GET /api/auth/registration-policy` keeps answering `200`.
+`GET /api/health/setup-status` answers that `503` when its admin or pages
+read has no connection; its LLM probe stays best effort.
 
 #### Registration policy (opt-in self-registration, #1051)
 
@@ -356,12 +391,58 @@ did), nothing was revoked: logout answers `503` with body
 `code: "logout_busy"`, keeps the cookie and leaves the tokens as they are, so
 the client can retry. A cookie-only logout revokes the presented JTI as part of
 the user-wide revocation; the separate single-JTI revoke runs only as a
-best-effort step when that revocation fails otherwise. Every other failure
-keeps the best-effort behavior: `200` and a cleared cookie. On the client,
-`logoutApi()` keeps auth state on that marked `503` and rejects; the user menu
-shows a "Sign-out did not complete" toast with a **Retry** action. Any other
-logout failure, including an unmarked `503` from a proxy, still clears client
-auth.
+best-effort step when that revocation fails otherwise.
+
+Since #2154 `logout_busy` means **sign-out is not confirmed**, not "nothing
+was revoked": a connection failure of the cookie lookup, the primary
+revocation (no secondary attempt then) or the secondary single-JTI revoke
+answers it too, cookie kept. A revocation whose COMMIT acknowledgment was lost
+may have committed; a later refresh then answers `401`, and a manual retry
+converges to `200`. Every other failure keeps the best-effort behavior: `200`
+and a cleared cookie (a non-connection fault is not proof that a token was
+revoked or invalid).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UM as UserMenu
+    participant FE as logoutApi(expectedUserId)
+    participant BE as POST /api/auth/logout
+    participant DB as Postgres
+
+    UM->>FE: confirm (bound to the user id shown)
+    FE->>FE: acquire auth-cookie lock
+    alt tab shows another account now
+        FE-->>UM: account_changed (nothing sent or cleared)
+    else same account
+        FE->>BE: POST (bearer read inside the lock, cookie)
+        BE->>DB: cookie lookup / revoke under users-row lock
+        alt revoked
+            BE-->>FE: 200, cookie cleared
+        else deadline or lost connection
+            BE-->>FE: 503 logout_busy, cookie kept
+        else other fault
+            BE-->>FE: 200 (legacy best effort)
+        end
+        FE->>FE: parse body, compare account again (no await before cleanup)
+        alt tab shows another account now
+            FE-->>UM: account_changed (no cleanup)
+        else logout_busy
+            FE-->>UM: reject, toast with Retry bound to the same id
+        else 200 or any other answer
+            FE->>FE: discard drafts + recent searches, clearAuth
+        end
+    end
+```
+
+On the client, `logoutApi()` keeps auth state on that marked `503` and
+rejects; the user menu shows a "Sign-out did not complete" toast with a
+**Retry** action. Any other logout failure, including an unmarked `503` from a
+proxy, still clears client auth. The attempt and its Retry act only while the
+tab shows the account that confirmed; this does not make the refresh cookie and
+the tab's account one identity (a cookie another tab already replaced is still
+presented, and a `Set-Cookie` already applied cannot be undone). Bundles
+deployed before #2154 keep the unbound Retry.
 
 On the client, `useClearCacheOnLogout` (wired in `App.tsx`) wipes the
 in-memory TanStack Query cache on every authenticated→unauthenticated

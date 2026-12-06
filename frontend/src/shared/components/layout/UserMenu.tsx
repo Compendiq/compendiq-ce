@@ -17,12 +17,15 @@ export function UserMenu({ align = 'end' }: { align?: 'start' | 'end' } = {}) {
   const { reopen: reopenOnboarding } = useOnboardingActions();
   const [signOutOpen, setSignOutOpen] = useState(false);
 
-  // A 503 means the server revoked nothing and kept the session: say so and
-  // offer a retry instead of pretending the user is signed out.
-  const signOut = () => {
-    logoutApi().catch((error: unknown) => {
+  // A marked 503 means sign-out is not confirmed and the server kept the
+  // session: say so and offer a retry instead of pretending the user is
+  // signed out. The attempt and its Retry are bound to the account that
+  // confirmed; once the tab shows another account, the Retry does nothing
+  // for it (the toast still dismisses on click).
+  const signOut = (expectedUserId: string | null) => {
+    logoutApi(expectedUserId).catch((error: unknown) => {
       toast.error(error instanceof Error ? error.message : 'Sign-out did not complete. Please try again.', {
-        action: { label: 'Retry', onClick: signOut },
+        action: { label: 'Retry', onClick: () => signOut(expectedUserId) },
       });
     });
   };
@@ -120,7 +123,7 @@ export function UserMenu({ align = 'end' }: { align?: 'start' | 'end' } = {}) {
         confirmLabel="Sign out"
         onConfirm={() => {
           setSignOutOpen(false);
-          signOut();
+          signOut(user?.id ?? null);
         }}
         onCancel={() => setSignOutOpen(false)}
       />
