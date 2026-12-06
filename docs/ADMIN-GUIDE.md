@@ -2510,16 +2510,21 @@ is no setting. They count what the job would write: the published text, the
 draft and the versions that are not linked to a baseline. A baseline-linked
 version is never counted.
 
-The only remedy is version retention, and it is not per page.
-`RETENTION_VERSIONS_MAX` (default 50, minimum 1) is one value for the whole
-installation: the daily retention run deletes all but the newest that many
-versions of **every** page. It never deletes a version that a baseline is
-linked to, although such a version still takes one of the kept places. After
-retention has run, the next pass checks the page again. It is corrected whole
-only if its remaining copies are then inside both limits and no other reason
-applies; this is not promised.
+The only remedy is version retention, and it is not per page. It has two
+rules, each one value for the whole installation, and the daily retention
+run applies them to **every** page. `RETENTION_VERSIONS_MAX` (default 50,
+minimum 1) deletes all but the newest that many versions of a page. On
+Community Edition, `page_versions_retention_days` (default 90, 7 to 3650;
+see *Background Job Queue (BullMQ)*) also deletes versions older than that
+many days, including a page's last one; on Enterprise this window is not
+applied. Neither rule deletes a version that a baseline is linked to,
+although such a
+version still takes one of the kept places, or any version of a page with
+an unfinished write. After retention has run, the next pass checks the page
+again. It is corrected whole only if its remaining copies are then inside
+both limits and no other reason applies; this is not promised.
 
-A page whose remaining copies are still over a limit at the retention count
+A page whose remaining copies are still over a limit at the retention values
 in force has no remedy of its own. Under the default count that is a page
 with more than 64 MiB of corrected text in at most 52 copies. It stays
 listed, and the job stays short of *complete*, until its history shrinks.

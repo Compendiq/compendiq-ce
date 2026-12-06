@@ -118,9 +118,11 @@ function remedyFor(item: BodyTextBackfillPageOutcome): ReactNode {
             {' '}(limits: {BODY_TEXT_BACKFILL_LIMITS.maxAffectedCopies} copies, {BODY_TEXT_BACKFILL_LIMITS.maxCorrectedMib} MiB).
             {' '}Copies after that point were not checked.
           </span>{' '}
-          Version retention is one setting for the whole installation (
-          <code className="font-mono">RETENTION_VERSIONS_MAX</code>): lowering it removes older versions of every
-          page. After retention has run, the next pass checks this page again.
+          Version retention is not per page:{' '}
+          <code className="font-mono">RETENTION_VERSIONS_MAX</code> and, on Community Edition, the age window{' '}
+          <code className="font-mono">page_versions_retention_days</code> each apply to the whole installation, so
+          lowering either removes older versions of every page. After retention has run, the next pass checks this
+          page again.
         </>
       );
   }

@@ -1812,9 +1812,9 @@ again on what it then finds.
 
 | Reason, and what it rests on | What changes the page | If nothing is done |
 |---|---|---|
-| `page_too_large` | Fewer versions through the existing retention (`RETENTION_VERSIONS_MAX`, one value for the whole installation; an age rule when #2118 ships). The next pass checks the page again | listed; the state stays short of `done`; checked again daily |
+| `page_too_large` | Fewer versions through the existing retention: the count cap `RETENTION_VERSIONS_MAX` and, on a backend in confirmed Community mode, the age window `page_versions_retention_days` (#2118, default 90 days). Each is one value for the whole installation. The next pass checks the page again | listed; the state stays short of `done`; checked again daily |
 | `paired_exempt`, the witness is a baseline-linked snapshot | Nothing through the job. A published baseline cannot be deleted (`protect_page_baseline_row`), a newer baseline does not unlink the older snapshot, and retention never deletes a linked snapshot. For search, an ordinary save rewrites the published text with the current converter; the linked snapshot keeps its text by design. No unlink or delete action exists | stays as it is while the page exists |
-| `paired_exempt`, the witness is a text-only snapshot | Nothing to do. It ends if the installation-wide count rule of retention removes that row; there is no targeted deletion | stays as it is |
+| `paired_exempt`, the witness is a text-only snapshot | Nothing to do. It ends if retention removes that row: the installation-wide count cap for any such row, the age window (#2118) only for a Local one, because a body-less Confluence row is age-exempt; there is no targeted deletion | stays as it is |
 | `paired_exempt`, the witness is a frozen page's own text | Nothing while the page is frozen. A thaw does not end it: the freeze linked a snapshot with the same text, so the page is then the baseline-linked case | stays as it is |
 | `paired_exempt`, the witness is another copy (a diverged, current or no-`&` copy, a copy whose html is over the ceiling), or two affected copies share one stored text | An ordinary write of that column, or retention of that history row | stays as it is |
 | `identity_conflict` (Confluence pages only) | Open the page and save it: the save makes the published text current and clears the local-edit marker, and the next pass corrects the rest. It also ends at the next sync overwrite | stays as it is |
@@ -1830,17 +1830,26 @@ They count the copies the job would write: the published text, the draft and
 versions that are not baseline-linked. A baseline-linked version is never
 counted (the scan counts it `baseline_referenced`); it can only be the
 witness of a `paired_exempt` decision, which does not keep the state from
-`done`. The remedy is fewer versions: the daily retention sweep keeps the
+`done`. The remedy is fewer versions. The daily retention sweep keeps the
 newest `RETENTION_VERSIONS_MAX` versions of every page (default 50, minimum
-1) and spares baseline-linked ones, which still use up a rank. The page is
+1) and, since #2118, also removes versions older than
+`page_versions_retention_days` (default 90 days, [7, 3650]; the later of
+`synced_at` and `edited_at` counts, there is no floor, and body-less
+Confluence rows are age-exempt). The age rule runs only in confirmed
+Community mode: an Enterprise, failed or not yet loaded loader, or an
+unreadable setting, leaves the count cap alone in force. Both rules spare
+baseline-linked versions, which still use up a rank, and every version of a
+page with a pending write intent; the sweep decides per page under the
+lifecycle try-lock, so a page whose lock is held (this job's closing
+transaction takes it) is left to the next sweep. The page is
 then repaired whole if its eligible copies are inside both limits and no
 other reason applies; otherwise it is listed again with the reason found
-then. What this does not reach: the count is one value for the whole
-installation, so lowering it removes older versions of every page, and a
-page whose eligible copies are over a limit at the count in force (under the
-default count: over the byte limit with at most 52 eligible copies) has no
-per-page remedy. It stays listed, and the state short of `done`, until its
-history shrinks.
+then. What this does not reach: the count and the window are each one value
+for the whole installation, so lowering either removes older versions of
+every page, and a page whose eligible copies are over a limit at the values
+in force (under the default count: over the byte limit with at most 52
+eligible copies) has no per-page remedy. It stays listed, and the state
+short of `done`, until its history shrinks.
 
 *Requesting a pass.* So that "the next pass" is not up to 30 days away,
 `POST /api/admin/body-text-backfill/pass` (admin-only, the shared admin rate

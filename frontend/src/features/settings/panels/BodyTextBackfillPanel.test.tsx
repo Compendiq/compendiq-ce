@@ -512,7 +512,7 @@ describe('list rows (T4.4)', () => {
     }
   });
 
-  it('a limits row reports where checking stopped, that later copies were not checked, and names the installation-wide setting', async () => {
+  it('a limits row reports where checking stopped, that later copies were not checked, and names the two installation-wide retention settings', async () => {
     api.list = () => Promise.resolve(list({
       items: [row(41, { reason: 'page_too_large', copies: 201, correctedBytes: 3_250_000, basis: { kind: 'size', affectedCopies: 201, correctedBytes: 3_250_000 } })],
     }));
@@ -522,9 +522,9 @@ describe('list rows (T4.4)', () => {
     expect(screen.getByTestId('backfill-size-note')).toHaveTextContent(
       'Checking stopped at 201 affected copies and 3.1 MiB of corrected text (limits: 200 copies, 64 MiB). Copies after that point were not checked.',
     );
-    expect(remedy).toHaveTextContent('one setting for the whole installation');
-    expect(remedy).toHaveTextContent('RETENTION_VERSIONS_MAX');
-    expect(remedy).toHaveTextContent('lowering it removes older versions of every page');
+    expect(remedy).toHaveTextContent(
+      'Version retention is not per page: RETENTION_VERSIONS_MAX and, on Community Edition, the age window page_versions_retention_days each apply to the whole installation, so lowering either removes older versions of every page.',
+    );
     expect(remedy).toHaveTextContent('the next pass checks this page again');
   });
 
