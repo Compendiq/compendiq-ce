@@ -359,12 +359,9 @@ describe.skipIf(!dbAvailable)('OpenTelemetry pg spans of a refused page write (#
  * Inbound query-string credentials must not reach exported spans
  * (GHSA-3v2p-hm54-8qcq: `@opentelemetry/instrumentation-http` < 0.222.0 put the
  * raw query into `url.query` on server spans; `url.full` exists on client spans only).
- * `GET /api/internal/health?token=<secret>` is the CE route that takes a
- * persistent credential this way (health-api.ts). 0.222.0 alone only redacts
- * the semantic-convention defaults (`sig`, `X-Amz-Signature`, …), not `token`,
- * so the proof runs the real HTTP instrumentation with the config production
- * uses (`buildAutoInstrumentationConfig()`), a loopback server and an in-memory
- * exporter. No database involved.
+ * Exercise CE health, Enterprise OAuth/OIDC and upstream signature names
+ * through the real HTTP instrumentation with the production config, a
+ * loopback server and an in-memory exporter. No database or live tokens.
  *
  * Child process, same reason as above. The instrumentation patches `http` when
  * CommonJS code first `require`s it after the SDK started — which is what
@@ -402,7 +399,7 @@ const { port } = server.address();
 const responseText = await new Promise((resolve, reject) => {
   const socket = net.connect(port, '127.0.0.1', () => {
     socket.write(
-      'GET /api/internal/health?token=' + process.env.PROBE_SECRET + '&view=full HTTP/1.1\\r\\n'
+      'GET /api/internal/health?' + process.env.PROBE_QUERY + ' HTTP/1.1\\r\\n'
       + 'Host: 127.0.0.1:' + port + '\\r\\nConnection: close\\r\\n\\r\\n',
     );
   });
@@ -427,8 +424,16 @@ process.stdout.write(JSON.stringify({ responded: responseText.startsWith('HTTP/1
 `;
 
 describe('OpenTelemetry HTTP server instrumentation', () => {
-  it('exports the health token in no span attribute or span name', async () => {
+  it('redacts CE, Enterprise and signature query values while retaining diagnostic fields', async () => {
     const secret = `leak-marker-${randomUUID()}`;
+    const protectedKeys = [
+      'sig', 'Signature', 'AWSAccessKeyId', 'X-Goog-Signature',
+      'X-Amz-Signature', 'X-Amz-Credential', 'X-Amz-Security-Token',
+      'token', 'code', 'state', 'login_code',
+    ];
+    const query = new URLSearchParams({ view: 'full', error: 'access_denied' });
+    for (const key of protectedKeys) query.append(key, `${secret}-${key}`);
+    query.append('code', `${secret}-second-code`);
     // The probe receives the config as JSON, so it must be pure data: a
     // function-valued option (requestHook, …) would be dropped silently and
     // the test would stop exercising what production runs.
@@ -442,7 +447,7 @@ describe('OpenTelemetry HTTP server instrumentation', () => {
         cwd: backendDir,
         env: {
           PATH: process.env.PATH,
-          PROBE_SECRET: secret,
+          PROBE_QUERY: query.toString(),
           PROBE_INSTRUMENTATION_CONFIG: JSON.stringify(config),
         },
       },
@@ -455,9 +460,13 @@ describe('OpenTelemetry HTTP server instrumentation', () => {
     );
     expect(serverSpan, `no server span for /api/internal/health among ${spans.map((span) => span.name).join(', ')}`)
       .toBeDefined();
-    // Redaction ran (not a vacuous pass): the param is kept, its value replaced.
-    expect(serverSpan!.attributes['url.query']).toContain('token=REDACTED');
-    expect(serverSpan!.attributes['url.query']).toContain('view=full');
+    expect(serverSpan!.attributes['url.query']).toEqual(expect.any(String));
+    const exportedQuery = new URLSearchParams(serverSpan!.attributes['url.query'] as string);
+    for (const key of protectedKeys) {
+      expect(exportedQuery.get(key), key).toBe('REDACTED');
+    }
+    expect(exportedQuery.get('view')).toBe('full');
+    expect(exportedQuery.get('error')).toBe('access_denied');
 
     expect(spans.some((span) => span.kind === SpanKind.CLIENT)).toBe(false);
     expect(stdout).not.toContain(secret);

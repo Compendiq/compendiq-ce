@@ -170,10 +170,15 @@ describe('npm advisory floors', () => {
     expect(belowFloor('postcss-selector-parser', '7.1.6')).toEqual([]);
   });
 
-  it('installs no glob or minimatch inside the walk-abort / pattern-amplification ranges (GHSA-3g3m-2fjr-6pw4, GHSA-g3hv-75wg-m249)', () => {
-    // glob 7 (rimraf 3 ← @lhci/cli) and minimatch 3 (eslint) predate both ranges and stay installed.
-    expect(inAffectedRange('glob', '9.0.0', '14.0.2')).toEqual([]);
-    expect(inAffectedRange('minimatch', '7.0.0', '11.0.1')).toEqual([]);
+  it('keeps all glob and minimatch copies outside their affected ranges', () => {
+    // GHSA-c6wh-w8c3-cv3g also affects old glob 7; minimatch 3 predates the affected ranges.
+    expect(belowFloor('glob', '14.0.6')).toEqual([]);
+    // Includes GHSA-3924-r96c-gp9w on 11.0.6–11.0.9.
+    expect(inAffectedRange('minimatch', '7.0.0', '11.0.10')).toEqual([]);
+  });
+
+  it('resolves react-router past the 7.18.3–7.18.5 security fixes on every path', () => {
+    expect(belowFloor('react-router', '7.18.5')).toEqual([]);
   });
 
   it('resolves katex past the inherited-trust prototype gadget (GHSA-238p-pmpm-9mq7)', () => {
@@ -193,7 +198,7 @@ describe('npm advisory floors', () => {
   });
 
   it('installs no ws inside the unbounded automatic-pong ranges (GHSA-37g9-w4hg-h9qr)', () => {
-    // The Lighthouse CI chain keeps a ws 7 copy; the 7 and 8 lines each have their own patched release.
+    // The 7 and 8 lines each have their own patched release.
     expect(inAffectedRange('ws', '8.0.0', '8.23.0')).toEqual([]);
     expect(inAffectedRange('ws', '7.0.0', '7.5.14')).toEqual([]);
   });
@@ -210,14 +215,13 @@ describe('npm advisory floors', () => {
  * the parent widens that range the override is dead weight — and can force a
  * downgrade below what the parent now asks for — so it has to be dropped.
  * A `scoped` row is nested under its parent's key (`"parent": { "dep": … }`),
- * so it replaces that parent's copy only.
+ * and may qualify the dependency key by range to leave other descendants alone.
  */
 const parentBlockedOverrides = [
+  { dep: 'chrome-launcher', parent: '@lhci/cli', patched: '0.14.0', scoped: true, selector: 'chrome-launcher@^0.13.4' },
   { dep: 'katex', parent: 'mermaid', patched: '0.18.2' },
   { dep: 'rimraf', parent: 'gaxios', patched: '6.1.4', scoped: true },
-  { dep: 'minimatch', parent: '@typescript-eslint/typescript-estree', patched: '11.0.1', scoped: true },
   { dep: 'postcss-selector-parser', parent: '@tailwindcss/typography', patched: '7.1.6' },
-  { dep: 'basic-ftp', parent: 'get-uri', patched: '6.2.4', scoped: true },
 ];
 
 describe('root overrides waiting on a parent range', () => {
@@ -228,9 +232,9 @@ describe('root overrides waiting on a parent range', () => {
 
   it.each(parentBlockedOverrides)(
     '$dep is overridden only while $parent still excludes a patched release',
-    ({ dep, parent, patched, scoped }) => {
+    ({ dep, parent, patched, scoped, selector }) => {
       const holder = scoped ? overrides[parent] : overrides;
-      expect(holder, `the ${dep} override is gone — remove its row here`).toHaveProperty(dep);
+      expect(holder, `the ${dep} override is gone — remove its row here`).toHaveProperty([selector ?? dep]);
       const spec = lockPackages()[`node_modules/${parent}`]?.dependencies?.[dep];
       expect(spec, `${parent} no longer depends on ${dep} — drop the override in package.json`)
         .toBeTypeOf('string');

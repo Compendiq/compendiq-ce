@@ -159,20 +159,19 @@ LIMIT 10;
 
 ### Frontend Performance
 
-Use the repository-local Lighthouse CI so its dependency security overrides and
-lockfile apply; a global `@lhci/cli` install does not inherit them.
-Keep reports local: the filesystem upload target below overrides the repository's
-temporary public storage target, so local audit results are not published.
+Use the repository-local Lighthouse CI with the locked dependencies. Reports
+are written to `.lighthouseci/reports/` (ignored by Git), not published.
+All three targets (`/`, `/ai`, `/settings`) are visited anonymously. They
+redirect to sign-in, so all three reports score the sign-in page, not the
+authenticated workflows. Keep credentials out of Lighthouse configuration
+and reports; use signed-in Playwright tests for those workflows.
 
 ```bash
 # Install the locked workspace dependencies from the repository root
 npm ci
 
-# Run against an already-running local server with Chrome installed
-npm run lighthouse -- --collect.url=http://localhost:8081/login \
-  --collect.url=http://localhost:8081/ \
-  --assert.assertions.categories:performance=off \
-  --upload.target=filesystem --upload.outputDir=.lighthouseci/reports
+# With Chrome installed and the local app running on port 8081:
+npm run lighthouse
 ```
 
 Or use Playwright's built-in performance measurement:

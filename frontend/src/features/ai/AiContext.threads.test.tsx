@@ -1113,11 +1113,16 @@ describe('AiContext conversation state machine (#1361)', () => {
 
     // And `conv:c-1` really is gone from the map — reopening it is a blank
     // placeholder, not the retained copy.
+    withConversations(() => Promise.reject(new ApiError(404, 'Conversation not found')));
     goTo('/ai/c/c-1');
     expect(threadContents()).toEqual([]);
+    await waitFor(() => expect(screen.getByTestId('location').textContent).toBe('/ai'));
   });
 
   it('leaves the dead URL with a replace navigation when the purged conversation is open', async () => {
+    // A detail read racing the local navigation must not be the cause of the
+    // redirect. Return a valid detail, not the list-shaped default fixture.
+    withConversations(conversationDetail);
     streamSSEMock.mockImplementation(askStreamReturning('c-1'));
     renderStateApp('/ai');
 

@@ -48,11 +48,9 @@ function resolveSignalDestination(exporterChoice: string | undefined, signalEndp
  *
  * `redactedQueryParamsServer` is `@experimental` upstream (instrumentation-http
  * ≥ 0.222.0) and REPLACES the built-in list instead of extending it, so the
- * seven semantic-convention defaults are re-listed here. The final entry is
- * the audited addition: every CE backend route that reads a credential from the
- * query string — today only `GET /api/internal/health?token=` (health-api.ts).
- * Add a name here before shipping any new route that takes a credential in the
- * query string. Routes of the private EE overlay are not covered.
+ * seven semantic-convention defaults are re-listed here. Keep the CE health
+ * token, EE OIDC/Slack/Teams callback code and state, and the OIDC browser
+ * redirect's login_code. Matching is by query name, not by route or edition.
  */
 const REDACTED_SERVER_QUERY_PARAMS = [
   'sig',
@@ -63,6 +61,9 @@ const REDACTED_SERVER_QUERY_PARAMS = [
   'X-Amz-Credential',
   'X-Amz-Security-Token',
   'token',
+  'code',
+  'state',
+  'login_code',
 ];
 
 /** The pg and pg-pool instrumentation, under the name `getNodeAutoInstrumentations` gives it. */

@@ -46,6 +46,9 @@ playwright-report/
 e2e/.auth/
 .playwright-mcp/
 
+# Local Lighthouse measurements and reports
+.lighthouseci/
+
 # Temp
 tmp/
 temp/

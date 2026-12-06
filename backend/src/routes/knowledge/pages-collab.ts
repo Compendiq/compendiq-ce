@@ -795,11 +795,41 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
       releaseHandoff();
     };
 
-    const pingTimer = setInterval(() => {
-      if (socket.readyState === 1) {
-        try { socket.ping(); } catch { /* */ }
-        if (pageId !== null) void refreshCollabActiveTtl(pageId);
+    // A pong proves responsiveness, not that the pending write finished.
+    let pendingWriteIntervals = 0;
+    let unansweredPings = 0;
+    let probe: 'idle' | 'sending' | 'answered' = 'idle';
+    const pingSent = (error?: Error): void => {
+      if (closed || socket.readyState !== 1) return;
+      if (error) {
+        socket.terminate(); // Transport loss; the close handler owns detach.
+        return;
       }
+      if (probe === 'sending') unansweredPings++;
+      pendingWriteIntervals = 0;
+      // A timely write gets a full reply interval, even if it completed late.
+      pingTimer.refresh();
+      probe = 'idle';
+    };
+    const pingTimer = setInterval(() => {
+      if (closed || socket.readyState !== 1) return;
+      if (probe !== 'idle') pendingWriteIntervals++;
+      if (pendingWriteIntervals >= 2 || unansweredPings >= 2) {
+        socket.terminate();
+        return;
+      }
+      if (!live || handoff === 'gated') {
+        try { socket.ping(); } catch { /* Don't time out a join. */ }
+      } else if (probe === 'idle') {
+        probe = 'sending';
+        try {
+          socket.ping(undefined, undefined, pingSent);
+        } catch {
+          socket.terminate();
+          return;
+        }
+      }
+      if (pageId !== null && socket.readyState === 1) void refreshCollabActiveTtl(pageId);
     }, COLLAB_PING_INTERVAL_MS);
     if (typeof pingTimer.unref === 'function') pingTimer.unref();
 
@@ -874,6 +904,8 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
     });
 
     socket.on('pong', () => {
+      unansweredPings = 0;
+      if (probe === 'sending') probe = 'answered';
       if (pageId !== null) void refreshCollabActiveTtl(pageId);
     });
 
