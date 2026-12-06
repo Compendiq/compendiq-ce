@@ -35,10 +35,13 @@
     "knip": "^6.3.0",
     "vitest": "^5.0.3"
   },
-  "//tooling-deps-note": "@tailwindcss/typography (≤0.5.20) pins postcss-selector-parser 6.0.10 exactly (GHSA-rj75-hqrm-r3gf, fixed only in 7.1.6); mermaid (≤12.1.0) wants katex ^0.16 (GHSA-238p-pmpm-9mq7, fixed in 0.18.2). Drop those two overrides once the parents widen their ranges.",
+  "//tooling-deps-note": "@lhci/cli 0.16.1 uses chrome-launcher's CommonJS Launcher.getInstallations() but pins ^0.13.4, which pulls in vulnerable glob 7 via rimraf 3 (GHSA-c6wh-w8c3-cv3g). The scoped selector uses the rimraf-free 0.14 line for that legacy request only, not Lighthouse's 1.x launcher. Drop it when the CLI admits 0.14.0 or later. @tailwindcss/typography (≤0.5.20) pins postcss-selector-parser 6.0.10 exactly (GHSA-rj75-hqrm-r3gf, fixed only in 7.1.6); mermaid (≤12.1.0) wants katex ^0.16 (GHSA-238p-pmpm-9mq7, fixed in 0.18.2). Drop those two overrides once the parents widen their ranges.",
   "//dom-deps-note": "@tiptap/html 3.30.5 peers on happy-dom ^20.8.9, which otherwise retains vulnerable Happy DOM 20 beside backend's patched 21.x. Keep the override until TipTap accepts the patched major; server HTML/JSON conversion must remain compatible.",
-  "//glob-deps-note": "gaxios 7.1.3 (gcp-metadata 8 ← @opentelemetry/resource-detector-gcp) pins rimraf ^5.0.1, whose glob 10 / minimatch 9 fall in GHSA-3g3m-2fjr-6pw4 and GHSA-g3hv-75wg-m249. The scoped rimraf override replaces only that parent's copy. Drop it once the GCP detector accepts a chain without rimraf or with rimraf ≥6.1.4. The root @fastify/static floor keeps static on 10.1.11+ with glob 14 (the invariants test guards glob ≥14.0.2). It is a floor, not parent-blocked, so it has no expiry row.",
+  "//glob-deps-note": "gaxios 7.1.3 (gcp-metadata 8 ← @opentelemetry/resource-detector-gcp) pins rimraf ^5.0.1, whose glob 10 / minimatch 9 fall in GHSA-3g3m-2fjr-6pw4 and GHSA-g3hv-75wg-m249. The scoped rimraf override replaces only that parent's copy. Drop it once the GCP detector accepts a chain without rimraf or with rimraf ≥6.1.4. The root @fastify/static floor keeps static on 10.1.11+ with glob 14 (the invariants test guards glob ≥14.0.6). It is a floor, not parent-blocked, so it has no expiry row.",
   "overrides": {
+    "@lhci/cli": {
+      "chrome-launcher@^0.13.4": "^0.14.2"
+    },
     "vite": "^8.0.16",
     "@tiptap/core": "3.30.5",
     "@tiptap/pm": "3.30.5",
