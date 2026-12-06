@@ -840,7 +840,13 @@ target row (digest included) and, when evidence was used, the connection's
 destination under the lifecycle lock; PUT; read back through a connection to
 the same destination; publish from the snapshot and the pin, which the
 settlement trigger then removes. Any gate that does not hold sends the
-version as saved and the reply carries `carrierWarning`. Recovery of a
+version as saved and the reply carries `carrierWarning`. No request of a
+remote restore follows a redirect (the evidence read, the lazy fill, the PUT,
+the readback, the observations of recovery): a 3xx is not an answer of the
+checked destination. On the evidence read it is no evidence (the version is
+sent as saved); on the PUT it is no receipt, and on a readback or an
+observation no observation, so the intent stays pending and nothing is sent
+anywhere else. Recovery of a
 dispatched restore reads no evidence from Confluence: it derives from the
 pin, and refuses a missing recovered pin or another destination before it
 observes the provider. Age retention (#2118) and a restore serialise on the

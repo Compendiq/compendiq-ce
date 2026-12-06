@@ -206,7 +206,12 @@ answered is not shown for this operation.` (4xx), `Confluence API error: HTTP
 shown for this operation.` An upstream 500 is answered like every other 500:
 `Internal Server Error`, with no provider sentence in the response. So is a
 request that ended without a readable answer (a reply that is not HTTP, a
-body that is cut off, a dropped connection, a timeout). Confluence's own text
+body that is cut off, a dropped connection, a timeout), and so is a redirect:
+a restore follows none, because what it sends is bound to the Confluence
+address of the connection. A restore through a connection whose address only
+works by redirect therefore fails until the address is corrected; a redirect
+on the read of the stored version alone sends the version as saved with
+`carrierWarning` `unverified` / `evidence_unavailable`. Confluence's own text
 can quote the content that was sent, so it is neither returned nor logged for
 a restore. 401, 403 and 404 keep their existing messages. Other page writes
 are unchanged.

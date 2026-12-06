@@ -614,7 +614,21 @@ client builds a request; frozen, no credential in it; none for a URL with a
 query, fragment or userinfo) is pinned with admitted evidence and must be the
 actor's connection again at dispatch and readback (409
 `confluence_connection_changed`) and in recovery (409
-`intent_restore_destination_changed`, before any provider read). The audit
+`intent_restore_destination_changed`, before any provider read). The identity
+is checked for the connection's own URL, so no request of a remote restore
+follows a redirect (`NO_REDIRECTS` in `confluence-client.ts`: the evidence
+read on any connection, and every request of the withheld connection). A 3xx
+names another receiver; followed, the PUT would be sent there with its body,
+and an evidence read or an observation would be answered from there. The
+evidence read answers `http_error` (→ `evidence_unavailable`, sent as saved,
+like every other answer that is not the version). The PUT, the readback, the
+lazy fill and an observation of recovery reject once with a
+`ConfluenceRedirectError`: not a receipt and not an observation, so a
+dispatched intent stays pending under the unknown-outcome guard and a later
+recovery settles it from the checked destination. Every other Confluence
+request follows redirects as before. A connection whose URL only works
+through a redirect (http to https, a moved context path) cannot restore to
+Confluence until the stored URL is the final one. The audit
 entry and the one log line carry `carriers` (evidence class, outcome, per-kind
 counts). What this feature adds — the evidence storage, the snapshot's storage
 digest (`source_storage_sha256`), the destination identity, everything the
@@ -668,10 +682,14 @@ off, a dropped connection, a timeout) leaves that connection rebuilt
 message, because the driver keeps the bytes it could not parse on its error
 and the logger writes every enumerable property of `err`. The retry decision
 reads exactly those identifiers, so it is unchanged; a new reader of such an
-error must not depend on anything else. Only a `ConfluenceError` (status and
-fixed sentence) and an `SsrfError` (raised before a request exists) leave
-unchanged. Attachment transfers report excerpts of their own and are refused
-on that connection. Every other caller keeps its diagnostics.
+error must not depend on anything else. A 3xx is logged with its status and
+the class `redirect` and rejects with the status only; `Location` and the
+body are received data and are never read, logged or used. It has no
+`statusCode`, so the application answers its ordinary 500. Only a
+`ConfluenceError`, a `ConfluenceRedirectError` (status and fixed sentence)
+and an `SsrfError` (raised before a request exists) leave unchanged.
+Attachment transfers report excerpts of their own and are refused on that
+connection. Every other caller keeps its diagnostics.
 *Limit of the promise.* In scope is what Compendiq itself reports and
 delivers: its log lines and process console, the error record, audit rows,
 HTTP answers, webhook payloads, intent records and trace export (console and
