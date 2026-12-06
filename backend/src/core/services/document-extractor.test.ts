@@ -1388,6 +1388,32 @@ describe('odt namespace resolution (#2113)', () => {
       throw err;
     }
   };
+  /**
+   * Linear time without racing a wall clock: the same shape at `units` and at
+   * an eighth of it must give the text `x`, and the full size must take less
+   * than 24 times the eighth's best time (linear is 8, quadratic 64). A slower
+   * or busier machine slows both runs alike. The generous timeout only stops a
+   * walk that never ends.
+   */
+  const LINEAR_TEST_TIMEOUT_MS = 120_000;
+  const expectLinear = async (build: (units: number) => string, units: number): Promise<void> => {
+    const best = async (size: number, runs: number): Promise<number> => {
+      const archive = odtOf(build(size), true);
+      let fastest = Infinity;
+      for (let run = 0; run < runs; run += 1) {
+        const started = performance.now();
+        const { text } = await extractDocumentText(archive, 'test.odt');
+        fastest = Math.min(fastest, performance.now() - started);
+        expect(text).toBe('x');
+      }
+      return fastest;
+    };
+    const small = await best(units / 8, 3);
+    const large = await best(units, 2);
+    // Floor the small time: below 5 ms a timer tick is a large share of it.
+    expect(large).toBeLessThan(24 * Math.max(small, 5));
+  };
+
   /** A conventionally declared document around `bodyXml`, written as `buildOdt` writes it. */
   const conventional = (bodyXml: string, rootNs = ROOT_NS): string =>
     `<?xml version="1.0" encoding="UTF-8"?>\n<office:document-content ${rootNs} office:version="1.2">\n` +
@@ -1737,19 +1763,21 @@ describe('odt namespace resolution (#2113)', () => {
       expect(await outcome(conventional(`${sibling.repeat(5_000)}<text:p>x</text:p>`))).toBe('x');
     });
 
-    // Each shape is one 15–19 MB content.xml; the noise entry keeps the archive under the ratio cap.
+    // Each shape is one 15–19 MB content.xml at full size; the noise entry keeps the archive under the ratio cap.
     const wrap = (inner: string): string => `<office:document-content ${ROOT_NS}><office:body><office:text>${inner}`;
     it.each([
-      ['1,000,000 unrelated declarations in one tag',
-        (): string => `<text:p ${Array.from({ length: 1_000_000 }, (_, k) => `xmlns:p${k}="u"`).join(' ')}>x</text:p>`],
-      ['1,000,000 nested elements each declaring an unrelated prefix',
-        (): string => `${'<a xmlns:b="c">'.repeat(1_000_000)}<text:p>x</text:p>`],
-      ['18 MB of whitespace before = in one tag', (): string => `<text:p a${' '.repeat(18_000_000)}= xmlns>x</text:p>`],
-      ['1,000,000 declarations <!x "a">', (): string => `${'<!x "a">'.repeat(1_000_000)}<text:p>x</text:p>`],
-      ['18 MB of < inside a DOCTYPE subset', (): string => `<!DOCTYPE x [${'<'.repeat(18_000_000)}]><text:p>x</text:p>`],
-    ])('reads %s in linear time', async (_name, build) => {
-      expect(await outcome(wrap(build()), true)).toBe('x');
-    }, 5_000);
+      ['1,000,000 unrelated declarations in one tag', 1_000_000,
+        (n: number): string => `<text:p ${Array.from({ length: n }, (_, k) => `xmlns:p${k}="u"`).join(' ')}>x</text:p>`],
+      ['1,000,000 nested elements each declaring an unrelated prefix', 1_000_000,
+        (n: number): string => `${'<a xmlns:b="c">'.repeat(n)}<text:p>x</text:p>`],
+      ['18 MB of whitespace before = in one tag', 18_000_000,
+        (n: number): string => `<text:p a${' '.repeat(n)}= xmlns>x</text:p>`],
+      ['1,000,000 declarations <!x "a">', 1_000_000, (n: number): string => `${'<!x "a">'.repeat(n)}<text:p>x</text:p>`],
+      ['18 MB of < inside a DOCTYPE subset', 18_000_000,
+        (n: number): string => `<!DOCTYPE x [${'<'.repeat(n)}]><text:p>x</text:p>`],
+    ])('reads %s in linear time', async (_name, units, build) => {
+      await expectLinear((n) => wrap(build(n)), units);
+    }, LINEAR_TEST_TIMEOUT_MS);
   });
 
   describe('expansion budget (N12)', () => {
@@ -1872,11 +1900,12 @@ describe('odt namespace resolution (#2113)', () => {
     });
 
     it('reads two 9 MB tag names in linear time', async () => {
-      const long = 'a'.repeat(9_000_000);
-      const content = `<office:document-content ${ROOT_NS}><office:body><office:text><${long}/><${long}\u1680${long.slice(0, 1000)} x="1">t</x>` +
-        '<text:p>x</text:p></office:text></office:body></office:document-content>';
-      expect(await outcome(content, true)).toBe('x');
-    }, 5_000);
+      await expectLinear((n) => {
+        const long = 'a'.repeat(n);
+        return `<office:document-content ${ROOT_NS}><office:body><office:text><${long}/><${long}\u1680${long.slice(0, 1000)} x="1">t</x>` +
+          '<text:p>x</text:p></office:text></office:body></office:document-content>';
+      }, 9_000_000);
+    }, LINEAR_TEST_TIMEOUT_MS);
   });
 
   // ---------------------------------------------------------------------------
