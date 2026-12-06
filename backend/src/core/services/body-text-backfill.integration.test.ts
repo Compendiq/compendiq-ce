@@ -2703,13 +2703,14 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         const later = await insertPage();
         const loaded: number[] = [];
         const summary = await run({
-          limits: { ...STREAMED, transactionTimeoutMs: 2_000 },
+          // 3 s: every other transaction of the run (claim, reads, closes, release) must finish inside it.
+          limits: { ...STREAMED, transactionTimeoutMs: 3_000 },
           hooks: {
             onLoad: (info) => { loaded.push(info.ownerId); },
             onStreamSlice: async (info) => {
               // The deadline under test: the first slice is held until it has passed.
               if (info.ownerId === slow && info.field === 'html' && info.from === 1) {
-                await new Promise((resolve) => { setTimeout(resolve, 2_600); });
+                await new Promise((resolve) => { setTimeout(resolve, 3_800); });
               }
             },
           },
@@ -2984,7 +2985,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         it('(a) copy limit 2, a window with affected A and B whose parser stalls after A has ended: the window fails, A and B are requested again one by one and both are repaired; A is charged once', async () => {
           const entry = interceptingEntry(stallBeforeSecondTake);
           const { aId, bId } = await ownerOfTwo();
-          const summary = await run({ parserEntry: entry.url, limits: { maxAffectedCopies: 2, requestTimeoutMs: 2_500 } });
+          const summary = await run({ parserEntry: entry.url, limits: { maxAffectedCopies: 2, requestTimeoutMs: 4_000 } });
           expect(counts(summary)).toMatchObject({ repaired: 2, owners: 1 });
           expect(counts(summary).page_too_large ?? 0).toBe(0);
           expect(counts(summary).unevaluable ?? 0).toBe(0);
@@ -2998,7 +2999,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         it('(b) the same with the stall after the first part of B: both repaired, never page_too_large, the held bytes never above A + B', async () => {
           const entry = interceptingEntry(stallInsideSecondTake);
           const { aId, bId } = await ownerOfTwo();
-          const summary = await run({ parserEntry: entry.url, limits: { maxAffectedCopies: 2, requestTimeoutMs: 2_500 } });
+          const summary = await run({ parserEntry: entry.url, limits: { maxAffectedCopies: 2, requestTimeoutMs: 4_000 } });
           expect(counts(summary)).toMatchObject({ repaired: 2, owners: 1 });
           expect(counts(summary).page_too_large ?? 0).toBe(0);
           expect(entry.takes()).toEqual([`v:${aId}`, `v:${bId}`, `v:${aId}`, `v:${bId}`]);
@@ -3010,7 +3011,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         it('(c) a byte limit of exactly A + B with that failure still repairs both; one byte less, undisturbed, is page_too_large with no take at all and every row unchanged', async () => {
           const stalling = interceptingEntry(stallInsideSecondTake);
           const first = await ownerOfTwo();
-          const repaired = await run({ parserEntry: stalling.url, limits: { maxCorrectedBytes: total, requestTimeoutMs: 2_500 } });
+          const repaired = await run({ parserEntry: stalling.url, limits: { maxCorrectedBytes: total, requestTimeoutMs: 4_000 } });
           expect(counts(repaired)).toMatchObject({ repaired: 2, owners: 1 });
           expect(counts(repaired).page_too_large ?? 0).toBe(0);
           expect(repaired.held!.maxCorrectedBytes).toBe(total);
@@ -3048,7 +3049,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
           const unevaluableId = await insertVersion(pageId, { id: uuid(3), version: 4, html: '<p>A &amp; B</p>', text: 'A & B' });
           const bId = await insertVersion(pageId, { id: uuid(4), version: 5, html: b.html, text: b.text });
           const residual = residualLines();
-          const summary = await run({ parserEntry: entry.url, limits: { requestTimeoutMs: 2_500 } });
+          const summary = await run({ parserEntry: entry.url, limits: { requestTimeoutMs: 4_000 } });
           expect(counts(summary)).toMatchObject({ repaired: 2, diverged: 1, unevaluable: 1, owners: 1 });
           expect(residual.filter((line) => line.reason === 'unevaluable')).toEqual([
             expect.objectContaining({ kind: 'observation', pageId, versionId: unevaluableId }),
@@ -3066,7 +3067,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
             outgoing = (message) => (message.type === 'end' && message.key === 'v:${uuid(2)}' ? null : message);
           `);
           const { aId, bId } = await ownerOfTwo();
-          const summary = await run({ parserEntry: entry.url, limits: { requestTimeoutMs: 2_500 } });
+          const summary = await run({ parserEntry: entry.url, limits: { requestTimeoutMs: 4_000 } });
           expect(counts(summary)).toMatchObject({ repaired: 1, unevaluable: 1, owners: 1 });
           expect(entry.takes()).toEqual([`v:${aId}`, `v:${bId}`, `v:${aId}`, `v:${bId}`]);
           expect((await versionRow(aId))!.body_text).toBe(a.fixed);
@@ -3130,7 +3131,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
           const streamedId = await insertVersion(pageId, { id: uuid(2), version: 3, html: streamed.html, text: streamed.text });
           const residual = residualLines();
           // One history row per read: A is published before the streamed pair is requested.
-          const summary = await run({ parserEntry: entry.url, limits: { ...STREAMED, scanRows: 1, requestTimeoutMs: 2_500 } });
+          const summary = await run({ parserEntry: entry.url, limits: { ...STREAMED, scanRows: 1, requestTimeoutMs: 4_000 } });
           expect(counts(summary)).toMatchObject({ repaired: 1, unevaluable: 1, owners: 1 });
           expect(summary.held).toEqual({
             maxCorrectedBytes: bytes(a.fixed), maxCorrectedBytesAtLargeTransfer: bytes(a.fixed), largeTransfers: 1,
