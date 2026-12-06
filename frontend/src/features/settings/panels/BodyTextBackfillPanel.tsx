@@ -90,7 +90,7 @@ const PAIRED_EXEMPT_REMEDY: Record<BodyTextBackfillWitnessKind, string> = {
   other_copy: `Another copy of the page holds the same text. Save the page or the draft that holds that copy, or let version retention remove that version. ${NEXT_PASS}`,
 };
 
-const IDENTITY_REMEDY = `Correcting this page would move its current version onto a version slot that is already occupied. Open the page and save it; for a Confluence page the next sync also ends it. ${NEXT_PASS}`;
+const IDENTITY_REMEDY = `Correcting this page would move its current version onto a version slot that is already occupied. Open the page and save it; for a Confluence page it also ends when the next sync overwrites the page. ${NEXT_PASS}`;
 const UNINDEXABLE_REMEDY = `The corrected published text is too long for the keyword index. Shorten the published text of the page. ${NEXT_PASS}`;
 
 function formatBytes(bytes: number): string {
@@ -503,10 +503,10 @@ function StatusCard({ announce }: { announce: (text: string) => void }) {
   const state = data?.state ?? null;
 
   return (
+    // Not `aria-busy`: a pass can run for hours while the card stays complete and operable; the state line says it is running.
     <section
       className="nm-card space-y-3 p-3 text-sm"
       aria-labelledby="backfill-status-heading"
-      aria-busy={fresh && data.condition === 'running'}
       data-testid="backfill-status-card"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -784,7 +784,12 @@ function PageRow({ item, serverTime }: { item: BodyTextBackfillPageOutcome; serv
 
 function PagesSection({ announce }: { announce: (text: string) => void }) {
   const [shown, setShown] = useState<ShownList | null>(null);
-  const [filter, setFilter] = useState<BodyTextBackfillReason | ''>('');
+  /**
+   * The reason of a filter change whose request is out. The select shows it
+   * only that long; otherwise it names the reason of the response on screen,
+   * so the control never describes a list that is not shown.
+   */
+  const [choosing, setChoosing] = useState<BodyTextBackfillReason | '' | null>(null);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState<BackfillPagesRequest | null>(null);
 
@@ -809,10 +814,14 @@ function PagesSection({ announce }: { announce: (text: string) => void }) {
   /**
    * One list request. Only the newest request may change the section; an older
    * response arriving later is dropped, so no earlier response is ever put back.
+   * `choice` is set when the request is the reader's change of the filter.
    */
-  const load = useCallback(async (request: BackfillPagesRequest): Promise<{ isError: boolean }> => {
+  const load = useCallback(async (
+    request: BackfillPagesRequest, choice: BodyTextBackfillReason | '' | null = null,
+  ): Promise<{ isError: boolean }> => {
     const mine = ++sequence.current;
     setPending(true);
+    setChoosing(choice);
     try {
       const response = await fetchBodyTextBackfillPages(request);
       if (!mounted.current || mine !== sequence.current) return { isError: false };
@@ -821,12 +830,15 @@ function PagesSection({ announce }: { announce: (text: string) => void }) {
       setShown(next);
       setFailed(null);
       setPending(false);
+      setChoosing(null);
       announceRef.current(describeList(next).sentence.replace(' · as of ', ', as of '));
       return { isError: false };
     } catch {
       if (!mounted.current || mine !== sequence.current) return { isError: false };
+      // The choice was not applied: the select goes back to the response on screen; Retry asks for it again.
       setFailed(request);
       setPending(false);
+      setChoosing(null);
       return { isError: true };
     }
   }, []);
@@ -854,8 +866,7 @@ function PagesSection({ announce }: { announce: (text: string) => void }) {
   const rehomeToCount = useRehomeFocus(countLineRef);
 
   const changeFilter = (value: BodyTextBackfillReason | '') => {
-    setFilter(value);
-    void load({ reason: value === '' ? null : value, cursor: null });
+    void load({ reason: value === '' ? null : value, cursor: null }, value);
   };
 
   const stripVisible = failed !== null || retry.retryInFlight;
@@ -899,7 +910,7 @@ function PagesSection({ announce }: { announce: (text: string) => void }) {
             <span className="text-muted-foreground">Reason</span>
             <select
               className="nm-select h-8 text-xs sm:w-64"
-              value={filter}
+              value={choosing ?? shown.reason ?? ''}
               onChange={(event) => changeFilter(event.target.value as BodyTextBackfillReason | '')}
               data-testid="backfill-filter"
             >

@@ -265,6 +265,25 @@ describe('status card states (T4.2)', () => {
 
 /* ─── T4.3 conditions and the failed-attempt notice ─────────────────────── */
 
+describe('the status card is not a busy region while a pass runs (PR review B-2)', () => {
+  it('under a fresh running status, and while that status is read again, the card carries no aria-busy and its content stays readable', async () => {
+    api.status = () => Promise.resolve(status('running'));
+    renderPanel();
+    await screen.findByTestId('backfill-state-line');
+    const card = screen.getByTestId('backfill-status-card');
+    expect(card).not.toHaveAttribute('aria-busy');
+    expect(stateLine()).toHaveTextContent(/Running — pass 3/);
+    const pending = deferred<unknown>();
+    api.status = () => pending.promise;
+    void client.refetchQueries({ queryKey: BODY_TEXT_BACKFILL_STATUS_KEY });
+    await act(async () => { await Promise.resolve(); });
+    expect(card).not.toHaveAttribute('aria-busy');
+    pending.resolve(status('running'));
+    await act(async () => { await Promise.resolve(); });
+    expect(card).not.toHaveAttribute('aria-busy');
+  });
+});
+
 describe('state line per condition (T4.3)', () => {
   const cases: Array<[BodyTextBackfillCondition, RegExp]> = [
     ['invalid', /Not valid — The stored job state is not valid\. The job will not run until it is repaired/],
@@ -463,6 +482,9 @@ describe('list rows (T4.4)', () => {
     expect(remedies[2]).toContain('frozen');
     expect(remedies[3]).toContain('Save the page or the draft');
     expect(remedies[4]).toContain('already occupied');
+    // PR review A9: a sync that keeps or queues the local edit does not end it; only one that overwrites the page does.
+    expect(remedies[4]).toContain('Open the page and save it; for a Confluence page it also ends when the next sync overwrites the page.');
+    expect(remedies[4]).not.toContain('the next sync also ends it');
     expect(remedies[5]).toContain('Shorten the published text');
     for (const text of remedies) {
       expect(text).toMatch(/next pass checks this page again/i);
@@ -655,6 +677,70 @@ describe('one list response on screen (T4.5)', () => {
     await screen.findByText('Page 3');
     expect(listQuery(listCalls().at(-1)!).get('cursor')).toBe('2');
     expect(screen.queryByTestId('backfill-list-retry')).toBeNull();
+  });
+
+  describe('the reason filter names the response on screen (PR review B-1)', () => {
+    const select = () => screen.getByTestId('backfill-filter') as HTMLSelectElement;
+    const all = () => list({ items: [row(1), row(2, { reason: 'identity_conflict', basis: { kind: 'identity_slot', slot: '00000000-0000-4000-8000-000000000002' } })], nextCursor: 2, total: 3 });
+    const unindexable = () => list({ items: [row(7, { reason: 'unindexable', basis: { kind: 'published_text' } })], total: 1 });
+    /** The unfiltered list answers; a request for `unindexable` fails while `failing` is set. */
+    function serve(control: { failing: boolean }) {
+      api.list = (q) => {
+        if (q.get('reason') === 'unindexable') return control.failing ? Promise.reject(new Error('no')) : Promise.resolve(unindexable());
+        return Promise.resolve(q.has('cursor') ? list({ items: [row(3)], nextCursor: null, total: 3 }) : all());
+      };
+    }
+
+    it.each([
+      ['Refresh', 'backfill-refresh', 'Page 1'],
+      ['Next', 'backfill-next-page', 'Page 3'],
+    ])('a filter change that fails, then %s: the list read is the unfiltered one and the filter says so', async (_label, control, shownPage) => {
+      const state = { failing: true };
+      serve(state);
+      renderPanel();
+      await ready();
+      fireEvent.change(select(), { target: { value: 'unindexable' } });
+      await screen.findByTestId('backfill-list-retry');
+      // The response on screen is still the unfiltered one, and the filter names it.
+      expect(screen.getByText('Page 1')).toBeInTheDocument();
+      expect(select().value).toBe('');
+      fireEvent.click(screen.getByTestId(control));
+      await waitFor(() => expect(screen.queryByTestId('backfill-list-retry')).toBeNull());
+      await screen.findByText(shownPage);
+      expect(listQuery(listCalls().at(-1)!).has('reason')).toBe(false);
+      expect(select().value).toBe('');
+    });
+
+    it('while the chosen reason is being read the filter shows the choice; Retry after the failure reads it, and the filter then names it', async () => {
+      const state = { failing: true };
+      const first = deferred<unknown>();
+      let held = true;
+      api.list = (q) => {
+        if (q.get('reason') !== 'unindexable') return Promise.resolve(all());
+        if (held) { held = false; return first.promise; }
+        return state.failing ? Promise.reject(new Error('no')) : Promise.resolve(unindexable());
+      };
+      renderPanel();
+      await ready();
+      fireEvent.change(select(), { target: { value: 'unindexable' } });
+      // In flight: the control shows what was asked, the rows are still the old response (marked busy).
+      expect(select().value).toBe('unindexable');
+      expect(screen.getByTestId('backfill-list')).toHaveAttribute('aria-busy', 'true');
+      expect(screen.getByText('Page 1')).toBeInTheDocument();
+      first.reject(new Error('no'));
+      const strip = await screen.findByTestId('backfill-list-retry');
+      expect(select().value).toBe('');
+      state.failing = false;
+      fireEvent.click(within(strip).getByRole('button', { name: 'Retry list read' }));
+      await screen.findByText('Page 7');
+      expect(listQuery(listCalls().at(-1)!).get('reason')).toBe('unindexable');
+      expect(select().value).toBe('unindexable');
+      // Refresh of that response keeps its reason, in the request and in the control.
+      fireEvent.click(screen.getByTestId('backfill-refresh'));
+      await waitFor(() => expect(listCalls()).toHaveLength(4));
+      expect(listQuery(listCalls().at(-1)!).get('reason')).toBe('unindexable');
+      expect(select().value).toBe('unindexable');
+    });
   });
 
   it('a first read that fails shows a destructive sentence and Retry; Retry keeps focus until it settles', async () => {
