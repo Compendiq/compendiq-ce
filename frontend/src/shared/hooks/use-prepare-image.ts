@@ -1,7 +1,7 @@
 import { useState, useCallback, useRef } from 'react';
 import type { PrepareImageResponse } from '@compendiq/contracts';
 import { useAuthStore } from '../../stores/auth-store';
-import { refreshAccessTokenOnce } from '../lib/api';
+import { assertRefreshGeneration, captureRefreshGeneration, refreshAccessTokenOnce } from '../lib/api';
 import { downscaleImage } from '../lib/downscale-image';
 
 export type PreparedImage = PrepareImageResponse & {
@@ -69,9 +69,13 @@ export function usePrepareImage() {
       };
 
       const { accessToken } = useAuthStore.getState();
+      // Checked before a 401 admits a refresh and again before the resend or clear (#2179).
+      const generation = captureRefreshGeneration();
       let res = await doFetch(accessToken);
       if (res.status === 401) {
+        assertRefreshGeneration(generation);
         const newToken = await refreshAccessTokenOnce();
+        assertRefreshGeneration(generation);
         if (newToken) res = await doFetch(newToken);
         else useAuthStore.getState().clearAuth();
       }

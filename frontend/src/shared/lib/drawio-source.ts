@@ -1,5 +1,5 @@
 import { useAuthStore } from '../../stores/auth-store';
-import { RefreshUnavailableError, refreshAccessTokenOnce } from './api';
+import { assertRefreshGeneration, captureRefreshGeneration, RefreshUnavailableError, refreshAccessTokenOnce } from './api';
 
 // Match the attachment upload/source limits. Compressed pages share one budget.
 const MAX_XML_BYTES = 25 * 1024 * 1024;
@@ -128,11 +128,15 @@ export async function loadDrawioSource(options: { xml?: string | null; sourceUrl
     try {
       const headers: HeadersInit = {};
       const token = useAuthStore.getState().accessToken;
+      // Checked before a 401 admits a refresh and again before the resend (#2179).
+      const generation = captureRefreshGeneration();
       if (token && candidate.url.startsWith('/api/')) headers.Authorization = `Bearer ${token}`;
       let response = await fetch(candidate.url, { headers, credentials: 'include', cache: 'no-store' });
       if (response.status === 401 && candidate.url.startsWith('/api/') && !attemptedRefresh) {
         attemptedRefresh = true;
+        assertRefreshGeneration(generation);
         const refreshed = await refreshAccessTokenOnce();
+        assertRefreshGeneration(generation);
         if (refreshed) {
           headers.Authorization = `Bearer ${refreshed}`;
           response = await fetch(candidate.url, { headers, credentials: 'include', cache: 'no-store' });

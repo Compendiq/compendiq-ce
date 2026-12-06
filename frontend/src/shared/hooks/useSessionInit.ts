@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { useAuthStore } from '../../stores/auth-store';
-import { refreshAccessTokenOnce } from '../lib/api';
+import { captureRefreshGeneration, isCurrentRefreshGeneration, refreshAccessTokenOnce } from '../lib/api';
 
 /**
  * On app load the user may look authenticated (only `user` + `isAuthenticated`
@@ -39,9 +39,11 @@ export function useSessionInit() {
     if (!isAuthenticated || accessToken || attempted.current) return;
     attempted.current = true;
 
+    // A result that arrives after a foreign-session end clears nothing (#2179).
+    const generation = captureRefreshGeneration();
     refreshAccessTokenOnce().then(
       (token) => {
-        if (!token) clearAuth();
+        if (!token && isCurrentRefreshGeneration(generation)) clearAuth();
       },
       () => {
         // Keep auth; indeterminate refreshes require token replacement or reload.

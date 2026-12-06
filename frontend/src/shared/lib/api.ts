@@ -81,17 +81,37 @@ export class RefreshInvalidatedError extends RefreshUnavailableError {
 }
 
 /**
- * This document's refresh invalidation token (#2179 F2). A flight captures it
- * at admission and compares it on every lock acquisition (before the sibling
- * shortcut and before dispatch), before publication and before it returns;
- * `apiFetch` compares it again before its authenticated retry. A
- * foreign-session end replaces it, so nothing admitted earlier can dispatch,
- * publish, return a token or clear the account shown since.
+ * This document's refresh generation (#2179 F2). A flight captures it at
+ * admission and compares it on every lock acquisition (before the sibling
+ * shortcut and before dispatch), before publication and before it returns.
+ * A foreign-session end replaces it, so nothing admitted earlier can
+ * dispatch, publish, return a token or clear the account shown since.
  */
 let refreshAdmission: object = {};
 
-function assertAdmitted(admission: object): void {
-  if (admission !== refreshAdmission) throw new RefreshInvalidatedError();
+/** A snapshot of this document's refresh generation; see `captureRefreshGeneration`. */
+export type RefreshGeneration = object;
+
+/**
+ * Captured by every consumer of `refreshAccessTokenOnce` before the request
+ * it may retry is first sent (#2179 F2). The consumer checks it before
+ * admitting a refresh for a 401, and again as the first step of the
+ * continuation that receives the refresh result, before it uses the token,
+ * resends or clears auth: a request in flight across a foreign-session end
+ * (and a later sign-in) then neither replays under the new account's token
+ * nor clears it.
+ */
+export function captureRefreshGeneration(): RefreshGeneration {
+  return refreshAdmission;
+}
+
+export function isCurrentRefreshGeneration(generation: RefreshGeneration): boolean {
+  return generation === refreshAdmission;
+}
+
+/** Rejects work of an earlier generation with `RefreshInvalidatedError`. */
+export function assertRefreshGeneration(generation: RefreshGeneration): void {
+  if (generation !== refreshAdmission) throw new RefreshInvalidatedError();
 }
 
 /** Pauses before the second and third attempt after a retry-safe busy 503. */
@@ -155,7 +175,7 @@ async function refreshAttempt(admission: object): Promise<string | null | typeof
     // Validate everything before setAuth persists or broadcasts the session.
     const { accessToken, user } = parsed.data;
     // Work admitted before a foreign-session end publishes nothing (#2179).
-    assertAdmitted(admission);
+    assertRefreshGeneration(admission);
     useAuthStore.getState().setAuth(accessToken, user);
     return accessToken;
   }
@@ -196,13 +216,13 @@ let unavailableRefresh: {
 async function refreshWithBackoff(observedToken: string | null, admission: object): Promise<string | null> {
   for (let attempt = 0; ; attempt += 1) {
     const outcome = await withAuthCookieLock(async () => {
-      assertAdmitted(admission);
+      assertRefreshGeneration(admission);
       const current = useAuthStore.getState().accessToken;
       if (current && current !== observedToken && !isTokenExpired(current)) return current;
       return refreshAttempt(admission);
     });
     // Obsolete work returns neither a token nor `null` (session gone).
-    assertAdmitted(admission);
+    assertRefreshGeneration(admission);
     if (outcome !== REFRESH_BUSY) return outcome;
     const delay = REFRESH_RETRY_DELAYS_MS[attempt];
     if (delay === undefined) throw new RefreshUnavailableError(true);
@@ -243,17 +263,6 @@ export function refreshAccessTokenOnce(): Promise<string | null> {
 }
 
 /**
- * A refresh for a request about to be sent again: also rejects when a
- * foreign-session end came between the refresh settling and this retry.
- */
-async function refreshForRetry(): Promise<string | null> {
-  const admission = refreshAdmission;
-  const token = await refreshAccessTokenOnce();
-  assertAdmitted(admission);
-  return token;
-}
-
-/**
  * Foreign-session end (#2179 F1), in one synchronous block: invalidate this
  * document's outstanding refresh work and enter the barrier, then clear the
  * in-memory session. It publishes no auth or logout effect.
@@ -290,6 +299,9 @@ export async function apiFetch<T = unknown>(
   options: RequestInit = {},
 ): Promise<T> {
   let { accessToken } = useAuthStore.getState();
+  // Taken before the first send: a 401 that arrives after a foreign-session
+  // end (and perhaps a new sign-in) admits no refresh, resend or clear.
+  const generation = captureRefreshGeneration();
 
   // Proactive refresh: if the in-memory token is already expired, refresh once
   // (deduped via refreshAccessTokenOnce) BEFORE firing so a burst of concurrent
@@ -297,7 +309,9 @@ export async function apiFetch<T = unknown>(
   // "401 storm"). The reactive 401 handler below stays as a fallback for
   // server-side revocation / clock skew.
   if (accessToken && isTokenExpired(accessToken)) {
-    accessToken = await refreshForRetry();
+    accessToken = await refreshAccessTokenOnce();
+    // Same continuation as the clear below and the send that uses the token.
+    assertRefreshGeneration(generation);
     if (!accessToken) {
       useAuthStore.getState().clearAuth();
       throw new ApiError(401, 'Session expired');
@@ -336,7 +350,10 @@ export async function apiFetch<T = unknown>(
   // the httpOnly refresh cookie is still present). Never refresh on
   // credential-submitting auth routes where 401 means invalid credentials.
   if (res.status === 401 && !isCredentialAuthRoute) {
-    const newToken = await refreshForRetry();
+    assertRefreshGeneration(generation);
+    const newToken = await refreshAccessTokenOnce();
+    // Same continuation as the resend or the clear.
+    assertRefreshGeneration(generation);
     if (newToken) {
       headers.set('Authorization', `Bearer ${newToken}`);
       res = await send();
@@ -495,13 +512,15 @@ export async function logoutApi(
     res = await withAuthCookieLock(async () => {
       const { accessToken, user } = useAuthStore.getState();
       if ((user?.id ?? null) !== expectedUserId) return ACCOUNT_CHANGED;
-      const headers = withClientProtocol(accessToken ? { Authorization: `Bearer ${accessToken}` } : undefined);
-      const init: RequestInit = { method: 'POST', headers, credentials: 'include' };
-      if (expectedUserId !== null) {
-        headers.set('Content-Type', 'application/json');
-        init.body = JSON.stringify({ expectedUserId } satisfies LogoutRequest);
-      }
-      return fetch(`${API_BASE}/auth/logout`, init);
+      return fetch(`${API_BASE}/auth/logout`, {
+        method: 'POST',
+        headers: withClientProtocol({
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          ...(expectedUserId === null ? {} : { 'Content-Type': 'application/json' }),
+        }),
+        credentials: 'include',
+        ...(expectedUserId === null ? {} : { body: JSON.stringify({ expectedUserId } satisfies LogoutRequest) }),
+      });
     });
   } catch {
     // Best effort — always clear frontend state below

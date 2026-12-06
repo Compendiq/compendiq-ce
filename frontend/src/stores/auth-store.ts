@@ -241,6 +241,15 @@ export const useAuthStore = create<AuthState>()(
       user: null,
       isAuthenticated: false,
       setAuth: (accessToken, user) => {
+        // Only a usable session lowers the barrier (#2179 R3): while it
+        // stands, a malformed sign-in answer throws here, before the barrier,
+        // markers, memory, storage or channels are touched, and the caller
+        // shows its error. Without the barrier `setAuth` is unchanged (the
+        // refresh path validates its own answer).
+        if (sessionBarrier
+          && (!AuthResponseSchema.safeParse({ accessToken, user }).success || !accessToken.trim())) {
+          throw new Error('The server returned an unusable sign-in response. Please try again.');
+        }
         // A deliberate publication of a session ends a foreign-session end
         // of this document (#2179 F2); new refresh work is admitted again.
         sessionBarrier = false;

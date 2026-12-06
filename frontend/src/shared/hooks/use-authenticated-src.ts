@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { useAuthStore } from '../../stores/auth-store';
-import { refreshAccessTokenOnce } from '../lib/api';
+import { assertRefreshGeneration, captureRefreshGeneration, refreshAccessTokenOnce } from '../lib/api';
 
 /**
  * Fetches a protected API resource with the auth token and returns a blob URL.
@@ -44,6 +44,8 @@ export function useAuthenticatedSrc(apiUrl: string | null): {
       setError(false);
 
       const token = useAuthStore.getState().accessToken;
+      // Checked before a 401 admits a refresh and again before the resend (#2179).
+      const generation = captureRefreshGeneration();
 
       const headers: HeadersInit = {};
       if (token) {
@@ -55,7 +57,9 @@ export function useAuthenticatedSrc(apiUrl: string | null): {
 
         // On 401, attempt a silent token refresh and retry once
         if (res.status === 401) {
+          assertRefreshGeneration(generation);
           const newToken = await refreshAccessTokenOnce();
+          assertRefreshGeneration(generation);
           if (newToken && !cancelled) {
             headers['Authorization'] = `Bearer ${newToken}`;
             res = await fetch(apiUrl!, { headers, credentials: 'include' });
@@ -110,6 +114,8 @@ export function useAuthenticatedSrc(apiUrl: string | null): {
  */
 export async function fetchAuthenticatedBlob(apiUrl: string): Promise<string | null> {
   const token = useAuthStore.getState().accessToken;
+  // Checked before a 401 admits a refresh and again before the resend (#2179).
+  const generation = captureRefreshGeneration();
 
   const headers: HeadersInit = {};
   if (token) {
@@ -120,7 +126,9 @@ export async function fetchAuthenticatedBlob(apiUrl: string): Promise<string | n
     let res = await fetch(apiUrl, { headers, credentials: 'include' });
 
     if (res.status === 401) {
+      assertRefreshGeneration(generation);
       const newToken = await refreshAccessTokenOnce();
+      assertRefreshGeneration(generation);
       if (newToken) {
         headers['Authorization'] = `Bearer ${newToken}`;
         res = await fetch(apiUrl, { headers, credentials: 'include' });

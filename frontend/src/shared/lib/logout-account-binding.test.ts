@@ -11,6 +11,8 @@ import { ApiError, apiFetch, logoutApi, refreshAccessTokenOnce, RefreshInvalidat
 import { beginDraftEdit, persistDraft, SIGN_OUT_EPOCH_KEY } from './editor-drafts';
 import { fetchJson } from './fetch-json';
 import { readRecentSearches, rememberRecentSearch } from './recent-searches';
+import { streamSSE } from './sse';
+import { fetchAuthenticatedBlob } from '../hooks/use-authenticated-src';
 
 /**
  * #2179 (Part 2a): `logoutApi` names its account, a refused sign-out ends
@@ -22,7 +24,10 @@ import { readRecentSearches, rememberRecentSearch } from './recent-searches';
 
 // Requests are granted one at a time, in order, like `navigator.locks`.
 // Installed before the first request, so the real lock module picks it.
+// `afterRelease` runs once a held lock has been released, just before its
+// holder resumes.
 let beforeGrant: (() => void) | null = null;
+let afterRelease: (() => void) | null = null;
 let lockTail: Promise<unknown> = Promise.resolve();
 Object.defineProperty(navigator, 'locks', {
   configurable: true,
@@ -35,7 +40,12 @@ Object.defineProperty(navigator, 'locks', {
         return callback();
       });
       lockTail = run.then(() => undefined, () => undefined);
-      return run;
+      return run.then((value) => {
+        const hook = afterRelease;
+        afterRelease = null;
+        hook?.();
+        return value;
+      });
     },
   },
 });
@@ -142,6 +152,7 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   beforeGrant = null;
+  afterRelease = null;
 });
 
 afterEach(() => {
@@ -596,6 +607,134 @@ describe('refresh work ends with a foreign-session end (#2179 F2)', () => {
     });
     stubNetwork(() => refreshed(A, 'a-token-3'));
     await expect(refreshAccessTokenOnce()).resolves.toBe('a-token-3');
+  });
+});
+
+describe('consumers check the refresh generation where they act (#2179 F2, review R2)', () => {
+  /** A marked 409 whose body is handed over only when the test says so. */
+  function heldMismatch() {
+    const body = Promise.withResolvers<unknown>();
+    // A Response stand-in: its body promise settles in a known microtask.
+    const response = { status: 409, ok: false, json: () => body.promise } as unknown as Response;
+    return {
+      response,
+      release: () => body.resolve({ statusCode: 409, message: 'refused', code: LOGOUT_ACCOUNT_MISMATCH_CODE }),
+    };
+  }
+
+  it.each([
+    ['apiFetch', () => apiFetch('/fixture')],
+    ['fetchJson', () => fetchJson('/fixture')],
+  ])('%s: a joined waiter whose flight is delivered across the end neither resends nor clears', async (_label, consume) => {
+    useAuthStore.getState().setAuth('a-token', A);
+    const logout = heldMismatch();
+    const refresh = Promise.withResolvers<Response>();
+    stubNetwork((url) => {
+      if (url === '/api/auth/logout') return logout.response;
+      if (url === '/api/auth/refresh') return refresh.promise;
+      return new Response(null, { status: 401 });
+    });
+    const signOut = logoutApi(A.id);
+    await vi.waitFor(() => expect(callsTo('/api/auth/logout')).toHaveLength(1));
+    const flight = refreshAccessTokenOnce();
+    // Registered first, so it observes the flight before the consumer does.
+    const delivered = flight.then((token) => ({ token }), (error: unknown) => ({ error }));
+    const consumer = consume().catch((error: unknown) => error);
+    await vi.waitFor(() => expect(callsTo('/api/fixture')).toHaveLength(1));
+    await vi.waitFor(() => expect(callsTo('/api/auth/refresh')).toHaveLength(1));
+
+    // The refresh releases the lock; the refusal's body arrives in that same
+    // moment, so the end lands after the flight's last check and before the
+    // consumer's continuation.
+    afterRelease = logout.release;
+    refresh.resolve(refreshed(A, 'a-token-2'));
+
+    // The flight itself passed every check: the end came after them.
+    expect(await delivered).toEqual({ token: 'a-token-2' });
+    await expect(signOut).resolves.toBe('signed_out_locally');
+    // The consumer saw the end before acting: no resend with the token.
+    expect(await consumer).toBeInstanceOf(RefreshInvalidatedError);
+    expect(callsTo('/api/fixture')).toHaveLength(1);
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: false, accessToken: null });
+  });
+
+  it.each([
+    ['apiFetch', () => apiFetch('/fixture'), 'invalidated'],
+    ['fetchJson', () => fetchJson('/fixture'), 'invalidated'],
+    ['streamSSE', () => streamSSE('/fixture', {}).next(), 'invalidated'],
+    ['fetchAuthenticatedBlob', () => fetchAuthenticatedBlob('/api/fixture'), 'null'],
+  ] as const)('%s: a first 401 that arrives after the end and a new sign-in replays nothing and clears no one', async (_label, consume, expected) => {
+    useAuthStore.getState().setAuth('a-token', A);
+    const initial = Promise.withResolvers<Response>();
+    stubNetwork((url) => {
+      if (url === '/api/auth/logout') return mismatch();
+      if (url === '/api/auth/refresh') return refreshed(B, 'b-token-2');
+      return initial.promise;
+    });
+    const consumer = (consume() as Promise<unknown>).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(callsTo('/api/fixture')).toHaveLength(1));
+
+    await expect(logoutApi(A.id)).resolves.toBe('signed_out_locally');
+    useAuthStore.getState().setAuth('b-token', B);
+    const before = storageSnapshot();
+    const { log, stop } = recordTransitions();
+    initial.resolve(new Response(null, { status: 401 }));
+    const outcome = await consumer;
+    stop();
+
+    if (expected === 'null') expect(outcome).toBeNull();
+    else expect(outcome).toBeInstanceOf(RefreshInvalidatedError);
+    expect(callsTo('/api/fixture')).toHaveLength(1);
+    expect(callsTo('/api/auth/refresh')).toHaveLength(0);
+    expect(log).toEqual([]);
+    expect(storageSnapshot()).toEqual(before);
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, user: B, accessToken: 'b-token' });
+  });
+});
+
+describe('only a usable sign-in lowers the barrier (#2179 review R3)', () => {
+  it('a malformed sign-in answer throws and leaves the barrier, storage and channels as they were; a valid one works', async () => {
+    staleTabWhileBHoldsTheSession();
+    stubNetwork((url) => (url === '/api/auth/logout' ? mismatch() : refreshed(A, 'never')));
+    await expect(logoutApi(A.id)).resolves.toBe('signed_out_locally');
+    const before = storageSnapshot();
+    const { log, stop } = recordTransitions();
+    const malformed: Array<[string, unknown]> = [
+      ['tok', {}],
+      ['tok', null],
+      ['tok', undefined],
+      ['tok', { ...A, id: 'alice' }],
+      ['tok', { ...A, role: 'owner' }],
+      ['', A],
+      [' \t', A],
+    ];
+
+    const heard = await heardOn(AUTH_STORAGE_KEY, async () => {
+      for (const [token, user] of malformed) {
+        // The page's own error handling receives this throw.
+        expect(() => useAuthStore.getState().setAuth(token, user as never)).toThrow('unusable sign-in response');
+      }
+    });
+    stop();
+
+    expect(heard).toEqual([]);
+    expect(log).toEqual([]);
+    expect(storageSnapshot()).toEqual(before);
+    // Still behind the barrier: no refresh admitted, no token adopted.
+    await expect(refreshAccessTokenOnce()).rejects.toBeInstanceOf(RefreshInvalidatedError);
+    expect(callsTo('/api/auth/refresh')).toHaveLength(0);
+    const adoption = recordTransitions();
+    const peer = new BroadcastChannel(AUTH_STORAGE_KEY);
+    peers.push(peer);
+    peer.postMessage({ type: 'token', accessToken: 'b-token', user: B });
+    peer.postMessage({ type: 'logout' });
+    await vi.waitFor(() => expect(adoption.log.length).toBeGreaterThan(0));
+    adoption.stop();
+    expect(adoption.log.every((state) => !state.isAuthenticated)).toBe(true);
+
+    useAuthStore.getState().setAuth('a-token-2', A);
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, user: A, accessToken: 'a-token-2' });
+    expect(JSON.parse(localStorage.getItem(AUTH_STORAGE_KEY)!).state.user).toEqual(A);
   });
 });
 
