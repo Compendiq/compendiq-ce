@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
@@ -24,6 +24,7 @@ vi.mock('../../../shared/lib/api', async (importOriginal) => ({
 }));
 
 import { ApiError } from '../../../shared/lib/api';
+import { useAuthStore } from '../../../stores/auth-store';
 
 /* ─── Fixtures ──────────────────────────────────────────────────────────── */
 
@@ -122,19 +123,30 @@ function deferred<T>(): Deferred<T> {
 }
 
 const STATUS_PATH = '/admin/body-text-backfill';
-const PASS_PATH = '/admin/body-text-backfill/pass';
+/** The session check that precedes the pass request (an authenticated GET through the request helper). */
+const SESSION_PATH = '/settings';
+/** The pass request itself goes to `fetch`, once, outside the helper that repeats a request after a 401. */
+const PASS_URL = '/api/admin/body-text-backfill/pass';
+const ADMIN = { id: '00000000-0000-4000-8000-0000000000aa', username: 'admin', role: 'admin' as const };
 
 interface Api {
   status: () => Promise<unknown>;
   list: (query: URLSearchParams) => Promise<unknown>;
-  pass: () => Promise<unknown>;
+  session: () => Promise<unknown>;
+  /** The HTTP answer to the POST. */
+  pass: () => Promise<Response>;
 }
 let api: Api;
 let client: QueryClient;
+let fetchSpy: MockInstance<typeof fetch>;
+
+const answer = (httpStatus: number, body: unknown): Response =>
+  new Response(JSON.stringify(body), { status: httpStatus, headers: { 'Content-Type': 'application/json' } });
 
 const listCalls = () => mocks.apiFetch.mock.calls.filter(([p]) => String(p).startsWith('/admin/body-text-backfill/pages'));
 const listQuery = (call: unknown[]) => new URLSearchParams(String(call[0]).split('?')[1] ?? '');
-const passCalls = () => mocks.apiFetch.mock.calls.filter(([p]) => p === PASS_PATH);
+/** Every POST of the pass request that reached the network. */
+const passCalls = () => fetchSpy.mock.calls.filter(([url]) => url === PASS_URL);
 
 function renderPanel() {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -169,18 +181,25 @@ beforeEach(() => {
   api = {
     status: () => Promise.resolve(status('done')),
     list: () => Promise.resolve(list()),
-    pass: () => Promise.resolve({ started: true, pass: 4 }),
+    session: () => Promise.resolve({ hasConfluencePat: false, selectedSpaces: [], confluenceEnabled: true }),
+    pass: () => Promise.resolve(answer(202, { started: true, pass: 4 })),
   };
   mocks.apiFetch.mockImplementation((path: string) => {
     if (path === STATUS_PATH) return api.status();
     if (path.startsWith('/admin/body-text-backfill/pages')) return api.list(new URLSearchParams(path.split('?')[1] ?? ''));
-    if (path === PASS_PATH) return api.pass();
+    if (path === SESSION_PATH) return api.session();
     return Promise.reject(new Error(`unexpected request ${path}`));
   });
+  fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((url) => (
+    url === PASS_URL ? api.pass() : Promise.reject(new Error(`unexpected fetch ${String(url)}`))
+  ));
+  useAuthStore.setState({ accessToken: 'admin-token', user: ADMIN, isAuthenticated: true });
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  fetchSpy.mockRestore();
+  useAuthStore.setState({ accessToken: null, user: null, isAuthenticated: false });
 });
 
 /* ─── T4.2 states of the status card ────────────────────────────────────── */
@@ -815,6 +834,7 @@ describe('request a new pass (T4.6)', () => {
     await waitFor(() => expect(mocks.toast.success).toHaveBeenCalledWith('Pass 4 started'));
     expect(passCalls()).toHaveLength(1);
     expect(passCalls()[0]![1]).toMatchObject({ method: 'POST' });
+    expect(new Headers(passCalls()[0]![1]!.headers).get('Authorization')).toBe('Bearer admin-token');
     await waitFor(() => expect(reads()).toBe(before + 1));
   });
 
@@ -822,7 +842,7 @@ describe('request a new pass (T4.6)', () => {
     ['lease_held', 409, 'No new pass was started: the job was claimed by a run. Request again when the status shows it has finished.'],
     ['local_run_active', 409, 'No new pass was started: this backend is inside a run of the job. Request again when the status shows it has finished.'],
   ])('%s is informational: neither a success nor an error', async (reason, httpStatus, sentence) => {
-    api.pass = () => Promise.reject(Object.assign(new ApiError(httpStatus, 'x'), { body: { code: 'pass_not_started', reason } }));
+    api.pass = () => Promise.resolve(answer(httpStatus, { code: 'pass_not_started', reason }));
     renderPanel();
     await ready();
     fireEvent.click(request());
@@ -835,7 +855,7 @@ describe('request a new pass (T4.6)', () => {
   it.each(['state_invalid', 'parent_heap_limit', 'claim_failed', 'stopped', 'pool_unavailable', 'connection_lost'])(
     'the other not-started reason %s is an error',
     async (reason) => {
-      api.pass = () => Promise.reject(Object.assign(new ApiError(reason === 'state_invalid' ? 409 : 503, 'x'), { body: { code: 'pass_not_started', reason } }));
+      api.pass = () => Promise.resolve(answer(reason === 'state_invalid' ? 409 : 503, { code: 'pass_not_started', reason }));
       renderPanel();
       await ready();
       fireEvent.click(request());
@@ -847,7 +867,7 @@ describe('request a new pass (T4.6)', () => {
   );
 
   it('pass_unknown renders a persistent notice that ends when the status line next changes; one POST', async () => {
-    api.pass = () => Promise.reject(Object.assign(new ApiError(503, 'x'), { body: { code: 'pass_unknown', reason: 'reconciliation_failed' } }));
+    api.pass = () => Promise.resolve(answer(503, { code: 'pass_unknown', reason: 'reconciliation_failed' }));
     renderPanel();
     await ready();
     fireEvent.click(request());
@@ -868,7 +888,7 @@ describe('request a new pass (T4.6)', () => {
   });
 
   it('an answer that is not a typed refusal is an error, never a success', async () => {
-    api.pass = () => Promise.reject(new ApiError(500, 'Internal Server Error'));
+    api.pass = () => Promise.resolve(answer(500, { statusCode: 500, error: 'Internal Server Error', message: 'Internal Server Error' }));
     renderPanel();
     await ready();
     fireEvent.click(request());
@@ -877,15 +897,45 @@ describe('request a new pass (T4.6)', () => {
     expect(passCalls()).toHaveLength(1);
   });
 
+  it('a 401 on the POST is an error and is not sent again (PR review A7); a lost answer says a pass may have started', async () => {
+    api.pass = () => Promise.resolve(new Response('Unauthorized', { status: 401 }));
+    renderPanel();
+    await ready();
+    fireEvent.click(request());
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledWith(
+      'Your session ended before the request was accepted. Check the status, then request again.',
+    ));
+    expect(passCalls()).toHaveLength(1);
+
+    api.pass = () => Promise.reject(new TypeError('Failed to fetch'));
+    fireEvent.click(request());
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledWith(
+      'The request was sent, but no answer arrived. A pass may have started: check the status before requesting again.',
+    ));
+    expect(passCalls()).toHaveLength(2);
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+  });
+
+  it('a session that cannot be confirmed sends nothing', async () => {
+    api.session = () => Promise.reject(new ApiError(401, 'Session expired'));
+    renderPanel();
+    await ready();
+    fireEvent.click(request());
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledWith(
+      'Your session could not be confirmed, so nothing was sent. Try again.',
+    ));
+    expect(passCalls()).toHaveLength(0);
+  });
+
   it('a second press while the request is out sends nothing', async () => {
-    const pending = deferred<unknown>();
+    const pending = deferred<Response>();
     api.pass = () => pending.promise;
     renderPanel();
     await ready();
     fireEvent.click(request());
     await waitFor(() => expect(request()).toHaveAttribute('aria-disabled', 'true'));
     fireEvent.click(request());
-    pending.resolve({ started: true, pass: 4 });
+    pending.resolve(answer(202, { started: true, pass: 4 }));
     await waitFor(() => expect(mocks.toast.success).toHaveBeenCalled());
     expect(passCalls()).toHaveLength(1);
   });
