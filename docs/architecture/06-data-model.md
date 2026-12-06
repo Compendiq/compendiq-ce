@@ -1595,7 +1595,7 @@ together, which matters most for #1114's query-side prefix.
   "recompute"; an empty array means "computed, no assets". This trigger is
   independent of the migration 060 `local_modified` trigger (disjoint columns).
 
-## `body_text` backfill outcome tables (migration 164, #2115)
+## `body_text` backfill outcome tables (migration 168, #2115)
 
 Three auxiliary tables of the `body_text` backfill job (#1965); none has a
 text column of a page. Flow, write points and the two read routes:

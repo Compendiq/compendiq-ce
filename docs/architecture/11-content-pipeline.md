@@ -1348,7 +1348,7 @@ keep the wrong text until the next write. `core/services/body-text-backfill.ts`
 repairs them: `pages.body_text`, `pages.draft_body_text` and
 `page_versions.body_text`, live and trashed pages alike. It adds no env var and
 no trigger bypass; every write is an ordinary protected write. Its three
-tables (migration 164) and its two admin-only read routes (#2115) hold and
+tables (migration 168) and its two admin-only read routes (#2115) hold and
 return no page text; they are described under *What administrators can read*
 below.
 
@@ -1696,7 +1696,7 @@ error text. Every invocation has one id, created before anything else: it is
 the claim's owner id and the `runId` of every summary and terminal line, a
 failure before the claim included.
 
-**What administrators can read (#2115).** Migration 164 adds three tables,
+**What administrators can read (#2115).** Migration 168 adds three tables,
 none with a text column of a page, and
 `routes/foundation/admin-body-text-backfill.ts` two admin-only, read-only
 routes. Neither route bootstraps, claims or repairs anything.

@@ -175,7 +175,7 @@ request is published as a whole or not at all. History texts are bound as
 plain parameters, never as an array. The backend may run with
 `--max-old-space-size`; a pass is claimed only with 224 MiB of free V8 heap
 (`parent_heap_limit`, nothing claimed). What a pass leaves unrepaired is
-stored for administrators (#2115, migration 164): outcome rows and the list
+stored for administrators (#2115, migration 168): outcome rows and the list
 coverage row are written only inside the job's fenced transactions, and every
 state write of the job updates the coverage row (a state write by anything
 else reads as `unknown`, and its rows as not current). A failed attempt

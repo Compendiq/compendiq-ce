@@ -4,7 +4,7 @@ import { isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '.
 
 const available = await isDbAvailable();
 
-const MIGRATION = '164_body_text_backfill_outcomes.sql';
+const MIGRATION = '168_body_text_backfill_outcomes.sql';
 const TABLES = [
   'body_text_backfill_failed_attempts',
   'body_text_backfill_list_coverage',
@@ -13,12 +13,12 @@ const TABLES = [
 const ATTEMPT = '0b0e7a52-6a55-4a43-9a53-3f5c1f6b8a01';
 
 /**
- * T2.9 (#2115): migration 164 on an empty database (the suite's own setup)
+ * T2.9 (#2115): migration 168 on an empty database (the suite's own setup)
  * and on one migrated at `dev` — the same schema without the three tables and
  * without the migration's record, holding pages and a job state — then
  * upgraded by the real runner.
  */
-describe.skipIf(!available)('migration 164 body_text backfill outcomes (#2115)', () => {
+describe.skipIf(!available)('migration 168 body_text backfill outcomes (#2115)', () => {
   beforeAll(async () => { await setupTestDb(); });
   afterAll(async () => { await teardownTestDb(); });
   beforeEach(async () => { await truncateAllTables(); });
