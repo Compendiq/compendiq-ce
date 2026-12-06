@@ -1,24 +1,33 @@
 /**
- * Worker-thread parser of the `body_text` backfill (#1965, design r12 §3–§4).
+ * Parser process of the `body_text` backfill (#1965; a child process since
+ * #2117, design B §4.1).
  *
- * Runs inside a `worker_threads` worker started by `body-text-backfill.ts`.
- * It has no database access and logs nothing: it receives html/stored-text
- * pairs, classifies each with the pure predicate below and answers with the
- * outcome and, for an affected pair, the corrected text plus SHA-256 digests
- * of the exact html and stored text it classified. One request at a time;
- * every DOM and input is dropped as soon as its pair is answered.
+ * Started by `body-text-backfill.ts` as its own Node process, with its heap
+ * bound on its own command line, so the bound holds whatever V8 flags the
+ * backend runs with. It has no database access and logs nothing: it receives
+ * html/stored-text pairs in parts, classifies each with the pure predicate
+ * below and answers with the outcomes. For an affected pair the answer holds
+ * the SHA-256 digests of the exact html and stored text it classified and the
+ * size of the corrected text, never the text: the job asks for a text with
+ * `take` once it has decided to keep it. One request at a time; every DOM and
+ * input is dropped as soon as its pair is answered.
  *
  * The predicate is exported for unit tests; production calls it only here.
  */
 import { createHash } from 'node:crypto';
 import { getHeapStatistics } from 'node:v8';
-import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { Worker } from 'node:worker_threads';
 import he from 'he';
 import { VirtualConsole } from 'jsdom';
 import { collapseBodyText, htmlTextContent } from './content-converter.js';
 
-/** Marker the job passes in `workerData`; without it this module stays inert. */
-export const PARSER_WORKER_MARKER = 'compendiq-body-text-backfill-parser';
+/** Third command-line argument of the parser process; without it this module stays inert. */
+export const PARSER_PROCESS_MARKER = 'compendiq-body-text-backfill-parser';
+export const PARSER_PROTOCOL = 2;
+/** Most UTF-16 code units one `part` message carries, in either direction. */
+export const PARSER_CHUNK_UNITS = 1_048_576;
+/** How often the parser checks that its parent is still the process that started it. */
+const PARENT_WATCHDOG_MS = 500;
 
 export type PairOutcome = 'current' | 'diverged' | 'affected';
 
@@ -33,14 +42,32 @@ export type Classification =
   | { outcome: 'current' | 'diverged' }
   | { outcome: 'affected'; corrected: string; htmlSha256: string; textSha256: string };
 
+/** One pair of a completed request, as the job's parser client returns it. */
 export type PairResult = ({ key: string } & Classification) | { key: string; outcome: 'unevaluable' };
 
-export type ParserRequest = { type: 'classify'; requestId: number; pairs: PairInput[] };
+/** One pair of a `result` message: the corrected text is announced by its size only. */
+export type PairMetadata =
+  | { key: string; outcome: 'current' | 'diverged' | 'unevaluable' }
+  | {
+    key: string; outcome: 'affected'; htmlSha256: string; textSha256: string;
+    /** UTF-16 code units of the corrected text. */
+    correctedUnits: number;
+    /** UTF-8 bytes of the corrected text. */
+    correctedBytes: number;
+  };
+
+export type ParserRequest =
+  /** Parts of one request arrive in order: per pair its html, then its stored text. */
+  | { type: 'part'; requestId: number; index: number; field: 'html' | 'text'; data: string }
+  | { type: 'classify'; requestId: number; pairs: { key: string; htmlUnits: number; textUnits: number }[] }
+  | { type: 'take'; requestId: number; key: string };
 
 export type ParserResponse =
-  /** `heapSizeLimitMb`: the isolate's effective V8 heap limit, checked by the job. */
-  | { type: 'ready'; heapSizeLimitMb: number }
-  | { type: 'result'; requestId: number; results: PairResult[] };
+  /** `heapSizeLimitMb`: the process's effective V8 heap limit, checked by the job. */
+  | { type: 'ready'; protocol: typeof PARSER_PROTOCOL; heapSizeLimitMb: number }
+  | { type: 'result'; requestId: number; results: PairMetadata[] }
+  | { type: 'part'; requestId: number; key: string; field: 'corrected'; index: number; data: string }
+  | { type: 'end'; requestId: number; key: string };
 
 /**
  * The frozen pre-#1940 derivation (`git show 1e908b20^:backend/src/core/
@@ -77,41 +104,188 @@ export function classifyPair(html: string, stored: string, virtualConsole = sile
   return { outcome: 'affected', corrected: current, htmlSha256: sha256Hex(html), textSha256: sha256Hex(stored) };
 }
 
-function answer(request: ParserRequest): ParserResponse {
-  const results: PairResult[] = [];
-  const virtualConsole = silentConsole();
-  for (let index = 0; index < request.pairs.length; index += 1) {
-    const pair = request.pairs[index]!;
-    let result: PairResult;
-    try {
-      result = { ...classifyPair(pair.html, pair.text, virtualConsole), key: pair.key };
-    } catch {
-      // A parse that throws is a row failure on a healthy worker (the worker
-      // answered); nothing of the error leaves the thread.
-      result = { key: pair.key, outcome: 'unevaluable' };
-    }
-    results.push(result);
-    // Drop the input as soon as its pair is answered.
-    request.pairs[index] = { key: pair.key, html: '', text: '' };
-  }
-  return { type: 'result', requestId: request.requestId, results };
+function isHighSurrogate(unit: number): boolean {
+  return unit >= 0xd800 && unit <= 0xdbff;
 }
 
-const port = parentPort;
-if (!isMainThread && port && (workerData as { marker?: unknown } | null)?.marker === PARSER_WORKER_MARKER) {
-  port.on('message', (message: unknown) => {
-    const request = message as Partial<ParserRequest> | null;
-    if (
-      !request || request.type !== 'classify' || typeof request.requestId !== 'number'
-      || !Array.isArray(request.pairs)
-    ) {
-      // Protocol violation: answer with nothing; the job treats the silence
-      // plus the exit as a run failure.
-      process.exit(2);
-    }
-    port.postMessage(answer(request as ParserRequest));
+function isLowSurrogate(unit: number): boolean {
+  return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
+/**
+ * Split a text into parts of at most `units` UTF-16 code units, never between
+ * a high surrogate and the low surrogate that follows it (that part is one
+ * unit shorter). The UTF-8 length of the text is therefore exactly the sum
+ * over its parts, and joining the parts gives the text back unit for unit,
+ * lone surrogates included.
+ */
+export function* textChunks(text: string, units = PARSER_CHUNK_UNITS): Generator<string> {
+  if (!Number.isSafeInteger(units) || units < 2) throw new RangeError('a part holds at least two code units');
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + units, text.length);
+    if (end < text.length && isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))) end -= 1;
+    yield text.slice(start, end);
+    start = end;
+  }
+}
+
+// ─── The process entry ───────────────────────────────────────────────────────
+
+interface Incoming {
+  requestId: number;
+  /** Received parts; a consumed part is released at once. */
+  parts: ({ field: 'html' | 'text'; data: string } | null)[];
+}
+
+interface Answered {
+  requestId: number;
+  /** Corrected texts of the answered request the job has not taken yet. */
+  texts: Map<string, string>;
+}
+
+/** Malformed input from the job: answer with nothing; the exit fails the request. */
+function violation(): never {
+  process.exit(2);
+}
+
+function isUnits(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * A synchronous parse cannot see the IPC `disconnect` event, so a parser
+ * whose backend was killed would run on as an orphan. One thread polls the
+ * parent process id and ends the process when it changed. The thread gets
+ * that id and nothing else: no request data ever reaches it.
+ */
+function startParentWatchdog(): void {
+  try {
+    const watchdog = new Worker(
+      `const { workerData } = require('node:worker_threads');
+       setInterval(() => {
+         if (process.ppid !== workerData.ppid) process.kill(process.pid, 'SIGKILL');
+       }, workerData.intervalMs);`,
+      { eval: true, execArgv: [], workerData: { ppid: process.ppid, intervalMs: PARENT_WATCHDOG_MS } },
+    );
+    watchdog.on('error', () => undefined);
+    watchdog.unref();
+  } catch {
+    // Without the thread the parser still ends on `disconnect` between parses.
+  }
+}
+
+function runParserProcess(): void {
+  const send = (message: ParserResponse): Promise<void> => new Promise((resolve, reject) => {
+    process.send!(message, (error: Error | null) => (error ? reject(error) : resolve()));
   });
-  port.postMessage({
-    type: 'ready', heapSizeLimitMb: getHeapStatistics().heap_size_limit / (1024 * 1024),
+  const virtualConsole = silentConsole();
+  let incoming: Incoming | null = null;
+  let answered: Answered | null = null;
+
+  const receivePart = (request: Extract<ParserRequest, { type: 'part' }>): void => {
+    if (!incoming || incoming.requestId !== request.requestId) {
+      // A new request: whatever an earlier one left behind is dropped.
+      incoming = { requestId: request.requestId, parts: [] };
+      answered = null;
+    }
+    if (
+      request.index !== incoming.parts.length || (request.field !== 'html' && request.field !== 'text')
+      || typeof request.data !== 'string' || request.data.length < 1 || request.data.length > PARSER_CHUNK_UNITS
+    ) violation();
+    incoming.parts.push({ field: request.field, data: request.data });
+  };
+
+  const classify = async (request: Extract<ParserRequest, { type: 'classify' }>): Promise<void> => {
+    const parts = incoming?.requestId === request.requestId ? incoming.parts : [];
+    incoming = null;
+    const texts = new Map<string, string>();
+    answered = { requestId: request.requestId, texts };
+    if (!Array.isArray(request.pairs)) violation();
+    let cursor = 0;
+    /** Join the next parts of `field` up to exactly `units` code units. */
+    const join = (field: 'html' | 'text', units: number): string => {
+      const pieces: string[] = [];
+      for (let joined = 0; joined < units;) {
+        const part = parts[cursor];
+        if (!part || part.field !== field || joined + part.data.length > units) violation();
+        pieces.push(part.data);
+        joined += part.data.length;
+        parts[cursor] = null;
+        cursor += 1;
+      }
+      return pieces.length === 1 ? pieces[0]! : pieces.join('');
+    };
+    const results: PairMetadata[] = [];
+    const keys = new Set<string>();
+    for (const pair of request.pairs) {
+      if (!pair || typeof pair.key !== 'string' || keys.has(pair.key) || !isUnits(pair.htmlUnits) || !isUnits(pair.textUnits)) {
+        violation();
+      }
+      keys.add(pair.key);
+      let html = join('html', pair.htmlUnits);
+      let text = join('text', pair.textUnits);
+      try {
+        const classified = classifyPair(html, text, virtualConsole);
+        if (classified.outcome === 'affected') {
+          texts.set(pair.key, classified.corrected);
+          results.push({
+            key: pair.key, outcome: 'affected',
+            htmlSha256: classified.htmlSha256, textSha256: classified.textSha256,
+            correctedUnits: classified.corrected.length,
+            correctedBytes: Buffer.byteLength(classified.corrected, 'utf8'),
+          });
+        } else {
+          results.push({ key: pair.key, outcome: classified.outcome });
+        }
+      } catch {
+        // A parse that throws is a row failure on a healthy parser (the
+        // parser answered); nothing of the error leaves the process.
+        results.push({ key: pair.key, outcome: 'unevaluable' });
+      }
+      // Drop the input as soon as its pair is answered, and let the event
+      // loop turn once: a JSDOM window is only released after a macrotask.
+      html = '';
+      text = '';
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+    }
+    if (cursor !== parts.length) violation();
+    await send({ type: 'result', requestId: request.requestId, results });
+  };
+
+  const take = async (request: Extract<ParserRequest, { type: 'take' }>): Promise<void> => {
+    const text = answered?.requestId === request.requestId && typeof request.key === 'string'
+      ? answered.texts.get(request.key) : undefined;
+    if (text === undefined) violation();
+    answered!.texts.delete(request.key);
+    let index = 0;
+    for (const data of textChunks(text)) {
+      // One part in serialized form at a time: the next is cut after this one was written.
+      await send({ type: 'part', requestId: request.requestId, key: request.key, field: 'corrected', index, data });
+      index += 1;
+    }
+    await send({ type: 'end', requestId: request.requestId, key: request.key });
+  };
+
+  const handle = async (message: unknown): Promise<void> => {
+    const request = message as Partial<ParserRequest> | null;
+    if (!request || typeof request.requestId !== 'number') violation();
+    if (request.type === 'part') receivePart(request as Extract<ParserRequest, { type: 'part' }>);
+    else if (request.type === 'classify') await classify(request as Extract<ParserRequest, { type: 'classify' }>);
+    else if (request.type === 'take') await take(request as Extract<ParserRequest, { type: 'take' }>);
+    else violation();
+  };
+
+  // Messages are handled strictly one after the other. A failed send means
+  // the job is gone or has stopped reading; nothing can be answered then.
+  let queue: Promise<void> = Promise.resolve();
+  process.on('message', (message: unknown) => {
+    queue = queue.then(() => handle(message)).catch(() => { process.exit(2); });
+  });
+  process.on('disconnect', () => { process.exit(0); });
+  startParentWatchdog();
+  process.send!({
+    type: 'ready', protocol: PARSER_PROTOCOL, heapSizeLimitMb: getHeapStatistics().heap_size_limit / (1024 * 1024),
   } satisfies ParserResponse);
 }
+
+if (process.argv[2] === PARSER_PROCESS_MARKER && typeof process.send === 'function') runParserProcess();

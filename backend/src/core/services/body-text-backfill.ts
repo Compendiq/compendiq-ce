@@ -9,8 +9,8 @@
  *
  * A page (with its history) is an *owner*, repaired as a whole in one
  * transaction or not at all (D11). Observation (Open, scan, body loads) runs
- * in short read-only transactions; every parse runs in a worker thread
- * (`body-text-backfill-parser.ts`); the closing transaction re-verifies
+ * in short read-only transactions; every parse runs in a separate parser
+ * process (`body-text-backfill-parser.ts`); the closing transaction re-verifies
  * everything it relies on under the page-writer admission locks, the page row
  * `FOR UPDATE` and row locks on the history rows a writer could change, then
  * decides the whole-page refusals (witness, equal-text split, D9 unindexable,
@@ -21,16 +21,23 @@
  * the three text columns only; triggers derive `tsv`, `content_revision`,
  * the operation resets and, on rows with a local edit, `local_modified_at`.
  */
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { Worker } from 'node:worker_threads';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { getHeapStatistics } from 'node:v8';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import { getPool } from '../db/postgres.js';
 import { logger } from '../utils/logger.js';
 import {
-  PARSER_WORKER_MARKER,
+  PARSER_CHUNK_UNITS,
+  PARSER_PROCESS_MARKER,
+  PARSER_PROTOCOL,
   sha256Hex,
+  textChunks,
   type PairInput,
+  type PairMetadata,
   type PairResult,
 } from './body-text-backfill-parser.js';
 import {
@@ -74,8 +81,12 @@ export interface BodyTextBackfillLimits {
   lockTimeoutMs: number;
   statementTimeoutMs: number;
   transactionTimeoutMs: number;
+  /** `--max-old-space-size` of the parser process. */
   parserOldGenerationMb: number;
-  parserYoungGenerationMb: number;
+  /** `--max-semi-space-size` of the parser process (V8 reserves three semi-spaces). */
+  parserSemiSpaceMb: number;
+  /** Characters one slice statement of a streamed pair reads. */
+  streamSliceChars: number;
 }
 
 export const BODY_TEXT_BACKFILL_LIMITS: Readonly<BodyTextBackfillLimits> = Object.freeze({
@@ -95,12 +106,22 @@ export const BODY_TEXT_BACKFILL_LIMITS: Readonly<BodyTextBackfillLimits> = Objec
   statementTimeoutMs: 10_000,
   transactionTimeoutMs: 30_000,
   parserOldGenerationMb: 256,
-  parserYoungGenerationMb: 32,
+  parserSemiSpaceMb: 16,
+  streamSliceChars: 1_048_576,
 });
 
 const SAMPLE_SIZE = 20;
-/** Allowed gap between the announced worker heap limit and old + 1.5 × young. */
+/** Allowed gap between the announced parser heap limit and old + 3 × semi. */
 const PARSER_HEAP_TOLERANCE_MB = 16;
+/**
+ * Free V8 heap the backend needs before a run may claim (design B §4.1.6):
+ * twice the D12 byte limit (corrected text is held as two-byte strings) plus
+ * 64 MiB for the text being received and 32 MiB margin. A constant: it is
+ * derived from the production limit, never from a scaled test limit.
+ */
+export const BODY_TEXT_BACKFILL_NEEDED_FREE_HEAP_MIB = 2 * (BODY_TEXT_BACKFILL_LIMITS.maxCorrectedBytes / MIB) + 96;
+/** History rows per write statement: two parameters each, far below the protocol's 65,535. */
+const WRITE_ROWS_MAX = 30_000;
 const OVERFLOW_BACKOFF_START_MS = HOUR_MS;
 const OVERFLOW_BACKOFF_MAX_MS = DAY_MS;
 const FIRST_RECHECK_MS = DAY_MS;
@@ -358,8 +379,12 @@ export interface BodyTextBackfillHooks {
   beforeParserRequest?(ownerId: number, keys: string[]): Promise<void> | void;
   /** Every statement that touches body bytes, with the bytes it may touch. */
   onStatement?(info: { kind: string; ownerId: number; bytes: number }): Promise<void> | void;
-  /** Every pair handed to the parser. */
+  /** Every pair handed to the parser: an ordinary pair once loaded, a streamed pair once transferred. */
   onLoad?(info: { ownerId: number; key: string; htmlBytes: number; textBytes: number }): void;
+  /** Every slice of a streamed pair, as it is read and before it is forwarded. */
+  onStreamSlice?(info: {
+    ownerId: number; key: string; field: 'html' | 'text'; from: number; units: number; bytes: number;
+  }): Promise<void> | void;
 }
 
 export interface BodyTextBackfillOptions {
@@ -367,8 +392,10 @@ export interface BodyTextBackfillOptions {
   restart?: boolean;
   hooks?: BodyTextBackfillHooks;
   limits?: Partial<BodyTextBackfillLimits>;
-  /** Test seam: another worker entry (a `data:` URL or a file). */
+  /** Test seam: another parser entry (a `file:` URL; anything else fails the handshake). */
   parserEntry?: URL;
+  /** Test seam: the V8 heap figures the free-heap rule reads. */
+  heapStatistics?: HeapReader;
 }
 
 export type BodyTextBackfillOutcome =
@@ -383,6 +410,22 @@ export interface BodyTextBackfillSummary {
   counts: Counts;
   bytesLoaded: number;
   interruptCode?: string;
+  /** The backend's V8 heap, in MiB (numbers only). `usedAtClaimMib` is null when no claim would have written. */
+  parentHeap?: { limitMib: number; usedAtClaimMib: number | null; peakUsedMib: number | null; neededFreeMib: number };
+  /** Parser processes started by this run and the heap limit the latest announced (null: none started). */
+  parser?: { starts: number; heapLimitMib: number | null };
+  /**
+   * Corrected text held by the backend, in UTF-8 bytes: the affected copies
+   * of the owner in work, the staged texts of the running parser request and
+   * the parts received of the text in transfer.
+   */
+  held?: {
+    maxCorrectedBytes: number;
+    /** Largest amount held at the moment a streamed pair was handed to the parser. */
+    maxCorrectedBytesAtLargeTransfer: number;
+    largeTransfers: number;
+    largestTextTakenBytes: number;
+  };
 }
 
 // ─── Module state (stop latch, in-flight run, legacy timers) ─────────────────
@@ -393,109 +436,294 @@ let activeParser: BodyTextBackfillParser | null = null;
 let legacyFirstTimer: NodeJS.Timeout | null = null;
 let legacyInterval: NodeJS.Timeout | null = null;
 
-// ─── Parser worker client ────────────────────────────────────────────────────
+// ─── Parser process client ───────────────────────────────────────────────────
 
+export type HeapReader = () => { heap_size_limit: number; used_heap_size: number };
+
+/** A request-level failure of the parser process (deadline, exit, channel); never a run failure by itself. */
 class ParserFailure extends Error {
   override readonly name = 'ParserFailure';
+
+  constructor(readonly reason: 'timeout' | 'transfer_timeout' | 'ended' | 'channel' | 'terminated') {
+    super(reason);
+  }
 }
 
-/** The compiled job loads the compiled worker; source runs (tsx, vitest) load the TypeScript entry. */
+/** The compiled job loads the compiled parser; source runs (tsx, vitest) load the TypeScript entry. */
 export function bodyTextBackfillParserEntry(): URL {
   const self = import.meta.url;
   return new URL(self.endsWith('.ts') ? './body-text-backfill-parser.ts' : './body-text-backfill-parser.js', self);
 }
 
-type Waiter = { resolve: (message: unknown) => void; reject: (error: Error) => void };
+export interface ParserLaunch {
+  command: string;
+  args: string[];
+  options: SpawnOptions & { cwd: string; env: NodeJS.ProcessEnv };
+}
 
 /**
- * The job's side of the parser worker (§4): a fresh worker must post
- * `ready` and classify the canary pair before any row is sent; one request
- * at a time; a failed request discards the worker.
+ * The parser's command line (design B §4.1.1). `spawn`, not `fork`: nothing
+ * of the backend's `execArgv` is copied, and the environment is replaced, so
+ * neither a V8 flag nor `NODE_OPTIONS` of the backend reaches the parser and
+ * its heap bound is the one written here. The application supplies
+ * `NODE_ENV` only (the logger a parser import pulls in reads it): no database
+ * URL, secret, proxy or telemetry variable. No shell; the two numbers are
+ * integers from the job's limits. Throws for an entry that is not a file.
+ */
+export function parserLaunch(
+  entry: URL,
+  limits: Pick<BodyTextBackfillLimits, 'parserOldGenerationMb' | 'parserSemiSpaceMb'>,
+  parentEnv: NodeJS.ProcessEnv,
+): ParserLaunch {
+  const path = fileURLToPath(entry);
+  return {
+    command: process.execPath,
+    args: [
+      `--max-old-space-size=${assertInteger(limits.parserOldGenerationMb)}`,
+      `--max-semi-space-size=${assertInteger(limits.parserSemiSpaceMb)}`,
+      // Source runs (tsx dev, vitest) load the TypeScript entry through tsx,
+      // resolved from the working directory below; the compiled entry beside
+      // the compiled job needs nothing.
+      ...(path.endsWith('.ts') ? ['--import', 'tsx'] : []),
+      path, PARSER_PROCESS_MARKER,
+    ],
+    options: {
+      cwd: dirname(path),
+      env: parentEnv.NODE_ENV === undefined ? {} : { NODE_ENV: parentEnv.NODE_ENV },
+      // Nothing the parser writes goes anywhere; the fourth descriptor is the IPC channel.
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      // V8 serializer: strings keep their exact UTF-16 code units.
+      serialization: 'advanced',
+    },
+  };
+}
+
+/**
+ * One parser process. `ended` settles exactly once, by the first of `exit`,
+ * `close`, or an `error` of a child that never started (such a child emits
+ * `error` and `close` and no `exit`). Every wait on the child is registered
+ * in `waiting`: a failure, a deadline or a termination rejects them all at
+ * once and never waits for a send the child no longer reads (a late send
+ * callback then settles nothing).
+ */
+class ParserChild {
+  readonly ended: Promise<void>;
+  private hasEnded = false;
+  private failure: ParserFailure | null = null;
+  private receiver: ((message: unknown) => void) | null = null;
+  private readonly waiting = new Set<(error: Error) => void>();
+
+  constructor(private readonly child: ChildProcess, onUnsolicited: () => void) {
+    this.ended = new Promise((resolve) => {
+      const end = () => {
+        this.fail(new ParserFailure('ended'));
+        if (this.hasEnded) return;
+        this.hasEnded = true;
+        resolve();
+      };
+      child.once('exit', end);
+      child.once('close', end);
+      child.on('error', () => {
+        if (child.pid === undefined) end();
+        else this.fail(new ParserFailure('channel'));
+      });
+    });
+    child.on('disconnect', () => { this.fail(new ParserFailure('channel')); });
+    child.on('message', (message: unknown) => {
+      if (this.receiver) this.receiver(message);
+      // A message nobody waits for breaks the protocol (one of a failed child is ignored).
+      else if (!this.failure) onUnsolicited();
+    });
+  }
+
+  /** The process id; undefined for a child that never started. */
+  get pid(): number | undefined {
+    return this.child.pid;
+  }
+
+  /** SIGKILL, only for a child that started and has not ended. */
+  kill(): void {
+    if (!this.hasEnded && this.child.pid !== undefined) this.child.kill('SIGKILL');
+  }
+
+  /** The first failure rejects everything that waits on the child, now and later. */
+  fail(failure: ParserFailure): void {
+    if (this.failure) return;
+    this.failure = failure;
+    this.receiver = null;
+    for (const reject of [...this.waiting]) reject(failure);
+  }
+
+  private guard<T>(start: (resolve: (value: T) => void, reject: (error: Error) => void) => void): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (this.failure) {
+        reject(this.failure);
+        return;
+      }
+      const fail = (error: Error) => {
+        this.waiting.delete(fail);
+        reject(error);
+      };
+      this.waiting.add(fail);
+      start((value) => {
+        this.waiting.delete(fail);
+        resolve(value);
+      }, fail);
+    });
+  }
+
+  /** Resolves once the message was written to the channel (back-pressure: one message at a time). */
+  send(message: unknown): Promise<void> {
+    return this.guard<void>((resolve, reject) => {
+      try {
+        this.child.send(message as Parameters<ChildProcess['send']>[0], (error) => {
+          if (error) reject(new ParserFailure('channel'));
+          else resolve();
+        });
+      } catch {
+        reject(new ParserFailure('channel'));
+      }
+    });
+  }
+
+  /**
+   * Wait for messages. `read` sees each one synchronously as it arrives: it
+   * returns a value to finish, `undefined` to keep waiting, or throws to
+   * reject (nothing of a refused message is retained).
+   */
+  receive<T>(read: (message: unknown) => T | undefined): Promise<T> {
+    return this.guard<T>((resolve, reject) => {
+      this.receiver = (message) => {
+        let value: T | undefined;
+        try {
+          value = read(message);
+        } catch (error) {
+          this.receiver = null;
+          reject(error as Error);
+          return;
+        }
+        if (value === undefined) return;
+        this.receiver = null;
+        resolve(value);
+      };
+    });
+  }
+}
+
+/** What a parser request reports while it runs; every callback is synchronous. */
+export interface ParserProbe {
+  /** D12 over the announced sizes, before any text is taken; throws to refuse the request. */
+  admit?(metadata: readonly PairMetadata[]): void;
+  /** Corrected bytes the request holds: its staged texts plus the parts received of the text in transfer. */
+  onHeld?(bytes: number): void;
+  /** One corrected text was taken completely. */
+  onTaken?(bytes: number): void;
+}
+
+/** Forwards one piece of a pair's html or stored text to the parser, in parts. */
+export type ParserSink = (field: 'html' | 'text', text: string) => Promise<void>;
+
+const SHA256_HEX = /^[a-f0-9]{64}$/;
+
+function hasExactKeys(value: object, keys: readonly string[]): boolean {
+  const own = Object.keys(value);
+  return own.length === keys.length && keys.every((key) => own.includes(key));
+}
+
+/**
+ * The `result` message of a request (protocol 2): one entry per sent key, in
+ * order; `current`, `diverged` and `unevaluable` carry nothing else; an
+ * `affected` entry carries its two digests and the size of its corrected
+ * text, and no text. Anything else is a protocol violation.
+ */
+function readMetadata(message: unknown, requestId: number, keys: readonly string[]): PairMetadata[] {
+  const answer = message as { type?: unknown; requestId?: unknown; results?: unknown } | null;
+  if (
+    !answer || answer.type !== 'result' || answer.requestId !== requestId
+    || !Array.isArray(answer.results) || answer.results.length !== keys.length
+  ) {
+    throw new RunInterrupted('parser_protocol');
+  }
+  const results = answer.results as PairMetadata[];
+  results.forEach((result, index) => {
+    let valid = false;
+    if (result && typeof result === 'object' && result.key === keys[index]) {
+      if (result.outcome === 'affected') {
+        const { correctedUnits: units, correctedBytes: bytes } = result;
+        valid = hasExactKeys(result, ['key', 'outcome', 'htmlSha256', 'textSha256', 'correctedUnits', 'correctedBytes'])
+          && SHA256_HEX.test(result.htmlSha256) && SHA256_HEX.test(result.textSha256)
+          && Number.isSafeInteger(units) && Number.isSafeInteger(bytes)
+          && units >= 0 && units <= bytes && bytes <= 3 * units;
+      } else {
+        valid = (result.outcome === 'current' || result.outcome === 'diverged' || result.outcome === 'unevaluable')
+          && hasExactKeys(result, ['key', 'outcome']);
+      }
+    }
+    if (!valid) throw new RunInterrupted('parser_protocol');
+  });
+  return results;
+}
+
+/**
+ * The job's side of the parser process (design B §4.1.2–§4.1.3): a fresh
+ * process must announce `ready` with its heap limit and classify the canary
+ * pair before any row is sent; one request at a time; a failed request
+ * discards the process, and the next request starts and proves a new one.
+ *
+ * A request sends its pairs in parts, then `classify`; the answer names
+ * sizes only. `probe.admit` decides D12 over those sizes, and only then is
+ * each corrected text taken, part by part, never beyond its announced size.
+ * The texts are returned together when the last one has ended: a request
+ * that fails at any point returns nothing.
  */
 export class BodyTextBackfillParser {
-  private worker: Worker | null = null;
+  private child: ParserChild | null = null;
+  /** The end of the latest child that was terminated; a replacement waits for it. */
+  private draining: Promise<void> = Promise.resolve();
   private healthy = false;
-  private waiter: Waiter | null = null;
   private protocolBroken = false;
   private nextRequestId = 1;
+  /** Parser processes this client started. */
+  starts = 0;
+  /** The heap limit the latest parser process announced, in MiB. */
+  heapLimitMib: number | null = null;
+
+  /** Process id of the parser this client holds right now (diagnostics and tests). */
+  get pid(): number | null {
+    return this.child?.pid ?? null;
+  }
 
   constructor(
     private readonly limits: BodyTextBackfillLimits,
     private readonly entry: URL = bodyTextBackfillParserEntry(),
   ) {}
 
-  /** Ends the worker and resolves once its thread (and its heap) is gone. */
+  /**
+   * Ends the parser process and resolves once it is gone (and its memory
+   * with it): for a child that never started, one that runs, one that has
+   * ended, and a second call alike. The client stays usable: the next
+   * request starts a new process unless the stop latch is set.
+   */
   async terminate(): Promise<void> {
-    const worker = this.worker;
-    this.worker = null;
-    this.healthy = false;
-    this.waiter?.reject(new ParserFailure('terminated'));
-    this.waiter = null;
-    if (worker) await worker.terminate().catch(() => undefined);
+    const child = this.child;
+    if (child) {
+      this.child = null;
+      this.healthy = false;
+      child.fail(new ParserFailure('terminated'));
+      child.kill();
+      this.draining = child.ended;
+    }
+    await this.draining;
   }
 
   /**
-   * The isolate bound this worker must actually run under. V8 sizes a worker
-   * heap as old + 1.5 × young; a process-wide `--max-old-space-size` (argv or
-   * NODE_OPTIONS) overrides `resourceLimits` and cannot be undone per worker,
-   * so the handshake refuses to start rather than parse under another bound.
+   * The bound this process must actually run under: V8 sizes the heap as
+   * old space + three semi-spaces. The parser's command line sets both, so
+   * another announced limit means the runtime did not honour it; the
+   * handshake then refuses to parse under an unknown bound.
    */
   private expectedHeapMb(): number {
-    return this.limits.parserOldGenerationMb + 1.5 * this.limits.parserYoungGenerationMb;
-  }
-
-  private spawn(): Worker {
-    const typescript = this.entry.protocol === 'file:' && this.entry.pathname.endsWith('.ts');
-    const worker = new Worker(this.entry, {
-      workerData: { marker: PARSER_WORKER_MARKER },
-      resourceLimits: {
-        maxOldGenerationSizeMb: this.limits.parserOldGenerationMb,
-        maxYoungGenerationSizeMb: this.limits.parserYoungGenerationMb,
-      },
-      // Source runs (tsx dev, vitest) load the TypeScript entry through tsx;
-      // the compiled entry next to the compiled job needs nothing.
-      ...(typescript ? { execArgv: ['--import', 'tsx'] } : {}),
-    });
-    worker.on('message', (message: unknown) => {
-      if (worker !== this.worker) return;
-      const waiter = this.waiter;
-      if (!waiter) {
-        this.protocolBroken = true;
-        return;
-      }
-      this.waiter = null;
-      waiter.resolve(message);
-    });
-    const fail = () => {
-      if (worker !== this.worker) return;
-      // Keep the reference: the next handshake (or stop) awaits its exit
-      // before anything else runs, so its heap is released first.
-      this.healthy = false;
-      const waiter = this.waiter;
-      this.waiter = null;
-      waiter?.reject(new ParserFailure('worker_failed'));
-    };
-    worker.on('messageerror', () => {
-      this.protocolBroken = true;
-      fail();
-    });
-    worker.on('error', fail);
-    worker.on('exit', fail);
-    return worker;
-  }
-
-  private next(timeoutMs: number): Promise<unknown> {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (this.waiter === waiter) this.waiter = null;
-        reject(new ParserFailure('timeout'));
-      }, timeoutMs);
-      const waiter: Waiter = {
-        resolve: (message) => { clearTimeout(timer); resolve(message); },
-        reject: (error) => { clearTimeout(timer); reject(error); },
-      };
-      this.waiter = waiter;
-    });
+    return this.limits.parserOldGenerationMb + 3 * this.limits.parserSemiSpaceMb;
   }
 
   private assertUsable(): void {
@@ -503,99 +731,247 @@ export class BodyTextBackfillParser {
     if (this.protocolBroken) throw new RunInterrupted('parser_protocol');
   }
 
-  /** Start a worker, wait for `ready`, then prove it with the canary pair. */
-  private async handshake(): Promise<void> {
-    // The previous worker's heap is released before a replacement exists.
+  /** A deadline fails the child: every wait on it rejects, also a send the child never reads. */
+  private arm(child: ParserChild, timeoutMs: number, reason: 'timeout' | 'transfer_timeout'): () => void {
+    const timer = setTimeout(() => {
+      child.fail(new ParserFailure(reason));
+      child.kill();
+    }, timeoutMs);
+    return () => { clearTimeout(timer); };
+  }
+
+  /** Start a process, wait for `ready`, then prove it with the canary pair. */
+  private async handshake(): Promise<ParserChild> {
+    // The previous process is gone before a replacement exists.
     await this.terminate();
     this.assertUsable();
+    let child: ParserChild;
     try {
-      this.worker = this.spawn();
+      const launch = parserLaunch(this.entry, this.limits, process.env);
+      child = new ParserChild(spawn(launch.command, launch.args, launch.options), () => { this.protocolBroken = true; });
     } catch {
       throw new RunInterrupted('parser_unavailable');
     }
+    this.child = child;
+    this.starts += 1;
+    let disarm = this.arm(child, this.limits.handshakeTimeoutMs, 'timeout');
     try {
-      const ready = await this.next(this.limits.handshakeTimeoutMs);
+      const { ready } = await child.receive((message) => ({ ready: message }));
+      disarm();
       this.assertUsable();
-      const announced = ready as { type?: unknown; heapSizeLimitMb?: unknown } | null;
-      if (announced?.type !== 'ready' || typeof announced.heapSizeLimitMb !== 'number') {
+      const announced = ready as { type?: unknown; protocol?: unknown; heapSizeLimitMb?: unknown } | null;
+      if (
+        announced?.type !== 'ready' || announced.protocol !== PARSER_PROTOCOL
+        || typeof announced.heapSizeLimitMb !== 'number'
+      ) {
         throw new RunInterrupted('parser_protocol');
       }
+      this.heapLimitMib = announced.heapSizeLimitMb;
       if (Math.abs(announced.heapSizeLimitMb - this.expectedHeapMb()) > PARSER_HEAP_TOLERANCE_MB) {
         throw new RunInterrupted('parser_heap_limit');
       }
+      disarm = this.arm(child, this.limits.handshakeTimeoutMs, 'timeout');
       const requestId = this.nextRequestId++;
-      this.worker!.postMessage({
-        type: 'classify', requestId, pairs: [{ key: 'canary', html: CANARY.html, text: CANARY.text }],
-      });
-      const answer = await this.next(this.limits.handshakeTimeoutMs);
+      const canary = { key: 'canary', html: CANARY.html, text: CANARY.text };
+      const [answer] = await this.settle(child, requestId, await this.sendPairs(child, requestId, [canary]), {});
       this.assertUsable();
-      const results = this.readResults(answer, requestId, ['canary']);
-      const canary = results[0];
       if (
-        canary?.outcome !== 'affected' || canary.corrected !== CANARY.corrected
-        || canary.htmlSha256 !== sha256Hex(CANARY.html) || canary.textSha256 !== sha256Hex(CANARY.text)
+        answer?.outcome !== 'affected' || answer.corrected !== CANARY.corrected
+        || answer.htmlSha256 !== sha256Hex(CANARY.html) || answer.textSha256 !== sha256Hex(CANARY.text)
       ) {
         throw new RunInterrupted('parser_unavailable');
       }
       this.healthy = true;
+      return child;
     } catch (error) {
       await this.terminate();
       if (stopLatched) throw new StopSignal();
       if (error instanceof RunInterrupted || error instanceof StopSignal) throw error;
       throw new RunInterrupted('parser_unavailable');
+    } finally {
+      disarm();
     }
   }
 
-  private readResults(message: unknown, requestId: number, keys: readonly string[]): PairResult[] {
-    const answer = message as { type?: unknown; requestId?: unknown; results?: unknown } | null;
-    if (
-      !answer || answer.type !== 'result' || answer.requestId !== requestId
-      || !Array.isArray(answer.results) || answer.results.length !== keys.length
-    ) {
-      throw new RunInterrupted('parser_protocol');
+  /** Send loaded pairs in parts (per pair its html, then its text); returns what `classify` announces. */
+  private async sendPairs(
+    child: ParserChild, requestId: number, pairs: readonly PairInput[],
+  ): Promise<{ key: string; htmlUnits: number; textUnits: number }[]> {
+    let index = 0;
+    for (const pair of pairs) {
+      for (const field of ['html', 'text'] as const) {
+        for (const data of textChunks(pair[field])) {
+          await child.send({ type: 'part', requestId, index, field, data });
+          index += 1;
+        }
+      }
     }
-    const results = answer.results as PairResult[];
-    results.forEach((result, index) => {
-      const valid = result && result.key === keys[index] && (
-        result.outcome === 'current' || result.outcome === 'diverged' || result.outcome === 'unevaluable'
-        || (result.outcome === 'affected' && typeof result.corrected === 'string'
-          && /^[a-f0-9]{64}$/.test(result.htmlSha256) && /^[a-f0-9]{64}$/.test(result.textSha256))
-      );
-      if (!valid) throw new RunInterrupted('parser_protocol');
-    });
-    return results;
+    return pairs.map((pair) => ({ key: pair.key, htmlUnits: pair.html.length, textUnits: pair.text.length }));
   }
 
   /**
-   * One request. `null` = the request failed (time limit, crash, memory
-   * limit) on a worker that had passed the canary; the worker is gone and
-   * the next request starts and proves a new one.
+   * One corrected text. The allowance is enforced on every part before the
+   * part is retained: the client never holds more of a text than its
+   * metadata announced (and D12 admitted), whatever the parser sends.
    */
-  async classify(pairs: PairInput[]): Promise<PairResult[] | null> {
-    this.assertUsable();
-    if (!this.healthy || !this.worker) await this.handshake();
-    const requestId = this.nextRequestId++;
-    const keys = pairs.map((pair) => pair.key);
-    const response = this.next(this.limits.requestTimeoutMs);
-    this.worker!.postMessage({ type: 'classify', requestId, pairs });
-    let message: unknown;
-    try {
-      message = await response;
-    } catch (error) {
-      await this.terminate();
-      if (stopLatched) throw new StopSignal();
-      if (this.protocolBroken) throw new RunInterrupted('parser_protocol');
-      if (error instanceof ParserFailure) return null;
-      throw error;
+  private async take(
+    child: ParserChild, requestId: number, entry: Extract<PairMetadata, { outcome: 'affected' }>,
+    onPart: (receivedBytes: number) => void,
+  ): Promise<string> {
+    const parts: string[] = [];
+    let units = 0;
+    let bytes = 0;
+    const [taken] = await Promise.all([
+      child.receive<{ text: string }>((message) => {
+        const part = message as {
+          type?: unknown; requestId?: unknown; key?: unknown; field?: unknown; index?: unknown; data?: unknown;
+        } | null;
+        if (!part || part.requestId !== requestId || part.key !== entry.key) throw new RunInterrupted('parser_protocol');
+        if (part.type === 'end') {
+          if (units !== entry.correctedUnits || bytes !== entry.correctedBytes) throw new RunInterrupted('parser_protocol');
+          return { text: parts.length === 1 ? parts[0]! : parts.join('') };
+        }
+        const data = part.data;
+        if (
+          part.type !== 'part' || part.field !== 'corrected' || part.index !== parts.length
+          || typeof data !== 'string' || data.length < 1 || data.length > PARSER_CHUNK_UNITS
+        ) {
+          throw new RunInterrupted('parser_protocol');
+        }
+        const partBytes = Buffer.byteLength(data, 'utf8');
+        if (units + data.length > entry.correctedUnits || bytes + partBytes > entry.correctedBytes) {
+          throw new RunInterrupted('parser_protocol');
+        }
+        parts.push(data);
+        units += data.length;
+        bytes += partBytes;
+        onPart(bytes);
+        return undefined;
+      }),
+      child.send({ type: 'take', requestId, key: entry.key }),
+    ]);
+    return taken.text;
+  }
+
+  /**
+   * `classify`, the metadata, D12 over it, then the takes in window order.
+   * The taken texts are staged here and returned only when the last one has
+   * ended, so a caller publishes a request as a whole or not at all.
+   */
+  private async settle(
+    child: ParserChild, requestId: number, pairs: { key: string; htmlUnits: number; textUnits: number }[],
+    probe: ParserProbe,
+  ): Promise<PairResult[]> {
+    const [answer] = await Promise.all([
+      child.receive((message) => ({ message })),
+      child.send({ type: 'classify', requestId, pairs }),
+    ]);
+    const metadata = readMetadata(answer.message, requestId, pairs.map((pair) => pair.key));
+    // Before any take: a refused request never transfers a text.
+    probe.admit?.(metadata);
+    const results: PairResult[] = [];
+    let staged = 0;
+    for (const entry of metadata) {
+      if (entry.outcome !== 'affected') {
+        results.push(entry);
+        continue;
+      }
+      const corrected = await this.take(child, requestId, entry, (received) => { probe.onHeld?.(staged + received); });
+      staged += entry.correctedBytes;
+      probe.onTaken?.(entry.correctedBytes);
+      results.push({
+        key: entry.key, outcome: 'affected', corrected, htmlSha256: entry.htmlSha256, textSha256: entry.textSha256,
+      });
     }
+    return results;
+  }
+
+  /** A request did not complete: the process is discarded first, then the failure is classified. */
+  private async discard(error: unknown): Promise<null> {
+    await this.terminate();
+    if (stopLatched) throw new StopSignal();
+    if (this.protocolBroken || error instanceof RunInterrupted) {
+      throw error instanceof RunInterrupted ? error : new RunInterrupted('parser_protocol');
+    }
+    if (error instanceof ParserFailure) return null;
+    // A refusal by `probe.admit`, or a failure of the caller's own transfer.
+    throw error;
+  }
+
+  /**
+   * One request of loaded pairs, under one deadline that covers the sends,
+   * the result and every take. `null` = the request failed (time limit,
+   * crash, memory limit, channel) on a process that had passed the canary;
+   * the process is gone and nothing of the request was returned.
+   */
+  async classify(pairs: PairInput[], probe: ParserProbe = {}): Promise<PairResult[] | null> {
     this.assertUsable();
-    return this.readResults(message, requestId, keys);
+    const child = this.healthy && this.child ? this.child : await this.handshake();
+    const requestId = this.nextRequestId++;
+    const disarm = this.arm(child, this.limits.requestTimeoutMs, 'timeout');
+    try {
+      const results = await this.settle(child, requestId, await this.sendPairs(child, requestId, pairs), probe);
+      this.assertUsable();
+      return results;
+    } catch (error) {
+      return await this.discard(error);
+    } finally {
+      disarm();
+    }
+  }
+
+  /**
+   * One pair that the caller forwards piece by piece through `transfer`'s
+   * sink (the pair is never held here). Two deadlines: the transfer deadline
+   * covers `transfer` itself; its expiry returns `'transfer_expired'`, which
+   * says nothing about the pair. The request deadline then runs from
+   * `classify`. Whatever `transfer` throws is rethrown once the process is
+   * discarded.
+   */
+  async classifyStreamed(
+    key: string, transfer: (sink: ParserSink) => Promise<void>, probe: ParserProbe = {},
+  ): Promise<PairResult[] | null | 'transfer_expired'> {
+    this.assertUsable();
+    const child = this.healthy && this.child ? this.child : await this.handshake();
+    const requestId = this.nextRequestId++;
+    const units = { html: 0, text: 0 };
+    let index = 0;
+    let disarm = this.arm(child, this.limits.transactionTimeoutMs, 'transfer_timeout');
+    try {
+      await transfer(async (field, text) => {
+        for (const data of textChunks(text)) {
+          await child.send({ type: 'part', requestId, index, field, data });
+          index += 1;
+          units[field] += data.length;
+        }
+      });
+      disarm();
+      disarm = this.arm(child, this.limits.requestTimeoutMs, 'timeout');
+      const results = await this.settle(child, requestId, [{ key, htmlUnits: units.html, textUnits: units.text }], probe);
+      this.assertUsable();
+      return results;
+    } catch (error) {
+      if (error instanceof ParserFailure && error.reason === 'transfer_timeout') {
+        await this.terminate();
+        if (stopLatched) throw new StopSignal();
+        return 'transfer_expired';
+      }
+      return await this.discard(error);
+    } finally {
+      disarm();
+    }
   }
 }
 
 // ─── Transactions ────────────────────────────────────────────────────────────
 
 type TxMode = 'read_committed' | 'snapshot_read_only' | 'read_only';
+
+interface RunMemory {
+  parentHeap: NonNullable<BodyTextBackfillSummary['parentHeap']>;
+  parser: NonNullable<BodyTextBackfillSummary['parser']>;
+  held: NonNullable<BodyTextBackfillSummary['held']>;
+}
 
 interface RunContext {
   runId: string;
@@ -608,6 +984,22 @@ interface RunContext {
   parser: BodyTextBackfillParser;
   counts: Counts;
   bytesLoaded: number;
+  heap: HeapReader;
+  memory: RunMemory;
+}
+
+/** Record the backend's used heap at a point where the job holds the most. */
+function sampleHeap(ctx: RunContext): void {
+  const used = ctx.heap().used_heap_size / MIB;
+  const heap = ctx.memory.parentHeap;
+  if (heap.peakUsedMib === null || used > heap.peakUsedMib) heap.peakUsedMib = Math.round(used);
+}
+
+/** Record the corrected bytes the backend holds right now (A, staged texts, parts in transfer). */
+function noteHeld(ctx: RunContext, bytes: number): void {
+  const held = ctx.memory.held;
+  if (bytes > held.maxCorrectedBytes) held.maxCorrectedBytes = bytes;
+  sampleHeap(ctx);
 }
 
 function assertInteger(value: number): number {
@@ -852,6 +1244,7 @@ async function fencedTransaction(
 /** Between statements and parser requests: stop latch, then the lease heartbeat. */
 async function tick(ctx: RunContext): Promise<void> {
   if (stopLatched) throw new StopSignal();
+  sampleHeap(ctx);
   // Eligibility uses a monotonic clock; the lease itself is judged on the database clock.
   if (performance.now() - ctx.lastStateWriteAt < ctx.limits.heartbeatMs) return;
   try {
@@ -1003,25 +1396,52 @@ class OwnerScan {
     return this.opened.pageId;
   }
 
-  /** D12 is checked as A grows; exceeding it ends the scan. */
-  private admit(affected: Affected): void {
-    this.affected.push(affected);
-    this.correctedBytes += affected.correctedBytes;
-    if (
-      this.affected.length > this.ctx.limits.maxAffectedCopies
-      || this.correctedBytes > this.ctx.limits.maxCorrectedBytes
-    ) {
-      throw new OwnerUnresolved('page_too_large');
+  /**
+   * D12, decided over a request's announced sizes before any of its texts is
+   * taken: with A as it stands, each affected entry in window order counts
+   * one copy and its corrected bytes, and the first one that crosses a limit
+   * refuses the page. The detail counts the refused copy, as the limit does.
+   */
+  private reserve(metadata: readonly PairMetadata[]): void {
+    let copies = this.affected.length;
+    let bytes = this.correctedBytes;
+    for (const entry of metadata) {
+      if (entry.outcome !== 'affected') continue;
+      copies += 1;
+      bytes += entry.correctedBytes;
+      if (copies > this.ctx.limits.maxAffectedCopies || bytes > this.ctx.limits.maxCorrectedBytes) {
+        const refusal = new OwnerUnresolved('page_too_large');
+        refusal.detail = { affectedCopies: copies, correctedBytes: bytes };
+        throw refusal;
+      }
     }
   }
 
-  private isLarge(pair: PendingPair): boolean {
-    return pair.htmlBytes > this.ctx.limits.largeColumnBytes || pair.textBytes > this.ctx.limits.largeColumnBytes;
+  /** What every parser request of this owner reports: D12 first, then the bytes it holds. */
+  private readonly probe: ParserProbe = {
+    admit: (metadata) => { this.reserve(metadata); },
+    onHeld: (bytes) => { noteHeld(this.ctx, this.correctedBytes + bytes); },
+    onTaken: (bytes) => {
+      const held = this.ctx.memory.held;
+      if (bytes > held.largestTextTakenBytes) held.largestTextTakenBytes = bytes;
+    },
+  };
+
+  /**
+   * A pair with a column above the large bound is parsed alone and streamed
+   * to the parser, never loaded here. So is a pair above the statement
+   * budget: no pair reaches the parser from more than one statement outside
+   * one snapshot.
+   */
+  private isStreamed(pair: PendingPair): boolean {
+    const { largeColumnBytes, statementBytes } = this.ctx.limits;
+    return pair.htmlBytes > largeColumnBytes || pair.textBytes > largeColumnBytes
+      || pair.htmlBytes + pair.textBytes > statementBytes;
   }
 
   async enqueue(pair: PendingPair): Promise<void> {
-    if (this.isLarge(pair)) {
-      await this.classifyWindow([pair], true);
+    if (this.isStreamed(pair)) {
+      await this.classifyStreamed(pair);
       return;
     }
     const bytes = pair.htmlBytes + pair.textBytes;
@@ -1034,49 +1454,38 @@ class OwnerScan {
     if (this.queue.length === 0) return;
     const window = this.queue.splice(0, this.queue.length);
     this.queuedBytes = 0;
-    await this.classifyWindow(window, false);
+    await this.classifyWindow(window);
   }
 
   private async statement(kind: string, bytes: number): Promise<void> {
     await this.ctx.hooks.onStatement?.({ kind, ownerId: this.ownerId, bytes });
   }
 
-  /** Load the bodies of `pairs` under their SQL contract; a pair that no longer matches makes the owner `changed`. */
+  /**
+   * Load the bodies of an ordinary window under their SQL contract, each
+   * pair by one statement; a pair that no longer matches makes the owner
+   * `changed`.
+   */
   private async load(pairs: PendingPair[]): Promise<PairInput[]> {
     const loaded = new Map<string, PairInput>();
-    const pagePairs = pairs.filter((pair) => pair.ref.kind === 'page');
+    for (const pair of pairs) {
+      if (pair.ref.kind !== 'page') continue;
+      const column = PAGE_COLUMNS[pair.ref.column];
+      await this.statement('load_page', pair.htmlBytes + pair.textBytes);
+      const rows = await observe<{ html: string | null; text: string | null }>(this.ctx, 'read_only',
+        `SELECT ${column.html} AS html, ${column.text} AS text
+           FROM pages
+          WHERE id = $1 AND baseline_id IS NULL
+            AND octet_length(${column.html}) = $2 AND octet_length(${column.text}) = $3
+            AND $2 <= $4 AND $3 <= $4`,
+        [this.ownerId, pair.htmlBytes, pair.textBytes, this.ctx.limits.ceilingBytes]);
+      const row = rows[0];
+      if (!row) throw new OwnerUnresolved('changed');
+      loaded.set(pair.key, { key: pair.key, html: row.html ?? '', text: row.text ?? '' });
+    }
     const versionPairs = pairs.filter((pair) => pair.ref.kind === 'version');
-    for (const pair of pagePairs) {
-      const column = PAGE_COLUMNS[pageColumn(pair.ref)];
-      const parts: ('html' | 'text')[][] = pair.htmlBytes + pair.textBytes <= this.ctx.limits.statementBytes
-        ? [['html', 'text']]
-        : [['html'], ['text']];
-      const input: PairInput = { key: pair.key, html: '', text: '' };
-      for (const part of parts) {
-        await this.statement('load_page', part.reduce((sum, p) => sum + (p === 'html' ? pair.htmlBytes : pair.textBytes), 0));
-        const rows = await observe<{ html: string | null; text: string | null }>(this.ctx, 'read_only',
-          `SELECT ${part.includes('html') ? column.html : 'NULL::text'} AS html,
-                  ${part.includes('text') ? column.text : 'NULL::text'} AS text
-             FROM pages
-            WHERE id = $1 AND baseline_id IS NULL
-              AND octet_length(${column.html}) = $2 AND octet_length(${column.text}) = $3
-              AND $2 <= $4 AND $3 <= $4`,
-          [this.ownerId, pair.htmlBytes, pair.textBytes, this.ctx.limits.ceilingBytes]);
-        const row = rows[0];
-        if (!row) throw new OwnerUnresolved('changed');
-        if (part.includes('html')) input.html = row.html ?? '';
-        if (part.includes('text')) input.text = row.text ?? '';
-      }
-      loaded.set(pair.key, input);
-    }
-    const singles = versionPairs.filter((pair) => pair.htmlBytes + pair.textBytes > this.ctx.limits.statementBytes);
-    const batched = versionPairs.filter((pair) => pair.htmlBytes + pair.textBytes <= this.ctx.limits.statementBytes);
-    for (const group of budgeted(batched, (pair) => pair.htmlBytes + pair.textBytes, this.ctx.limits.statementBytes)) {
-      await this.loadVersions(group, ['html', 'text'], loaded);
-    }
-    for (const pair of singles) {
-      await this.loadVersions([pair], ['html'], loaded);
-      await this.loadVersions([pair], ['text'], loaded);
+    for (const group of budgeted(versionPairs, (pair) => pair.htmlBytes + pair.textBytes, this.ctx.limits.statementBytes)) {
+      await this.loadVersions(group, loaded);
     }
     return pairs.map((pair) => {
       const input = loaded.get(pair.key);
@@ -1085,14 +1494,11 @@ class OwnerScan {
     });
   }
 
-  private async loadVersions(group: PendingPair[], parts: ('html' | 'text')[], loaded: Map<string, PairInput>): Promise<void> {
-    await this.statement('load_versions', group.reduce((sum, pair) => sum
-      + (parts.includes('html') ? pair.htmlBytes : 0) + (parts.includes('text') ? pair.textBytes : 0), 0));
+  private async loadVersions(group: PendingPair[], loaded: Map<string, PairInput>): Promise<void> {
+    await this.statement('load_versions', group.reduce((sum, pair) => sum + pair.htmlBytes + pair.textBytes, 0));
     const ids = group.map((pair) => versionId(pair.ref));
     const rows = await observe<{ id: string; html: string | null; text: string | null }>(this.ctx, 'read_only',
-      `SELECT pv.id::text AS id,
-              ${parts.includes('html') ? 'pv.body_html' : 'NULL::text'} AS html,
-              ${parts.includes('text') ? 'pv.body_text' : 'NULL::text'} AS text
+      `SELECT pv.id::text AS id, pv.body_html AS html, pv.body_text AS text
          FROM unnest($1::uuid[], $2::bigint[], $3::bigint[]) AS e(id, hl, tl)
          JOIN page_versions pv ON pv.id = e.id
         WHERE pv.page_id = $4
@@ -1104,38 +1510,141 @@ class OwnerScan {
     if (rows.length !== group.length) throw new OwnerUnresolved('changed');
     for (const row of rows) {
       const key = `v:${row.id}`;
-      const input = loaded.get(key) ?? { key, html: '', text: '' };
-      if (parts.includes('html')) input.html = row.html ?? '';
-      if (parts.includes('text')) input.text = row.text ?? '';
-      loaded.set(key, input);
+      loaded.set(key, { key, html: row.html ?? '', text: row.text ?? '' });
     }
   }
 
-  private async classifyWindow(window: PendingPair[], large: boolean): Promise<void> {
-    const inputs = await this.load(window);
-    for (const pair of window) {
-      this.ctx.bytesLoaded += pair.htmlBytes + pair.textBytes;
-      this.ctx.hooks.onLoad?.({ ownerId: this.ownerId, key: pair.key, htmlBytes: pair.htmlBytes, textBytes: pair.textBytes });
+  /**
+   * Forward one pair to the parser in slices, html then text, without ever
+   * holding a column here. Every slice statement runs on one connection in
+   * one `REPEATABLE READ READ ONLY` transaction, so the parser classifies
+   * one committed version of the row, complete (a snapshot takes no row lock
+   * and delays no writer). Each statement repeats the row predicates of an
+   * ordinary load; a row that does not match makes the owner `changed`. No
+   * slice is kept after it was sent.
+   */
+  private async stream(pair: PendingPair, sink: ParserSink): Promise<void> {
+    const { limits } = this.ctx;
+    /** The slice statement of one column; its last two parameters are the position and the length. */
+    const sliceOf = (field: 'html' | 'text'): { kind: string; sql: string; params: unknown[] } => {
+      if (pair.ref.kind === 'page') {
+        const column = PAGE_COLUMNS[pair.ref.column];
+        return {
+          kind: 'stream_page',
+          sql: `SELECT substr(${column[field]}, $5, $6) AS slice
+                  FROM pages
+                 WHERE id = $1 AND baseline_id IS NULL
+                   AND octet_length(${column.html}) = $2 AND octet_length(${column.text}) = $3
+                   AND $2 <= $4 AND $3 <= $4`,
+          params: [this.ownerId, pair.htmlBytes, pair.textBytes, limits.ceilingBytes],
+        };
+      }
+      return {
+        kind: 'stream_version',
+        sql: `SELECT substr(pv.body_${field}, $6, $7) AS slice
+                FROM page_versions pv
+               WHERE pv.id = $1::uuid AND pv.page_id = $5
+                 AND octet_length(pv.body_html) = $2 AND octet_length(pv.body_text) = $3
+                 AND $2 <= $4 AND $3 <= $4
+                 AND NOT EXISTS (SELECT 1 FROM page_baselines b WHERE b.version_snapshot_id = pv.id)`,
+        params: [pair.ref.id, pair.htmlBytes, pair.textBytes, limits.ceilingBytes, this.ownerId],
+      };
+    };
+    try {
+      await withClient(async (client) => {
+        await beginTx(client, 'snapshot_read_only', limits, this.ctx.pgVersion);
+        try {
+          for (const field of ['html', 'text'] as const) {
+            const { kind, sql, params } = sliceOf(field);
+            const columnBytes = field === 'html' ? pair.htmlBytes : pair.textBytes;
+            let from = 1;
+            for (let read = 0; read < columnBytes; from += limits.streamSliceChars) {
+              // A slice statement detoasts its column: it is reported with the column's bytes.
+              await this.statement(kind, columnBytes);
+              const slice = (await client.query<{ slice: string | null }>(
+                sql, [...params, from, limits.streamSliceChars],
+              )).rows[0]?.slice;
+              if (!slice) throw new OwnerUnresolved('changed');
+              const bytes = Buffer.byteLength(slice, 'utf8');
+              read += bytes;
+              if (read > columnBytes) throw new OwnerUnresolved('changed');
+              await this.ctx.hooks.onStreamSlice?.({
+                ownerId: this.ownerId, key: pair.key, field, from, units: slice.length, bytes,
+              });
+              await sink(field, slice);
+            }
+          }
+          await client.query('COMMIT');
+        } catch (error) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          throw error;
+        }
+      }, assertNotStopped);
+    } catch (error) {
+      if (
+        error instanceof OwnerUnresolved || error instanceof StopSignal || error instanceof RunInterrupted
+        || error instanceof ParserFailure
+      ) throw error;
+      // The transfer commits nothing: a deadline, a lock wait or a lost
+      // connection leaves the owner for a later attempt.
+      if (isBusyState(sqlState(error)) || isConnectionError(error)) throw new OwnerUnresolved('busy');
+      throw error;
     }
+  }
+
+  /** A pair was handed to the parser: counted once, never for a failed transfer or a repeated request. */
+  private loaded(pair: PendingPair): void {
+    this.ctx.bytesLoaded += pair.htmlBytes + pair.textBytes;
+    this.ctx.hooks.onLoad?.({ ownerId: this.ownerId, key: pair.key, htmlBytes: pair.htmlBytes, textBytes: pair.textBytes });
+  }
+
+  /**
+   * One streamed pair, alone and never repeated. The heartbeat is checked
+   * before the snapshot, never inside it. A transfer that does not complete
+   * in time says nothing about the copy: the owner is `busy`. A request that
+   * fails once the pair is with the parser makes the copy `unevaluable`.
+   */
+  private async classifyStreamed(pair: PendingPair): Promise<void> {
+    await tick(this.ctx);
+    await this.ctx.hooks.beforeParserRequest?.(this.ownerId, [pair.key]);
+    const held = this.ctx.memory.held;
+    held.largeTransfers += 1;
+    if (this.correctedBytes > held.maxCorrectedBytesAtLargeTransfer) {
+      held.maxCorrectedBytesAtLargeTransfer = this.correctedBytes;
+    }
+    const results = await this.ctx.parser.classifyStreamed(pair.key, async (sink) => {
+      await this.stream(pair, sink);
+      this.loaded(pair);
+    }, this.probe);
+    if (results === 'transfer_expired') throw new OwnerUnresolved('busy');
+    if (results) this.publish([pair], results);
+    else this.unevaluable(pair);
+  }
+
+  private async classifyWindow(window: PendingPair[]): Promise<void> {
+    const inputs = await this.load(window);
+    for (const pair of window) this.loaded(pair);
     await tick(this.ctx);
     await this.ctx.hooks.beforeParserRequest?.(this.ownerId, window.map((pair) => pair.key));
-    const results = await this.ctx.parser.classify(inputs);
+    const results = await this.ctx.parser.classify(inputs, this.probe);
     if (results) {
-      this.record(window, results);
+      this.publish(window, results);
       return;
     }
-    if (large || window.length === 1) {
+    // The failed request published nothing: A, the counters and the residual
+    // lines are as they were before the window.
+    if (window.length === 1) {
       this.unevaluable(window[0]!);
       return;
     }
-    // Retry the same pairs one per request; a pair that fails alone on a
-    // healthy worker is unevaluable.
+    // Request the same pairs again, each as a request of its own; a pair
+    // that fails alone on a healthy parser is unevaluable.
     for (let index = 0; index < window.length; index += 1) {
       const pair = window[index]!;
       await tick(this.ctx);
       await this.ctx.hooks.beforeParserRequest?.(this.ownerId, [pair.key]);
-      const single = await this.ctx.parser.classify([inputs[index]!]);
-      if (single) this.record([pair], single);
+      const single = await this.ctx.parser.classify([inputs[index]!], this.probe);
+      if (single) this.publish([pair], single);
       else this.unevaluable(pair);
     }
   }
@@ -1145,21 +1654,29 @@ class OwnerScan {
     logResidual(this.ctx, this.ownerId, 'observation', 'unevaluable', describeCopy(pair));
   }
 
-  private record(window: PendingPair[], results: PairResult[]): void {
+  /**
+   * A completed request is published in one synchronous step, in window
+   * order: members and bytes into A, the other outcomes into the counters,
+   * the `unevaluable` lines. `reserve` admitted exactly these texts.
+   */
+  private publish(window: PendingPair[], results: PairResult[]): void {
     results.forEach((result, index) => {
       const pair = window[index]!;
       if (result.outcome === 'affected') {
-        this.admit({
+        const correctedBytes = Buffer.byteLength(result.corrected, 'utf8');
+        this.affected.push({
           key: pair.key, ref: pair.ref, htmlBytes: pair.htmlBytes, textBytes: pair.textBytes,
           htmlSha256: result.htmlSha256, textSha256: result.textSha256,
-          corrected: result.corrected, correctedBytes: Buffer.byteLength(result.corrected, 'utf8'),
+          corrected: result.corrected, correctedBytes,
         });
+        this.correctedBytes += correctedBytes;
       } else if (result.outcome === 'unevaluable') {
         this.unevaluable(pair);
       } else {
         count(this.counts, result.outcome);
       }
     });
+    noteHeld(this.ctx, this.correctedBytes);
   }
 
   /** Page columns: no_text → frozen → oversized → `&` flag → parser. */
@@ -1281,15 +1798,8 @@ async function observeOwner(ctx: RunContext, ownerId: number): Promise<Observati
   const opened = await open(ctx, ownerId);
   if (!opened) return null;
   const scan = new OwnerScan(ctx, opened);
-  try {
-    await scan.scanPage();
-    await scan.scanHistory();
-  } catch (error) {
-    if (error instanceof OwnerUnresolved && error.reason === 'page_too_large') {
-      error.detail = { affectedCopies: scan.affected.length, correctedBytes: scan.correctedBytes };
-    }
-    throw error;
-  }
+  await scan.scanPage();
+  await scan.scanHistory();
   await ctx.hooks.afterScan?.(ownerId, { affected: scan.affected.length });
   return { opened, affected: scan.affected, correctedBytes: scan.correctedBytes, counts: scan.counts };
 }
@@ -1601,16 +2111,29 @@ class CloseTransaction {
       }
     }
     const returned = new Set<string>();
-    for (const group of budgeted(this.versionMembers, (m) => m.correctedBytes, this.ctx.limits.statementBytes)) {
-      await this.statement('write_versions', group.reduce((sum, m) => sum + m.correctedBytes, 0));
-      const rows = (await this.client.query<{ id: string }>(
-        `UPDATE page_versions pv SET body_text = v.t
-           FROM unnest($1::uuid[], $2::text[]) AS v(id, t)
-          WHERE pv.id = v.id AND pv.page_id = $3
-          RETURNING pv.id::text AS id`,
-        [group.map((m) => versionId(m.ref)), group.map((m) => m.corrected), this.ownerId],
-      )).rows;
-      for (const row of rows) returned.add(row.id);
+    for (const budget of budgeted(this.versionMembers, (m) => m.correctedBytes, this.ctx.limits.statementBytes)) {
+      for (let start = 0; start < budget.length; start += WRITE_ROWS_MAX) {
+        const group = budget.slice(start, start + WRITE_ROWS_MAX);
+        await this.statement('write_versions', group.reduce((sum, m) => sum + m.correctedBytes, 0));
+        // One plain parameter per text, never an array of texts: the driver
+        // builds an array parameter as one escaped literal in the heap, and
+        // its size depends on the text (every `"` and `\` is escaped), so no
+        // heap rule could bound that statement.
+        const params: unknown[] = [];
+        const values = group.map((member) => {
+          params.push(versionId(member.ref), member.corrected);
+          return `($${params.length - 1}::uuid, $${params.length}::text)`;
+        });
+        params.push(this.ownerId);
+        const rows = (await this.client.query<{ id: string }>(
+          `UPDATE page_versions pv SET body_text = v.t
+             FROM (VALUES ${values.join(', ')}) AS v(id, t)
+            WHERE pv.id = v.id AND pv.page_id = $${params.length}
+            RETURNING pv.id::text AS id`,
+          params,
+        )).rows;
+        for (const row of rows) returned.add(row.id);
+      }
     }
     if (returned.size !== this.versionMembers.length
       || this.versionMembers.some((m) => !returned.has(versionId(m.ref)))) {
@@ -1771,10 +2294,16 @@ function mapAdmissionRefusal(error: PageWriteError): OwnerUnresolved | RunInterr
  * `runtime_quiescing` refusal is thrown before a client is opened. Lock
  * order: epoch → hierarchy → lifecycle (admission) → state row → page row →
  * version rows.
+ *
+ * Before a close that holds more corrected text than one ordinary window,
+ * the parser process is released: an idle healthy parser keeps hundreds of
+ * MiB resident, and the write adds driver buffers on top of the texts held
+ * here. The next parser request starts and proves a fresh process.
  */
 async function closeOwner(ctx: RunContext, observation: Observation): Promise<void> {
   const ownerId = observation.opened.pageId;
   await tick(ctx);
+  if (observation.correctedBytes > ctx.limits.windowBytes) await ctx.parser.terminate();
   let result: FencedResult;
   let decided: { decision: Decision; evidence: Record<string, unknown> } | undefined;
   try {
@@ -1894,10 +2423,27 @@ async function ensureStateRow(limits: BodyTextBackfillLimits): Promise<void> {
  * flight: our run id at the attempted `seq` → claimed; the previously locked
  * owner and `seq` still there → not committed; anything else → another runner
  * holds it. The row's absence is never read as "not committed".
+ *
+ * A claim that would write first checks the backend's free V8 heap
+ * (`parent_heap_limit`): the backend holds an owner's corrected texts
+ * itself, and one that cannot would die on the same owner at every restart.
+ * The refusal rolls back, so nothing is claimed. A precondition, not a
+ * guarantee: other requests allocate after it.
  */
-async function claim(runId: string, restart: boolean, limits: BodyTextBackfillLimits, hooks: BodyTextBackfillHooks): Promise<Claim> {
+async function claim(
+  runId: string, restart: boolean, limits: BodyTextBackfillLimits, hooks: BodyTextBackfillHooks,
+  heap: HeapReader, memory: RunMemory,
+): Promise<Claim> {
   const attempted: { value?: { next: BodyTextBackfillState; previous: { owner: string | null; seq: number }; fresh: boolean } } = {};
   let acknowledgmentLost = false;
+  const assertFreeHeap = () => {
+    const { heap_size_limit: limit, used_heap_size: used } = heap();
+    memory.parentHeap.usedAtClaimMib = Math.round(used / MIB);
+    memory.parentHeap.peakUsedMib = memory.parentHeap.usedAtClaimMib;
+    if (limit - used < BODY_TEXT_BACKFILL_NEEDED_FREE_HEAP_MIB * MIB) {
+      throw new BodyTextBackfillError('parent_heap_limit', 'claim', null);
+    }
+  };
   try {
     return await withClient(async (client, broken) => {
       try {
@@ -1919,6 +2465,7 @@ async function claim(runId: string, restart: boolean, limits: BodyTextBackfillLi
         }
         const owed = due(doc, now) && !scanUnfinished;
         if (restart || owed || doc.status === 'new') {
+          assertFreeHeap();
           const highWater = (await client.query<{ max: number | null }>('SELECT max(id) AS max FROM pages')).rows[0]?.max ?? 0;
           fresh = true;
           next = {
@@ -1936,6 +2483,7 @@ async function claim(runId: string, restart: boolean, limits: BodyTextBackfillLi
           await client.query('ROLLBACK');
           return { kind: doc.status === 'done' ? 'already_completed' : 'waiting', doc };
         } else {
+          assertFreeHeap();
           next = { ...doc, status: 'running', owner: runId, seq: doc.seq + 1 };
         }
         attempted.value = { next, previous: { owner: doc.owner, seq: doc.seq }, fresh };
@@ -2126,9 +2674,19 @@ async function execute(options: BodyTextBackfillOptions): Promise<BodyTextBackfi
   const hooks = options.hooks ?? {};
   const runId = randomUUID();
   const restart = options.restart === true;
+  const heap = options.heapStatistics ?? getHeapStatistics;
+  const memory: RunMemory = {
+    parentHeap: {
+      limitMib: Math.round(heap().heap_size_limit / MIB), usedAtClaimMib: null, peakUsedMib: null,
+      neededFreeMib: BODY_TEXT_BACKFILL_NEEDED_FREE_HEAP_MIB,
+    },
+    parser: { starts: 0, heapLimitMib: null },
+    held: { maxCorrectedBytes: 0, maxCorrectedBytesAtLargeTransfer: 0, largeTransfers: 0, largestTextTakenBytes: 0 },
+  };
   const empty = (outcome: BodyTextBackfillOutcome, doc: BodyTextBackfillState | null, interruptCode?: string): BodyTextBackfillSummary => ({
     outcome, runId, pass: doc?.pass ?? 0, phase: doc?.phase ?? 'scan', counts: {}, bytesLoaded: 0,
     ...(interruptCode ? { interruptCode } : {}),
+    ...memory,
   });
   let claimed: Claim;
   try {
@@ -2138,9 +2696,13 @@ async function execute(options: BodyTextBackfillOptions): Promise<BodyTextBackfi
     const fast = restart ? { kind: 'absent' as const } : await nothingDue(limits);
     if (fast && fast.kind !== 'absent') return empty(fast.kind, fast.doc);
     if (fast) await ensureStateRow(limits);
-    claimed = await claim(runId, restart, limits, hooks);
+    claimed = await claim(runId, restart, limits, hooks, heap, memory);
   } catch (error) {
-    if (error instanceof BodyTextBackfillError) throw error;
+    if (error instanceof BodyTextBackfillError) {
+      // The heap figures of a refused claim belong on its terminal line.
+      if (error.code === 'parent_heap_limit') error.summary = empty('interrupted', null, error.code);
+      throw error;
+    }
     const code = bootstrapCode(error);
     if (code === 'claim_failed') throw new BodyTextBackfillError(code, 'claim', null);
     return empty('interrupted', null, code);
@@ -2152,7 +2714,7 @@ async function execute(options: BodyTextBackfillOptions): Promise<BodyTextBackfi
   activeParser = parser;
   const ctx: RunContext = {
     runId, seq: claimed.doc.seq, doc: claimed.doc, limits, hooks, pgVersion: serverVersion ?? 0,
-    lastStateWriteAt: performance.now(), parser, counts: {}, bytesLoaded: 0,
+    lastStateWriteAt: performance.now(), parser, counts: {}, bytesLoaded: 0, heap, memory,
   };
   let finished = false;
   let interruptCode: string | undefined;
@@ -2201,10 +2763,14 @@ async function execute(options: BodyTextBackfillOptions): Promise<BodyTextBackfi
       }
     }
   }
+  memory.parser = {
+    starts: parser.starts, heapLimitMib: parser.heapLimitMib === null ? null : Math.round(parser.heapLimitMib),
+  };
   const summary: BodyTextBackfillSummary = {
     outcome: interruptCode ? 'interrupted' : outcomeOf(releasedDoc),
     runId, pass: releasedDoc.pass, phase: releasedDoc.phase, counts: ctx.counts, bytesLoaded: ctx.bytesLoaded,
     ...(interruptCode ? { interruptCode } : {}),
+    ...memory,
   };
   if (failure) {
     failure.summary = summary;
@@ -2269,9 +2835,10 @@ export function armBodyTextBackfill(): void {
 }
 
 /**
- * Latch, clear legacy timers, terminate the parser worker (not restarted) and
- * await the in-flight run. Called by `stopQueueWorkers()` in both modes
- * before workers or the pool close.
+ * Latch, clear legacy timers, terminate the parser process (not restarted;
+ * awaited until it is gone, also when it never started) and await the
+ * in-flight run. Called by `stopQueueWorkers()` in both modes before workers
+ * or the pool close.
  */
 export async function stopBodyTextBackfill(): Promise<void> {
   stopLatched = true;

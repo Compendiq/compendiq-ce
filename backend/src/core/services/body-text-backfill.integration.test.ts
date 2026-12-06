@@ -6,14 +6,16 @@
  * the acceptance bullet (AC1–AC11, numbered as in the issue body) or the
  * maintainer decision (D1–D13) they prove.
  */
+import type { ChildProcess } from 'node:child_process';
+import type * as ChildProcessModule from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createConnection, createServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { Worker } from 'node:worker_threads';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
 import sensible from '@fastify/sensible';
 import pg, { type PoolClient } from 'pg';
@@ -69,6 +71,109 @@ import { searchRoutes } from '../../routes/knowledge/search.js';
 
 const dbAvailable = await isDbAvailable();
 const redisAvailable = dbAvailable && await isRedisAvailable();
+
+// ─── Parser process seams (#2117) ────────────────────────────────────────────
+
+/** Runs synchronously with every `spawn` of the job, after the real spawn returned. */
+const spawned = vi.hoisted(() => ({ hook: null as ((child: ChildProcess) => void) | null }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof ChildProcessModule>();
+  return {
+    ...actual,
+    spawn: ((...args: Parameters<typeof actual.spawn>) => {
+      const child = actual.spawn(...args);
+      spawned.hook?.(child);
+      return child;
+    }) as typeof actual.spawn,
+  };
+});
+
+const backendDir = fileURLToPath(new URL('../../..', import.meta.url));
+const realParserUrl = new URL('./body-text-backfill-parser.ts', import.meta.url).href;
+const temporaryDirs: string[] = [];
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A fake parser entry: a plain ES module in a directory of its own (started without tsx). */
+function fakeEntry(source: string): URL {
+  const dir = mkdtempSync(join(tmpdir(), 'bt-parser-'));
+  temporaryDirs.push(dir);
+  const file = join(dir, 'entry.mjs');
+  writeFileSync(file, source);
+  return pathToFileURL(file);
+}
+
+interface InterceptingEntry {
+  url: URL;
+  /** The `take` messages for row texts the parser processes received, in order. */
+  takes(): string[];
+  /** True once the entry called `flag(name)`. */
+  flagged(name: string): boolean;
+  /** What `mode()` returns inside the entry from now on. */
+  setMode(mode: string): void;
+}
+
+/**
+ * A parser entry that is the real parser module behind two interceptors,
+ * which `body` may replace: `incoming(message)` returns false to swallow a
+ * message from the job; `outgoing(message)` returns the message to send, or
+ * null to swallow it (its send then never completes, so the parser stalls
+ * there). `request` counts the pairs, takes, parts and ends of the request in
+ * work. The parser process resolves `tsx` from the entry's own directory, so
+ * the entry lives below the backend's `node_modules`.
+ */
+function interceptingEntry(body: string): InterceptingEntry {
+  const base = join(backendDir, 'node_modules', '.cache', 'body-text-backfill-tests');
+  mkdirSync(base, { recursive: true });
+  const dir = mkdtempSync(join(base, 'entry-'));
+  temporaryDirs.push(dir);
+  writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
+  writeFileSync(join(dir, 'mode'), '');
+  writeFileSync(join(dir, 'takes'), '');
+  writeFileSync(join(dir, 'entry.ts'), `
+    import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+    const DIR = ${JSON.stringify(dir)};
+    const flag = (name: string) => writeFileSync(DIR + '/flag-' + name, '1');
+    const mode = () => readFileSync(DIR + '/mode', 'utf8');
+    const request = { pairs: 0, takes: 0, parts: 0, ends: 0 };
+    let incoming = (_message: any): boolean => true;
+    let outgoing = (message: any): any => message;
+    ${body}
+    const on = process.on.bind(process);
+    (process as any).on = (event: string, listener: (...args: any[]) => void) => on(event, event !== 'message'
+      ? listener
+      : (message: any) => {
+        if (message.type === 'classify') Object.assign(request, { pairs: message.pairs.length, takes: 0, parts: 0, ends: 0 });
+        if (message.type === 'take') {
+          request.takes += 1;
+          if (message.key !== 'canary') appendFileSync(DIR + '/takes', message.key + '\\n');
+        }
+        if (incoming(message)) listener(message);
+      });
+    const send = process.send!.bind(process) as (...args: any[]) => boolean;
+    (process as any).send = (message: any, ...rest: any[]) => {
+      const out = outgoing(message);
+      if (message.type === 'part') request.parts += 1;
+      if (message.type === 'end') request.ends += 1;
+      return out === null ? true : send(out, ...rest);
+    };
+    void flag; void mode;
+    await import(${JSON.stringify(realParserUrl)});
+  `);
+  return {
+    url: pathToFileURL(join(dir, 'entry.ts')),
+    takes: () => readFileSync(join(dir, 'takes'), 'utf8').split('\n').filter((key) => key !== ''),
+    flagged: (name) => existsSync(join(dir, `flag-${name}`)),
+    setMode: (mode) => { writeFileSync(join(dir, 'mode'), mode); },
+  };
+}
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -447,7 +552,9 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
   });
 
   afterEach(() => {
+    spawned.hook = null;
     vi.restoreAllMocks();
+    for (const dir of temporaryDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
   afterAll(async () => {
@@ -2218,36 +2325,34 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       expect(counts(summary)).toMatchObject({ repaired: 2 });
     });
 
-    describe('the run-owned parser worker', () => {
+    describe('the run-owned parser process (T1.18)', () => {
       /** About 1.6 MiB of html whose parse takes far longer than the scaled request limit. */
       const slowHtml = `<div>${'<span>&amp;lt;x&amp;gt;</span>'.repeat(50_000)}</div>`;
 
-      /** Wraps Worker#terminate to record when each terminated worker has exited. */
-      function recordExits(events: string[]) {
-        const original = Worker.prototype.terminate;
-        return vi.spyOn(Worker.prototype, 'terminate').mockImplementation(async function (this: Worker) {
-          const code = await original.call(this);
-          events.push('exited');
-          return code;
-        });
+      type SentMessage = { type: string; pairs?: { key: string }[] };
+
+      /**
+       * Observes every parser process the job starts: `exited` once one has
+       * ended (recorded before the job's own listener sees it), and every
+       * message the job sends to one.
+       */
+      function observeParsers(events: string[], onSend: (message: SentMessage) => void = () => undefined): void {
+        spawned.hook = (child) => {
+          child.once('exit', () => { events.push('exited'); });
+          const send = child.send.bind(child) as (...args: unknown[]) => boolean;
+          child.send = ((message: unknown, ...rest: unknown[]) => {
+            onSend(message as SentMessage);
+            return send(message, ...rest);
+          }) as typeof child.send;
+        };
       }
 
-      /** Records every message the parent posts to a real worker. */
-      function recordPosts(onPost: (message: { type: string; pairs?: { key: string }[] }) => void) {
-        const original = Worker.prototype.postMessage;
-        return vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (this: Worker, message: unknown, ...rest: unknown[]) {
-          onPost(message as { type: string; pairs?: { key: string }[] });
-          return (original as (...a: unknown[]) => void).call(this, message, ...rest);
-        });
-      }
-
-      it('stop during the handshake (before any row is posted) terminates the cold worker, returns after its exit; nothing recorded', async () => {
+      it('stop during the handshake (before any row is sent) terminates the cold parser, returns after it has ended; nothing recorded', async () => {
         const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
         await insertVersion(pageId, { version: 2, html: slowHtml, text: 'x' });
         const events: string[] = [];
-        recordExits(events);
         const rowRequests: string[][] = [];
-        recordPosts((message) => {
+        observeParsers(events, (message) => {
           if (message.type === 'classify' && message.pairs?.[0]?.key !== 'canary') rowRequests.push(message.pairs!.map((p) => p.key));
         });
         let stopped: Promise<number> | null = null;
@@ -2267,18 +2372,17 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         expect(await state()).toMatchObject({ cursor: 0, passTotals: {}, owner: null });
       });
 
-      it('stop after a healthy worker received the row request terminates it mid-parse and returns only after it exited; no owner checkpoint', async () => {
+      it('stop after a healthy parser received the row request terminates it mid-parse and returns only after it has ended; no owner checkpoint', async () => {
         const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
         await insertVersion(pageId, { version: 2, html: slowHtml, text: 'x' });
         const events: string[] = [];
-        recordExits(events);
         const posted: string[] = [];
         let stopped: Promise<number> | null = null;
-        recordPosts((message) => {
+        observeParsers(events, (message) => {
           if (message.type !== 'classify') return;
           const key = message.pairs?.[0]?.key ?? '';
           posted.push(key);
-          // The canary answered (the worker is healthy) and the row request is posted.
+          // The canary was answered (the parser is healthy) and the row request is sent.
           if (key !== 'canary' && !stopped) {
             setImmediate(() => { stopped = stopBodyTextBackfill().then(() => events.push('stop returned')); });
           }
@@ -2294,57 +2398,783 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         expect(await state()).toMatchObject({ cursor: 0, passTotals: {}, owner: null });
       });
 
-      it('a window over the request limit is retried one pair per request on replaced workers: the pair that never answers is unevaluable, the other repaired (controlled entry, 3 s limit)', async () => {
-        // A controlled worker entry: the real classifyPair behind the real
-        // protocol, except that a request holding the marker text is never
-        // answered. The deadline only has to expire against that request; the
-        // ordinary pair has seconds of headroom on a fresh worker.
+      it('a window over the request limit is requested again one pair per request on replaced parsers: the pair that never answers is unevaluable, the other repaired (controlled entry, 3 s limit)', async () => {
+        // A controlled entry: the real parser module, except that a request
+        // holding the marker text is never answered. The deadline only has to
+        // expire against that request; the ordinary pair has seconds of
+        // headroom on a fresh parser.
         const marker = 'zz-stall-1965';
-        const dir = await mkdtemp(join(tmpdir(), 'bt-entry-'));
-        const entry = join(dir, 'stalling-parser.ts');
-        // An ES module scope for the entry (top-level await under tsx).
-        await writeFile(join(dir, 'package.json'), '{"type":"module"}');
-        await writeFile(entry, `
-          import { parentPort, workerData } from 'node:worker_threads';
-          import { getHeapStatistics } from 'node:v8';
-          // Keep the real module's own message loop inert; this entry speaks the protocol.
-          (workerData as { marker: string }).marker = 'inert';
-          const { classifyPair } = await import(${JSON.stringify(new URL('./body-text-backfill-parser.ts', import.meta.url).href)});
-          const port = parentPort!;
-          port.on('message', (request: { requestId: number; pairs: { key: string; html: string; text: string }[] }) => {
-            if (request.pairs.some((pair) => pair.text === ${JSON.stringify(marker)})) return;
-            port.postMessage({ type: 'result', requestId: request.requestId,
-              results: request.pairs.map((pair) => ({ ...classifyPair(pair.html, pair.text), key: pair.key })) });
-          });
-          port.postMessage({ type: 'ready', heapSizeLimitMb: getHeapStatistics().heap_size_limit / 1048576 });
+        const entry = interceptingEntry(`
+          let stalled = false;
+          incoming = (message) => {
+            if (message.type === 'part' && message.data === ${JSON.stringify(marker)}) stalled = true;
+            return !(message.type === 'classify' && stalled);
+          };
         `);
-        try {
-          const good = preFix();
-          const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
-          const stalled = await insertVersion(pageId, { version: 2, html: '<p>&amp;lt;stall&amp;gt;</p>', text: marker });
-          const fast = await insertVersion(pageId, { version: 3, html: good.html, text: good.text });
-          const events: string[] = [];
-          recordExits(events);
-          const requests: string[][] = [];
-          const summary = await run({
-            limits: { requestTimeoutMs: 3_000 },
-            parserEntry: pathToFileURL(entry),
-            hooks: { beforeParserRequest: (_ownerId, keys) => { requests.push(keys); } },
-          });
-          const both = [`v:${fast}`, `v:${stalled}`].sort();
-          expect(requests).toHaveLength(3);
-          expect([...requests[0]!].sort()).toEqual(both);
-          expect(requests.slice(1).map((keys) => keys.length)).toEqual([1, 1]);
-          expect(requests.slice(1).flat().sort()).toEqual(both);
-          expect(counts(summary)).toMatchObject({ unevaluable: 1, repaired: 1 });
-          expect((await versionRow(fast))!.body_text).toBe(good.fixed);
-          expect((await versionRow(stalled))!.body_text).toBe(marker);
-          // The timed-out window's worker and the stalled pair's worker were replaced.
-          expect(events.filter((event) => event === 'exited').length).toBeGreaterThanOrEqual(2);
-        } finally {
-          await rm(dir, { recursive: true, force: true });
-        }
+        const good = preFix();
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const stalled = await insertVersion(pageId, { version: 2, html: '<p>&amp;lt;stall&amp;gt;</p>', text: marker });
+        const fast = await insertVersion(pageId, { version: 3, html: good.html, text: good.text });
+        const events: string[] = [];
+        observeParsers(events);
+        const requests: string[][] = [];
+        const summary = await run({
+          limits: { requestTimeoutMs: 3_000 },
+          parserEntry: entry.url,
+          hooks: { beforeParserRequest: (_ownerId, keys) => { requests.push(keys); } },
+        });
+        const both = [`v:${fast}`, `v:${stalled}`].sort();
+        expect(requests).toHaveLength(3);
+        expect([...requests[0]!].sort()).toEqual(both);
+        expect(requests.slice(1).map((keys) => keys.length)).toEqual([1, 1]);
+        expect(requests.slice(1).flat().sort()).toEqual(both);
+        expect(counts(summary)).toMatchObject({ unevaluable: 1, repaired: 1 });
+        expect((await versionRow(fast))!.body_text).toBe(good.fixed);
+        expect((await versionRow(stalled))!.body_text).toBe(marker);
+        // The timed-out window's parser and the stalled pair's parser were replaced.
+        expect(events.filter((event) => event === 'exited').length).toBeGreaterThanOrEqual(2);
+        // Each pair was handed over once: the repeated requests add nothing.
+        const loaded = Buffer.byteLength('<p>&amp;lt;stall&amp;gt;</p>') + Buffer.byteLength(marker)
+          + Buffer.byteLength(good.html) + Buffer.byteLength(good.text);
+        expect(summary.bytesLoaded).toBe(loaded);
       }, 60_000);
+    });
+
+    describe('parser process: release, free heap, streamed pairs, staged results (#2117)', () => {
+      const uuid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+      const bytes = (text: string): number => Buffer.byteLength(text, 'utf8');
+
+      /** An affected pair of `repeats` sentences: html 28 B, stored text 14 B and corrected text 20 B per sentence. */
+      function wordy(word: string, repeats: number): { html: string; text: string; fixed: string } {
+        return {
+          html: `<p>${`Use &amp;lt;${word}&amp;gt; here `.repeat(repeats)}</p>`,
+          text: Array.from({ length: repeats }, () => `Use <${word}> here`).join(' '),
+          fixed: Array.from({ length: repeats }, () => `Use &lt;${word}&gt; here`).join(' '),
+        };
+      }
+
+      /** A pair that is already current, of the given byte lengths (html padded by a comment). */
+      function currentPair(htmlBytes: number, textBytes: number): { html: string; text: string } {
+        const body = `<p>${'q'.repeat(textBytes - 4)} &amp; z</p>`;
+        return { html: `${body}<!--${'p'.repeat(htmlBytes - body.length - 7)}-->`, text: `${'q'.repeat(textBytes - 4)} & z` };
+      }
+
+      /** Scaled so that a streamed column spans several slices. */
+      const STREAMED: Partial<BodyTextBackfillLimits> = { ...SCALED, streamSliceChars: 4096 };
+      /** html 21 KiB (above the scaled large bound of 16 KiB) and stored text 11 KiB. */
+      const streamedPair = (word: string) => wordy(word, 760);
+
+      /** The open slice transactions of the job, as `pid:xact_start`. */
+      async function openStreams(): Promise<string[]> {
+        return (await query<{ tx: string }>(
+          `SELECT pid::text || ':' || xact_start::text AS tx FROM pg_stat_activity
+            WHERE datname = current_database() AND state = 'idle in transaction' AND query LIKE 'SELECT substr(%'`,
+        )).rows.map((row) => row.tx);
+      }
+
+      function residualLines(): Record<string, unknown>[] {
+        const lines: Record<string, unknown>[] = [];
+        vi.spyOn(logger, 'warn').mockImplementation(((fields: Record<string, unknown>, message?: string) => {
+          if (message === 'body_text backfill residual') lines.push(fields);
+        }) as never);
+        return lines;
+      }
+
+      it('T1.15: the parser is released before a close whose corrected text exceeds one (scaled) window, and the next owner is repaired by a fresh parser; at or below the window it is kept', async () => {
+        // Four copies of 10 KiB corrected text (40 KiB > the 32 KiB window); each pair is a request of its own.
+        const large = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const words = ['br', 'hr', 'em', 'tt'];
+        const ids: string[] = [];
+        for (const [index, word] of words.entries()) {
+          const pair = wordy(word, 500);
+          ids.push(await insertVersion(large, { version: index + 2, html: pair.html, text: pair.text }));
+        }
+        const later = await insertPage();
+        const pids: number[] = [];
+        spawned.hook = (child) => { pids.push(child.pid!); };
+        let aliveAtClose: boolean | null = null;
+        const summary = await run({
+          limits: SCALED,
+          hooks: { beforeAdmission: (ownerId) => { if (ownerId === large) aliveAtClose = alive(pids.at(-1)!); } },
+        });
+        expect(aliveAtClose).toBe(false);
+        expect(pids).toHaveLength(2);
+        expect(summary.parser).toEqual({ starts: 2, heapLimitMib: 304 });
+        expect(counts(summary)).toMatchObject({ repaired: 5, owners: 2 });
+        expect(summary.held!.maxCorrectedBytes).toBe(words.reduce((sum, word) => sum + bytes(wordy(word, 500).fixed), 0));
+        for (const [index, word] of words.entries()) expect((await versionRow(ids[index]!))!.body_text).toBe(wordy(word, 500).fixed);
+        expect((await pageRow(later)).body_text).toBe(preFix().fixed);
+
+        // Control: three copies (30 KiB) stay within the window, and one parser serves both owners.
+        await truncateAllTables();
+        const small = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        for (const [index, word] of words.slice(0, 3).entries()) {
+          const pair = wordy(word, 500);
+          await insertVersion(small, { version: index + 2, html: pair.html, text: pair.text });
+        }
+        await insertPage();
+        pids.length = 0;
+        const kept = await run({ limits: SCALED });
+        expect(counts(kept)).toMatchObject({ repaired: 4, owners: 2 });
+        expect(pids).toHaveLength(1);
+        expect(kept.parser!.starts).toBe(1);
+      }, 60_000);
+
+      it('T1.16: free heap below the need refuses the claim (parent_heap_limit) before anything is written: no state row → the neutral new document; an existing row → byte-identical; no parser starts', async () => {
+        const pageId = await insertPage();
+        const before = await pageRow(pageId);
+        // 223 MiB free: one below the need.
+        const low = () => ({ heap_size_limit: 300 * MIB, used_heap_size: 77 * MIB });
+        const terminal: Record<string, unknown>[] = [];
+        vi.spyOn(logger, 'error').mockImplementation(((fields: Record<string, unknown>, message?: string) => {
+          if (message === 'body_text backfill run finished') terminal.push(fields);
+        }) as never);
+        const starts: number[] = [];
+        spawned.hook = (child) => { starts.push(child.pid!); };
+        const refused: unknown = await run({ heapStatistics: low }).catch((error: unknown) => error);
+        expect(refused).toMatchObject({ name: 'BodyTextBackfillError', code: 'parent_heap_limit', phase: 'claim' });
+        const heap = { limitMib: 300, usedAtClaimMib: 77, peakUsedMib: 77, neededFreeMib: 224 };
+        expect(terminal).toEqual([expect.objectContaining({
+          outcome: 'failed', code: 'parent_heap_limit', failedPhase: 'claim', parentHeap: heap,
+          parser: { starts: 0, heapLimitMib: null },
+        })]);
+        expect(starts).toEqual([]);
+        // The bootstrap inserted the neutral document before the claim; the refused claim wrote nothing.
+        expect(await state()).toEqual({
+          v: 1, status: 'new', owner: null, lastOwner: null, seq: 0, pass: 0, passStartedAt: null,
+          highWater: 0, phase: 'scan', cursor: 0,
+          unresolved: { ids: [], overflow: false, count: 0, sample: [] },
+          tooLarge: 0, nextFullPassAfter: null, overflowBackoffMs: null,
+          firstCompletedAt: null, completedAt: null, passTotals: {}, totals: {},
+        });
+        expect(await pageRow(pageId)).toEqual(before);
+
+        // Exactly the need is enough: the same backend claims and repairs.
+        const enough = await run({ heapStatistics: () => ({ heap_size_limit: 301 * MIB, used_heap_size: 77 * MIB }) });
+        expect(enough).toMatchObject({ outcome: 'done', parentHeap: { limitMib: 301, usedAtClaimMib: 77, neededFreeMib: 224 } });
+        expect(counts(enough).repaired).toBe(1);
+
+        // An existing state row: a tick that would not write answers as before; a claim that would is refused and leaves the row byte-identical.
+        const row = async () => (await query<Record<string, unknown>>(
+          'SELECT setting_value, updated_at::text AS updated_at FROM admin_settings WHERE setting_key = $1',
+          [BODY_TEXT_BACKFILL_STATE_KEY],
+        )).rows[0];
+        const stored = await row();
+        expect(await run({ heapStatistics: low })).toMatchObject({ outcome: 'already_completed', parentHeap: { usedAtClaimMib: null } });
+        await expect(run({ restart: true, heapStatistics: low })).rejects.toMatchObject({ code: 'parent_heap_limit' });
+        expect(await row()).toEqual(stored);
+        expect(terminal).toHaveLength(2);
+      });
+
+      it('T1.17 (a): a streamed pair is read in slices, in order, on one connection inside one transaction; no statement exceeds the budget; the backend never holds a whole column; the pair is repaired', async () => {
+        const pair = streamedPair('br');
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const versionId = await insertVersion(pageId, { version: 2, html: pair.html, text: pair.text });
+        const slices: { field: string; from: number; units: number }[] = [];
+        const statements: { kind: string; bytes: number }[] = [];
+        const transactions = new Set<string>();
+        const loaded: string[] = [];
+        const summary = await run({
+          limits: STREAMED,
+          hooks: {
+            onStatement: (info) => { statements.push({ kind: info.kind, bytes: info.bytes }); },
+            onLoad: (info) => { loaded.push(info.key); },
+            onStreamSlice: async (info) => {
+              slices.push({ field: info.field, from: info.from, units: info.units });
+              transactions.add((await openStreams()).join(','));
+            },
+          },
+        });
+        expect(slices.map((slice) => [slice.field, slice.from])).toEqual([
+          ['html', 1], ['html', 4097], ['html', 8193], ['html', 12289], ['html', 16385], ['html', 20481],
+          ['text', 1], ['text', 4097], ['text', 8193],
+        ]);
+        // One connection, one transaction for all nine statements.
+        expect([...transactions]).toEqual([expect.stringMatching(/^\d+:[^,]+$/)]);
+        expect(await openStreams()).toEqual([]);
+        // The largest string the backend held of the pair is one slice.
+        expect(Math.max(...slices.map((slice) => slice.units))).toBe(4096);
+        expect(pair.html.length).toBeGreaterThan(5 * 4096);
+        const streamed = statements.filter((statement) => statement.kind === 'stream_version');
+        expect(streamed.map((statement) => statement.bytes)).toEqual([
+          ...Array.from({ length: 6 }, () => bytes(pair.html)), ...Array.from({ length: 3 }, () => bytes(pair.text)),
+        ]);
+        expect(Math.max(...statements.map((statement) => statement.bytes))).toBeLessThanOrEqual(SCALED.statementBytes!);
+        expect(statements.map((statement) => statement.kind)).not.toContain('load_versions');
+        expect(loaded).toEqual([`v:${versionId}`]);
+        expect(summary.bytesLoaded).toBe(bytes(pair.html) + bytes(pair.text));
+        expect(summary.held).toMatchObject({ largeTransfers: 1, largestTextTakenBytes: bytes(pair.fixed) });
+        expect(counts(summary)).toMatchObject({ repaired: 1, owners: 1 });
+        expect((await versionRow(versionId))!.body_text).toBe(pair.fixed);
+        expect(await state()).toMatchObject({ status: 'done', cursor: 0, unresolved: { ids: [] } });
+      });
+
+      it('T1.17 (b, e): an affected pair replaced after its first html slice by another affected pair of equal byte lengths is classified as the pair that was read (never a mix): the owner is changed, nothing is written, and the next run repairs the new pair; the writer is not blocked by the open stream', async () => {
+        const old = streamedPair('br');
+        const replacement = streamedPair('hr');
+        expect([bytes(replacement.html), bytes(replacement.text)]).toEqual([bytes(old.html), bytes(old.text)]);
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const versionId = await insertVersion(pageId, { version: 2, html: old.html, text: old.text });
+        let updateMs = -1;
+        let streamOpenAfterUpdate = false;
+        const first = await run({
+          limits: STREAMED,
+          hooks: {
+            onStreamSlice: async (info) => {
+              if (info.field !== 'html' || info.from !== 1) return;
+              const started = performance.now();
+              await query('UPDATE page_versions SET body_html = $2, body_text = $3 WHERE id = $1',
+                [versionId, replacement.html, replacement.text]);
+              updateMs = performance.now() - started;
+              streamOpenAfterUpdate = (await openStreams()).length === 1;
+            },
+          },
+        });
+        // (e) The writer committed while the stream's transaction was open, far inside the lock deadline.
+        expect(updateMs).toBeGreaterThanOrEqual(0);
+        expect(updateMs).toBeLessThan(2_000);
+        expect(streamOpenAfterUpdate).toBe(true);
+        // A mix of the two pairs would be `diverged` and close the owner empty.
+        expect(counts(first)).toEqual({ changed: 1 });
+        expect(first.outcome).toBe('retry');
+        expect(await versionRow(versionId)).toMatchObject({ body_html: replacement.html, body_text: replacement.text });
+        expect(await state()).toMatchObject({ status: 'idle', phase: 'retry', unresolved: { ids: [pageId] } });
+        const second = await run({ limits: STREAMED });
+        expect(counts(second)).toMatchObject({ repaired: 1, owners: 1 });
+        expect((await versionRow(versionId))!.body_text).toBe(replacement.fixed);
+        expect(await state()).toMatchObject({ status: 'done', unresolved: { ids: [] } });
+      });
+
+      it('T1.17 (c): the same replacement beside a second affected member repairs neither in the first run (no partial repair) and both in the next', async () => {
+        const old = streamedPair('br');
+        const replacement = streamedPair('hr');
+        const member = preFix('code');
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const versionId = await insertVersion(pageId, { id: uuid(1), version: 2, html: old.html, text: old.text });
+        const memberId = await insertVersion(pageId, { id: uuid(2), version: 3, html: member.html, text: member.text });
+        const first = await run({
+          limits: STREAMED,
+          hooks: {
+            onStreamSlice: async (info) => {
+              if (info.field !== 'html' || info.from !== 1) return;
+              await query('UPDATE page_versions SET body_html = $2, body_text = $3 WHERE id = $1',
+                [versionId, replacement.html, replacement.text]);
+            },
+          },
+        });
+        expect(counts(first)).toEqual({ changed: 1 });
+        expect((await versionRow(versionId))!.body_text).toBe(replacement.text);
+        expect((await versionRow(memberId))!.body_text).toBe(member.text);
+        const second = await run({ limits: STREAMED });
+        expect(counts(second)).toMatchObject({ repaired: 2, owners: 1 });
+        expect((await versionRow(versionId))!.body_text).toBe(replacement.fixed);
+        expect((await versionRow(memberId))!.body_text).toBe(member.fixed);
+      });
+
+      it('T1.17 (d): replaced by a pair that is current: the first run is changed, the next counts it current, and nothing is ever written', async () => {
+        const old = streamedPair('br');
+        const replacement = currentPair(bytes(old.html), bytes(old.text));
+        expect([bytes(replacement.html), bytes(replacement.text)]).toEqual([bytes(old.html), bytes(old.text)]);
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const versionId = await insertVersion(pageId, { version: 2, html: old.html, text: old.text });
+        const first = await run({
+          limits: STREAMED,
+          hooks: {
+            onStreamSlice: async (info) => {
+              if (info.field !== 'html' || info.from !== 1) return;
+              await query('UPDATE page_versions SET body_html = $2, body_text = $3 WHERE id = $1',
+                [versionId, replacement.html, replacement.text]);
+            },
+          },
+        });
+        expect(counts(first)).toEqual({ changed: 1 });
+        const stored = await versionRow(versionId);
+        expect(stored).toMatchObject({ body_html: replacement.html, body_text: replacement.text });
+        const second = await run({ limits: STREAMED });
+        expect(counts(second)).toMatchObject({ current: 1, owners: 1 });
+        expect(counts(second).repaired ?? 0).toBe(0);
+        expect(await versionRow(versionId)).toEqual(stored);
+      });
+
+      it('T1.17 (f): a transfer that outlives its (scaled) deadline makes the owner busy; the parser is discarded, nothing is counted as loaded for it, and a later owner is repaired', async () => {
+        const pair = streamedPair('br');
+        const slow = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const versionId = await insertVersion(slow, { version: 2, html: pair.html, text: pair.text });
+        const later = await insertPage();
+        const loaded: number[] = [];
+        const summary = await run({
+          limits: { ...STREAMED, transactionTimeoutMs: 2_000 },
+          hooks: {
+            onLoad: (info) => { loaded.push(info.ownerId); },
+            onStreamSlice: async (info) => {
+              // The deadline under test: the first slice is held until it has passed.
+              if (info.ownerId === slow && info.field === 'html' && info.from === 1) {
+                await new Promise((resolve) => { setTimeout(resolve, 2_600); });
+              }
+            },
+          },
+        });
+        expect(counts(summary)).toMatchObject({ busy: 1, repaired: 1 });
+        expect(counts(summary).unevaluable ?? 0).toBe(0);
+        expect(summary.parser!.starts).toBe(2);
+        expect(loaded).toEqual([later]);
+        expect(summary.bytesLoaded).toBe(bytes(preFix().html) + bytes(preFix().text));
+        expect((await versionRow(versionId))!.body_text).toBe(pair.text);
+        expect((await pageRow(later)).body_text).toBe(preFix().fixed);
+        expect(await state()).toMatchObject({ status: 'idle', phase: 'retry', unresolved: { ids: [slow] } });
+        expect(await openStreams()).toEqual([]);
+      }, 60_000);
+
+      it('T1.17 (g): a page pair and a history pair above the statement budget (two statements each on dev) are streamed inside one snapshot each and repaired', async () => {
+        const published = preFix('br');
+        const history = preFix('code');
+        const pageId = await insertPage({ html: published.html, text: published.text });
+        const versionId = await insertVersion(pageId, { version: 2, html: history.html, text: history.text });
+        const statementBytes = 40;
+        expect(bytes(published.html) + bytes(published.text)).toBeGreaterThan(statementBytes);
+        expect(bytes(history.html) + bytes(history.text)).toBeGreaterThan(statementBytes);
+        const kinds: string[] = [];
+        const requests: string[][] = [];
+        const transactions: string[][] = [];
+        const summary = await run({
+          limits: { statementBytes, streamSliceChars: 16 },
+          hooks: {
+            onStatement: (info) => {
+              kinds.push(info.kind);
+              if (info.kind.startsWith('stream_')) expect(info.bytes).toBeLessThanOrEqual(statementBytes);
+            },
+            beforeParserRequest: (_ownerId, keys) => { requests.push(keys); },
+            onStreamSlice: async () => { transactions.push(await openStreams()); },
+          },
+        });
+        expect(kinds).toContain('stream_page');
+        expect(kinds).toContain('stream_version');
+        expect(kinds).not.toContain('load_page');
+        expect(kinds).not.toContain('load_versions');
+        expect(requests).toEqual([['p:'], [`v:${versionId}`]]);
+        // Every slice of a pair saw exactly one open stream transaction; the two pairs used one each.
+        expect(transactions.every((open) => open.length === 1)).toBe(true);
+        expect(new Set(transactions.flat()).size).toBe(2);
+        expect(counts(summary)).toMatchObject({ repaired: 2, owners: 1 });
+        expect((await pageRow(pageId)).body_text).toBe(published.fixed);
+        expect((await versionRow(versionId))!.body_text).toBe(history.fixed);
+      });
+
+      it('T1.17 (h): a current pair replaced after its first html slice by an affected pair of equal byte lengths is counted current (the version that was read) and not written; a second affected member is repaired in the same run; the next pass repairs the replaced copy', async () => {
+        const replacement = streamedPair('hr');
+        const read = currentPair(bytes(replacement.html), bytes(replacement.text));
+        const member = preFix('code');
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const versionId = await insertVersion(pageId, { id: uuid(1), version: 2, html: read.html, text: read.text });
+        const memberId = await insertVersion(pageId, { id: uuid(2), version: 3, html: member.html, text: member.text });
+        const first = await run({
+          limits: STREAMED,
+          hooks: {
+            onStreamSlice: async (info) => {
+              if (info.key !== `v:${versionId}` || info.field !== 'html' || info.from !== 1) return;
+              await query('UPDATE page_versions SET body_html = $2, body_text = $3 WHERE id = $1',
+                [versionId, replacement.html, replacement.text]);
+            },
+          },
+        });
+        expect(counts(first)).toMatchObject({ current: 1, repaired: 1, owners: 1 });
+        expect(counts(first).changed ?? 0).toBe(0);
+        // The replaced copy holds the new pair, untouched; the other member is repaired.
+        expect(await versionRow(versionId)).toMatchObject({ body_html: replacement.html, body_text: replacement.text });
+        expect((await versionRow(memberId))!.body_text).toBe(member.fixed);
+        const second = await run({ restart: true, limits: STREAMED });
+        expect(counts(second)).toMatchObject({ repaired: 1, current: 1, owners: 1 });
+        expect((await versionRow(versionId))!.body_text).toBe(replacement.fixed);
+        expect((await versionRow(memberId))!.body_text).toBe(member.fixed);
+      });
+
+      it('T1.19: D12 is decided on the announced sizes before any text is transferred: a result that crosses the byte or the copy limit takes nothing and leaves every row unchanged; inside the limit the same text is taken and repaired; the refused copy is counted as on dev', async () => {
+        const entry = interceptingEntry('');
+        const first = wordy('br', 3);
+        const late = wordy('hr', 3);
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const firstId = await insertVersion(pageId, { id: uuid(1), version: 2, html: first.html, text: first.text });
+        const lateId = await insertVersion(pageId, { id: uuid(2), version: 3, html: late.html, text: late.text });
+        const before = await versionRows(pageId);
+        const total = bytes(first.fixed) + bytes(late.fixed);
+        const residual = residualLines();
+
+        // Each copy is a request of its own (one row per read): the later result crosses the byte limit.
+        const refused = await run({ parserEntry: entry.url, limits: { scanRows: 1, maxCorrectedBytes: total - 1 } });
+        expect(counts(refused)).toEqual({ page_too_large: 1 });
+        expect(entry.takes()).toEqual([`v:${firstId}`]);
+        expect(await versionRows(pageId)).toEqual(before);
+        expect(refused.held).toMatchObject({ maxCorrectedBytes: bytes(first.fixed), largestTextTakenBytes: bytes(first.fixed) });
+        expect(residual.filter((line) => line.reason === 'page_too_large')).toEqual([
+          expect.objectContaining({ kind: 'decision', pageId, affectedCopies: 2, correctedBytes: total }),
+        ]);
+        expect(await state()).toMatchObject({ status: 'waiting', tooLarge: 1 });
+
+        // The same texts exactly at the limit are taken and repaired.
+        const admitted = await run({ restart: true, parserEntry: entry.url, limits: { scanRows: 1, maxCorrectedBytes: total } });
+        expect(counts(admitted)).toMatchObject({ repaired: 2 });
+        expect(entry.takes()).toEqual([`v:${firstId}`, `v:${firstId}`, `v:${lateId}`]);
+        expect((await versionRows(pageId)).map((row) => row.body_text)).toEqual([first.fixed, late.fixed]);
+
+        // The copy limit likewise, with both copies in one request: no take at all.
+        await truncateAllTables();
+        const other = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        await insertVersion(other, { id: uuid(1), version: 2, html: first.html, text: first.text });
+        await insertVersion(other, { id: uuid(2), version: 3, html: late.html, text: late.text });
+        const untouched = await versionRows(other);
+        const takesBefore = entry.takes().length;
+        residual.length = 0;
+        const copies = await run({ parserEntry: entry.url, limits: { maxAffectedCopies: 1 } });
+        expect(counts(copies)).toEqual({ page_too_large: 1 });
+        expect(entry.takes()).toHaveLength(takesBefore);
+        expect(copies.held).toMatchObject({ maxCorrectedBytes: 0, largestTextTakenBytes: 0 });
+        expect(await versionRows(other)).toEqual(untouched);
+        expect(residual.filter((line) => line.reason === 'page_too_large')).toEqual([
+          expect.objectContaining({ affectedCopies: 2, correctedBytes: total }),
+        ]);
+      }, 60_000);
+
+      it('T1.19: a taken text whose size differs from the announced bytes ends the run (parser_protocol); nothing is written', async () => {
+        // The real parser, announcing one byte more than the text it then sends.
+        const entry = interceptingEntry(`
+          outgoing = (message) => (message.type === 'result' && message.results[0].key !== 'canary'
+            ? { ...message, results: message.results.map((result: any) => ({ ...result, correctedBytes: result.correctedBytes + 1 })) }
+            : message);
+        `);
+        const pair = wordy('br', 3);
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const versionId = await insertVersion(pageId, { version: 2, html: pair.html, text: pair.text });
+        await expect(run({ parserEntry: entry.url })).rejects.toMatchObject({ code: 'parser_protocol' });
+        expect((await versionRow(versionId))!.body_text).toBe(pair.text);
+        expect(await state()).toMatchObject({ status: 'idle', owner: null, cursor: 0 });
+      });
+
+      it('T1.20: history texts are bound as one plain parameter each, never as an array: texts of quotes, backslashes, braces, commas, NULL and the empty string are stored exactly; statements stay within the budget', async () => {
+        // A parser entry that returns, for every pair, the text its html carries as JSON in a comment.
+        const entry = fakeEntry(`
+          import { createHash } from 'node:crypto';
+          import { getHeapStatistics } from 'node:v8';
+          const sha = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
+          const send = (message) => new Promise((resolve) => process.send(message, () => resolve()));
+          const parts = [];
+          const held = new Map();
+          let queue = Promise.resolve();
+          process.on('message', (message) => { queue = queue.then(async () => {
+            if (message.type === 'part') { parts.push(message.data); return; }
+            if (message.type === 'take') {
+              const text = held.get(message.key);
+              if (text.length > 0) {
+                await send({ type: 'part', requestId: message.requestId, key: message.key, field: 'corrected', index: 0, data: text });
+              }
+              await send({ type: 'end', requestId: message.requestId, key: message.key });
+              return;
+            }
+            let cursor = 0;
+            const join = (units) => { let text = ''; while (text.length < units) text += parts[cursor++]; return text; };
+            const results = [];
+            for (const pair of message.pairs) {
+              const html = join(pair.htmlUnits);
+              const text = join(pair.textUnits);
+              const corrected = pair.key === 'canary' ? '&lt;br&gt;' : JSON.parse(/<!--(.*)-->/s.exec(html)[1]);
+              held.set(pair.key, corrected);
+              results.push({
+                key: pair.key, outcome: 'affected', htmlSha256: sha(html), textSha256: sha(text),
+                correctedUnits: corrected.length, correctedBytes: Buffer.byteLength(corrected),
+              });
+            }
+            parts.length = 0;
+            await send({ type: 'result', requestId: message.requestId, results });
+          }); });
+          await send({ type: 'ready', protocol: 2, heapSizeLimitMb: getHeapStatistics().heap_size_limit / 1048576 });
+        `);
+        const texts = [
+          '"', '\\', '{', '}', ',', 'NULL', '', '{"a":"b\\\\c"},NULL', '{NULL,"",\\N}',
+          '"'.repeat(3000), '\\'.repeat(3000),
+        ];
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const ids: string[] = [];
+        for (const [index, corrected] of texts.entries()) {
+          ids.push(await insertVersion(pageId, {
+            id: uuid(index + 1), version: index + 2, html: `<p>&amp;</p><!--${JSON.stringify(corrected)}-->`, text: `stored ${index}`,
+          }));
+        }
+        const statementBytes = 5000;
+        const writes: { text: string; values: unknown[] }[] = [];
+        const writeBytes: number[] = [];
+        const summary = await run({
+          parserEntry: entry,
+          limits: { statementBytes },
+          hooks: {
+            onStatement: (info) => { if (info.kind === 'write_versions') writeBytes.push(info.bytes); },
+            afterDecision: (_ownerId, client) => {
+              const original = client.query.bind(client) as (...args: unknown[]) => unknown;
+              // Every argument is passed on: the pool calls the same method with a callback.
+              vi.spyOn(client, 'query').mockImplementation(((...args: unknown[]) => {
+                const [text, values] = args;
+                if (typeof text === 'string' && text.includes('UPDATE page_versions')) writes.push({ text, values: values as unknown[] });
+                return original(...args);
+              }) as never);
+            },
+          },
+        });
+        expect(counts(summary)).toMatchObject({ repaired: texts.length, owners: 1 });
+        for (const [index, corrected] of texts.entries()) expect((await versionRow(ids[index]!))!.body_text).toBe(corrected);
+        // The two 3000-byte copies are above the statement budget as pairs, so each was streamed
+        // and joined the page's affected copies before the ordinary window was answered.
+        const order = [9, 10, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        // Grouping as before: consecutive members up to the statement budget.
+        expect(writeBytes).toEqual([3000, 3000 + texts.slice(0, 9).reduce((sum, text) => sum + bytes(text), 0)]);
+        expect(writes).toHaveLength(2);
+        const written: number[] = [];
+        for (const write of writes) {
+          expect(write.text).not.toMatch(/unnest|\[\]/);
+          expect(write.values.some((value) => Array.isArray(value))).toBe(false);
+          expect(write.values.at(-1)).toBe(pageId);
+          const rows = (write.values.length - 1) / 2;
+          expect(write.text.match(/::text\)/g)).toHaveLength(rows);
+          for (let row = 0; row < rows; row += 1) {
+            const member = order[written.length]!;
+            // One parameter for the id, one for the whole text.
+            expect(write.values[2 * row]).toBe(ids[member]);
+            expect(write.values[2 * row + 1]).toBe(texts[member]);
+            written.push(member);
+          }
+        }
+        expect(written).toEqual(order);
+      });
+
+      it('T1.20: a history row that the write statement does not return still makes the owner changed, and the close rolls back as a whole', async () => {
+        const kept = preFix('code');
+        const lost = preFix('em');
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        await insertVersion(pageId, { version: 2, html: kept.html, text: kept.text });
+        const lostId = await insertVersion(pageId, { version: 3, html: lost.html, text: lost.text });
+        const before = await versionRows(pageId);
+        const summary = await run({
+          hooks: {
+            // On the job's own connection, after its locks and before its write.
+            afterDecision: async (_ownerId, client) => { await client.query('DELETE FROM page_versions WHERE id = $1', [lostId]); },
+          },
+        });
+        expect(counts(summary)).toEqual({ changed: 1 });
+        expect(await versionRows(pageId)).toEqual(before);
+      });
+
+      describe('T1.21 a parser request publishes as a whole', () => {
+        const a = wordy('br', 3);
+        const b = wordy('hr', 3);
+        const total = bytes(a.fixed) + bytes(b.fixed);
+
+        async function ownerOfTwo(): Promise<{ pageId: number; aId: string; bId: string }> {
+          const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+          const aId = await insertVersion(pageId, { id: uuid(1), version: 2, html: a.html, text: a.text });
+          const bId = await insertVersion(pageId, { id: uuid(2), version: 3, html: b.html, text: b.text });
+          return { pageId, aId, bId };
+        }
+
+        /** In a request of several pairs, the take of the second text is never answered. */
+        const stallBeforeSecondTake = `
+          incoming = (message) => !(message.type === 'take' && request.pairs > 1 && request.takes === 2);
+        `;
+        /** In a request of several pairs, the second text's parts arrive but its end never does. */
+        const stallInsideSecondTake = `
+          outgoing = (message) => (message.type === 'end' && request.pairs > 1 && request.ends === 1 ? null : message);
+        `;
+
+        it('(a) copy limit 2, a window with affected A and B whose parser stalls after A has ended: the window fails, A and B are requested again one by one and both are repaired; A is charged once', async () => {
+          const entry = interceptingEntry(stallBeforeSecondTake);
+          const { aId, bId } = await ownerOfTwo();
+          const summary = await run({ parserEntry: entry.url, limits: { maxAffectedCopies: 2, requestTimeoutMs: 2_500 } });
+          expect(counts(summary)).toMatchObject({ repaired: 2, owners: 1 });
+          expect(counts(summary).page_too_large ?? 0).toBe(0);
+          expect(counts(summary).unevaluable ?? 0).toBe(0);
+          expect(entry.takes()).toEqual([`v:${aId}`, `v:${bId}`, `v:${aId}`, `v:${bId}`]);
+          expect(summary.held!.maxCorrectedBytes).toBe(total);
+          expect(summary.parser!.starts).toBe(2);
+          expect((await versionRow(aId))!.body_text).toBe(a.fixed);
+          expect((await versionRow(bId))!.body_text).toBe(b.fixed);
+        }, 60_000);
+
+        it('(b) the same with the stall after the first part of B: both repaired, never page_too_large, the held bytes never above A + B', async () => {
+          const entry = interceptingEntry(stallInsideSecondTake);
+          const { aId, bId } = await ownerOfTwo();
+          const summary = await run({ parserEntry: entry.url, limits: { maxAffectedCopies: 2, requestTimeoutMs: 2_500 } });
+          expect(counts(summary)).toMatchObject({ repaired: 2, owners: 1 });
+          expect(counts(summary).page_too_large ?? 0).toBe(0);
+          expect(entry.takes()).toEqual([`v:${aId}`, `v:${bId}`, `v:${aId}`, `v:${bId}`]);
+          expect(summary.held!.maxCorrectedBytes).toBe(total);
+          expect((await versionRow(aId))!.body_text).toBe(a.fixed);
+          expect((await versionRow(bId))!.body_text).toBe(b.fixed);
+        }, 60_000);
+
+        it('(c) a byte limit of exactly A + B with that failure still repairs both; one byte less, undisturbed, is page_too_large with no take at all and every row unchanged', async () => {
+          const stalling = interceptingEntry(stallInsideSecondTake);
+          const first = await ownerOfTwo();
+          const repaired = await run({ parserEntry: stalling.url, limits: { maxCorrectedBytes: total, requestTimeoutMs: 2_500 } });
+          expect(counts(repaired)).toMatchObject({ repaired: 2, owners: 1 });
+          expect(counts(repaired).page_too_large ?? 0).toBe(0);
+          expect(repaired.held!.maxCorrectedBytes).toBe(total);
+          expect((await versionRow(first.aId))!.body_text).toBe(a.fixed);
+          expect((await versionRow(first.bId))!.body_text).toBe(b.fixed);
+
+          await truncateAllTables();
+          const recording = interceptingEntry('');
+          const second = await ownerOfTwo();
+          const before = await versionRows(second.pageId);
+          const residual = residualLines();
+          const refused = await run({ parserEntry: recording.url, limits: { maxCorrectedBytes: total - 1 } });
+          expect(counts(refused)).toEqual({ page_too_large: 1 });
+          expect(recording.takes()).toEqual([]);
+          expect(refused.held!.maxCorrectedBytes).toBe(0);
+          expect(await versionRows(second.pageId)).toEqual(before);
+          expect(residual.filter((line) => line.reason === 'page_too_large')).toEqual([
+            expect.objectContaining({ kind: 'decision', pageId: second.pageId, affectedCopies: 2, correctedBytes: total }),
+          ]);
+        }, 60_000);
+
+        it('(d) a window that also holds a diverged and an unevaluable pair and fails in a later take: after recovery each is counted once and one unevaluable line is logged', async () => {
+          // Pair 3 is answered `unevaluable` in place of its real outcome; the last text's end never arrives in the window.
+          const entry = interceptingEntry(`
+            outgoing = (message) => {
+              if (message.type === 'end' && request.pairs > 1 && request.ends === 1) return null;
+              if (message.type !== 'result') return message;
+              return { ...message, results: message.results.map((result: any) => (
+                result.key === 'v:${uuid(3)}' ? { key: result.key, outcome: 'unevaluable' } : result)) };
+            };
+          `);
+          const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+          const aId = await insertVersion(pageId, { id: uuid(1), version: 2, html: a.html, text: a.text });
+          const divergedId = await insertVersion(pageId, { id: uuid(2), version: 3, html: a.html, text: 'something else' });
+          const unevaluableId = await insertVersion(pageId, { id: uuid(3), version: 4, html: '<p>A &amp; B</p>', text: 'A & B' });
+          const bId = await insertVersion(pageId, { id: uuid(4), version: 5, html: b.html, text: b.text });
+          const residual = residualLines();
+          const summary = await run({ parserEntry: entry.url, limits: { requestTimeoutMs: 2_500 } });
+          expect(counts(summary)).toMatchObject({ repaired: 2, diverged: 1, unevaluable: 1, owners: 1 });
+          expect(residual.filter((line) => line.reason === 'unevaluable')).toEqual([
+            expect.objectContaining({ kind: 'observation', pageId, versionId: unevaluableId }),
+          ]);
+          expect(entry.takes()).toEqual([`v:${aId}`, `v:${bId}`, `v:${aId}`, `v:${bId}`]);
+          expect(summary.held!.maxCorrectedBytes).toBe(total);
+          expect((await versionRow(aId))!.body_text).toBe(a.fixed);
+          expect((await versionRow(bId))!.body_text).toBe(b.fixed);
+          expect((await versionRow(divergedId))!.body_text).toBe('something else');
+          expect((await versionRow(unevaluableId))!.body_text).toBe('A & B');
+        }, 60_000);
+
+        it('(e) B fails alone too: B is unevaluable and A is repaired', async () => {
+          const entry = interceptingEntry(`
+            outgoing = (message) => (message.type === 'end' && message.key === 'v:${uuid(2)}' ? null : message);
+          `);
+          const { aId, bId } = await ownerOfTwo();
+          const summary = await run({ parserEntry: entry.url, limits: { requestTimeoutMs: 2_500 } });
+          expect(counts(summary)).toMatchObject({ repaired: 1, unevaluable: 1, owners: 1 });
+          expect(entry.takes()).toEqual([`v:${aId}`, `v:${bId}`, `v:${aId}`, `v:${bId}`]);
+          expect((await versionRow(aId))!.body_text).toBe(a.fixed);
+          expect((await versionRow(bId))!.body_text).toBe(b.text);
+        }, 60_000);
+
+        it('(f) malformed answers each end the run parser_protocol with nothing written and the state released idle: a text in the metadata, bytes outside units … 3 × units, a part for another key, a wrong index, a part beyond the announced size (not retained), sizes that differ at the end', async () => {
+          const entry = interceptingEntry(`
+            const row = (message: any) => (message.type === 'result' ? message.results[0].key : message.key) !== 'canary';
+            const results = (message: any, change: (result: any) => any) => ({ ...message, results: message.results.map(change) });
+            outgoing = (message) => {
+              if (!row(message)) return message;
+              const kind = mode();
+              if (message.type === 'result') {
+                if (kind === 'text_in_metadata') return results(message, (result) => ({ ...result, corrected: 'x' }));
+                if (kind === 'bytes_above') return results(message, (result) => ({ ...result, correctedBytes: 3 * result.correctedUnits + 1 }));
+                if (kind === 'bytes_below') return results(message, (result) => ({ ...result, correctedBytes: result.correctedUnits - 1 }));
+                if (kind === 'announced_less') {
+                  return results(message, (result) => ({ ...result, correctedUnits: result.correctedUnits - 5, correctedBytes: result.correctedBytes - 5 }));
+                }
+                if (kind === 'announced_more') {
+                  return results(message, (result) => ({ ...result, correctedUnits: result.correctedUnits + 1, correctedBytes: result.correctedBytes + 1 }));
+                }
+              }
+              if (message.type === 'part') {
+                if (kind === 'other_key') return { ...message, key: 'v:${uuid(9)}' };
+                if (kind === 'wrong_index') return { ...message, index: message.index + 1 };
+              }
+              return message;
+            };
+          `);
+          const pair = wordy('br', 3);
+          const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+          const versionId = await insertVersion(pageId, { version: 2, html: pair.html, text: pair.text });
+          const before = await versionRows(pageId);
+          for (const kind of ['text_in_metadata', 'bytes_above', 'bytes_below', 'other_key', 'wrong_index', 'announced_less', 'announced_more']) {
+            entry.setMode(kind);
+            const failure = await run({ restart: true, parserEntry: entry.url }).catch((error: unknown) => error) as {
+              code?: string; summary?: BodyTextBackfillSummary;
+            };
+            expect(failure, kind).toMatchObject({ name: 'BodyTextBackfillError', code: 'parser_protocol' });
+            // Nothing beyond the announced size was retained: the overrunning part itself was refused.
+            expect(failure.summary!.held!.maxCorrectedBytes, kind).toBe(kind === 'announced_more' ? bytes(pair.fixed) : 0);
+            expect(await versionRows(pageId), kind).toEqual(before);
+            expect(await state(), kind).toMatchObject({ status: 'idle', owner: null, cursor: 0 });
+          }
+          // Control: the same entry without a violation repairs the copy.
+          entry.setMode('');
+          expect(counts(await run({ restart: true, parserEntry: entry.url }))).toMatchObject({ repaired: 1 });
+          expect((await versionRow(versionId))!.body_text).toBe(pair.fixed);
+        }, 120_000);
+
+        it('(g) a streamed pair whose take fails is unevaluable; the texts held are those of the owner before it, and they are repaired', async () => {
+          const streamed = streamedPair('em');
+          // The take of the streamed copy is never answered.
+          const entry = interceptingEntry(`
+            incoming = (message) => !(message.type === 'take' && message.key === 'v:${uuid(2)}');
+          `);
+          const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+          const aId = await insertVersion(pageId, { id: uuid(1), version: 2, html: a.html, text: a.text });
+          const streamedId = await insertVersion(pageId, { id: uuid(2), version: 3, html: streamed.html, text: streamed.text });
+          const residual = residualLines();
+          // One history row per read: A is published before the streamed pair is requested.
+          const summary = await run({ parserEntry: entry.url, limits: { ...STREAMED, scanRows: 1, requestTimeoutMs: 2_500 } });
+          expect(counts(summary)).toMatchObject({ repaired: 1, unevaluable: 1, owners: 1 });
+          expect(summary.held).toEqual({
+            maxCorrectedBytes: bytes(a.fixed), maxCorrectedBytesAtLargeTransfer: bytes(a.fixed), largeTransfers: 1,
+            largestTextTakenBytes: bytes(a.fixed),
+          });
+          expect(entry.takes()).toEqual([`v:${aId}`, `v:${streamedId}`]);
+          expect(residual.filter((line) => line.reason === 'unevaluable')).toEqual([
+            expect.objectContaining({ versionId: streamedId }),
+          ]);
+          expect((await versionRow(aId))!.body_text).toBe(a.fixed);
+          expect((await versionRow(streamedId))!.body_text).toBe(streamed.text);
+        }, 60_000);
+
+        it('(h) the stop latch during a take ends the run interrupted with nothing counted', async () => {
+          const entry = interceptingEntry(`
+            incoming = (message) => {
+              if (message.type !== 'take' || message.key === 'canary') return true;
+              flag('take');
+              return false;
+            };
+          `);
+          const { pageId } = await ownerOfTwo();
+          const before = await versionRows(pageId);
+          const running = run({ parserEntry: entry.url });
+          await expect.poll(() => entry.flagged('take'), { timeout: 30_000, interval: 20 }).toBe(true);
+          await stopBodyTextBackfill();
+          const summary = await running;
+          expect(summary).toMatchObject({ outcome: 'interrupted', interruptCode: 'stopped', counts: {} });
+          expect(await versionRows(pageId)).toEqual(before);
+          expect(await state()).toMatchObject({ status: 'idle', owner: null, cursor: 0, passTotals: {} });
+        }, 60_000);
+
+        it('(i) a corrected text of more than one part with a surrogate pair on the part boundary is stored exactly, its byte sums matching the announced size', async () => {
+          const lead = 'a'.repeat(1_048_575);
+          const html = `<p>${lead}😀 Use &amp;lt;br&amp;gt; “x”</p>`;
+          const fixed = `${lead}😀 Use &lt;br&gt; “x”`;
+          expect(htmlToText(html)).toBe(fixed);
+          const pageId = await insertPage({ html, text: `${lead}😀 Use <br> “x”` });
+          const summary = await run();
+          expect(counts(summary)).toMatchObject({ repaired: 1 });
+          expect((await pageRow(pageId)).body_text).toBe(fixed);
+          expect(summary.held).toMatchObject({ maxCorrectedBytes: bytes(fixed), largestTextTakenBytes: bytes(fixed) });
+        }, 60_000);
+      });
     });
 
     it('held hierarchy and lifecycle locks → busy within the lock deadline', async () => {
