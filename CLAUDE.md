@@ -154,9 +154,12 @@ admission and row locks, or not at all; never repair one copy alone. Every
 parse runs in the job's parser child process (#2117): its own command line
 sets its heap (256 MiB old space) and its environment is `NODE_ENV` only, so
 no V8 flag, `NODE_OPTIONS` or secret of the backend reaches it; 240 s per
-request, canary handshake. It announces `ready` only once its parent-watchdog
-thread runs, and ends itself (exit code 3) when that thread cannot start or is
-lost. Keep it a `spawn` with an explicit environment,
+request, canary handshake. It announces `ready` only once both parent-watchdog
+threads run. Each thread kills the process when the backend is gone or the
+other thread ends, without the main thread, which a synchronous parse
+occupies; the main thread ends the process (exit code 3) when a thread cannot
+start or it sees one end. Never reduce the watchdog to one thread or to
+listeners on the main thread. Keep it a `spawn` with an explicit environment,
 never `fork` or an inherited one. Columns above 32 MiB are never loaded; a
 column above 4 MiB is streamed to the parser in slices inside one
 `REPEATABLE READ READ ONLY` transaction, never held in the backend and never
@@ -185,7 +188,9 @@ limits stay constants. A copy named in an outcome's basis is any PostgreSQL
 the request and nothing is enqueued; its answer says what became of that
 request's own claim and never who holds the lease. The panel sends that POST
 once, after a session check and outside `apiFetch`, whose 401 handler would
-send it again.
+send it again. The route answers a refusal with the status
+`bodyTextBackfillPassRefusedStatus` (contracts) gives it, and the panel reads
+a refusal only under that status.
 
 Backup archive members are connected with callback `pipeline`, never `.pipe()`
 (#1709): a source error must reach the archive, not crash the process. Compose

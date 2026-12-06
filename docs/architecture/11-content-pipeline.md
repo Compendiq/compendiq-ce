@@ -1535,12 +1535,19 @@ is with the parser, a failed request makes it `unevaluable`.
 `exit`, `close`, or the `error` of a child that never started (such a child
 emits no `exit`). A stop latches, kills the parser and returns only after it
 has ended; a latched client never starts another. The parser ends itself when
-the backend is gone: on IPC `disconnect`, and through one thread that polls its
+the backend is gone: on IPC `disconnect`, and through a watchdog that polls its
 parent process id every 500 ms, because a synchronous parse cannot see the
-disconnect. That thread is part of readiness: the parser announces `ready`
-only after the thread has acknowledged that its poll runs, and a thread that
-cannot be started, fails or ends at any time ends the parser (exit code 3), so
-no row is parsed without it. Before a close that holds more than 8 MiB of corrected text the
+disconnect. The watchdog is two threads, each with that poll. Each also holds
+one end of a channel to the other, which the runtime closes when a thread
+ends, however it ends; the thread that is left kills the process at once. So
+neither the backend's end nor the loss of a watchdog thread needs the main
+thread, which the parse occupies. The watchdog is part of readiness: the
+parser announces `ready` only after both threads have reported that their
+poll runs and that they hear each other, and a thread that cannot be started,
+or that the main thread sees fail or end, ends the parser (exit code 3), so no
+row is parsed without it. Not covered: both threads ending during one
+synchronous parse, which the main thread sees only when that parse returns.
+Before a close that holds more than 8 MiB of corrected text the
 parser is released and the next request starts a fresh one (under a second): an
 idle parser keeps hundreds of MiB resident while the write adds driver buffers.
 
@@ -1575,12 +1582,17 @@ passes only on what it observed: every measurement its input needs must be
 present and a non-negative integer (parser starts, the hold and take numbers,
 `memory.peak`), an input that must not start a parser must report zero starts,
 and the input whose large text must be refused needs the job's
-`page_too_large` decision above the byte limit. One outcome is repeated, once,
-with a smaller pair: the job itself reports the seeded large pair
-`unevaluable` and the record has no failure of its own. The repeat is stored
-under its own name (`…-large8`) beside the first record; a failed record is
-never repeated or replaced. The run is decided from the stored records, so a
-missing record fails it.
+`page_too_large` decision above the byte limit. The negative run must leave
+the whole neutral state document of the bootstrap, not only its header. One
+outcome is repeated, once, with a smaller pair: the job itself reports the
+seeded large pair `unevaluable`. That is judged as a result of its own, in
+full: the terminal line, the state, every stored text (the pair untouched,
+every other copy as the pass without it leaves it) and the bytes held when
+its transfer began must be exactly those of the pass without that pair, and
+only the text that was not taken is explained by it. A record with any other
+difference is final. The repeat is stored under its own name (`…-large8`)
+beside the first record; a failed record is never repeated or replaced. The
+run is decided from the stored records, so a missing record fails it.
 
 **Schedule.** BullMQ: queue `body-text-backfill`, concurrency 1, repeat every
 60 min, plus one non-throwing startup kick (an existing scheduler keeps its next

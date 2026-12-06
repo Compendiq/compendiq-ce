@@ -259,7 +259,10 @@ on any answer.
 | `503` | `{ "code": "pass_not_started", "reason": … }` | The same, interrupted or refused: `stopped`, `pool_unavailable`, `state_timeout`, `connection_lost`, `claim_transaction_refused`, `claim_acknowledgment_lost` |
 | `503` | `{ "code": "pass_unknown", "reason": … }` | Whether a pass started is not known: `reconciliation_failed`, `state_moved`, or `still_deciding` (the claim had not settled within 60 seconds; it is not cancelled) |
 
-No answer says who holds the job now, and none reports a running pass.
+A refusal counts only under the status of its row: the same body under
+another status is not an answer of this endpoint, and a client reads it as an
+unrecognised answer (it still does not repeat the request). No answer says
+who holds the job now, and none reports a running pass.
 `lease_held` and `local_run_active` state what the request found, not what
 is true afterwards: read `GET /api/admin/body-text-backfill` after every
 answer. After `pass_unknown`, do not request again while the status shows a
