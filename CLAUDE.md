@@ -459,9 +459,11 @@ nothing, installs no fence), then clears memory; only a deliberate `setAuth`
 whose answer passes `AuthResponseSchema` with a nonblank token lowers it (a
 malformed one throws first and changes nothing). Every refresh consumer
 captures `captureRefreshGeneration()` once at operation entry, before its
-first await, and checks it before every deferred authenticated send, before a
-401 admits a refresh and again, synchronously, before it resends, uses the
-token or clears auth; a snapshot taken behind the barrier never matches. The account's drafts and recent searches stay in its scope and a
+first await, and checks it before each later send of that same refresh or
+retry operation (not all traffic of the hook: presence heartbeats and the
+collab clean-restart timer keep their own guards), before a 401 admits a
+refresh and again, synchronously, before it resends, uses the token or clears
+auth; a snapshot taken behind the barrier never matches. The account's drafts and recent searches stay in its scope and a
 reload boots from the persisted blob (accepted by the owner, 2026-12-06). The
 versioned `logout` message carries the pre-clear `userId` and the draft epoch
 is `v2:<userId>:<nonce>`; a tab of another account ignores both, while

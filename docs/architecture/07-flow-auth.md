@@ -260,9 +260,10 @@ returning a token. Every consumer of the refresh (`apiFetch`, `fetchJson`,
 `streamSSE`, the document, image, PDF, authenticated-image and draw.io
 loaders, presence, collaboration and `useSessionInit`) captures the
 generation (`captureRefreshGeneration`) once, at the entry of its operation
-before its first await or send, checks it before every deferred authenticated
-send (a draw.io fallback candidate, an image upload after downscaling, a
-presence or collaboration reconnect), before a `401` admits a refresh, and
+before its first await or send, checks it before each later send of that
+same refresh or retry operation (a draw.io fallback candidate, an image upload
+after downscaling, the stream a presence subscription opens or reopens, a
+collaboration reconnect after a `4401`), before a `401` admits a refresh, and
 again as the first step of the continuation that receives the result, before
 it resends, uses the token or clears auth. A snapshot taken while the barrier
 stands never matches, so work begun behind it (the sign-in page's probes)
