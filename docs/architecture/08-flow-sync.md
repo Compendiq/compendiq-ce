@@ -843,10 +843,12 @@ settlement trigger then removes. Any gate that does not hold sends the
 version as saved and the reply carries `carrierWarning`. No request of a
 remote restore follows a redirect (the evidence read, the lazy fill, the PUT,
 the readback, the observations of recovery): a 3xx is not an answer of the
-checked destination. On the evidence read it is no evidence (the version is
-sent as saved); on the PUT it is no receipt, and on a readback or an
-observation no observation, so the intent stays pending and nothing is sent
-anywhere else. Recovery of a
+checked destination. Before the reservation it refuses the restore (409,
+nothing reserved or sent): on the lazy fill, on the evidence read, or on the
+one probe of the PUT's resource that a restore makes when it sent neither.
+After it, on the PUT it is no receipt, and on a readback or an observation no
+observation, so the intent stays pending and nothing is sent anywhere else.
+Recovery of a
 dispatched restore reads no evidence from Confluence: it derives from the
 pin, and refuses a missing recovered pin or another destination before it
 observes the provider. Age retention (#2118) and a restore serialise on the

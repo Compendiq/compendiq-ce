@@ -1666,6 +1666,18 @@ Pick one of the following when upgrading an existing install:
   command line (no state in a volume), so setting a new `REDIS_PASSWORD`
   and running `up -d` re-creates it with the new password.
 
+### Behaviour change: version restores to Confluence follow no redirect (#2146)
+
+Until now every request to Confluence followed redirects, so a connection
+whose stored URL only works through one (`http://` that redirects to
+`https://`, an old host name, a moved context path) worked everywhere. A
+version restore to Confluence no longer follows a redirect, because what it
+sends is bound to the address of the connection. Such a connection keeps
+syncing and saving, but every restore to Confluence is refused until the
+stored URL is the final address. Check the connections of your users before
+or after the upgrade; see
+[A version restore is refused because the Confluence address redirects](#a-version-restore-is-refused-because-the-confluence-address-redirects).
+
 ### Docker Compose Upgrade
 
 1. **Pull the latest images:**
@@ -2678,6 +2690,41 @@ row, which is page content (#2146). Look up the SQLSTATE and the named
 constraint or table, and read the full text in the PostgreSQL server log
 (`docker compose -f docker/docker-compose.yml logs postgres`) at the same
 time. Connection failures are logged as before.
+
+### A version restore is refused because the Confluence address redirects
+
+**How to recognise it.** The user sees: *The Confluence address stored for
+this connection answers with a redirect. Version restores do not follow
+redirects, so nothing was sent or changed. …* The backend log has
+`Version restore refused: the Confluence address answers with a redirect`
+with `responseClass: "redirect"`, the page id and the request that was
+answered with the redirect (`lazy_fill`, `evidence` or `probe`). Nothing was
+reserved, sent or changed; the page is as it was. The log never shows where
+the redirect points.
+
+**Remedy.** Store the final address. The owner of the connection opens
+**Settings → Confluence** and enters the URL Confluence actually answers on
+(the scheme, host and context path after the redirect), then repeats the
+restore. To find it, ask for any REST resource of the stored URL outside the
+application and read the `Location` header, for example
+`curl -sI <stored URL>/rest/api/space`. Changing the URL removes that user's
+own space role assignments, as every change of the URL or the token does;
+they set up their spaces again.
+
+**A restore left unfinished by a redirect.** A redirect that appears only on
+the update itself (a proxy that redirects `PUT` but not `GET`, or an address
+that started to redirect in that moment) cannot be seen beforehand. The user
+then gets `Internal Server Error`, the log has `Confluence API error` with
+the 3xx `statusCode` and `responseClass: "redirect"`, the error record has
+the type `ConfluenceRedirectError`, and the page keeps a pending write of
+unknown outcome. Nothing was sent to the address the redirect names. Recover
+that write with the page-write recovery procedure described under
+[Immutable Page Baseline Foundation](#immutable-page-baseline-foundation)
+(`/api/admin/page-write-recovery`): it publishes the restore if Confluence
+applied the update, and otherwise leaves the write pending, as for any page
+write whose outcome is unknown. Recover it while the connection still has the
+address the restore was made with: a restore that recovered details from
+Confluence refuses another address with `intent_restore_destination_changed`.
 
 ### High memory usage
 

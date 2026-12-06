@@ -619,16 +619,27 @@ is checked for the connection's own URL, so no request of a remote restore
 follows a redirect (`NO_REDIRECTS` in `confluence-client.ts`: the evidence
 read on any connection, and every request of the withheld connection). A 3xx
 names another receiver; followed, the PUT would be sent there with its body,
-and an evidence read or an observation would be answered from there. The
-evidence read answers `http_error` (→ `evidence_unavailable`, sent as saved,
-like every other answer that is not the version). The PUT, the readback, the
-lazy fill and an observation of recovery reject once with a
-`ConfluenceRedirectError`: not a receipt and not an observation, so a
-dispatched intent stays pending under the unknown-outcome guard and a later
-recovery settles it from the checked destination. Every other Confluence
-request follows redirects as before. A connection whose URL only works
-through a redirect (http to https, a moved context path) cannot restore to
-Confluence until the stored URL is the final one. The audit
+and an evidence read or an observation would be answered from there. A
+restore therefore learns whether its address redirects before it reserves
+anything, from the first request it makes: the lazy fill
+(`ConfluenceRedirectError`), the evidence read (class `redirect`), or, when
+it sent neither (no digest, a gate before the read, no rate-limit token),
+one probe (`ConfluenceClient.answersWithRedirect`: a GET of the resource the
+PUT goes to, without an expansion, one deadline, ordinary rate-limit
+admission, never retried; only the status class is looked at and the body is
+abandoned unread). A 3xx on any of the three answers 409 with a fixed message
+and logs `Version restore refused…` with `responseClass: 'redirect'`: no
+intent, no pin, no PUT. Every other answer of the evidence read keeps
+`evidence_unavailable` (sent as saved), and every other answer of the probe,
+or none, lets the restore go on as before. A 3xx that first appears on the
+PUT, the readback or an observation of recovery (a race, a redirect for one
+method only) rejects once with a `ConfluenceRedirectError`: not a receipt and
+not an observation, so the dispatched intent stays pending under the
+unknown-outcome guard and a later recovery settles it from the checked
+destination. Every other Confluence request follows redirects as before. A
+connection whose URL only works through a redirect (http to https, a moved
+context path) cannot restore to Confluence until the stored URL is the final
+one (`docs/ADMIN-GUIDE.md`, Troubleshooting). The audit
 entry and the one log line carry `carriers` (evidence class, outcome, per-kind
 counts). What this feature adds — the evidence storage, the snapshot's storage
 digest (`source_storage_sha256`), the destination identity, everything the

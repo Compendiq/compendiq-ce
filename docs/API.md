@@ -206,15 +206,21 @@ answered is not shown for this operation.` (4xx), `Confluence API error: HTTP
 shown for this operation.` An upstream 500 is answered like every other 500:
 `Internal Server Error`, with no provider sentence in the response. So is a
 request that ended without a readable answer (a reply that is not HTTP, a
-body that is cut off, a dropped connection, a timeout), and so is a redirect:
-a restore follows none, because what it sends is bound to the Confluence
-address of the connection. A restore through a connection whose address only
-works by redirect therefore fails until the address is corrected; a redirect
-on the read of the stored version alone sends the version as saved with
-`carrierWarning` `unverified` / `evidence_unavailable`. Confluence's own text
+body that is cut off, a dropped connection, a timeout). Confluence's own text
 can quote the content that was sent, so it is neither returned nor logged for
 a restore. 401, 403 and 404 keep their existing messages. Other page writes
 are unchanged.
+
+A restore follows no redirect, because what it sends is bound to the
+Confluence address of the connection. When that address answers the first
+request of a restore with a redirect, the route answers 409 before anything
+is reserved or sent: `The Confluence address stored for this connection
+answers with a redirect. Version restores do not follow redirects, so nothing
+was sent or changed. The connection must be set to the final Confluence
+address; ask an administrator if you cannot change it.` Where the redirect
+points is never returned. A redirect that first appears on the update itself
+or after it is answered with the ordinary 500, and the restore then stays
+unfinished until an administrator recovers it.
 
 ### Duplicate lookup
 
