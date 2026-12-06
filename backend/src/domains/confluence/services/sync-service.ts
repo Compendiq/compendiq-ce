@@ -3,6 +3,7 @@ import { observeIngestionAdmission, publishIngestionPolicyOnClient } from '../..
 import { randomUUID } from 'node:crypto';
 import { materializeDrawioPreviews } from '../../../core/services/drawio-previews.js';
 import { query, getPool } from '../../../core/db/postgres.js';
+import { rethrowWithoutRowContent } from '../../../core/db/sanitized-database-error.js';
 import {
   ConfluenceClient,
   ConfluencePage,
@@ -908,7 +909,7 @@ async function syncPage(
     // source or preview is published in the same conflict-policy pass; the
     // publisher re-tests the body under its row lock and never overwrites
     // local edits.
-    await applyConflictPolicyForExistingPage({
+    const conflictOutcome = await applyConflictPolicyForExistingPage({
       userId, confluenceId: page.id, confluenceVersion: page.version.number,
       title: page.title, bodyStorage, bodyHtml, bodyText, parentId,
       labels, author, lastModified, syncRunId, counts, observed,
@@ -919,6 +920,9 @@ async function syncPage(
     // from the read list without editing the page). Safe/cheap because
     // `syncPageRestrictions` short-circuits on the feature flag.
     await syncPageRestrictions(client, page, syncRunStartedAt, ancestorCache, changeSet);
+    // #2091: a held overwrite still published the policy and restrictions
+    // above; only now does the page count as failed.
+    if (conflictOutcome?.refused) throw conflictOutcome.refused;
     return;
   }
 
@@ -1112,7 +1116,7 @@ async function syncPage(
     }
     if (movedSinceDecision) {
       // No content write; COMMIT keeps only the AI-policy publication above.
-      await txClient.query('COMMIT');
+      await txClient.query('COMMIT').catch(rethrowWithoutRowContent);
       upsert = { rowCount: 0, rows: [] };
     } else {
       const run = (sql: string, params: unknown[]) =>
@@ -1188,7 +1192,7 @@ async function syncPage(
       }
       const restricted = upsert.rows.filter((row) => row.ai_policy === 'none').map((row) => row.id);
       if (restricted.length) await purgeDerivedAiState(txClient, restricted);
-      await txClient.query('COMMIT');
+      await txClient.query('COMMIT').catch(rethrowWithoutRowContent);
     }
   } catch (err) {
     if (txClient) await txClient.query('ROLLBACK').catch(() => undefined);
@@ -1558,10 +1562,17 @@ export async function recordConflictPolicyAudit(
  *   - 'manual-review': the decision queues the incoming version and we
  *     emit `SYNC_CONFLICT_DETECTED`; the live row stays unchanged. Without
  *     local edits it falls through to confluence-wins as well.
+ *
+ * #2091: an overwrite of a local edit first saves it to Local history (the
+ * helper the version jump and Re-sync use) and moves `version` on by one.
+ * When that copy cannot be stored the page is held like `kept_local` (content,
+ * title, version and markers untouched; observation and tighten-only AI policy
+ * still commit) and `refused` carries a content-free error for the caller to
+ * throw once restriction sync has run.
  */
 async function applyConflictPolicyForExistingPage(
   args: ApplyConflictPolicyArgs,
-): Promise<void> {
+): Promise<{ refused: PageWriteError } | undefined> {
   const pool = getPool();
   const conn = await pool.connect();
   try {
@@ -1570,7 +1581,7 @@ async function applyConflictPolicyForExistingPage(
     const decision = await decideConflictPolicyOnClient(conn, args);
     if (decision.kind === 'missing') {
       await conn.query('COMMIT');
-      return;
+      return undefined;
     }
 
     const { row, admittedPolicy, admittedLabels } = decision;
@@ -1591,7 +1602,40 @@ async function applyConflictPolicyForExistingPage(
       // its own connection, independent of our commit/abort — the conflict
       // was detected, full stop, regardless of any later step.
       await recordConflictPolicyAudit(decision, auditContext);
-      return;
+      return undefined;
+    }
+
+    const overwritesLocalEdit = decision.hasLocalEdits;
+    if (overwritesLocalEdit) {
+      // Taken after the decision's lifecycle, AI-policy and row locks, so a
+      // rollback undoes only the snapshot, never the policy decision.
+      await conn.query('SAVEPOINT local_edit_snapshot');
+      try {
+        await snapshotLocalVersionBeforeOverwrite(conn, row, 'local');
+      } catch (err) {
+        await conn.query('ROLLBACK TO SAVEPOINT local_edit_snapshot');
+        // Held like kept_local: content stays, observation and policy still land.
+        await recordConfluenceVersionObservation(conn, row.id, args.confluenceVersion);
+        await publishIngestionPolicyOnClient(conn, {
+          source: 'confluence', sourceScope: 'shared', sourceId: args.confluenceId,
+          pageId: row.id, userId: args.userId ?? '', candidate: admittedPolicy,
+        });
+        await conn.query('COMMIT');
+        // Fixed classification only: a PostgreSQL error's DETAIL can quote the row.
+        const reason = err instanceof PageWriteError ? err.reason : 'local_edit_snapshot_failed';
+        const sqlState = typeof (err as { code?: unknown } | null)?.code === 'string'
+          && /^[0-9A-Z]{5}$/.test((err as { code: string }).code) ? (err as { code: string }).code : undefined;
+        logger.warn(
+          { pageId: args.confluenceId, localVersion: row.version, reason, sqlState },
+          'Version-unchanged overwrite refused because the local edit could not be saved to history',
+        );
+        return {
+          refused: new PageWriteError(
+            409, reason,
+            `The local edit of version ${row.version} could not be saved to the page's version history, so the Confluence overwrite was held`,
+          ),
+        };
+      }
     }
 
     // Default (confluence-wins, OR a non-default policy with no local
@@ -1610,7 +1654,10 @@ async function applyConflictPolicyForExistingPage(
            author = $8,
            last_modified_at = $9,
            remote_version = $10,
-           version = GREATEST(version, $10),
+           -- +1 only when the local edit was just saved as history (#2091): the
+           -- live identity moves off local:<version> so that copy stays
+           -- non-current and a stale editor is refused by version.
+           version = GREATEST(version + $11::integer, $10),
            last_synced = NOW(),
            -- Gate on BOTH text and html drift (#1265): the embedding input
            -- is Markdown derived from body_html now, so html-only changes
@@ -1654,6 +1701,7 @@ async function applyConflictPolicyForExistingPage(
         args.author,
         args.lastModified,
         args.confluenceVersion,
+        Number(overwritesLocalEdit),
       ],
     );
     const published = await publishIngestionPolicyOnClient(conn, {
@@ -1671,6 +1719,7 @@ async function applyConflictPolicyForExistingPage(
     await hintCollabDocRetired(row.id);
 
     await recordConflictPolicyAudit(decision, auditContext);
+    return undefined;
   } catch (err) {
     try { await conn.query('ROLLBACK'); } catch { /* ignore */ }
     // #1881 N24: see the fresh-publication path above — a guard-refused

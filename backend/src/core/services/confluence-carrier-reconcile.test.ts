@@ -8,6 +8,7 @@ import { setImmediate as nextMacrotask } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import {
+  _sameTreeForTest,
   CARRIER_KINDS,
   reconcileConfluenceCarriers,
   type CarrierKind,
@@ -16,6 +17,7 @@ import {
 } from './confluence-carrier-reconcile.js';
 import {
   _setForwardDerivationStepForTest,
+  _storageExpansionsForTest,
   beginCodeMetaAccept,
   codeBlockElements,
   confluenceToHtml,
@@ -31,6 +33,7 @@ import {
 import { htmlToYDoc, yDocToHtml } from './collab-schema.js';
 import { confluenceLinkCarrierOf, parseConfluenceLinkHref } from './confluence-link.js';
 import { readConfluenceStorage } from './confluence-storage-reader.js';
+import { ALL_STORAGE_DERIVATION_FEATURES as ALL } from './storage-derivation.js';
 import { LEGACY_CARRIER_FIXTURES as F, type LegacyCarrierFixture } from './__fixtures__/confluence-carrier-legacy.js';
 import { oracleElements } from './__fixtures__/storage-oracle.js';
 import { STORAGE_DERIVATION_BASE_CORPUS } from './__fixtures__/storage-derivation-base-corpus.js';
@@ -44,7 +47,7 @@ function reconcile(
   target: string = fixture.legacyHtml,
   options: Partial<ReconcileCarrierOptions> = {},
 ): { html: string; report: CarrierReport } {
-  return reconcileConfluenceCarriers(fixture.legacyHtml, fixture.storage, target, { marker: MARKER, ...options });
+  return reconcileConfluenceCarriers(fixture.legacyHtml, fixture.storage, target, { marker: MARKER, features: ALL, ...options });
 }
 
 /** The backend editor schema's projection: what a non-collaborative editor save sends, before TrailingNode. */
@@ -133,7 +136,7 @@ describe('reconcileConfluenceCarriers: general', () => {
 
   it('is the identity on a carried page', () => {
     const carried = confluenceToHtml(F.ac1.storage);
-    const result = reconcileConfluenceCarriers(carried, F.ac1.storage, carried, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(carried, F.ac1.storage, carried, { marker: MARKER, features: ALL });
     expect(result.report.outcome).toBe('none');
     expect(result.html).toBe(carried);
   });
@@ -143,7 +146,7 @@ describe('reconcileConfluenceCarriers: general', () => {
     const second = reconcile(F.ac1, first);
     expect(second.html).toBe(first);
     expect(second.report.recovered).toEqual({});
-    const afterSave = reconcileConfluenceCarriers(first, F.ac1.storage, first, { marker: MARKER });
+    const afterSave = reconcileConfluenceCarriers(first, F.ac1.storage, first, { marker: MARKER, features: ALL });
     expect(afterSave.report.outcome).toBe('none');
     expect(afterSave.html).toBe(first);
   });
@@ -151,7 +154,7 @@ describe('reconcileConfluenceCarriers: general', () => {
   it('returns the target unchanged without body_storage or body_html', () => {
     const target = F.emoticonRun.legacyHtml;
     for (const [stored, storage] of [[target, null], [target, ''], [null, F.emoticonRun.storage], [undefined, F.emoticonRun.storage]] as const) {
-      const result = reconcileConfluenceCarriers(stored, storage, target, { marker: MARKER });
+      const result = reconcileConfluenceCarriers(stored, storage, target, { marker: MARKER, features: ALL });
       expect(result.report.outcome).toBe('none');
       expect(result.html).toBe(target);
     }
@@ -170,14 +173,14 @@ describe('reconcileConfluenceCarriers: general', () => {
   it('a v0.10.0 body with carried page links recovers no link and leaves a legacy blog-post link as it is', () => {
     const storage = '<p>See <ac:link><ri:page ri:content-title="P" ri:space-key="S" /></ac:link> and <ac:link><ri:blog-post ri:content-title="News" ri:posting-day="2026/01/02" /></ac:link></p>';
     const stored = '<p>See <a href="#confluence-page:P?ri:space-key=S" data-confluence-link="page">P</a> and <a></a></p>';
-    const result = reconcileConfluenceCarriers(stored, storage, stored, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(stored, storage, stored, { marker: MARKER, features: ALL });
     expect(result.report.outcome).toBe('none');
     expect(result.html).toBe(stored);
   });
 
   it('recovers each kind only where the stored body is legacy for it', () => {
     const stored = F.statusToc.legacyHtml.replace('data-maxlevel="3"', 'data-maxlevel="3" data-macro-params="{&quot;exclude&quot;:&quot;Old&quot;}"');
-    const result = reconcileConfluenceCarriers(stored, F.statusToc.storage, F.statusToc.legacyHtml, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(stored, F.statusToc.storage, F.statusToc.legacyHtml, { marker: MARKER, features: ALL });
     expect(result.report.recovered).toEqual({ 'macro.status': 1 });
     expect(result.report.skipped).toEqual({});
     expect(result.html).toContain('<div class="confluence-toc" data-maxlevel="3">');
@@ -214,7 +217,7 @@ describe('B5: never resurrect, never override', () => {
 
   it('needs the stored body to hold the legacy shape', () => {
     const stored = '<p>Done  later</p><p>Other text</p>';
-    const result = reconcileConfluenceCarriers(stored, F.emoticonRun.storage, stored, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(stored, F.emoticonRun.storage, stored, { marker: MARKER, features: ALL });
     expect(result).toMatchObject({ html: stored, report: { skipped: { emoticon: { changed: 1 } } } });
   });
 
@@ -417,6 +420,7 @@ describe('Y5 / Z1: sources are elements both readings agree on, over the whole b
         tree: read.tree,
         marker: MARKER,
         limits: { marks: 10_000, passes: 34, html: 4_194_304, work: 4 * storage.length + 1_000 },
+        features: ALL,
       });
       if (!marked.ok) return false;
       expect(marked.html.replace(new RegExp(` ${MARKER}="[^"]*"`, 'g'), '')).toBe(ordinary);
@@ -466,6 +470,30 @@ describe('Y5 / Z1: sources are elements both readings agree on, over the whole b
       expect(reconcile(page)).toMatchObject({ html: page.legacyHtml, report: { outcome: 'storage_reading_differs' } });
       expect(reconcile(control).report.outcome).toBe('recovered');
     }
+  });
+
+  // #2147 decision D3-B: today's expansion reads these pages as the storage reader does, and the recovery still
+  // abstains because the legacy expansion did not, under every derivation set.
+  it.each([
+    ['a self-closing toc', F.selfClosingToc],
+    ['a self-closing paragraph', F.selfClosingParagraph],
+    ['an emoticon whose tag holds a `/`', F.endEventDiffers],
+  ])('keeps abstaining on %s, which the converter now reads as XML does (#2147 D3-B)', (_name, page) => {
+    const previous = new Set([...ALL].filter((feature) => feature !== 'empty-elements'));
+    const marks = (storage: string, features: typeof ALL) => {
+      const read = readConfluenceStorage(storage);
+      if (!read.ok) throw new Error(read.reason);
+      return confluenceToHtmlWithCarrierMarks(storage, undefined, undefined, {
+        tree: read.tree,
+        marker: MARKER,
+        limits: { marks: 1_000, passes: 34, html: 4_194_304, work: 1_000_000 },
+        features,
+      });
+    };
+    // Expanded the new way beforehand, the legacy expansion has nothing left to do: today's reading agrees.
+    expect(marks(_storageExpansionsForTest.expandEmptyElements(page.storage), previous)).toMatchObject({ ok: true });
+    expect(marks(page.storage, ALL)).toMatchObject({ ok: false, reason: 'storage_reading_differs' });
+    expect(reconcile(page, page.legacyHtml, { features: previous }).report.outcome).toBe('storage_reading_differs');
   });
 
   it('compares end events and text ownership, not only starts', () => {
@@ -610,7 +638,7 @@ describe('Y4 / Z2: positional identity under unchanged child sequences', () => {
 
   it('does not insert an emoticon when the projected run and the stored run differ only in whitespace', () => {
     const stored = '<p>Done   now</p><p>Other text</p>';
-    const result = reconcileConfluenceCarriers(stored, F.emoticonRun.storage, stored, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(stored, F.emoticonRun.storage, stored, { marker: MARKER, features: ALL });
     expect(result).toMatchObject({ html: stored, report: { skipped: { emoticon: { boundary: 1 } } } });
   });
 
@@ -735,7 +763,7 @@ describe('macros', () => {
   it('takes carried values from the marked projection only', () => {
     const otherStored = F.statusToc.legacyHtml.replace('data-color="green">', 'data-color="green" title="x">');
     const target = F.statusToc.legacyHtml.replace('data-color="green">', 'data-color="green" data-macro-params="{&quot;subtle&quot;:&quot;false&quot;}">');
-    const result = reconcileConfluenceCarriers(otherStored, F.statusToc.storage, target, { marker: MARKER });
+    const result = reconcileConfluenceCarriers(otherStored, F.statusToc.storage, target, { marker: MARKER, features: ALL });
     expect(result.html).not.toContain('{&quot;subtle&quot;:&quot;true&quot;}');
     expect(result.report.skipped['macro.status']).toEqual({ changed: 1 });
   });
@@ -1007,7 +1035,7 @@ describe('C7 / M7 / Y6 / Z4: bounds before the work they bound', () => {
     expect(JSON.stringify(report)).not.toMatch(/confluence-page|tail/);
     // The kind gate still applies: a stored body that already carries a link leaves the kind out entirely.
     const carried = `${F.linkRejectedOnly.legacyHtml}<p><a href="#confluence-anchor:x" data-confluence-link="anchor">x</a></p>`;
-    expect(reconcileConfluenceCarriers(carried, F.linkRejectedOnly.storage, carried, { marker: MARKER }).report.outcome).toBe('none');
+    expect(reconcileConfluenceCarriers(carried, F.linkRejectedOnly.storage, carried, { marker: MARKER, features: ALL }).report.outcome).toBe('none');
   });
 
   it('AA3: one kind recovered and another rejected reports both, with the exact skip count', () => {
@@ -1208,7 +1236,7 @@ describe('review r2', () => {
       expect(reconcile(fixture)).toMatchObject({ html: fixture.legacyHtml, report: { outcome: 'none', recovered: {}, skipped: {} } });
       const current = confluenceToHtml(fixture.storage);
       const next = writeBack(current, fixture);
-      expect(reconcileConfluenceCarriers(current, next, current, { marker: MARKER })).toMatchObject({ html: current, report: { outcome: 'none', recovered: {} } });
+      expect(reconcileConfluenceCarriers(current, next, current, { marker: MARKER, features: ALL })).toMatchObject({ html: current, report: { outcome: 'none', recovered: {} } });
     }
   });
 
@@ -1225,7 +1253,7 @@ describe('review r2', () => {
     const first = reconcile(fixture);
     const storage = writeBack(first.html, fixture);
     for (const stored of [first.html, confluenceToHtml(storage)]) {
-      const next = reconcileConfluenceCarriers(stored, storage, stored, { marker: MARKER });
+      const next = reconcileConfluenceCarriers(stored, storage, stored, { marker: MARKER, features: ALL });
       expect({ name, recovered: next.report.recovered }).toEqual({ name, recovered: {} });
       expect(next.html).toBe(stored);
     }
@@ -1340,5 +1368,309 @@ describe('review r4', () => {
     expect(reconcile(F.anchorLink).report).toMatchObject({ recovered: { link: 1 }, skipped: {} });
     expect(reconcile(F.pageLink).report).toMatchObject({ recovered: { link: 1 }, skipped: {} });
     expect(reconcile(F.attachmentOwned).report).toMatchObject({ recovered: { link: 1 }, skipped: {} });
+  });
+});
+
+/**
+ * #2146: a version restore recovers only where the whole target is, node for node, the legacy projection of
+ * today's conversion of the storage (`requireExplainedTarget`, with the snapshot as stored body and target).
+ */
+describe('requireExplainedTarget: the whole target must be explained (#2146)', () => {
+  const restore = (storage: string, snapshot: string): { html: string; report: CarrierReport } =>
+    reconcileConfluenceCarriers(snapshot, storage, snapshot, { marker: MARKER, features: ALL, requireExplainedTarget: true });
+  const live = (storage: string, snapshot: string): { html: string; report: CarrierReport } =>
+    reconcileConfluenceCarriers(snapshot, storage, snapshot, { marker: MARKER, features: ALL });
+  const fixtures: Record<string, LegacyCarrierFixture> = F;
+
+  it('recovers an unedited legacy version exactly as the option-less matcher does', () => {
+    const result = restore(F.code.storage, F.code.legacyHtml);
+    expect(result.report).toMatchObject({ outcome: 'recovered', recovered: { 'macro.code': 1 }, skipped: {} });
+    expect(result).toEqual(live(F.code.storage, F.code.legacyHtml));
+    expect(result.html).toBe(confluenceToHtml(F.code.storage));
+  });
+
+  it.each([
+    ['text edited in another block', F.code.legacyHtml.replace('<p>Intro</p>', '<p>Intro, edited in the room</p>')],
+    ['an attribute added to another block', F.code.legacyHtml.replace('<p>', '<p style="text-align: center">')],
+    ['a block appended', `${F.code.legacyHtml}<p>added</p>`],
+    ['a trailing empty paragraph', `${F.code.legacyHtml}<p></p>`],
+    ['a block removed', F.code.legacyHtml.replace('<p>Intro</p>', '')],
+    ['two blocks in another order', '<pre><code class="language-java">class A {}</code></pre><p>Intro</p>'],
+    ['a comment added', `${F.code.legacyHtml}<!-- room -->`],
+    ['another element of the same text', F.code.legacyHtml.replace('<p>Intro</p>', '<div>Intro</div>')],
+  ])('abstains for %s, where the option-less matcher borrows the title', (_name, snapshot) => {
+    const result = restore(F.code.storage, snapshot);
+    expect(result.html).toBe(snapshot);
+    expect(result.report).toMatchObject({ outcome: 'target_unexplained', recovered: {}, skipped: {}, codeOps: [] });
+    expect(htmlToConfluence(result.html, { previousStorage: F.code.storage })).not.toContain('ac:name="title"');
+  });
+
+  it('is the only difference: without the option the same edits still recover, as the live writers do today', () => {
+    for (const snapshot of [
+      F.code.legacyHtml.replace('<p>Intro</p>', '<p>Intro, edited in the room</p>'),
+      F.code.legacyHtml.replace('<p>', '<p style="text-align: center">'),
+    ]) {
+      const result = live(F.code.storage, snapshot);
+      expect(result.report).toMatchObject({ outcome: 'recovered', recovered: { 'macro.code': 1 } });
+      expect(result.html).toContain('data-title="Main"');
+    }
+  });
+
+  // Review r4 M4-3: the content of a template is a fragment, not a child list. Storage can only bring an empty
+  // template here (one with content reads differently in the two readers and abstains before any comparison);
+  // equal and nested content is compared directly in "the tree comparison itself" below.
+  describe('template content', () => {
+    const storage = `${F.code.storage}<template></template>`;
+    const snapshot = (content: string): string => `${F.code.legacyHtml}<template>${content}</template>`;
+
+    it('the conversion keeps an empty template, so the cases below compare what they say', () => {
+      expect(confluenceToHtml(storage)).toBe(`${confluenceToHtml(F.code.storage)}<template></template>`);
+      expect(restore(`${F.code.storage}<template><p>kept</p></template>`, snapshot('<p>kept</p>')).report.outcome)
+        .toBe('storage_reading_differs');
+    });
+
+    it('abstains when only the content of a template differs: no title is borrowed', () => {
+      const edited = snapshot('<p>room edit</p>');
+      const result = restore(storage, edited);
+      expect(result.html).toBe(edited);
+      expect(result.report).toMatchObject({ outcome: 'target_unexplained', recovered: {}, skipped: {} });
+      expect(htmlToConfluence(result.html, { previousStorage: storage })).not.toContain('ac:name="title"');
+      // The two template elements have equal children (none): only their content fragments differ, and a walk
+      // of child lists alone borrows the title.
+      const borrowed = live(storage, edited);
+      expect(borrowed.report).toMatchObject({ outcome: 'recovered', recovered: { 'macro.code': 1 } });
+      expect(htmlToConfluence(borrowed.html, { previousStorage: storage })).toContain('ac:name="title"');
+    });
+
+    it('recovers when the template matches', () => {
+      const result = restore(storage, snapshot(''));
+      expect(result.report).toMatchObject({ outcome: 'recovered', recovered: { 'macro.code': 1 }, skipped: {} });
+      expect(result.html).toBe(confluenceToHtml(storage));
+    });
+
+    it('abstains for content nested in a second template', () => {
+      const edited = snapshot('<template><p>room edit</p></template>');
+      expect(restore(storage, edited)).toMatchObject({ html: edited, report: { outcome: 'target_unexplained', recovered: {} } });
+    });
+  });
+
+  // Review r4 M4-4: an empty snapshot is not "nothing lost" when the storage carries details.
+  describe('an empty snapshot', () => {
+    it('is unexplained by storage that carries details, and nothing is attached', () => {
+      const result = restore(F.code.storage, '');
+      expect(result).toMatchObject({ html: '', report: { outcome: 'target_unexplained', recovered: {}, skipped: {} } });
+    });
+
+    it('ends none for storage that can carry nothing, and for storage that converts to nothing', () => {
+      expect(restore('<p>Plain</p>', '').report.outcome).toBe('none');
+      expect(restore('', '').report.outcome).toBe('none');
+    });
+
+    it('still ends none without the option: the live writers are unchanged', () => {
+      expect(live(F.code.storage, '').report.outcome).toBe('none');
+      expect(reconcileConfluenceCarriers(null, F.code.storage, '', { marker: MARKER, features: ALL, requireExplainedTarget: true }).report.outcome)
+        .toBe('none');
+    });
+  });
+
+  it('charges the walk to the work budget: a spent budget ends bound, never a recovery', () => {
+    const paragraphs = '<p>filler text of some length</p>'.repeat(400);
+    const storage = `${paragraphs}${F.code.storage}`;
+    const snapshot = `${paragraphs}${F.code.legacyHtml}`;
+    expect(restore(storage, snapshot).report.outcome).toBe('recovered');
+    const tight = reconcileConfluenceCarriers(snapshot, storage, snapshot, {
+      marker: MARKER, features: ALL, requireExplainedTarget: true, budget: { workFactor: 0.05 },
+    });
+    expect(tight.html).toBe(snapshot);
+    expect(tight.report.outcome).toBe('bound');
+  });
+
+  it('holds on the legacy corpus: 52 of the 57 recoveries remain, and no result differs from the option-less matcher', () => {
+    const tally: Record<string, string[]> = {};
+    let currentConversion = 0;
+    // A marker no fixture spells: `markerSpelled` holds this file's own MARKER in its storage on purpose.
+    const options = { marker: `data-cq-${'a'.repeat(32)}`, features: ALL };
+    for (const [name, fixture] of Object.entries(fixtures)) {
+      const base = reconcileConfluenceCarriers(fixture.legacyHtml, fixture.storage, fixture.legacyHtml, options);
+      const result = reconcileConfluenceCarriers(fixture.legacyHtml, fixture.storage, fixture.legacyHtml, {
+        ...options, requireExplainedTarget: true,
+      });
+      (tally[`${base.report.outcome} -> ${result.report.outcome}`] ??= []).push(name);
+      if (result.report.outcome === 'target_unexplained') {
+        expect(result.html).toBe(fixture.legacyHtml);
+        expect(result.report).toMatchObject({ recovered: {}, skipped: {}, codeOps: [] });
+      } else {
+        // Explained or never compared: byte for byte today's result.
+        expect(result).toEqual(base);
+      }
+      if (result.report.outcome === 'recovered' && result.html === confluenceToHtml(fixture.storage)) currentConversion += 1;
+    }
+    expect(Object.fromEntries(Object.entries(tally).map(([key, names]) => [key, names.length]))).toEqual({
+      'recovered -> recovered': 52,
+      'recovered -> target_unexplained': 5,
+      'evaluated -> evaluated': 20,
+      'evaluated -> target_unexplained': 8,
+      'none -> none': 3,
+      'none -> target_unexplained': 5,
+      'storage_reading_differs -> storage_reading_differs': 14,
+      'bound -> bound': 2,
+      'storage_unreadable -> storage_unreadable': 1,
+    });
+    // The stated cost: a legacy page with a task list, and four shapes today's conversion writes differently.
+    expect(tally['recovered -> target_unexplained']!.sort()).toEqual([
+      'blogLinkBodyless', 'linkCodeBody', 'presentationNameBesideGenuine', 'sourcesInContainers', 'taskLeadingRun',
+    ]);
+    // With no skip, what is sent is today's conversion of that version's own storage.
+    expect(currentConversion).toBe(50);
+  });
+
+  describe('the tree comparison itself', () => {
+    const body = (html: string): HTMLElement => new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document.body;
+    const same = (a: string, b: string): boolean | 'bound' => _sameTreeForTest(body(a), body(b), 1_000_000);
+
+    it('ignores attribute order and how text is split into nodes, and nothing else', () => {
+      expect(same('<p class="a" id="b">x</p>', '<p id="b" class="a">x</p>')).toBe(true);
+      const split = body('<p>one two</p>');
+      const text = split.firstChild!.firstChild as Text;
+      text.splitText(3);
+      split.firstChild!.appendChild(split.ownerDocument.createTextNode(''));
+      expect(_sameTreeForTest(split, body('<p>one two</p>'), 1_000_000)).toBe(true);
+      expect(same('<p>one two</p>', '<p>one  two</p>')).toBe(false);
+      expect(same('<p>one two</p>', '<p>one two </p>')).toBe(false);
+      expect(same('<p class="a">x</p>', '<p class="a b">x</p>')).toBe(false);
+      expect(same('<p class="">x</p>', '<p>x</p>')).toBe(false);
+      expect(same('<p data-a="1">x</p>', '<p data-b="1">x</p>')).toBe(false);
+      expect(same('<p><!--a-->x</p>', '<p><!--b-->x</p>')).toBe(false);
+      expect(same('<p><!--a-->x</p>', '<p><!--a-->x</p>')).toBe(true);
+    });
+
+    it('compares element and attribute identities with their namespaces', () => {
+      // The same local name `a`, `title` and `href` in the SVG, XLink and HTML namespaces.
+      const html = body('<div><a href="#x">t</a></div>');
+      const svg = body('<div></div>');
+      const svgAnchor = svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'a');
+      svgAnchor.setAttribute('href', '#x');
+      svgAnchor.textContent = 't';
+      svg.firstChild!.appendChild(svgAnchor);
+      expect(svgAnchor.localName).toBe('a');
+      expect(_sameTreeForTest(html, svg, 1_000_000)).toBe(false);
+
+      const plain = body('<svg><a href="#x">t</a></svg>');
+      const xlink = body('<svg><a>t</a></svg>');
+      xlink.querySelector('a')!.setAttributeNS('http://www.w3.org/1999/xlink', 'href', '#x');
+      expect(xlink.querySelector('a')!.attributes[0]!.localName).toBe('href');
+      expect(_sameTreeForTest(plain, xlink, 1_000_000)).toBe(false);
+      expect(same('<svg><a href="#x">t</a></svg>', '<svg><a href="#x">t</a></svg>')).toBe(true);
+    });
+
+    it('walks the content of a template, and of a template inside it', () => {
+      const nested = (inner: string): string => `<div><template><p>outer</p><template>${inner}</template></template></div>`;
+      expect(same('<template><p>a</p></template>', '<template><p>a</p></template>')).toBe(true);
+      expect(same('<template><p>a</p></template>', '<template><p>b</p></template>')).toBe(false);
+      expect(same('<template></template>', '<template><p>b</p></template>')).toBe(false);
+      expect(same(nested('<p>one</p>'), nested('<p>one</p>'))).toBe(true);
+      expect(same(nested('<p>one</p>'), nested('<p>two</p>'))).toBe(false);
+      expect(same(nested('<p>one</p>'), nested('<p>one</p><p></p>'))).toBe(false);
+      expect(same(nested('<p class="a">one</p>'), nested('<p class="b">one</p>'))).toBe(false);
+      // Children appended to a template element by script are not its content, and are compared as well.
+      const scripted = body('<template><p>a</p></template>');
+      scripted.firstElementChild!.appendChild(scripted.ownerDocument.createElement('p'));
+      expect(_sameTreeForTest(scripted, body('<template><p>a</p></template>'), 1_000_000)).toBe(false);
+    });
+
+    it('cannot compare a node that is neither element, text nor comment, and says so by differing', () => {
+      const a = body('<p>x</p>');
+      const b = body('<p>x</p>');
+      for (const tree of [a, b]) {
+        const xml = new JSDOM('<r/>', { contentType: 'application/xml' }).window.document;
+        tree.appendChild(tree.ownerDocument.importNode(xml.createProcessingInstruction('target', 'data'), true));
+      }
+      expect(_sameTreeForTest(a, b, 1_000_000)).toBe(false);
+    });
+
+    it('stops at its work limit before it has read the rest', () => {
+      const long = `<p>${'x'.repeat(10_000)}</p>`;
+      expect(same(long, long)).toBe(true);
+      expect(_sameTreeForTest(body(long), body(long), 5_000)).toBe('bound');
+    });
+
+    describe('an element with many attributes (review C02)', () => {
+      const COUNT = 2_000;
+      /** Names of one length, so the charge is a closed form. */
+      const names = Array.from({ length: COUNT }, (_, index) => `data-n${String(index).padStart(4, '0')}`);
+      const NAME_LENGTH = names[0]!.length;
+      const paragraph = (order: readonly string[]): string => `<p ${order.map((name) => `${name}="v"`).join(' ')}></p>`;
+      /** The element itself, one index entry (name + 1) and one lookup (name + value + 1) per attribute. */
+      const charge = (count: number, nameLength: number, valueLength: number): number =>
+        1 + count * (nameLength + 1) + count * (nameLength + valueLength + 1);
+      /** Every call that searches an element's attribute list for one name. */
+      function attributeSearches(tree: HTMLElement) {
+        const view = tree.ownerDocument.defaultView!;
+        return [
+          vi.spyOn(view.Element.prototype, 'getAttribute'),
+          vi.spyOn(view.Element.prototype, 'getAttributeNS'),
+          vi.spyOn(view.Element.prototype, 'getAttributeNode'),
+          vi.spyOn(view.Element.prototype, 'getAttributeNodeNS'),
+          vi.spyOn(view.Element.prototype, 'hasAttribute'),
+          vi.spyOn(view.Element.prototype, 'hasAttributeNS'),
+          vi.spyOn(view.NamedNodeMap.prototype, 'getNamedItem'),
+          vi.spyOn(view.NamedNodeMap.prototype, 'getNamedItemNS'),
+        ];
+      }
+
+      it.each([
+        ['the same order', names],
+        ['the reverse order', [...names].reverse()],
+      ])('charges work linear in their number in %s and searches neither attribute list by name', (_order, order) => {
+        const a = body(paragraph(names));
+        const b = body(paragraph(order));
+        const searches = [...attributeSearches(a), ...attributeSearches(b)];
+        const exact = charge(COUNT, NAME_LENGTH, 1);
+
+        expect(_sameTreeForTest(a, b, exact)).toBe(true);
+        expect(_sameTreeForTest(a, b, exact - 1)).toBe('bound');
+        for (const search of searches) expect(search).not.toHaveBeenCalled();
+      });
+
+      it('finds one differing value, one renamed attribute and one emptied value among them', () => {
+        const other = (index: number, attribute: string): string => {
+          const list = names.map((name) => `${name}="v"`);
+          list[index] = attribute;
+          return `<p ${list.join(' ')}></p>`;
+        };
+        expect(same(paragraph(names), other(COUNT - 1, `${names[COUNT - 1]}="w"`))).toBe(false);
+        expect(same(paragraph(names), other(0, 'data-other="v"'))).toBe(false);
+        expect(same(paragraph(names), other(COUNT / 2, `${names[COUNT / 2]}=""`))).toBe(false);
+      });
+
+      it('keeps the same local names of two namespaces apart, in any order, at the same linear charge', () => {
+        const ONE = 'urn:compendiq:test:one';
+        const TWO = 'urn:compendiq:test:two';
+        const local = names.slice(0, COUNT / 2);
+        /** `groups` in order: every local name once per namespace, with that namespace's value. */
+        const tree = (...groups: Array<readonly [namespace: string | null, value: string]>): HTMLElement => {
+          const root = body('<p></p>');
+          const element = root.firstElementChild!;
+          for (const [namespace, value] of groups) {
+            for (const name of local) element.setAttributeNS(namespace, namespace === null ? name : `x:${name}`, value);
+          }
+          return root;
+        };
+        const a = tree([ONE, 'one'], [TWO, 'two']);
+        expect(a.firstElementChild!.attributes).toHaveLength(COUNT);
+        expect(a.firstElementChild!.attributes[0]!.localName).toBe(local[0]);
+        const reordered = tree([TWO, 'two'], [ONE, 'one']);
+        const searches = [...attributeSearches(a), ...attributeSearches(reordered)];
+        const exact = charge(COUNT, NAME_LENGTH, 3);
+
+        expect(_sameTreeForTest(a, reordered, exact)).toBe(true);
+        expect(_sameTreeForTest(a, reordered, exact - 1)).toBe('bound');
+        // The values of the two namespaces exchanged, one namespace replaced, and one replaced by no namespace.
+        expect(_sameTreeForTest(a, tree([ONE, 'two'], [TWO, 'one']), 1_000_000)).toBe(false);
+        expect(_sameTreeForTest(a, tree([ONE, 'one'], ['urn:compendiq:test:three', 'two']), 1_000_000)).toBe(false);
+        expect(_sameTreeForTest(a, tree([ONE, 'one'], [null, 'two']), 1_000_000)).toBe(false);
+        for (const search of searches) expect(search).not.toHaveBeenCalled();
+      });
+    });
   });
 });

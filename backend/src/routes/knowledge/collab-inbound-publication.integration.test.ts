@@ -467,7 +467,7 @@ describe.skipIf(!canRun)('inbound publication ends the collaborative lineage (#2
     /** Make the transaction that deletes the collaborative row fail at its COMMIT. */
     async function failPublicationCommit(): Promise<void> {
       await query(`CREATE FUNCTION inbound_test_refuse_commit() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN RAISE EXCEPTION 'publication commit refused (test)'; END $$;
+        BEGIN RAISE EXCEPTION 'publication commit refused (test)' USING CONSTRAINT = 'inbound_test_refuse_commit'; END $$;
         CREATE CONSTRAINT TRIGGER inbound_test_refuse_commit AFTER DELETE ON page_collaborative_docs
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION inbound_test_refuse_commit()`);
       onTestFinished(async () => {
@@ -489,7 +489,8 @@ describe.skipIf(!canRun)('inbound publication ends the collaborative lineage (#2
         // Bulk Re-sync reports a bounded public reason, never the driver text.
         expect(failure?.message).toBe(`Page ${CONFLUENCE_ID}: Re-sync failed`);
       } else {
-        expect(failure?.message).toContain('publication commit refused (test)');
+        // The injected refusal, by the identifiers the sync keeps of a database error at COMMIT (#2146).
+        expect(failure).toMatchObject({ name: 'SanitizedDatabaseError', code: 'P0001', constraint: 'inbound_test_refuse_commit' });
       }
 
       // Body and lineage roll back together.

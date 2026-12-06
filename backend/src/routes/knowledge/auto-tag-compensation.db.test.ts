@@ -78,10 +78,15 @@ describe.skipIf(!available)('acknowledged generated label compensation', () => {
       }
       if (mode === 'interrupted') {
         await query(`CREATE FUNCTION refuse_compensation_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
-          BEGIN IF NEW.status = 'reconciled_not_applied' THEN RAISE EXCEPTION 'interrupted settlement'; END IF; RETURN NEW; END $$`);
+          BEGIN IF NEW.status = 'reconciled_not_applied' THEN
+            RAISE EXCEPTION 'interrupted settlement' USING CONSTRAINT = 'refuse_compensation_settlement';
+          END IF; RETURN NEW; END $$`);
         await query('CREATE TRIGGER refuse_compensation_settlement BEFORE UPDATE ON page_write_intents FOR EACH ROW EXECUTE FUNCTION refuse_compensation_settlement()');
         try {
-          await expect(recovery.reconcilePageWriteIntent(intent.id, authorization)).rejects.toThrow('interrupted settlement');
+          // The injected refusal, by the identifiers a page-write transaction keeps of a database error (#2146).
+          await expect(recovery.reconcilePageWriteIntent(intent.id, authorization)).rejects.toMatchObject({
+            name: 'SanitizedDatabaseError', code: 'P0001', constraint: 'refuse_compensation_settlement',
+          });
           expect(labels.sort()).toEqual(['all-ai', 'human']);
           expect((await query('SELECT completed_at FROM page_generated_label_compensations WHERE intent_id = $1', [intent.id])).rows[0].completed_at).not.toBeNull();
           await expect(recovery.withPageWriteTransaction([page], async () => {})).rejects.toMatchObject({ reason: 'page_write_busy' });

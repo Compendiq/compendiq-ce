@@ -3,6 +3,7 @@ import Fastify from 'fastify';
 import sensible from '@fastify/sensible';
 import { ZodError } from 'zod';
 import { adminRoutes } from './admin.js';
+import * as enterpriseLoader from '../../core/enterprise/loader.js';
 
 // Mock external dependencies. Passthrough keeps the real encryptPat/decryptPat
 // (used by PUT /admin/smtp to encrypt smtp_pass at rest, #738) while stubbing
@@ -70,6 +71,7 @@ vi.mock('../../core/services/admin-settings-service.js', () => ({
   getWebhookDeliveriesRetentionDays: vi.fn().mockResolvedValue(90),
   getJobHistoryRetentionDays: vi.fn().mockResolvedValue(90),
   getNotificationsReadRetentionDays: vi.fn().mockResolvedValue(90),
+  getPageVersionsRetentionDays: vi.fn().mockResolvedValue(90),
   // Worker batch sizes — the real row → default cascade is covered in
   // `admin-retrieval-settings.test.ts` against the real service.
   getWorkerBatchSize: vi.fn().mockResolvedValue(5),
@@ -848,6 +850,38 @@ describe('Admin routes', () => {
         method: 'PUT',
         url: '/api/admin/settings',
         payload: { webhookDeliveriesRetentionDays: value },
+      });
+      expect(response.statusCode).toBe(400);
+    });
+  });
+
+  describe('page version age retention (#2118)', () => {
+    it.each([
+      ['community', 'active', undefined],
+      ['enterprise', 'inactive', 'enterprise'],
+      ['failed', 'inactive', 'enterprise_load_failed'],
+      ['unloaded', 'inactive', 'edition_unknown'],
+    ] as const)('GET discloses process eligibility for %s', async (state, rule, reason) => {
+      const spy = vi.spyOn(enterpriseLoader, 'getEnterpriseLoadState').mockReturnValue(state);
+      try {
+        const response = await app.inject({ method: 'GET', url: '/api/admin/settings' });
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toMatchObject({ pageVersionsRetentionDays: 90, pageVersionsAgeRule: rule });
+        expect(response.json().pageVersionsAgeRuleReason).toBe(reason);
+      } finally { spy.mockRestore(); }
+    });
+    it('PUT confirms exactly the submitted value after persisting it', async () => {
+      const response = await app.inject({
+        method: 'PUT', url: '/api/admin/settings', payload: { pageVersionsRetentionDays: 120 },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().applied).toEqual({ pageVersionsRetentionDays: 120 });
+      expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO admin_settings'),
+        ['page_versions_retention_days', '120']);
+    });
+    it.each([0, 6, 3651, 1.5])('PUT refuses invalid %s', async value => {
+      const response = await app.inject({
+        method: 'PUT', url: '/api/admin/settings', payload: { pageVersionsRetentionDays: value },
       });
       expect(response.statusCode).toBe(400);
     });

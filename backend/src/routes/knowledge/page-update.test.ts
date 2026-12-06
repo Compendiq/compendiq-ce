@@ -825,12 +825,15 @@ describe.skipIf(!dbAvailable || !redisAvailable)('PUT /api/pages/:id — real Po
 
     // Owner decision D19 (review r5, R24): an unchanged Save that would publish a #1955 link with another target
     // than the stored one is refused before any effect, on this Save and the next; the escaped spelling is written.
+    // #2147: only body_html a pre-#2147 reading wrote still carries the cut section; after a re-sync it saves.
     it('refuses a Save that would change a stored blog link\'s section, before the intent and the PUT, twice (D19)', async () => {
       const pageId = await seedConfluencePage(currentUserId);
       const blog = (anchor: string): string =>
         `<p>see <ac:link ac:anchor="${anchor}"><ri:blog-post ri:content-title="Authors" ri:space-key="OPS" /></ac:link> now</p>`;
       const changed = blog('See /> here');
-      await query('UPDATE pages SET body_storage = $2, body_html = $3 WHERE id = $1', [pageId, changed, confluenceToHtml(changed, 'page-1')]);
+      // What confluenceToHtml wrote for `changed` at 9bb4b1d9, before #2147.
+      const preFix = '<p>see <a href="#confluence-blog-post:Authors?ac:anchor=See%20%3E%3C%2Fac%3Alink%3E%20here&amp;ri:space-key=OPS" data-confluence-link="blog-post">Authors</a> now</p>';
+      await query('UPDATE pages SET body_storage = $2, body_html = $3 WHERE id = $1', [pageId, changed, preFix]);
       const before = await pageRow(pageId);
       for (let save = 0; save < 2; save += 1) {
         const response = await app.inject({
@@ -843,13 +846,93 @@ describe.skipIf(!dbAvailable || !redisAvailable)('PUT /api/pages/:id — real Po
       expect(await intentRows(pageId)).toBe(0);
       expect(await pageRow(pageId)).toEqual(before);
 
-      const kept = blog('See /&gt; here');
-      await query('UPDATE pages SET body_storage = $2, body_html = $3 WHERE id = $1', [pageId, kept, confluenceToHtml(kept, 'page-1')]);
+      // After a re-sync the forward pass reads the whole section and the Save writes it escaped.
+      await query('UPDATE pages SET body_html = $2 WHERE id = $1', [pageId, confluenceToHtml(changed, 'page-1')]);
       const response = await app.inject({
-        method: 'PUT', url: `/api/pages/${pageId}`, payload: { title: 'Original', version: 7, bodyHtml: confluenceToHtml(kept, 'page-1') },
+        method: 'PUT', url: `/api/pages/${pageId}`, payload: { title: 'Original', version: 7, bodyHtml: confluenceToHtml(changed, 'page-1') },
       });
       expect(response.statusCode, response.body).toBe(200);
       expect(confluenceRequests.at(-1)!.body.body.storage.value).toContain('ac:anchor="See /&gt; here"');
+    });
+
+    // #2147 r3 (review M8): body_html a pre-#2147 reading wrote over a raw `/>` carries a cut target. An unrelated
+    // edit of it is refused before any effect; once sync has re-derived body_html the same edit writes the stored
+    // target. The pre-fix literals are what confluenceToHtml wrote at 9bb4b1d9.
+    const anchorLink = (value: string): string =>
+      `<p><ac:link ac:anchor="${value}"><ac:plain-text-link-body><![CDATA[jump]]></ac:plain-text-link-body></ac:link></p>`;
+    const anchorHtml = (encoded: string): string => `<p><a href="#confluence-anchor:${encoded}" data-confluence-link="anchor">jump</a></p>`;
+    const editedPut = async (pageId: number, bodyHtml: string) => app.inject({
+      method: 'PUT', url: `/api/pages/${pageId}`, payload: { title: 'Original', version: 7, bodyHtml: `${bodyHtml}<p>unrelated edit</p>` },
+    });
+
+    it.each([
+      [
+        'page',
+        '<p>See <ac:link><ri:page ri:content-title="CI /> CD" ri:space-key="OPS" /><ac:plain-text-link-body><![CDATA[runbook]]></ac:plain-text-link-body></ac:link> now.</p>',
+        '<p>See <a href="#confluence-page:CI%20%3E%3C%2Fri%3Apage%3E%20CD?ri:space-key=OPS" data-confluence-link="page">runbook</a> now.</p>',
+        '<p>See <ac:link><ri:page ri:content-title="CI /&gt; CD" ri:space-key="OPS"></ri:page><ac:plain-text-link-body><![CDATA[runbook]]></ac:plain-text-link-body></ac:link> now.</p>',
+      ],
+      [
+        'attachment',
+        "<p>Get <ac:link><ri:attachment ri:filename='a \"b\" /> c.pdf' /></ac:link> now.</p>",
+        '<p>Get <a href="#confluence-attachment:a%20%22b%22%20%3E%3C%2Fri%3Aattachment%3E%20c.pdf" data-confluence-link="attachment">a "b" &gt;&lt;/ri:attachment&gt; c.pdf</a> now.</p>',
+        '<p>Get <ac:link><ri:attachment ri:filename="a &quot;b&quot; /&gt; c.pdf"></ri:attachment></ac:link> now.</p>',
+      ],
+      [
+        'anchor',
+        '<p>Jump <ac:link ac:anchor="See /> here"><ac:plain-text-link-body><![CDATA[there]]></ac:plain-text-link-body></ac:link> now.</p>',
+        '<p>Jump <a href="#confluence-anchor:See%20%3E%3C%2Fac%3Alink%3E%20here" data-confluence-link="anchor">there</a> now.</p>',
+        '<p>Jump <ac:link ac:anchor="See /&gt; here"><ac:plain-text-link-body><![CDATA[there]]></ac:plain-text-link-body></ac:link> now.</p>',
+      ],
+    ])('refuses an edit of pre-fix body_html of a %s link with a raw `/>`, and writes its target after a re-sync (#2147)', async (_kind, storage, preFix, canonical) => {
+      const pageId = await seedConfluencePage(currentUserId);
+      await query('UPDATE pages SET body_storage = $2, body_html = $3 WHERE id = $1', [pageId, storage, preFix]);
+      const before = await pageRow(pageId);
+
+      const refused = await editedPut(pageId, preFix);
+      expect(refused.statusCode, refused.body).toBe(422);
+      expect(refused.json()).toEqual({ error: 'ConfluenceStorageRefusedError', reason: 'changed-link-target' });
+      expect(providerCalls).toEqual([]);
+      expect(confluenceRequests).toEqual([]);
+      expect(await intentRows(pageId)).toBe(0);
+      expect(await pageRow(pageId)).toEqual(before);
+
+      const resynced = confluenceToHtml(storage, String(pageId));
+      await query('UPDATE pages SET body_html = $2 WHERE id = $1', [pageId, resynced]);
+      const saved = await editedPut(pageId, resynced);
+      expect(saved.statusCode, saved.body).toBe(200);
+      expect(confluenceRequests.at(-1)!.body.body.storage.value).toBe(`${canonical}<p>unrelated edit</p>`);
+    });
+
+    it.each([
+      [
+        'a cut anchor beside a genuine one holding its cut value',
+        `${anchorLink('See /> here')}${anchorLink('See &gt;&lt;/ac:link&gt; here')}`,
+        anchorHtml('See%20%3E%3C%2Fac%3Alink%3E%20here').repeat(2),
+      ],
+      [
+        'the chain, its second paragraph deleted',
+        `${anchorLink('x /> y /> z')}${anchorLink('x &gt;&lt;&#47;ac:link&gt; y /> z')}`,
+        anchorHtml('x%20%3E%3C%2Fac%3Alink%3E%20y%20%2F%3E%20z'),
+      ],
+      [
+        'a cut anchor, an empty toc and a genuine anchor',
+        `${anchorLink('See /> here')}<ac:structured-macro ac:name="toc" />${anchorLink('See &gt;&lt;/ac:link&gt; here')}`,
+        `${anchorHtml('See%20%3E%3C%2Fac%3Alink%3E%20here')}<div class="confluence-toc">[Table of Contents]</div>`,
+      ],
+    ])('refuses an edit of %s before and after a re-sync (#2147)', async (_name, storage, preFix) => {
+      const pageId = await seedConfluencePage(currentUserId);
+      await query('UPDATE pages SET body_storage = $2, body_html = $3 WHERE id = $1', [pageId, storage, preFix]);
+      const before = await pageRow(pageId);
+      for (const bodyHtml of [preFix, confluenceToHtml(storage, String(pageId))]) {
+        const response = await editedPut(pageId, bodyHtml);
+        expect(response.statusCode, response.body).toBe(422);
+        expect(response.json()).toEqual({ error: 'ConfluenceStorageRefusedError', reason: 'changed-link-target' });
+      }
+      expect(providerCalls).toEqual([]);
+      expect(confluenceRequests).toEqual([]);
+      expect(await intentRows(pageId)).toBe(0);
+      expect(await pageRow(pageId)).toEqual(before);
     });
 
     // Review r1, R4: membership of the space is not access to a page that does not inherit its permissions.

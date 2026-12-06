@@ -24,10 +24,8 @@ import { query } from '../../core/db/postgres.js';
 import { encryptPat } from '../../core/utils/crypto.js';
 import { setRedisClient } from '../../core/services/redis-cache.js';
 import { flushPageWriteInvalidations } from '../../core/services/page-write-invalidation.js';
-import {
-  ALL_STORAGE_DERIVATION_FEATURES,
-  encodeStorageDerivationFeatures,
-} from '../../core/services/storage-derivation.js';
+import { encodeStorageDerivationFeatures } from '../../core/services/storage-derivation.js';
+import { AS_SAVED_RESTORE_DERIVATION_FEATURES } from '../../domains/confluence/services/page-put-intent-reconciler.js';
 import { pagesVersionRoutes } from './pages-versions.js';
 
 const mockRequest = vi.mocked(request);
@@ -392,9 +390,9 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page versions against Confluen
         WHERE kind = 'page.version_restore' AND page_ids = ARRAY[$1]::integer[]`,
       [pageId],
     );
-    // #1953: the restore records the storage-derivation features in force,
-    // and no key while none is registered.
-    const derivationFeatures = encodeStorageDerivationFeatures(ALL_STORAGE_DERIVATION_FEATURES);
+    // #1953: the restore records the storage-derivation features in force.
+    // #2146: a version sent as saved records every feature but `restore-carriers`.
+    const derivationFeatures = encodeStorageDerivationFeatures(AS_SAVED_RESTORE_DERIVATION_FEATURES);
     expect(intent.rows[0]).toEqual({
       status: 'completed',
       effect: {

@@ -1700,7 +1700,7 @@ describe('content-converter: #1222 direct-child parameter resolution', () => {
   // parses storage XHTML with an HTML parser, where `<ac:parameter …/>` does
   // NOT self-close. Every following sibling parameter nests inside it and
   // becomes a grandchild, so "direct child by schema" only holds in the parsed
-  // DOM because the tag is pre-expanded (SELF_CLOSING_XHTML_TAGS). Reachable
+  // DOM because the tag is pre-expanded (expandEmptyElements). Reachable
   // the same way parameter-after-body above is: storage XHTML is API-writable,
   // and an XML serializer in a third-party app normalises an empty element to
   // self-closing form.

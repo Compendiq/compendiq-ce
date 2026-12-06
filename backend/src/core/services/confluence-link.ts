@@ -152,10 +152,11 @@ interface BuiltLink {
  * carry. The resource is the link's first direct `ri:*` child, so the
  * `ri:page` inside a link's `ri:attachment` is that attachment's container,
  * never the link's target. The body is the link's own child, or the
- * resource's when the resource's self-closing tag was not expanded (a `/` or
- * `>` in a value, or a resource element expandSelfClosingXhtmlTags does not
- * list) and it swallowed the body. A body with no element and only white
- * space is no body. Pure: nothing is logged and nothing is changed.
+ * resource's when the resource's self-closing tag was not expanded and it
+ * swallowed the body: only under the legacy expansion of a restore recorded
+ * before #2147 (a `/` or `>` in a value, or a resource element it does not
+ * list); `empty-elements` expands every such tag. A body with no element and
+ * only white space is no body. Pure: nothing is logged and nothing is changed.
  */
 function buildLink(acLink: Element, kinds: readonly ConfluenceLinkKind[]): BuiltLink | null {
   const resource = [...acLink.children].find((child) => child.tagName.toLowerCase().startsWith('ri:'));

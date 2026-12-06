@@ -1490,7 +1490,8 @@ async function relocateToConfluence(opts: {
     `/api/attachments/${encodeURIComponent(oldKey)}/`,
     true,
   );
-  const storageBody = htmlToConfluence(normalisedHtml);
+  // #2147: this HTML may hold a link target a pre-#2147 reading corrupted, and no stored storage can prove it.
+  const storageBody = htmlToConfluence(normalisedHtml, { refuseUnverifiedLinkTargets: true });
   const targetByLocal = new Map(refs.map((ref) => [ref.local, ref.target]));
   const payloads: Array<RelocationAttachmentPreparation & { data: Buffer }> = [];
   const claimedTargets = new Map<string, string>();

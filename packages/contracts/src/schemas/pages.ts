@@ -4,6 +4,7 @@ import { PagePrimaryKeySchema } from './page-id.js';
 import {
   PageFreezeDetailFieldsSchema,
   PageFreezeSummaryFieldsSchema,
+  PageRevisionSchema,
 } from './page-baselines.js';
 import {
   AiPolicyFilterSchema,
@@ -143,6 +144,22 @@ export const PageSummarySchema = z.object({
   ...PageAiPolicyWorkerFieldsSchema.shape,
 });
 
+/**
+ * The content an editor's work is based on (#2175): the row's
+ * `content_revision` and the SHA-256 of `utf8(title) ‖ 0x00 ‖ utf8(bodyHtml)`
+ * of the title and body in the same reply. `GET /pages/:id` and a successful
+ * `PUT /pages/:id` answer it; the editor sends it back with its next save. A
+ * save is refused only when the revision moved AND the digest differs, so a
+ * label, icon or attachment write between read and save is not a conflict.
+ * It is an optimistic check and never authority. The revision is a decimal
+ * string: a 64-bit counter does not survive a JSON number.
+ */
+export const PageEditBaseSchema = z.object({
+  contentRevision: PageRevisionSchema,
+  contentDigest: z.string().regex(/^[a-f0-9]{64}$/, 'Expected a lowercase SHA-256 digest'),
+}).strict();
+export type PageEditBase = z.infer<typeof PageEditBaseSchema>;
+
 export const PageDetailSchema = PageSummarySchema.extend({
   bodyHtml: z.string(),
   renderedBodyHtml: z.string().nullable(),
@@ -178,6 +195,8 @@ export const PageDetailSchema = PageSummarySchema.extend({
     baselineId: true,
     frozenVersion: true,
   }).shape,
+  /** Describes `title` and `bodyHtml` of this reply (#2175). Absent on a server that predates it. */
+  editBase: PageEditBaseSchema.optional(),
   /** Article AI policy (#280): `aiPolicy`, `aiPolicyRevision`, `canChangeAiPolicy`, `aiPolicyActivation`. */
   ...PageAiPolicyDetailFieldsSchema.shape,
 });
@@ -212,6 +231,11 @@ export const UpdatePageSchema = z.object({
   title: z.string().min(1).max(500),
   bodyHtml: z.string(),
   version: z.number().int().positive().optional(),
+  /**
+   * The `editBase` the editor's content is based on (#2175). Absent keeps the
+   * version fence only, for clients and sessions that predate the field.
+   */
+  editBase: PageEditBaseSchema.optional(),
   visibility: PageVisibilityEnum.optional(),
   /**
    * Explicit article AI policy change applied in the same transaction as the
@@ -226,6 +250,20 @@ export const UpdatePageSchema = z.object({
   aiPolicy: AiPolicyInputSchema.optional(),
   expectedRevision: z.number().int().nonnegative().optional(),
 });
+
+/**
+ * Reply of a successful `PUT /api/pages/:id`. `editBase` describes the title
+ * and body the row holds after the write, which a Confluence save may have
+ * normalized; it is the base of the editor's next save (#2175).
+ */
+export const UpdatePageResponseSchema = z.object({
+  id: z.number().int(),
+  title: z.string(),
+  version: z.number().int().positive(),
+  source: PageSourceEnum,
+  editBase: PageEditBaseSchema.optional(),
+});
+export type UpdatePageResponse = z.infer<typeof UpdatePageResponseSchema>;
 
 /** True when `aiPolicy` and `expectedRevision` are both present or both absent. */
 export function isAiPolicyUpdatePaired(value: { aiPolicy?: unknown; expectedRevision?: unknown }): boolean {
@@ -245,6 +283,45 @@ export const RestoreVersionSchema = z.object({
 });
 export type RestoreVersionInput = z.infer<typeof RestoreVersionSchema>;
 
+/** The kinds of Confluence detail a version restore can recover (#2146). */
+export const RESTORE_CARRIER_KINDS = ['macro.code', 'macro.status', 'macro.toc', 'link', 'emoticon'] as const;
+export type RestoreCarrierKind = (typeof RESTORE_CARRIER_KINDS)[number];
+
+/**
+ * Why a version restored to Confluence may be missing details Confluence held
+ * for it (#2146): macro parameters, emoticons and link targets that a version
+ * saved before v0.10.0 does not carry.
+ *
+ * - `partial` / `unmatched`: the version's own Confluence storage was read
+ *   and some details could not be attached; `details` holds, per kind, how
+ *   many were left out.
+ * - `unverified`: the restore could not check the version against Confluence
+ *   and sent it as saved. `details` is empty: nothing is known about what, if
+ *   anything, is missing.
+ */
+export const RestoreCarrierWarningSchema = z.object({
+  status: z.enum(['partial', 'unverified']),
+  reason: z.enum([
+    'unmatched',
+    'no_provenance',
+    'provenance_mismatch',
+    'evidence_unavailable',
+    'evidence_unreadable',
+    'too_large',
+    'unsupported_content',
+  ]),
+  details: z.array(z.object({
+    kind: z.enum(RESTORE_CARRIER_KINDS),
+    count: z.number().int().positive(),
+  })).max(RESTORE_CARRIER_KINDS.length),
+}).refine(
+  (warning) => (warning.status === 'partial'
+    ? warning.reason === 'unmatched' && warning.details.length > 0
+    : warning.reason !== 'unmatched' && warning.details.length === 0),
+  { message: 'A partial warning lists what was left out; an unverified one lists nothing' },
+);
+export type RestoreCarrierWarning = z.infer<typeof RestoreCarrierWarningSchema>;
+
 /** Response shape of a successful version restore. */
 export const RestoreVersionResponseSchema = z.object({
   id: z.number(),
@@ -253,6 +330,8 @@ export const RestoreVersionResponseSchema = z.object({
   restoredFrom: z.number(),
   source: PageSourceEnum,
   pushedToConfluence: z.boolean(),
+  /** #2146: present only on a restore sent to Confluence that may be missing details. */
+  carrierWarning: RestoreCarrierWarningSchema.optional(),
 });
 export type RestoreVersionResponse = z.infer<typeof RestoreVersionResponseSchema>;
 

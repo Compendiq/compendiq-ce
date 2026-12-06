@@ -263,4 +263,20 @@ export const STORAGE_DERIVATION_BASE_CORPUS: readonly StorageDerivationBaseEntry
     storedBodyHtml: '<ul data-type="taskList"><li data-type="taskItem" data-checked="false" data-task-id="3">Ticket <a></a></li><li data-type="taskItem" data-checked="false" data-task-id="4">Empty <a></a></li></ul>',
     storage: '<ac:task-list><ac:task><ac:task-id>3</ac:task-id><ac:task-status>incomplete</ac:task-status><ac:task-body><p>Ticket </p></ac:task-body></ac:task><ac:task><ac:task-id>5</ac:task-id><ac:task-status>incomplete</ac:task-status><ac:task-body><p>Ticket jira</p></ac:task-body></ac:task><ac:task><ac:task-id>4</ac:task-id><ac:task-status>complete</ac:task-status><ac:task-body><p>Empty </p></ac:task-body></ac:task><ac:task><ac:task-id>6</ac:task-id><ac:task-status>incomplete</ac:task-status><ac:task-body><p>Empty (empty link)</p></ac:task-body></ac:task></ac:task-list>',
   },
+  // #2147 `empty-elements`: a self-closing toc swallowed the stored tasks, so the base commit minted a new id.
+  {
+    name: 'empty-elements-toc-before-tasks',
+    targetHtml: '<ul data-type="taskList"><li data-type="taskItem" data-checked="false">Alpha</li></ul>',
+    previousStorage: '<ac:structured-macro ac:name="toc" /><ac:task-list><ac:task><ac:task-id>7</ac:task-id><ac:task-status>incomplete</ac:task-status><ac:task-body>Alpha</ac:task-body></ac:task></ac:task-list>',
+    storedBodyHtml: '<div class="confluence-toc">[Table of Contents]</div>',
+    storage: '<ac:task-list><ac:task><ac:task-id>1</ac:task-id><ac:task-status>incomplete</ac:task-status><ac:task-body>Alpha</ac:task-body></ac:task></ac:task-list>',
+  },
+  // #2147: a raw `/>` in the stored task's anchor cut the value, so the base commit read another task text.
+  {
+    name: 'empty-elements-task-anchor-raw',
+    targetHtml: '<ul data-type="taskList"><li data-type="taskItem" data-checked="false">Go <a href="#confluence-anchor:See%20%2F%3E%20here" data-confluence-link="anchor">See /&gt; here</a></li></ul>',
+    previousStorage: '<ac:task-list><ac:task><ac:task-id>7</ac:task-id><ac:task-status>incomplete</ac:task-status><ac:task-body>Go <ac:link ac:anchor="See /> here" /></ac:task-body></ac:task></ac:task-list>',
+    storedBodyHtml: '<ul data-type="taskList"><li data-type="taskItem" data-checked="false" data-task-id="7">Go <a href="#confluence-anchor:See%20%3E%3C%2Fac%3Alink%3E%20here" data-confluence-link="anchor">See &gt;&lt;/ac:link&gt; here</a></li></ul>',
+    storage: '<ac:task-list><ac:task><ac:task-id>8</ac:task-id><ac:task-status>incomplete</ac:task-status><ac:task-body>Go <ac:link ac:anchor="See /&gt; here"></ac:link></ac:task-body></ac:task></ac:task-list>',
+  },
 ];

@@ -11,6 +11,7 @@ import { useArticleViewStore } from '../../stores/article-view-store';
 import { useAiDockStore } from '../../stores/ai-dock-store';
 import { apiFetch, ApiError } from '../../shared/lib/api';
 import type * as ApiModule from '../../shared/lib/api';
+import type * as UsePagesModule from '../../shared/hooks/use-pages';
 import { toast } from 'sonner';
 import { getClientInferenceManager, resetClientInferenceManager } from '../../shared/lib/client-inference/client-inference-manager';
 import type { WorkerRequest, WorkerEvent } from '../../shared/lib/client-inference/worker-protocol';
@@ -311,7 +312,10 @@ const mockUnpinMutate = vi.fn();
 const mockDeleteMutateAsync = vi.fn().mockResolvedValue(undefined);
 const mockRefetchPage = vi.fn();
 
-vi.mock('../../shared/hooks/use-pages', () => ({
+// Only the hooks are replaced: the edit-base helpers the page uses at render
+// and around Save stay the real ones (#2175).
+vi.mock('../../shared/hooks/use-pages', async (importOriginal) => ({
+  ...(await importOriginal<typeof UsePagesModule>()),
   usePage: () => ({
     data: mockIsLoading ? undefined : currentMockPage,
     isLoading: mockIsLoading,
@@ -373,8 +377,11 @@ describe('PageViewPage', () => {
     mockRefetchPage.mockReset();
     capturedShortcuts = [];
     mockNavigate.mockReset();
-    // Mirrors useUpdatePage's contract: it resolves the version the PUT wrote.
-    mockUpdatePage.mockReset().mockResolvedValue({ version: mockPage.version + 1 });
+    // Mirrors useUpdatePage's contract: it resolves the version the PUT wrote
+    // and what the reply said about the next base (none: an older server).
+    mockUpdatePage.mockReset().mockResolvedValue({
+      version: mockPage.version + 1, editBase: { status: 'unprotected' },
+    });
     mockPinMutate.mockReset();
     mockUnpinMutate.mockReset();
     mockDeleteMutateAsync.mockReset().mockResolvedValue(undefined);

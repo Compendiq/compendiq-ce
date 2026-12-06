@@ -1,5 +1,5 @@
 import type { ConfluenceClient } from './confluence-client.js';
-import { confluenceToHtml, htmlToText } from '../../../core/services/content-converter.js';
+import { confluenceToHtml, htmlToText, SILENT_PARSER_CONSOLE } from '../../../core/services/content-converter.js';
 import { materializeDrawioPreviews } from '../../../core/services/drawio-previews.js';
 import { upsertVersionMetadata, fillVersionBody } from '../../../core/services/version-snapshot.js';
 import { logger } from '../../../core/utils/logger.js';
@@ -35,9 +35,9 @@ export async function backfillVersionHistory(
  * created by `backfillVersionHistory` (metadata-only, body_html IS NULL).
  *
  * Fetches the storage XHTML from Confluence DC, converts it to clean HTML via
- * `confluenceToHtml` (ADR-003), derives plain text, persists via `fillVersionBody`,
- * and returns the converted HTML + text so the caller can return them immediately
- * without a second DB read.
+ * `confluenceToHtml` (ADR-003), derives plain text, persists via `fillVersionBody`
+ * (with the digest of the storage it converted, #2146), and returns the converted
+ * HTML + text so the caller can return them immediately without a second DB read.
  */
 export async function getHistoricalBody(
   pageId: number,
@@ -47,7 +47,7 @@ export async function getHistoricalBody(
 ): Promise<{ bodyHtml: string; bodyText: string }> {
   const storage = await client.getHistoricalPageBody(confluenceId, versionNumber);
   const bodyHtml = (await materializeDrawioPreviews(confluenceToHtml(storage, confluenceId), confluenceId)).html;
-  const bodyText = htmlToText(bodyHtml);
-  await fillVersionBody(pageId, versionNumber, bodyHtml, bodyText);
+  const bodyText = htmlToText(bodyHtml, SILENT_PARSER_CONSOLE);
+  await fillVersionBody(pageId, versionNumber, bodyHtml, bodyText, storage);
   return { bodyHtml, bodyText };
 }

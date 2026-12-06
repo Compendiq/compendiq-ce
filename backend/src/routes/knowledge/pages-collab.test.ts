@@ -3224,6 +3224,28 @@ describe.skipIf(!canRun)('POST /api/pages/:id/collab/commit Confluence (#1448)',
       editor.ws.close();
     });
 
+    // #2147 r3: a room seeded from body_html a pre-#2147 reading wrote (9bb4b1d9) carries the anchor cut at a raw
+    // `/>`; its Save is refused before any effect, the room kept.
+    it('refuses a Save of a room seeded from pre-fix body_html whose anchor a raw `/>` cut, twice (#2147)', async () => {
+      const storage = '<p>Jump <ac:link ac:anchor="See /> here"><ac:plain-text-link-body><![CDATA[there]]></ac:plain-text-link-body></ac:link> now.</p>';
+      const preFix = '<p>Jump <a href="#confluence-anchor:See%20%3E%3C%2Fac%3Alink%3E%20here" data-confluence-link="anchor">there</a> now.</p>';
+      const { token, pageId, confluenceId } = await seedLinkPage(preFix, storage);
+      const editor = await joinEditor(pageId, token);
+      const provider = mockProvider(confluenceId);
+      const before = await query('SELECT version, body_html, body_storage FROM pages WHERE id = $1', [pageId]);
+
+      for (const label of ['Save 1', 'Save 2']) {
+        const response = await save(pageId, token, commitPayload(editor.ws, label, Y.snapshot(editor.doc)));
+        expect(response.statusCode, response.body).toBe(422);
+        expect(JSON.parse(response.body)).toMatchObject({ reason: 'changed-link-target' });
+      }
+      expect(provider.storages).toEqual([]);
+      expect((await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::int[]', [pageId])).rowCount).toBe(0);
+      expect((await query('SELECT version, body_html, body_storage FROM pages WHERE id = $1', [pageId])).rows).toEqual(before.rows);
+      expect(getDefaultCollabRuntime()!.getRoom(pageId)).toBeDefined();
+      editor.ws.close();
+    });
+
     // Review r8 (R31, R32) and the D21 fallback: a relative link the room holds that no visible stored occurrence
     // proves is dispatched as its text, on both Saves: beside a deleted ordinary anchor spelled `A` or `HREF`, which
     // the editor showed as an anchor with the same text, and from a link only a status macro's parameter held.

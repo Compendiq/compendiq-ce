@@ -245,6 +245,19 @@ describe.skipIf(!dbAvailable)('sync-service conflict policy branch (EE #118 Phas
       sync_run_id: SYNC_RUN_ID,
     });
     expect(args.counts.pagesUpdated).toBe(1);
+    // #2091: the overwritten local edit is kept as Local history and the live
+    // counter moves past it, so the snapshot is not the current version.
+    const history = await query<{ source: string; version_number: number; title: string; body_html: string }>(
+      'SELECT source, version_number, title, body_html FROM page_versions WHERE page_id = $1',
+      [inserted.id],
+    );
+    expect(history.rows).toEqual([
+      { source: 'local', version_number: 1, title: 'Test Page', body_html: 'LOCAL-EDIT-CONTENT' },
+    ]);
+    const counters = await query<{ version: number; remote_version: number }>(
+      'SELECT version, remote_version FROM pages WHERE id = $1', [inserted.id],
+    );
+    expect(counters.rows[0]).toEqual({ version: 2, remote_version: 2 });
   });
 
   /**
