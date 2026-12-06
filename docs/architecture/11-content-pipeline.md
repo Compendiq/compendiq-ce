@@ -1283,8 +1283,9 @@ var, migration or trigger bypass; every write is an ordinary protected write.
 NULL; history rows with a NULL column are outside the job and not counted) →
 `oversized` (either column above 32 MiB: never loaded, never scanned) →
 `no_ampersand` (html without `&`: nothing can have been decoded twice; not a
-claim that the text is current) → parsed in the worker: `unevaluable` (time or
-memory limit, or the parse threw, on a worker that passed its canary) →
+claim that the text is current) → parsed in the parser process: `unevaluable`
+(time or memory limit, a crash, or the parse threw, on a parser that passed its
+canary) →
 `current` (stored = `htmlToText(html)`) → `diverged` (the text content holds no
 `&`, or stored ≠ the frozen pre-#1940 derivation `he.decode(textContent)`,
 collapsed) → **affected**, new value `htmlToText(html)`. The pre-fix function is
@@ -1327,10 +1328,10 @@ flowchart TD
   Next -->|none| Release["release: end-of-pass table"]
   Next --> Open["Open: REPEATABLE READ READ ONLY\nC0, L0, V, column lengths"]
   Open -->|absent| Gone["checkpoint: gone"]
-  Open --> Scan["Scan: ids, lengths, link flag (keyset, 1,000)\n& flags (<= 32 MiB per statement)\nloads (<= 8 MiB windows) -> parser worker"]
+  Open --> Scan["Scan: ids, lengths, link flag (keyset, 1,000)\n& flags (<= 32 MiB per statement)\nloads (<= 8 MiB windows), or one pair with a column > 4 MiB\nstreamed in slices inside one snapshot -> parser process\nD12 on the announced sizes, then the texts are taken"]
   Scan -->|A > 200 or > 64 MiB| TooLarge["checkpoint: page_too_large"]
   Scan -->|A empty| Fenced["fenced close: page FOR SHARE,\nC0/L0/V unchanged"]
-  Scan --> Close["closing transaction (READ COMMITTED):\nadmission -> state row -> page FOR UPDATE ->\nNULL-html rows FOR UPDATE NOWAIT -> members FOR UPDATE NOWAIT ->\nrules (b), (a), (e) -> write (D9 savepoint) -> state row"]
+  Scan --> Close["closing transaction (READ COMMITTED; the parser is released first when A > 8 MiB):\nadmission -> state row -> page FOR UPDATE ->\nNULL-html rows FOR UPDATE NOWAIT -> members FOR UPDATE NOWAIT ->\nrules (b), (a), (e) -> write (D9 savepoint) -> state row"]
   Close -->|refused / moved| Unresolved["rollback -> checkpoint: busy or changed"]
   Fenced --> Next
   Close --> Next
@@ -1346,7 +1347,8 @@ transaction: each observation statement is its own short read-only transaction,
 each body-touching statement (the `&` flags, loads, digests) selects ids whose
 expected bytes fit 32 MiB (a larger column alone) and re-checks both current
 lengths and, for history rows, the fresh "not linked" predicate, so a row that
-changed is not returned and the owner is `changed`. History is read by keyset
+changed is not returned and the owner is `changed`. A pair with a column above
+4 MiB is not loaded at all: it is streamed to the parser (below). History is read by keyset
 on the uuid column itself (no lower bound on the first read, compared and
 ordered as uuid). The one statement that may exceed the budget is the page
 update: the corrected published and draft texts are written in one statement
@@ -1460,25 +1462,105 @@ keeps it: a too-large checkpoint stores the earlier of that time and
 next time, also after the restarted pass is interrupted. A trigger that is due
 is consumed: its fresh pass starts with no stored time.
 
-**Parser worker and budget.** Every parse runs in a `worker_threads` worker
-(`body-text-backfill-parser.ts`, isolate `maxOldGenerationSizeMb = 256`,
-`maxYoungGenerationSizeMb = 32`) that must post `ready` and classify a built-in
-canary pair (30 s each) before any row is sent; it has no database access, logs
-nothing and parses with a `VirtualConsole` that forwards nothing. `ready`
-announces the worker's V8 heap limit; anything but old + 1.5 × young (±16 MiB)
-ends the run `parser_heap_limit` before a row is parsed. That happens when the
-process runs with `--max-old-space-size` (argv or `NODE_OPTIONS`): V8 flags are
-process-wide and override worker `resourceLimits` (measured on Node 24 and 26;
-no per-worker override exists). Windows carry
-at most 8 MiB of bodies; a column above 4 MiB is parsed alone. A request over
-240 s, a crash or the memory limit replaces the worker (its exit is awaited
-first; a stop terminates it and returns only after it exited); the pairs of a
-failed window are retried one per request, and a pair that fails alone is
-`unevaluable`. Measured: JSDOM needs more memory than the 256 MiB isolate for
-bodies from roughly 4–8 MiB upward (a single 8 MiB text node or comment, or a
-4 MiB body of short paragraphs, exceeds it), so such columns are in practice
-counted `unevaluable`. The compiled job loads the compiled worker next to it;
-source runs (`tsx`, vitest) load the TypeScript entry with `--import tsx`.
+**Parser process and budget (#2117).** Every parse runs in a child process
+(`body-text-backfill-parser.ts`) started with `spawn(process.execPath,
+['--max-old-space-size=256', '--max-semi-space-size=16', <entry>, <marker>])`:
+no shell, nothing of the backend's `execArgv`, and an environment that holds
+`NODE_ENV` only (the logger that a parser import pulls in reads it). Neither a
+`--max-old-space-size` of the backend (argv or `NODE_OPTIONS`) nor a secret,
+database URL or telemetry setting reaches it, so its heap bound holds whatever
+the backend runs with. Its stdio is ignored; the fourth descriptor is the IPC
+channel (V8 serialization: strings keep their exact code units). It has no
+database access, logs nothing and parses with a `VirtualConsole` that forwards
+nothing. It must announce `ready` (protocol 2, with its V8 heap limit) and
+classify a built-in canary pair (30 s each) before any row is sent. A limit
+other than old + 3 × semi = 304 MiB (±16) ends the run `parser_heap_limit`
+before a row is sent; the limit is on the parser's own command line, so this
+now means the runtime did not honour it, never that an operator set a flag. A
+parser that cannot be started, exits, does not answer in time or answers the
+canary wrongly ends the run `parser_unavailable`; a malformed message at any
+time ends it `parser_protocol`. The compiled job loads the compiled parser next
+to it; source runs (`tsx`, vitest) load the TypeScript entry with
+`--import tsx`, resolved from the entry's directory.
+
+*Requests (protocol 2).* A request sends its pairs as `part` messages of at
+most 1,048,576 UTF-16 code units, never between the halves of a surrogate pair
+(so the UTF-8 length of a text is the sum over its parts), each send awaited
+before the next, then `classify` with the units of every pair. The `result`
+holds one entry per pair, in order: the outcome and, for an affected pair, the
+two SHA-256 digests and the size of the corrected text in code units and bytes,
+never the text. The job decides D12 over those sizes (the affected copies it
+holds plus the request's entries in order, the same two thresholds, the refused
+copy counted): a request that crosses a limit ends `page_too_large` and
+transfers no text. Otherwise each text is asked for with `take` and received in
+parts; a part beyond the announced units or bytes is refused before it is
+retained, and the sizes must match at the `end`. The texts of a request are
+staged and join the owner's affected copies together when the last one has
+ended. A request that fails at any point (240 s over its sends, result and
+takes; a crash; the memory limit; a channel error) therefore publishes nothing:
+no member, byte, counter or log line. The parser is then replaced: killed, its
+end awaited (a deadline never waits for a send the parser no longer reads).
+The pairs of a failed window are requested again one per request, each against
+the affected copies as they were before the window, so a copy is never charged
+twice; a pair that fails alone is `unevaluable`. Between the pairs of a request
+the parser yields one macrotask: JSDOM windows created in one synchronous loop
+are not released.
+
+*Windows and streamed pairs.* An ordinary window carries at most 8 MiB of
+bodies, each pair loaded by one statement. A pair with a column above 4 MiB
+(or above the 32 MiB statement budget as a pair) is parsed alone and never
+loaded into the backend: the job reads `substr(column, from, 1048576)` in a
+loop, html then text, and forwards each slice before it reads the next. All
+slice statements of a pair run on one connection in one `REPEATABLE READ READ
+ONLY` transaction and repeat the row predicates of a load, so the parser
+classifies one committed version of the row, complete; the snapshot takes no
+row lock and delays no writer. The transfer has a deadline of its own (30 s,
+the transaction deadline): on expiry, a deadline or lock wait of a statement or
+a lost connection the owner is `busy`, which says nothing about the copy, and
+the parser is replaced. A row that no longer matches is `changed`. An
+`affected` classification of a row that changed after the snapshot is caught by
+the digest comparison under the row locks (`changed`); a `current` or
+`diverged` one was true of the version that was read, and the replaced copy is
+classified by the next pass. A streamed pair is never requested twice: once it
+is with the parser, a failed request makes it `unevaluable`.
+
+*Termination.* Every parser process has one end, settled by the first of
+`exit`, `close`, or the `error` of a child that never started (such a child
+emits no `exit`). A stop latches, kills the parser and returns only after it
+has ended; a latched client never starts another. The parser ends itself when
+the backend is gone: on IPC `disconnect`, and through one thread that polls its
+parent process id every 500 ms, because a synchronous parse cannot see the
+disconnect. Before a close that holds more than 8 MiB of corrected text the
+parser is released and the next request starts a fresh one (under a second): an
+idle parser keeps hundreds of MiB resident while the write adds driver buffers.
+
+*Backend heap.* The backend itself holds an owner's corrected texts (at most
+64 MiB, twice that as two-byte strings). A claim that would write therefore
+requires `heap_size_limit − used_heap_size ≥ 224 MiB` (2 × 64 + 96); otherwise it
+rolls back and the run fails `parent_heap_limit` with nothing claimed. A backend
+may thus run with `--max-old-space-size`, but with a limit that leaves less
+free heap (it uses about 140–160 MiB when idle) the job repairs nothing. The rule
+is a precondition, not a guarantee. History texts are written as one plain
+parameter per text (`VALUES ($1::uuid, $2::text), …`; at most 32 MiB and 30,000
+rows per statement), never as an array of texts: the driver builds an array
+parameter as one escaped literal in the heap, whose size depends on the text.
+
+*Measured (#2117).* Production image, `--memory=1024m` without swap, 2 CPUs,
+arm64 native, the backend started plain, with `--max-old-space-size=768` and
+with `NODE_OPTIONS=--max-old-space-size=768`, one page per input, every text
+two-byte: 200 history copies of 64 MiB corrected text in total; 64 MiB of
+copies followed by a 32 + 32 MiB pair; 61 MiB of copies followed by a single
+10 MiB text node (7.5 MiB corrected) that crosses the byte limit; 56 MiB
+followed by the same pair, repaired; published and draft of that shape with
+49 MiB of history. cgroup `memory.peak` stayed between 733 and 795 MiB (78 %
+of the limit at most), no OOM kill, every copy as expected; the parser
+announced 304 MiB in every configuration; with `--max-old-space-size=160` the
+run ended `parent_heap_limit` within seconds, claimed nothing and left every
+page as it was. Before #2117 the second of these shapes peaked at 946–974 MiB.
+A single text node of 10 MiB of html and a 4 MiB body of 2 KiB paragraphs are
+evaluated; a 32 MiB column is transferred but not evaluated (`unevaluable`).
+`scripts/backfill-memory-evidence.sh` repeats the runs;
+`.github/workflows/backfill-memory.yml` runs them on native amd64.
 
 **Schedule.** BullMQ: queue `body-text-backfill`, concurrency 1, repeat every
 60 min, plus one non-throwing startup kick (an existing scheduler keeps its next
@@ -1498,7 +1580,11 @@ members, `identity_conflict` with the occupied slot, `unindexable`,
 committed. Exactly one terminal line per invocation, including
 `already_running`, `already_completed`, `waiting`, interruptions and failures
 (at error level, outcome `failed` with code, phase and page id; a legacy timer
-invocation adds no second line). The
+invocation adds no second line). It also carries numbers about memory:
+`parentHeap` (the backend's heap limit, its use at the claim and at its peak,
+the free heap a claim needs), `parser` (processes started, the announced limit)
+and `held` (the most corrected text held, in bytes, also at the moment a
+streamed pair was handed over, and the largest text taken). The
 BullMQ processor returns a summary of at most 500 characters (stored in
 `job_history`; legacy mode stores nothing). Errors leaving the job carry a fixed
 code, phase and page id only — no page text and no raw parser or PostgreSQL

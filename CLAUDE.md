@@ -151,10 +151,19 @@ the pre-#1940 `he.decode(textContent)` derivation frozen in
 affected rows stop matching. A page's stored texts (published, draft, history)
 are only ever rewritten together in one transaction under the page-writer
 admission and row locks, or not at all; never repair one copy alone. Every
-parse runs in the job's worker thread (256 MiB isolate, 240 s per request,
-canary handshake); columns above 32 MiB are never loaded. Do not start the
-backend with `--max-old-space-size`: it overrides the worker isolate
-process-wide and the job refuses to parse (`parser_heap_limit`).
+parse runs in the job's parser child process (#2117): its own command line
+sets its heap (256 MiB old space) and its environment is `NODE_ENV` only, so
+no V8 flag, `NODE_OPTIONS` or secret of the backend reaches it; 240 s per
+request, canary handshake. Keep it a `spawn` with an explicit environment,
+never `fork` or an inherited one. Columns above 32 MiB are never loaded; a
+column above 4 MiB is streamed to the parser in slices inside one
+`REPEATABLE READ READ ONLY` transaction, never held in the backend and never
+read by separate transactions. Corrected texts are taken from the parser
+only after the D12 limits admitted their announced sizes, and a parser
+request is published as a whole or not at all. History texts are bound as
+plain parameters, never as an array. The backend may run with
+`--max-old-space-size`; a pass is claimed only with 224 MiB of free V8 heap
+(`parent_heap_limit`, nothing claimed).
 
 Backup archive members are connected with callback `pipeline`, never `.pipe()`
 (#1709): a source error must reach the archive, not crash the process. Compose

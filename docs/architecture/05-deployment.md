@@ -148,6 +148,13 @@ compose in `scripts/install.sh`):
   (`/app/data`), which stays writable under a read-only root. `read_only` is
   intentionally **deferred** on postgres/redis/searxng because they own
   complex writable paths (data dirs, sockets, rendered settings).
+- **One child process in the backend container.** The `body_text` backfill
+  parses in a child of the backend (#2117): `node` with its own heap flags, an
+  environment that holds `NODE_ENV` only, and no stdio but an IPC channel. At
+  most one exists at a time, and only during a run that parses. It counts toward
+  the backend's `mem_limit` and `pids_limit`, needs no capability and writes
+  nothing, so the read-only root and `cap_drop: [ALL]` are unchanged; it ends
+  with the backend (`dumb-init` is PID 1, and the child watches its parent).
 - **Resource limits** use the non-swarm `mem_limit` / `cpus` / `pids_limit`
   keys, **not** `deploy.resources` — the latter is Swarm-only and is silently
   ignored by `docker compose up`. `redis`'s `mem_limit` (320m) sits above its
@@ -158,9 +165,10 @@ compose in `scripts/install.sh`):
   without editing the compose file; the table values are the defaults. The
   backend default is 2048m and its **minimum is 1024m**: under a 1,024 MiB cap
   the production image idles at about 330 MiB and the `body_text` backfill
-  peaked at 609 MiB in its worst measured cases (#1965), so 1024m runs but
-  leaves little room for a large sync, embedding batch or PDF export at the
-  same time. Raise `BACKEND_MEM_LIMIT` first if the backend is OOM-killed.
+  peaked at 795 MiB with a page at the job's limits (#2117, backend and parser
+  process together; arm64), so 1024m runs but leaves little room for a large
+  sync, embedding batch or PDF export at the same time. Raise
+  `BACKEND_MEM_LIMIT` first if the backend is OOM-killed.
 
 ### Image pinning
 
