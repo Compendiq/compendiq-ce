@@ -62,14 +62,13 @@ async function signInThroughUi(page: Page, session: E2eUser): Promise<void> {
  * B signs in elsewhere in this browser: the login response sets B's cookie
  * in the shared jar, then B's page boots and publishes B (persisted blob,
  * cross-tab token message) after refreshing with that cookie. With
- * `controlledClock` B's timers run on Playwright's clock, which the test can
- * hold (B's editor autosave included).
+ * `autosaveGate` B's page gets the gate of `installAutosaveGate`.
  */
 async function signInElsewhere(
   context: BrowserContext,
   session: E2eUser,
   path = '/',
-  { controlledClock = false } = {},
+  { autosaveGate = false } = {},
 ): Promise<Page> {
   const login = await context.request.post('/api/auth/login', {
     data: { username: session.username, password: E2E_PASSWORD },
@@ -77,13 +76,58 @@ async function signInElsewhere(
   });
   expect(login.ok()).toBe(true);
   const page = await context.newPage();
-  if (controlledClock) await page.clock.install();
+  if (autosaveGate) await installAutosaveGate(page);
   await page.goto(path);
   await expect(userMenu(page, session)).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), AUTH_KEY))
     .toContain(session.user.id);
   return page;
 }
+
+type AutosaveGate = { hold: () => void; release: () => void };
+
+/**
+ * A page-local gate for the editor's 2 s autosave timers (no shared browser
+ * clock, so no race with a pause point): while held, a 2 s timer is queued
+ * instead of scheduled (a newer keystroke still cancels it); on release the
+ * queued callbacks run, so the draft rules are evaluated at release time.
+ */
+async function installAutosaveGate(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const AUTOSAVE_DELAY_MS = 2_000;
+    const schedule = window.setTimeout.bind(window);
+    const cancel = window.clearTimeout.bind(window);
+    const held = new Map<number, () => void>();
+    let holding = false;
+    let nextId = -1;
+    const gated = (handler: TimerHandler, delay?: number, ...args: unknown[]): number => {
+      if (!holding || delay !== AUTOSAVE_DELAY_MS || typeof handler !== 'function') {
+        return schedule(handler, delay, ...args);
+      }
+      const id = nextId;
+      nextId -= 1;
+      held.set(id, () => handler(...args));
+      return id;
+    };
+    window.setTimeout = gated as typeof window.setTimeout;
+    window.clearTimeout = ((id?: number) => {
+      if (id !== undefined && held.delete(id)) return;
+      cancel(id);
+    }) as typeof window.clearTimeout;
+    const gate: AutosaveGate = {
+      hold: () => { holding = true; },
+      release: () => {
+        holding = false;
+        for (const run of held.values()) schedule(run, 0);
+        held.clear();
+      },
+    };
+    Object.assign(window, { __autosaveGate: gate });
+  });
+}
+
+const autosaveGate = (page: Page, action: keyof AutosaveGate) =>
+  page.evaluate((name) => (window as Window & { __autosaveGate: AutosaveGate }).__autosaveGate[name](), action);
 
 /** A tab that cannot hear other tabs' messages: it does not adopt B's sign-in. */
 async function withoutBroadcastChannel(page: Page): Promise<void> {
@@ -151,7 +195,7 @@ test.describe('A sign-out names its account (#2179)', () => {
 
         // B signs in elsewhere and starts a new page: one stored draft, then a
         // different pending edit, and a recent search in B's scope.
-        const pageB = await signInElsewhere(context, b, '/pages/new', { controlledClock: true });
+        const pageB = await signInElsewhere(context, b, '/pages/new', { autosaveGate: true });
         const editor = pageB.locator('.ProseMirror');
         await editor.click();
         await pageB.keyboard.type('Stored by B SB31');
@@ -159,8 +203,8 @@ test.describe('A sign-out names its account (#2179)', () => {
         await pageB.evaluate((id) => {
           localStorage.setItem(`compendiq-recent-searches:u:${id}`, JSON.stringify(['bob terms']));
         }, b.user.id);
-        // Hold B's clock: the second edit stays pending (2 s autosave) until released.
-        await pageB.clock.pauseAt(await pageB.evaluate(() => Date.now() + 50));
+        // Hold B's autosave: the second edit stays pending until released.
+        await autosaveGate(pageB, 'hold');
         await pageB.keyboard.type(' pending PB32');
 
         // A's tab still shows A and did not adopt B.
@@ -186,9 +230,8 @@ test.describe('A sign-out names its account (#2179)', () => {
         // At the refusal B's second edit is still pending, not stored.
         expect((await localDataOf(pageB, b)).draft ?? '').not.toContain('PB32');
         // Released, it is written: no sign-out epoch reached B's page.
-        await pageB.clock.runFor(2_500);
+        await autosaveGate(pageB, 'release');
         await expect.poll(async () => (await localDataOf(pageB, b)).draft ?? '', { timeout: 10_000 }).toContain('PB32');
-        await pageB.clock.resume();
         // The server changed nothing; compared before any refresh is used.
         expect(await tokenRows(a, b)).toEqual(rowsBefore);
         expect(await refreshCookie(context)).toBe(cookieBefore);
