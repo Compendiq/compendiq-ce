@@ -115,6 +115,10 @@ async function diagramPng(blob: Blob): Promise<string> {
 
 /** One read/edit-mode admission path: only parsed diagram XML reaches draw.io. */
 export async function loadDrawioSource(options: { xml?: string | null; sourceUrl?: string | null; previewUrl?: string | null }): Promise<string> {
+  // One operation, one generation (#2179): captured before the first await and
+  // checked before every authenticated send, the 401 refresh and its result,
+  // so a fallback that runs after a foreign-session end sends nothing.
+  const generation = captureRefreshGeneration();
   if (options.xml) {
     try { return await diagramXml(options.xml); } catch { /* Try the persisted source instead. */ }
   }
@@ -127,12 +131,12 @@ export async function loadDrawioSource(options: { xml?: string | null; sourceUrl
   for (const candidate of candidates) {
     try {
       const headers: HeadersInit = {};
+      const authenticated = candidate.url.startsWith('/api/');
+      if (authenticated) assertRefreshGeneration(generation);
       const token = useAuthStore.getState().accessToken;
-      // Checked before a 401 admits a refresh and again before the resend (#2179).
-      const generation = captureRefreshGeneration();
-      if (token && candidate.url.startsWith('/api/')) headers.Authorization = `Bearer ${token}`;
+      if (token && authenticated) headers.Authorization = `Bearer ${token}`;
       let response = await fetch(candidate.url, { headers, credentials: 'include', cache: 'no-store' });
-      if (response.status === 401 && candidate.url.startsWith('/api/') && !attemptedRefresh) {
+      if (response.status === 401 && authenticated && !attemptedRefresh) {
         attemptedRefresh = true;
         assertRefreshGeneration(generation);
         const refreshed = await refreshAccessTokenOnce();

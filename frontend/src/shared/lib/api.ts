@@ -93,15 +93,30 @@ let refreshAdmission: object = {};
 export type RefreshGeneration = object;
 
 /**
- * Captured by every consumer of `refreshAccessTokenOnce` before the request
- * it may retry is first sent (#2179 F2). The consumer checks it before
- * admitting a refresh for a 401, and again as the first step of the
- * continuation that receives the refresh result, before it uses the token,
- * resends or clears auth: a request in flight across a foreign-session end
- * (and a later sign-in) then neither replays under the new account's token
- * nor clears it.
+ * Set by a foreign-session end until a capture sees the barrier lowered, so
+ * the barrier is read only in a document where one was raised.
+ */
+let endedForeignSession = false;
+
+/**
+ * Captured once by every consumer of `refreshAccessTokenOnce` at the entry of
+ * its operation, before its first await or send (#2179 F2). The consumer
+ * checks it before each deferred authenticated send, before a 401 admits a
+ * refresh, and again as the first step of the continuation that receives the
+ * refresh result, before it uses the token, resends or clears auth: work in
+ * flight across a foreign-session end (and a later sign-in) then neither
+ * replays under the new account's token nor clears it.
+ *
+ * A snapshot taken while the foreign-session barrier stands is a fresh object
+ * that never matches: that work predates the reopening of admission, so it
+ * stays inadmissible after a deliberate sign-in lowers the barrier. The
+ * request itself (a sign-in or a public probe) is not affected.
  */
 export function captureRefreshGeneration(): RefreshGeneration {
+  if (endedForeignSession) {
+    if (isSessionBarrierUp()) return {};
+    endedForeignSession = false;
+  }
   return refreshAdmission;
 }
 
@@ -269,6 +284,7 @@ export function refreshAccessTokenOnce(): Promise<string | null> {
  */
 function endForeignSession(): void {
   refreshAdmission = {};
+  endedForeignSession = true;
   pendingRefresh = null;
   endSessionLocally();
 }

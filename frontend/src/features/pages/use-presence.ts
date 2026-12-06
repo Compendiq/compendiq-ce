@@ -81,6 +81,10 @@ export function usePresence(pageId: string | null | undefined): {
     let backoffMs = 1000;
     let cancelled = false;
     let pausedToken: string | null | undefined;
+    // One generation for the whole subscription (#2179), checked before every
+    // connection, before a 401 admits a refresh and before acting on its
+    // result: stale work parks like an indeterminate refresh and sends nothing.
+    const generation = captureRefreshGeneration();
 
     const resumeWithNewToken = () => {
       const state = useAuthStore.getState();
@@ -100,10 +104,8 @@ export function usePresence(pageId: string | null | undefined): {
     const connect = async () => {
       if (cancelled) return;
       const { accessToken } = useAuthStore.getState();
-      // Checked before a 401 admits a refresh and again before acting on its
-      // result (#2179): stale work parks like an indeterminate refresh.
-      const generation = captureRefreshGeneration();
       try {
+        assertRefreshGeneration(generation);
         // Re-read the token on each connection, including after recovery.
         const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}/presence`, {
           method: 'GET',

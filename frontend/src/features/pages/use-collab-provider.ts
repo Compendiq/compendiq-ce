@@ -436,6 +436,8 @@ export function useCollabProvider({
     };
     /** Every explicit connect: this session, or a clean one when its document holds bytes before its first sync. */
     const connectSession = (connectToken: string | null) => {
+      // A provider of an earlier refresh generation (#2179) connects no more.
+      if (!isCurrentRefreshGeneration(refreshGeneration)) return;
       if (!hasSynced && !holdsNoDocument(doc)) {
         restartClean({ token: connectToken, delayMs: 0, unsuccessful: ws.wsUnsuccessfulReconnects, reconnecting: false });
         return;

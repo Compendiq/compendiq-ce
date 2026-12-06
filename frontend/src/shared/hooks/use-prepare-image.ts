@@ -44,6 +44,10 @@ export function usePrepareImage() {
 
   const prepareImage = useCallback(async (file: File): Promise<PreparedImage> => {
     const requestId = ++requestIdRef.current;
+    // One operation, one generation (#2179): captured before the downscale
+    // await, checked again before the send, so a file picked before a
+    // foreign-session end is never submitted for whoever signs in next.
+    const generation = captureRefreshGeneration();
     setPendingCount((count) => count + 1);
     setError(null);
     try {
@@ -68,9 +72,8 @@ export function usePrepareImage() {
         });
       };
 
+      assertRefreshGeneration(generation);
       const { accessToken } = useAuthStore.getState();
-      // Checked before a 401 admits a refresh and again before the resend or clear (#2179).
-      const generation = captureRefreshGeneration();
       let res = await doFetch(accessToken);
       if (res.status === 401) {
         assertRefreshGeneration(generation);

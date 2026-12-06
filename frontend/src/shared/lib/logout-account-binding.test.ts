@@ -13,6 +13,18 @@ import { fetchJson } from './fetch-json';
 import { readRecentSearches, rememberRecentSearch } from './recent-searches';
 import { streamSSE } from './sse';
 import { fetchAuthenticatedBlob } from '../hooks/use-authenticated-src';
+import { usePrepareImage } from '../hooks/use-prepare-image';
+import { downscaleImage } from './downscale-image';
+import type * as DownscaleImage from './downscale-image';
+import { loadDrawioSource } from './drawio-source';
+import { act, renderHook } from '@testing-library/react';
+
+// Canvas decoding is not available here; the image preparation tests hold
+// the downscale step by hand.
+vi.mock('./downscale-image', async (importOriginal) => ({
+  ...(await importOriginal<typeof DownscaleImage>()),
+  downscaleImage: vi.fn(),
+}));
 
 /**
  * #2179 (Part 2a): `logoutApi` names its account, a refused sign-out ends
@@ -688,6 +700,90 @@ describe('consumers check the refresh generation where they act (#2179 F2, revie
     expect(callsTo('/api/auth/refresh')).toHaveLength(0);
     expect(log).toEqual([]);
     expect(storageSnapshot()).toEqual(before);
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, user: B, accessToken: 'b-token' });
+  });
+
+  it('work started behind the barrier stays inadmissible after a deliberate sign-in; new work still refreshes', async () => {
+    useAuthStore.getState().setAuth('a-token', A);
+    const probe = Promise.withResolvers<Response>();
+    let fixtureAnswers = [new Response(null, { status: 401 }), json({ fresh: true })];
+    stubNetwork((url) => {
+      if (url === '/api/auth/logout') return mismatch();
+      if (url === '/api/auth/refresh') return refreshed(A, 'a-token-3');
+      if (url === '/api/auth/registration-policy') return probe.promise;
+      const [next, ...rest] = fixtureAnswers;
+      fixtureAnswers = rest;
+      return next!;
+    });
+    await expect(logoutApi(A.id)).resolves.toBe('signed_out_locally');
+    // The sign-in page's probe, started while the barrier stands.
+    const started = apiFetch('/auth/registration-policy').catch((error: unknown) => error);
+    await vi.waitFor(() => expect(callsTo('/api/auth/registration-policy')).toHaveLength(1));
+
+    useAuthStore.getState().setAuth('a-token-2', A);
+    const before = storageSnapshot();
+    const { log, stop } = recordTransitions();
+    probe.resolve(new Response(null, { status: 401 }));
+    const outcome = await started;
+    stop();
+
+    expect(outcome).toBeInstanceOf(RefreshInvalidatedError);
+    expect(callsTo('/api/auth/registration-policy')).toHaveLength(1);
+    expect(callsTo('/api/auth/refresh')).toHaveLength(0);
+    expect(log).toEqual([]);
+    expect(storageSnapshot()).toEqual(before);
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, user: A, accessToken: 'a-token-2' });
+
+    // Work begun after the sign-in is admitted as before.
+    await expect(apiFetch('/fixture')).resolves.toEqual({ fresh: true });
+    expect(callsTo('/api/auth/refresh')).toHaveLength(1);
+  });
+
+  it.each([
+    ['the source is missing', () => new Response(null, { status: 404 })],
+    ['the source is not usable XML', () => new Response('not a diagram', { status: 200 })],
+  ])('a draw.io load whose source read spans the end sends no fallback request when %s', async (_label, sourceAnswer) => {
+    useAuthStore.getState().setAuth('a-token', A);
+    const source = Promise.withResolvers<Response>();
+    stubNetwork((url) => {
+      if (url === '/api/auth/logout') return mismatch();
+      if (url === '/api/attachments/7/d.drawio') return source.promise;
+      return new Response(null, { status: 401 });
+    });
+    const loading = loadDrawioSource({
+      sourceUrl: '/api/attachments/7/d.drawio',
+      previewUrl: '/api/attachments/7/d.png',
+    }).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(callsTo('/api/attachments/7/d.drawio')).toHaveLength(1));
+
+    await expect(logoutApi(A.id)).resolves.toBe('signed_out_locally');
+    useAuthStore.getState().setAuth('b-token', B);
+    source.resolve(sourceAnswer());
+
+    expect(await loading).toBeInstanceOf(RefreshInvalidatedError);
+    expect(callsTo('/api/attachments/7/d.png')).toHaveLength(0);
+    expect(callsTo('/api/auth/refresh')).toHaveLength(0);
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, user: B, accessToken: 'b-token' });
+  });
+
+  it('an image prepared across the end is never submitted for the next account', async () => {
+    useAuthStore.getState().setAuth('a-token', A);
+    const downscaled = Promise.withResolvers<{ blob: Blob; width: number; height: number }>();
+    vi.mocked(downscaleImage).mockReturnValueOnce(downscaled.promise);
+    stubNetwork((url) => (url === '/api/auth/logout' ? mismatch() : json({ handle: 'never' })));
+    const { result } = renderHook(() => usePrepareImage());
+    let preparing!: Promise<unknown>;
+    act(() => {
+      preparing = result.current.prepareImage(new File(['png'], 'a.png', { type: 'image/png' }))
+        .catch((error: unknown) => error);
+    });
+
+    await expect(logoutApi(A.id)).resolves.toBe('signed_out_locally');
+    useAuthStore.getState().setAuth('b-token', B);
+    downscaled.resolve({ blob: new Blob(['webp'], { type: 'image/webp' }), width: 1, height: 1 });
+
+    expect(await act(() => preparing)).toBeInstanceOf(RefreshInvalidatedError);
+    expect(callsTo('/api/llm/prepare-image')).toHaveLength(0);
     expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, user: B, accessToken: 'b-token' });
   });
 });
