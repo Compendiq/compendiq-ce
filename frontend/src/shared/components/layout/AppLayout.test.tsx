@@ -1130,7 +1130,9 @@ describe('AppLayout', () => {
       });
 
       const status = screen.getByTestId('sign-out-incomplete-status');
-      expect(status).toHaveTextContent('Sign-out did not complete. You are still signed in.');
+      await waitFor(() =>
+        expect(status).toHaveTextContent('Sign-out did not complete. You are still signed in.'),
+      );
       expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
 

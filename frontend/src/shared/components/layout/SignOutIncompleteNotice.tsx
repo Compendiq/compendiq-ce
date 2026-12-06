@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import {
   dismissSignOutNotice,
@@ -8,6 +8,15 @@ import {
 import { cn } from '../../lib/cn';
 
 export const SIGN_OUT_INCOMPLETE_MESSAGE = 'Sign-out did not complete. You are still signed in.';
+
+/**
+ * How long a newly mounted status node stays empty before it receives the
+ * text. A notice restored after a reload exists before the layout does, so
+ * the node would otherwise be inserted already populated, which assistive
+ * technology is not guaranteed to announce. A node that was in the document
+ * empty first gets one text update, which it does.
+ */
+const LIVE_REGION_SETTLE_MS = 100;
 
 /** The account menu trigger carries this attribute (`UserMenu`). */
 const SESSION_MENU_TRIGGER = '[data-session-menu-trigger]';
@@ -20,14 +29,23 @@ const SESSION_MENU_TRIGGER = '[data-session-menu-trigger]';
  * `sign-out-incomplete-store`; this component only renders it.
  *
  * The status node is mounted with the layout and empty until the state
- * exists, so assistive technology announces the text when it is inserted. It
- * carries the text only: Retry and Dismiss are beside it, outside the
- * announcement, and keep one identity through a refused Retry so focus stays
- * on Retry. The text never changes while the notice shows.
+ * exists, and, for a newly mounted layout, for `LIVE_REGION_SETTLE_MS` more,
+ * so assistive technology announces the text when it is inserted, once. It is
+ * visually hidden and carries the text only; the strip's own copy of the text
+ * is `aria-hidden` and shows at once, also for a restored notice. Retry and
+ * Dismiss are beside the status node, outside the announcement, and keep one
+ * identity through a refused Retry so focus stays on Retry. The announced text
+ * never changes while the notice shows, so Retry and ordinary renders announce
+ * nothing.
  */
 export function SignOutIncompleteNotice() {
   const notice = useSignOutIncompleteStore((s) => s.notice);
   const stripRef = useRef<HTMLDivElement>(null);
+  const [regionEstablished, setRegionEstablished] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setRegionEstablished(true), LIVE_REGION_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, []);
   const visible = notice.status === 'incomplete';
   const retrying = notice.status === 'incomplete' && notice.retrying;
 
@@ -57,8 +75,13 @@ export function SignOutIncompleteNotice() {
       )}
     >
       {visible && <AlertTriangle size={16} aria-hidden="true" className="shrink-0 text-warning" />}
-      <p role="status" data-testid="sign-out-incomplete-status" className="min-w-0 flex-1 basis-56 text-balance">
-        {visible ? SIGN_OUT_INCOMPLETE_MESSAGE : ''}
+      {visible && (
+        <span aria-hidden="true" className="min-w-0 flex-1 basis-56 text-balance">
+          {SIGN_OUT_INCOMPLETE_MESSAGE}
+        </span>
+      )}
+      <p role="status" data-testid="sign-out-incomplete-status" className="sr-only">
+        {visible && regionEstablished ? SIGN_OUT_INCOMPLETE_MESSAGE : ''}
       </p>
       {visible && (
         <div className="flex shrink-0 items-center gap-2 max-sm:pl-7">

@@ -210,25 +210,47 @@ describe('sign-out incomplete store', () => {
       expect(doc.logoutApi).toHaveBeenCalledTimes(2);
     });
 
-    it('an old attempt cannot settle a newer one', async () => {
+    // The old attempt settles late, after a newer one has begun: refused or
+    // completed, it counts for nothing, and the newer attempt survives and
+    // still settles on its own.
+    it.each([
+      ['refusal', (request: Request) => request.refuse()],
+      ['success', (request: Request) => request.resolve()],
+    ] as const)('a late %s of an old attempt cannot settle a newer one', async (_outcome, settleLate) => {
       const doc = await bootDocument();
       await showNotice(doc);
       doc.store.retrySignOut(); // attempt 2
+      const old = doc.requests[1]!;
       doc.store.dismissSignOutNotice();
       doc.store.requestSignOut(ALICE.id); // attempt 3
+      expect(doc.requests).toHaveLength(3);
       expect(doc.notice()).toMatchObject({ status: 'pending' });
 
-      // Attempt 2 is late: refused, then another one completed, neither counts.
-      doc.requests[1]!.refuse();
+      settleLate(old);
       await doc.settle();
       expect(doc.notice()).toMatchObject({ status: 'pending' });
-      doc.requests[1]!.resolve();
-      await doc.settle();
-      expect(doc.notice()).toMatchObject({ status: 'pending' });
+      expect(sessionStorage.getItem(KEY)).toBeNull();
 
       doc.requests[2]!.refuse();
       await doc.settle();
       expect(doc.notice()).toMatchObject({ status: 'incomplete', retrying: false });
+      expect(sessionStorage.getItem(KEY)).toBe(ALICE.id);
+    });
+
+    it('a late success of an old attempt cannot end a newer Retry that is still out', async () => {
+      const doc = await bootDocument();
+      doc.store.requestSignOut(ALICE.id); // attempt 1, will be late
+      doc.store.dismissSignOutNotice();
+      doc.store.requestSignOut(ALICE.id); // attempt 2
+      doc.requests[1]!.refuse();
+      await doc.settle();
+      doc.store.retrySignOut(); // attempt 3
+      expect(doc.notice()).toMatchObject({ status: 'incomplete', retrying: true });
+
+      doc.requests[0]!.resolve();
+      await doc.settle();
+      expect(doc.notice()).toMatchObject({ status: 'incomplete', retrying: true });
+      expect(sessionStorage.getItem(KEY)).toBe(ALICE.id);
     });
   });
 
