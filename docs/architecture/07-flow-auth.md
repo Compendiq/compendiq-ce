@@ -255,15 +255,26 @@ session because another account holds the browser's session
 outstanding automatic refresh work and raises a document-local barrier.
 Every flight and waiter captures a document-local invalidation token at
 admission and compares it on each cookie-lock acquisition (before the
-sibling-token shortcut and before dispatch), before publishing, before
-returning a token and, in `apiFetch`, before the authenticated retry.
+sibling-token shortcut and before dispatch), before publishing and before
+returning a token. Every consumer of the refresh (`apiFetch`, `fetchJson`,
+`streamSSE`, the document, image, PDF, authenticated-image and draw.io
+loaders, presence, collaboration and `useSessionInit`) captures the
+generation (`captureRefreshGeneration`) before its request is first sent,
+checks it before a `401` admits a refresh, and checks it again as the first
+step of the continuation that receives the result, before it resends, uses
+the token or clears auth. A request in flight across the end, even one whose
+first `401` arrives after a later deliberate sign-in, therefore neither
+replays under the new account's token nor clears it.
 Invalidated work rejects with `RefreshInvalidatedError` (a
 `RefreshUnavailableError`): it never resolves `null`, clears nothing and
 installs no fence, and an old flight's completion never releases a newer
 flight. While the barrier stands no refresh is admitted, no session is
 adopted from another tab and the auth store persists nothing. Only a
 deliberate `setAuth` in that tab (login, registration, setup or the OIDC
-page) lifts it, for new work only; a new document starts without it. A
+page) lifts it, for new work only, and only for an answer that passes
+`AuthResponseSchema` with a nonblank access token: a malformed success throws
+before anything changes, the page shows its error and the barrier stands. A
+new document starts without it. A
 refresh already dispatched before the end (granted the lock while the `409`
 body was still being read) has rotated the cookie on the server: if it
 publishes another account before the final comparison the sign-out resolves
@@ -453,16 +464,18 @@ else the cookie of the named account goes through
 `checkRefreshTokenJti()` on the decoded payload (live: sign out; unknown:
 nothing; revoked: reuse revokes and reports its own family); else nothing
 is revoked and the cookie is cleared. The `logout_busy` rules are
-unchanged. No body, an empty body or an object without the field is the
-unbound legacy path; any other body is `400`. The guarantee covers the
+unchanged. No body, a zero-byte `text/plain` body or a JSON object without
+the field is the unbound legacy path (decided from the request's framing and
+media type, not the decoded value); every other body, including a JSON empty
+string and multipart, is `400`. The guarantee covers the
 credentials presented on the request: a cookie another flow installs
 before the `200` arrives (Enterprise OIDC callback) is still replaced.
 
 ```mermaid
 flowchart TD
     R[POST /api/auth/logout] --> B{body}
-    B -- none / empty / no expectedUserId --> L[legacy unbound path]
-    B -- not an object or bad UUID --> E400[400, nothing done]
+    B -- none / zero-byte text/plain / JSON object without expectedUserId --> L[legacy unbound path]
+    B -- any other body, JSON empty string, multipart or bad UUID --> E400[400, nothing done]
     B -- expectedUserId E --> V[verify bearer + decode cookie, no DB]
     V -- decoder fault --> E500[masked 500, nothing done]
     V -- bearer or cookie names another account --> E409[409 logout_account_mismatch, nothing done]
@@ -547,7 +560,10 @@ work and raise its barrier (see
 in-memory `accessToken`, `user` and `isAuthenticated`. It publishes no auth or
 logout effect: no write to the versioned or unversioned blob, no logout or
 token broadcast, no draft epoch or marker change, no discard of drafts or
-recent searches, and no auth request follows. The mounted app still reacts as
+recent searches, and no automatic session refresh or logout replay follows.
+The sign-in page the tab then shows still loads its public configuration
+(`/api/auth/login-page-config`, `/api/auth/oidc/config`,
+`/api/auth/registration-policy`) as it always does. The mounted app still reacts as
 to any session loss: the query cache is wiped, the unscoped navigation cleanup
 of `useClearCacheOnLogout` runs, the #2182 notice indication is removed, an
 unmounting editor may write the signing-out account's pending draft under that

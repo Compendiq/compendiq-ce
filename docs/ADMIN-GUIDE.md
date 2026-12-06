@@ -239,9 +239,12 @@ exchange is refused with "Reload this page to continue" until they load the
 current bundle. Reloading is enough; drafts kept per user survive. During an
 upgrade, signing in does not carry across tabs running different builds; an
 explicit sign-out (from builds 0.9.0 and later) still signs out every tab of
-the browser that shows the same account. Tabs of builds without #2179 sign
-out whatever account they show; current tabs showing another account stay
-signed in.
+the browser that shows the same account. A current tab showing another
+account ignores the sign-out message and the draft sign-out signal of a
+current build that name a different account; it does not ignore every effect
+of another account's sign-out: an older build's sign-out, and a change of the
+browser's saved session, can still sign it out (see the limits under Logout in
+[`docs/architecture/07-flow-auth.md`](architecture/07-flow-auth.md#logout)).
 
 **Turning off** needs no preconditions and is the emergency lever, not a
 routine state. Stored restrictions stay enforced on every AI path; only new

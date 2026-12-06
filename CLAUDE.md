@@ -440,8 +440,10 @@ first database call: no revocation, JTI lookup, reuse-driven family
 revocation, audit row or `Set-Cookie`, one fixed log line without user ids.
 The name is a precondition only, never the subject. Otherwise the bearer's
 account, else the cookie's (`checkRefreshTokenJti` on the decoded payload), is
-signed out as before. No body, an empty body or an object without the field
-is the legacy path, unchanged; any other body is 400. `verifyRefreshToken`
+signed out as before. No body, a zero-byte `text/plain` body or a JSON object
+without the field is the legacy path, unchanged (decided from the request's
+framing and media type, not the decoded value); every other body, including
+a JSON empty string and multipart, is 400. `verifyRefreshToken`
 stays decode + check for every other caller. `logoutApi` sends the field
 whenever it has an account (one request, never a second unbound one) and
 decides, in order: `account_changed`; marked `logout_busy` (the only
@@ -453,7 +455,11 @@ discard): it invalidates the tab's refresh work and raises a document-local
 barrier (no refresh admission, no adoption, no auth persistence; obsolete
 refresh work rejects with `RefreshInvalidatedError`, never `null`, clears
 nothing, installs no fence), then clears memory; only a deliberate `setAuth`
-lowers it. The account's drafts and recent searches stay in its scope and a
+whose answer passes `AuthResponseSchema` with a nonblank token lowers it (a
+malformed one throws first and changes nothing). Every refresh consumer
+captures `captureRefreshGeneration()` before its first send and checks it
+before a 401 admits a refresh and again, synchronously, before it resends,
+uses the token or clears auth. The account's drafts and recent searches stay in its scope and a
 reload boots from the persisted blob (accepted by the owner, 2026-12-06). The
 versioned `logout` message carries the pre-clear `userId` and the draft epoch
 is `v2:<userId>:<nonce>`; a tab of another account ignores both, while
