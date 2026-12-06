@@ -428,9 +428,41 @@ sign-out attempt acts only while the tab shows the account that asked:
 `logoutApi(expectedUserId)` compares inside the cookie lock before sending and
 again after parsing the response, with no `await` before cleanup or the
 rejection, and resolves `account_changed` without touching the other account;
-`UserMenu` binds the confirmation and the toast's Retry to that id. This does
-not make the refresh cookie and the tab's account one identity (a separate
-defect, not changed). Never
+`UserMenu` hands the confirmed id to `stores/sign-out-incomplete-store`, which
+keeps the refusal on screen as one in-flow notice with Retry and Dismiss until
+dismissed, signed out or the account leaves, and across a reload of that tab
+(#2182; `docs/claude/ui-ux.md`). Since #2179 a logout may name its account:
+an optional JSON body `{ expectedUserId }` (`LogoutRequestSchema`). A bound
+request verifies the bearer (`verifyToken`) and decodes the cookie
+(`decodeRefreshToken`) once, without database access, and when either names
+another account answers 409 `logout_account_mismatch` before the handler's
+first database call: no revocation, JTI lookup, reuse-driven family
+revocation, audit row or `Set-Cookie`, one fixed log line without user ids.
+The name is a precondition only, never the subject. Otherwise the bearer's
+account, else the cookie's (`checkRefreshTokenJti` on the decoded payload), is
+signed out as before. No body, an empty body or an object without the field
+is the legacy path, unchanged; any other body is 400. `verifyRefreshToken`
+stays decode + check for every other caller. `logoutApi` sends the field
+whenever it has an account (one request, never a second unbound one) and
+decides, in order: `account_changed`; marked `logout_busy` (the only
+rejection); the marked 409, or a persisted blob with exactly
+`isAuthenticated === true` and a valid id of another account, ⇒
+`signed_out_locally`; else the cleanup of old. `signed_out_locally` publishes
+no auth or logout effect (no blob write, broadcast, draft epoch, marker or
+discard): it invalidates the tab's refresh work and raises a document-local
+barrier (no refresh admission, no adoption, no auth persistence; obsolete
+refresh work rejects with `RefreshInvalidatedError`, never `null`, clears
+nothing, installs no fence), then clears memory; only a deliberate `setAuth`
+lowers it. The account's drafts and recent searches stay in its scope and a
+reload boots from the persisted blob (accepted by the owner, 2026-12-06). The
+versioned `logout` message carries the pre-clear `userId` and the draft epoch
+is `v2:<userId>:<nonce>`; a tab of another account ignores both, while
+unqualified ones stay commands. A blob event whose `oldValue` names another
+account is ignored (a heuristic). Limits (unchanged from before): a cookie B
+holds before B's tab publishes is not detected; expiry and applied logouts
+still persist guest over another account's blob; the ordinary epoch still
+drops every tab's pending autosave once; publication order and legacy bundles
+are as before. See `docs/architecture/07-flow-auth.md` (Logout). Never
 rebuild rotation from `verifyRefreshToken` + `revokeToken` +
 `generateRefreshToken`. A rotation that cannot get, or loses, its database
 connection (`isDatabaseConnectionUnavailableError`, the closed allow-list in
@@ -493,10 +525,11 @@ The New Page form keeps its body under `new-page` and its title, space key and
 parent id under a second per-user key, `new-page:meta` (JSON
 `{title, spaceKey, parentId}`; unknown fields are ignored), built and read only
 through `editor-drafts.ts`.
-An explicit sign-out (`logoutApi()`, after the `logout_busy` check) discards
-the user's drafts and fences pending writes via the sign-out epoch and the
-per-user signed-out marker (cleared by `setAuth`); non-explicit session loss
-(`clearAuth()` on expiry or a failed refresh) keeps them for the same user.
+An explicit sign-out (`logoutApi()` resolving `signed_out`, after the
+`logout_busy` check) discards the user's drafts and fences pending writes via
+the sign-out epoch and the per-user signed-out marker (cleared by `setAuth`);
+non-explicit session loss (`clearAuth()` on expiry or a failed refresh) and a
+foreign-session end (`signed_out_locally`, #2179) keep them for the same user.
 Command-palette recent searches follow the same rules through
 `frontend/src/shared/lib/recent-searches.ts`
 (`compendiq-recent-searches:u:<userId>`; legacy `kb-recent-searches` purged,

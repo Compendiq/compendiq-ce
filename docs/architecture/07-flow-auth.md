@@ -81,7 +81,7 @@ purpose in the signed `typ` header (RFC 8725 §3.11 explicit typing):
 | Token | `typ` | Accepted by |
 |-------|-------|-------------|
 | Access | `at+jwt` (RFC 9068) | `verifyToken()` only |
-| Refresh | `rt+jwt` | `decodeRefreshToken()` only (rotation, logout) |
+| Refresh | `rt+jwt` | `decodeRefreshToken()` only (rotation, logout; exported for the bound logout and the recommended Enterprise OIDC logout check) |
 
 - `verifyToken()` is the one bearer verifier: `fastify.authenticate`, the
   collaboration socket's `authenticateSocket` (subprotocol or `Authorization`)
@@ -249,6 +249,26 @@ not evidence that the HttpOnly cookie remains valid after a lost response;
 reload/new-tab restoration can still receive definite session loss. No tokens
 or failure markers are written to Web Storage, and no environment setting changes.
 
+**Foreign-session end (#2179).** When a sign-out ends only this tab's
+session because another account holds the browser's session
+(`signed_out_locally`, see [Logout](#logout)), the tab invalidates its
+outstanding automatic refresh work and raises a document-local barrier.
+Every flight and waiter captures a document-local invalidation token at
+admission and compares it on each cookie-lock acquisition (before the
+sibling-token shortcut and before dispatch), before publishing, before
+returning a token and, in `apiFetch`, before the authenticated retry.
+Invalidated work rejects with `RefreshInvalidatedError` (a
+`RefreshUnavailableError`): it never resolves `null`, clears nothing and
+installs no fence, and an old flight's completion never releases a newer
+flight. While the barrier stands no refresh is admitted, no session is
+adopted from another tab and the auth store persists nothing. Only a
+deliberate `setAuth` in that tab (login, registration, setup or the OIDC
+page) lifts it, for new work only; a new document starts without it. A
+refresh already dispatched before the end (granted the lock while the `409`
+body was still being read) has rotated the cookie on the server: if it
+publishes another account before the final comparison the sign-out resolves
+`account_changed`, otherwise its result is discarded.
+
 #### Cross-tab auth-cookie lock
 
 Tabs of one browser share the HttpOnly refresh cookie, and the server treats a
@@ -287,6 +307,24 @@ these tokens nor deliver their logouts; see
 `article-ai-policy-activation.md` (cross-tab isolation).
 Received messages are applied under a re-entrancy guard so a tab never echoes
 a change it just received.
+
+Since #2179 a logout names its account. `clearAuth()` on a local
+authenticated→guest transition posts `{ type: 'logout', userId }` with the id
+read before the clear. A tab showing another account, or a guest, ignores a
+`logout` carrying a `userId` without any store mutation or write; a `logout`
+without one (an older bundle) is applied as before. The unversioned courtesy
+channel (`compendiq-auth`) is unchanged, and older readers do not obey the
+qualification. An updated sender writes the draft sign-out epoch (below) as
+`v2:<userId>:<nonce>`; an updated tab signs out on it only when it shows that
+account, while a legacy or unqualified value stays a sign-out command for
+every tab. Nothing listens for the per-user signed-out marker. A persisted
+blob `storage` event that removes the blob or turns it guest is ignored when
+its `oldValue` names, with `isAuthenticated === true` and a valid id, another
+account than the tab shows. That is an ignore heuristic only: the old value
+names the account whose blob was overwritten, not who ordered a logout, and
+every other case (absent, guest, malformed, same account) applies as before.
+Only the qualified message and the qualified epoch are guaranteed to be
+ignored by a tab of another account.
 
 ### Registration quirks
 
@@ -402,10 +440,44 @@ converges to `200`. Every other failure keeps the best-effort behavior: `200`
 and a cleared cookie (a non-connection fault is not proof that a token was
 revoked or invalid).
 
+**Account-bound logout (#2179).** A request may carry
+`{ "expectedUserId": "<uuid>" }`. It is a precondition only. The route
+verifies each presented credential once and before any database access:
+the bearer with `verifyToken()`, the cookie with `decodeRefreshToken()`
+(signature, HS256, issuer, `typ: rt+jwt`, expiry, UUID claims). A credential
+that fails verification names nobody; any other decoder fault is a masked
+`500`. If either verified credential names another account, logout answers
+`409` `logout_account_mismatch` with no session, audit or cookie effect.
+Otherwise a bearer of the named account signs it out (no reuse path runs);
+else the cookie of the named account goes through
+`checkRefreshTokenJti()` on the decoded payload (live: sign out; unknown:
+nothing; revoked: reuse revokes and reports its own family); else nothing
+is revoked and the cookie is cleared. The `logout_busy` rules are
+unchanged. No body, an empty body or an object without the field is the
+unbound legacy path; any other body is `400`. The guarantee covers the
+credentials presented on the request: a cookie another flow installs
+before the `200` arrives (Enterprise OIDC callback) is still replaced.
+
+```mermaid
+flowchart TD
+    R[POST /api/auth/logout] --> B{body}
+    B -- none / empty / no expectedUserId --> L[legacy unbound path]
+    B -- not an object or bad UUID --> E400[400, nothing done]
+    B -- expectedUserId E --> V[verify bearer + decode cookie, no DB]
+    V -- decoder fault --> E500[masked 500, nothing done]
+    V -- bearer or cookie names another account --> E409[409 logout_account_mismatch, nothing done]
+    V -- bearer = E --> S1[revoke all of E, audit, clear cookie, 200]
+    V -- no bearer, cookie = E --> J{JTI}
+    J -- live --> S1
+    J -- unknown --> S2[nothing revoked, clear cookie, 200]
+    J -- revoked --> S3[reuse: E's family revoked + audited, clear cookie, 200]
+    V -- no accepted credential --> S2
+```
+
 ```mermaid
 sequenceDiagram
     autonumber
-    participant UM as UserMenu
+    participant UM as UserMenu / notice Retry
     participant FE as logoutApi(expectedUserId)
     participant BE as POST /api/auth/logout
     participant DB as Postgres
@@ -415,34 +487,109 @@ sequenceDiagram
     alt tab shows another account now
         FE-->>UM: account_changed (nothing sent or cleared)
     else same account
-        FE->>BE: POST (bearer read inside the lock, cookie)
-        BE->>DB: cookie lookup / revoke under users-row lock
-        alt revoked
-            BE-->>FE: 200, cookie cleared
-        else deadline or lost connection
-            BE-->>FE: 503 logout_busy, cookie kept
-        else other fault
-            BE-->>FE: 200 (legacy best effort)
+        FE->>BE: POST { expectedUserId } (bearer read inside the lock, cookie)
+        alt a presented credential names another account
+            BE-->>FE: 409 logout_account_mismatch, nothing done
+        else credentials name the account, or none
+            BE->>DB: cookie lookup / revoke under users-row lock
+            alt revoked
+                BE-->>FE: 200, cookie cleared
+            else deadline or lost connection
+                BE-->>FE: 503 logout_busy, cookie kept
+            else other fault
+                BE-->>FE: 200 (legacy best effort)
+            end
         end
-        FE->>FE: parse body, compare account again (no await before cleanup)
+        FE->>FE: release lock, read a marked body once, compare account again (no await before cleanup)
         alt tab shows another account now
             FE-->>UM: account_changed (no cleanup)
-        else logout_busy
-            FE-->>UM: reject, toast with Retry bound to the same id
+        else 503 logout_busy
+            FE-->>UM: reject: notice with Retry bound to the same id
+        else 409 logout_account_mismatch, or the persisted session names another account
+            FE->>FE: invalidate refresh work, raise barrier, clear memory only
+            FE-->>UM: signed_out_locally (nothing published)
         else 200 or any other answer
             FE->>FE: discard drafts + recent searches, clearAuth
+            FE-->>UM: signed_out
         end
     end
 ```
 
 On the client, `logoutApi()` keeps auth state on that marked `503` and
-rejects; the user menu shows a "Sign-out did not complete" toast with a
-**Retry** action. Any other logout failure, including an unmarked `503` from a
-proxy, still clears client auth. The attempt and its Retry act only while the
-tab shows the account that confirmed; this does not make the refresh cookie and
-the tab's account one identity (a cookie another tab already replaced is still
-presented, and a `Set-Cookie` already applied cannot be undone). Bundles
-deployed before #2154 keep the unbound Retry.
+rejects with the marked `ApiError`. The SPA shows it as the in-flow notice
+"Sign-out did not complete. You are still signed in." with **Retry** and
+**Dismiss** (`sign-out-incomplete-store`, `SignOutIncompleteNotice`, #2182);
+the state lives until Dismiss, a completed sign-out or the owner's account
+leaving, and survives a reload of the tab through the tab-local
+`sessionStorage` key `compendiq-signout-incomplete` (user id only, never a
+token, never an automatic retry). Any other logout failure, including an
+unmarked `503` from a proxy, still clears client auth unless the
+foreign-session rule below applies. The attempt and its Retry act only while
+the tab shows the account that confirmed. Bundles deployed before #2154 keep
+the unbound Retry.
+
+**Foreign-session end (#2179).** `logoutApi(expectedUserId)` sends the
+account as `{ "expectedUserId": … }` with `Content-Type: application/json`;
+without an account it sends the unbound request of old, which the server does
+not protect. One request per attempt, never a second unbound one. At the final
+comparison the outcomes are, in this order: the tab shows another account →
+`account_changed`; the marked `503 logout_busy` → reject (the only
+rejection); the marked `409 logout_account_mismatch`, or, whatever the status,
+a persisted auth blob that parses with exactly `isAuthenticated === true` and
+a valid user id other than the expected one → `signed_out_locally`; anything
+else → the cleanup of old, `signed_out`. An absent, guest, malformed or
+unreadable blob is evidence of nothing.
+
+`signed_out_locally` treats the sign-out as the loss of this tab's own
+session, in one synchronous block: invalidate the tab's outstanding refresh
+work and raise its barrier (see
+[Client-side token refresh](#client-side-token-refresh)), then clear the
+in-memory `accessToken`, `user` and `isAuthenticated`. It publishes no auth or
+logout effect: no write to the versioned or unversioned blob, no logout or
+token broadcast, no draft epoch or marker change, no discard of drafts or
+recent searches, and no auth request follows. The mounted app still reacts as
+to any session loss: the query cache is wiped, the unscoped navigation cleanup
+of `useClearCacheOnLogout` runs, the #2182 notice indication is removed, an
+unmounting editor may write the signing-out account's pending draft under that
+account's own key, and a page with presence sends its leave request.
+
+Accepted behaviour (repository owner, 2026-12-06): the signing-out account's
+saved drafts and recent searches remain in that account's scope, and a pending
+edit of that account may be flushed there. The end does not sign out the
+account's other tabs, does not purge its local data and does not survive
+navigation: a reload boots from the persisted blob as before. If the blob
+names the other account, the reloaded tab shows that account; if it still
+names the signed-out account and the refresh is unavailable, the tab can show
+that account again, including its locally restorable content. An ordinary
+explicit sign-out still runs the ordinary purge. Nothing here is a permanent
+local logout.
+
+Limits (each is the behaviour before #2179; none is made worse):
+
+1. B can hold the cookie before B's tab has published anything: login and
+   registration publish after releasing the cookie lock, and the Enterprise
+   OIDC callback sets the cookie by navigation. On a `2xx` or unmarked answer
+   a tab that neither adopted B nor sees B's persisted session runs the
+   cleanup of old, with its effect on B's tabs. "B replaced A between response
+   and cleanup" is covered only for an adopted or positively visible
+   publication.
+2. A tab that applies a logout, and an account whose session merely expires,
+   still persist their own transition and can write a guest blob over a blob
+   another account published in between; that account's tabs then apply the
+   blob event.
+3. An ordinary explicit sign-out still advances the global draft epoch, which
+   drops a pending autosave once in every tab, also in a stale tab of another
+   account that stays signed in. Stored drafts are not affected.
+4. Publication order between tabs, delivery-order adoption, the IndexedDB
+   lease on plain HTTP, and everything older bundles send or obey are
+   unchanged.
+5. After a foreign-session end, other tabs of the same stale account are not
+   told; each ends at its own sign-out or refresh.
+6. The reload behaviour above.
+
+A backend older than #2179 ignores the body: the client's foreign-session end
+then follows only from a foreign persisted session, and the server signs out
+whichever account the request carries.
 
 On the client, `useClearCacheOnLogout` (wired in `App.tsx`) wipes the
 in-memory TanStack Query cache on every authenticated→unauthenticated
@@ -489,7 +636,12 @@ drafts — and still flushes the pending one into that user's scope — so the
 same user can restore them after signing back in. Legacy unscoped keys are
 also deleted once at app start (`main.tsx`) and are never read. The sign-out
 confirmation does not warn about unsaved editor changes; a completed sign-out
-discards them.
+discards them. A foreign-session end (`signed_out_locally`, #2179) is not a
+completed sign-out: it deletes nothing, advances no epoch and sets no marker,
+so the account's drafts and recent searches stay in its own scope. The epoch
+value an updated sender writes names its account (`v2:<userId>:<nonce>`);
+autosave still compares the whole value, so any epoch change drops a pending
+autosave once in every tab.
 
 ## Per-request revocation check (#737)
 
@@ -675,6 +827,7 @@ None of them are stylistic.
 | Refresh timer | `frontend/src/shared/hooks/useTokenRefreshTimer.ts` |
 | API client (single-flight + proactive/reactive refresh) | `frontend/src/shared/lib/api.ts` |
 | Cross-tab auth-cookie lock (Web Locks / IndexedDB lease) | `frontend/src/shared/lib/auth-cookie-lock.ts` |
+| Auth store, cross-tab messages, foreign-session barrier (#2179) | `frontend/src/stores/auth-store.ts` |
 | OIDC callback UI | `frontend/src/features/auth/OidcCallbackPage.tsx` |
 | OIDC admin config UI | `frontend/src/features/admin/OidcSettingsPage.tsx` |
 | SSO probe tri-state + notice copy (visible and announced) | `frontend/src/features/settings/login/sso-notice.ts` |
