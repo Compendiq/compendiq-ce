@@ -11,7 +11,14 @@ function isCookieSecure(request: FastifyRequest): boolean {
   return process.env.NODE_ENV === 'production' && request.protocol === 'https';
 }
 import bcrypt from 'bcrypt';
-import { RegisterSchema, LoginSchema, REFRESH_BUSY_CODE, LOGOUT_BUSY_CODE } from '@compendiq/contracts';
+import {
+  RegisterSchema,
+  LoginSchema,
+  LogoutRequestSchema,
+  REFRESH_BUSY_CODE,
+  LOGOUT_BUSY_CODE,
+  LOGOUT_ACCOUNT_MISMATCH_CODE,
+} from '@compendiq/contracts';
 import { query } from '../../core/db/postgres.js';
 import { isDatabaseConnectionUnavailableError } from '../../core/db/database-connection-errors.js';
 import { createRegistrationUser } from '../../core/services/account-bootstrap-service.js';
@@ -21,10 +28,14 @@ import {
   rotateRefreshToken,
   RefreshSessionBusyError,
   RefreshTokenRejectedError,
+  verifyToken,
   verifyRefreshToken,
+  decodeRefreshToken,
+  checkRefreshTokenJti,
   revokeToken,
   revokeAllUserTokens,
   cleanupExpiredTokens,
+  type RefreshTokenPayload,
 } from '../../core/plugins/auth.js';
 import { logAuditEvent } from '../../core/services/audit-service.js';
 import { logger } from '../../core/utils/logger.js';
@@ -35,6 +46,8 @@ const SALT_ROUNDS = 12;
 const REFRESH_COOKIE = 'kb_refresh';
 const REFRESH_MAX_AGE = 7 * 24 * 60 * 60; // 7 days in seconds
 const LOGOUT_INCOMPLETE_MESSAGE = 'Sign-out did not complete. Please try again.';
+// Fixed and account-free (#2179): it never says which account a credential names.
+const LOGOUT_ACCOUNT_MISMATCH_MESSAGE = 'Sign-out refused: a presented credential belongs to another account.';
 
 import { getRateLimits } from '../../core/services/rate-limit-service.js';
 
@@ -312,6 +325,12 @@ export async function authRoutes(fastify: FastifyInstance) {
   });
 
   fastify.post('/logout', async (request, reply) => {
+    // #2179: an optional JSON object body may name the account the sign-out
+    // is for. No body (an empty text body included), or an object without the
+    // field, is the legacy unbound request; any other body is a 400 before
+    // anything is done.
+    const body = request.body === '' ? undefined : request.body;
+    const { expectedUserId } = body === undefined ? {} : LogoutRequestSchema.parse(body);
     let userId: string | null = null;
     let presentedJti: string | null = null;
     // Sign-out is not confirmed: keep the cookie and answer the marked 503 so
@@ -330,36 +349,102 @@ export async function authRoutes(fastify: FastifyInstance) {
       });
     };
 
-    // Try to extract user ID from Bearer token first
-    try {
+    if (expectedUserId === undefined) {
+      // Try to extract user ID from Bearer token first
+      try {
+        const authHeader = request.headers.authorization;
+        if (authHeader?.startsWith('Bearer ')) {
+          const { verifyToken } = await import('../../core/plugins/auth.js');
+          const payload = await verifyToken(authHeader.slice(7));
+          userId = payload.sub;
+        }
+      } catch {
+        // Access token expired or invalid — fall through to refresh cookie
+      }
+
+      // Fallback: extract user ID from the refresh token cookie (handles expired access tokens)
+      if (!userId) {
+        try {
+          const refreshTokenCookie = request.cookies[REFRESH_COOKIE];
+          if (refreshTokenCookie) {
+            const payload = await verifyRefreshToken(refreshTokenCookie);
+            userId = payload.sub;
+            presentedJti = payload.jti;
+          }
+        } catch (err) {
+          // A reused cookie whose family revocation timed out, or a lookup
+          // (or its reuse-driven family revocation) without a connection.
+          if (err instanceof RefreshSessionBusyError || isDatabaseConnectionUnavailableError(err)) {
+            throw logoutIncomplete(err);
+          }
+          // RefreshTokenRejectedError: the cookie names nothing to revoke. Any
+          // other fault keeps the legacy best effort and is treated the same.
+        }
+      }
+    } else {
+      // Bound request (#2179). `expectedUserId` is a precondition only: it
+      // vetoes, it never names the subject. Each presented credential is
+      // verified once, without database access, and the mismatch decision is
+      // taken before the handler's first database call.
+      let bearerSub: string | null = null;
       const authHeader = request.headers.authorization;
       if (authHeader?.startsWith('Bearer ')) {
-        const { verifyToken } = await import('../../core/plugins/auth.js');
-        const payload = await verifyToken(authHeader.slice(7));
-        userId = payload.sub;
+        try {
+          const { sub } = await verifyToken(authHeader.slice(7));
+          bearerSub = typeof sub === 'string' ? sub : null;
+        } catch {
+          // Not an accepted access token: it names nobody.
+        }
       }
-    } catch {
-      // Access token expired or invalid — fall through to refresh cookie
-    }
 
-    // Fallback: extract user ID from the refresh token cookie (handles expired access tokens)
-    if (!userId) {
-      try {
-        const refreshTokenCookie = request.cookies[REFRESH_COOKIE];
-        if (refreshTokenCookie) {
-          const payload = await verifyRefreshToken(refreshTokenCookie);
-          userId = payload.sub;
-          presentedJti = payload.jti;
+      let cookie: RefreshTokenPayload | null = null;
+      const refreshTokenCookie = request.cookies[REFRESH_COOKIE];
+      if (refreshTokenCookie) {
+        try {
+          cookie = await decodeRefreshToken(refreshTokenCookie);
+        } catch (err) {
+          // A rejected token names nobody. Any other decoder fault is a
+          // server fault: masked 500, nothing revoked, audited or cleared.
+          if (!(err instanceof RefreshTokenRejectedError)) throw err;
         }
-      } catch (err) {
-        // A reused cookie whose family revocation timed out, or a lookup
-        // (or its reuse-driven family revocation) without a connection.
-        if (err instanceof RefreshSessionBusyError || isDatabaseConnectionUnavailableError(err)) {
-          throw logoutIncomplete(err);
-        }
-        // RefreshTokenRejectedError: the cookie names nothing to revoke. Any
-        // other fault keeps the legacy best effort and is treated the same.
       }
+
+      // User ids are UUIDs: compare them without regard to letter case.
+      const expected = expectedUserId.toLowerCase();
+      if (
+        (bearerSub !== null && bearerSub.toLowerCase() !== expected) ||
+        (cookie !== null && cookie.sub.toLowerCase() !== expected)
+      ) {
+        // No revocation, JTI lookup, audit row or Set-Cookie; no user ids logged.
+        logger.warn(
+          { correlationId: request.correlationId },
+          'Logout refused: a presented credential belongs to another account than the request names',
+        );
+        throw Object.assign(fastify.httpErrors.conflict(LOGOUT_ACCOUNT_MISMATCH_MESSAGE), {
+          code: LOGOUT_ACCOUNT_MISMATCH_CODE,
+        });
+      }
+
+      if (bearerSub !== null) {
+        // The bearer's authority: all of its account, no reuse-specific path.
+        userId = bearerSub;
+      } else if (cookie !== null) {
+        // The existing database rules, on the payload decoded above.
+        try {
+          await checkRefreshTokenJti(cookie);
+          userId = cookie.sub;
+          presentedJti = cookie.jti;
+        } catch (err) {
+          if (err instanceof RefreshSessionBusyError || isDatabaseConnectionUnavailableError(err)) {
+            throw logoutIncomplete(err);
+          }
+          // RefreshTokenRejectedError (unknown JTI, or reuse after its own
+          // family revocation): nothing more to revoke. Any other fault keeps
+          // the legacy best effort, as for an unbound request.
+        }
+      }
+      // Neither credential accepted: the request authorizes nothing; the
+      // cookie is still cleared below (hygiene, not authority).
     }
 
     // Revoke all tokens for the identified user (this includes the presented JTI)

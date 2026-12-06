@@ -688,6 +688,50 @@ describe.skipIf(!dbAvailable)('auth and setup routes when the database connectio
     });
   });
 
+  describe('POST /api/auth/logout bound to an account (#2179)', () => {
+    const boundLogout = (expectedUserId: string, credentials: { cookie: string; bearer?: string }) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/auth/logout',
+        headers: credentials.bearer ? { ...SPA_HEADERS, authorization: `Bearer ${credentials.bearer}` } : SPA_HEADERS,
+        cookies: { kb_refresh: credentials.cookie },
+        payload: { expectedUserId },
+      });
+
+    it('a mismatch is refused with 409, not 503, while the database is unreachable: no cookie effect, nothing revoked', async () => {
+      const initial = await generateRefreshToken(claims());
+      const bearer = await generateAccessToken(claims());
+      const otherAccount = randomUUID();
+
+      const replies = await withAppPoolAt(await refusedUrl(), async () => [
+        await boundLogout(otherAccount, { cookie: initial.token }),
+        await boundLogout(otherAccount, { cookie: initial.token, bearer }),
+      ]);
+
+      expect(replies.map(outcome)).toEqual(replies.map(() => ({
+        status: 409,
+        body: {
+          error: 'ConflictError',
+          message: 'Sign-out refused: a presented credential belongs to another account.',
+          statusCode: 409,
+          code: 'logout_account_mismatch',
+        },
+      })));
+      expect(replies.map((reply) => reply.headers['set-cookie'])).toEqual([undefined, undefined]);
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: false }]);
+    });
+
+    it('a matching cookie without a connection keeps the logout_busy rules: marked 503, cookie kept, nothing revoked', async () => {
+      const initial = await generateRefreshToken(claims());
+
+      const during = await withAppPoolAt(await refusedUrl(), () => boundLogout(userId, { cookie: initial.token }));
+
+      expect(outcome(during)).toEqual(LOGOUT_INCOMPLETE);
+      expect(during.headers['set-cookie']).toBeUndefined();
+      expect(await familyRows(initial.family)).toEqual([{ jti: initial.jti, revoked: false }]);
+    });
+  });
+
   describe('POST /api/auth/register (#2154)', () => {
     describe.each([
       { deployment: 'bootstrap (no real administrator)', prepare: async () => {} },
