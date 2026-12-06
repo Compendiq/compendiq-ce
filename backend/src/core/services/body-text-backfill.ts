@@ -3324,6 +3324,11 @@ export async function readBodyTextBackfillPages(
 ): Promise<BodyTextBackfillPagesResponse> {
   const client = await getPool().connect();
   let discard: Error | undefined;
+  // A checked-out client has no listener of the pool: without this one, a
+  // connection that ends during the read is an unhandled `error` event of
+  // the process, whatever becomes of the rejected statement.
+  const onError = (error: Error): void => { discard ??= error; };
+  client.on('error', onError);
   try {
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     const reason = filter.reason ?? null;
@@ -3374,9 +3379,11 @@ export async function readBodyTextBackfillPages(
       serverTime: head.now.toISOString(),
     };
   } catch (error) {
-    await client.query('ROLLBACK').catch((rollbackError: Error) => { discard = rollbackError; });
+    await client.query('ROLLBACK').catch((rollbackError: Error) => { discard ??= rollbackError; });
     throw error;
   } finally {
+    // A broken client is destroyed, never reused; it keeps the listener for whatever its socket still reports.
+    if (!discard) client.off('error', onError);
     client.release(discard);
   }
 }

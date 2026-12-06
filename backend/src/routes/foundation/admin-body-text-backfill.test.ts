@@ -39,7 +39,7 @@ vi.mock('../../core/services/body-text-backfill.js', async (importOriginal) => {
 });
 
 import { setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable } from '../../test-db-helper.js';
-import { query } from '../../core/db/postgres.js';
+import { getPool, query } from '../../core/db/postgres.js';
 import { buildApp } from '../../app.js';
 import { generateAccessToken } from '../../core/plugins/auth.js';
 import { _resetCache as resetRateLimitCache } from '../../core/services/rate-limit-service.js';
@@ -47,6 +47,7 @@ import type * as JobModule from '../../core/services/body-text-backfill.js';
 import {
   BODY_TEXT_BACKFILL_STATE_KEY,
   armBodyTextBackfill,
+  readBodyTextBackfillPages,
   runBodyTextBackfill,
   stopBodyTextBackfill,
 } from '../../core/services/body-text-backfill.js';
@@ -559,6 +560,53 @@ describe.skipIf(!dbAvailable)('GET /api/admin/body-text-backfill/pages (T2.8)', 
     const complete = await pages();
     expect(complete.coverage).toEqual({ status: 'complete', sincePass: 2, scannedPass: 2 });
     expect(complete.items.map((item) => [item.pageId, item.pass, item.current])).toEqual([[first.id, 2, true], [second.id, 2, true]]);
+  });
+
+  it('a connection lost while the list is read is contained (PR review A1): the read rejects with its own error, nothing escapes as a process error, the broken connection leaves the pool, and the next request succeeds', async () => {
+    const listed = await insertPage({ title: 'Listed' });
+    await insertOutcome(listed, 'unindexable', 1);
+    const escaped: unknown[] = [];
+    const onEscape = (error: unknown): void => { escaped.push(error); };
+    process.on('uncaughtException', onEscape);
+    let lost = 0;
+    try {
+      const pool = getPool();
+      listRead.between = async () => {
+        // The read's own session: the only one idle inside this snapshot transaction.
+        const sessions = (await query<{ pid: number }>(
+          `SELECT pid FROM pg_stat_activity
+            WHERE datname = current_database() AND state = 'idle in transaction' AND query LIKE '%coverage_chain_intact%'`,
+        )).rows;
+        expect(sessions).toHaveLength(1);
+        lost = sessions[0]!.pid;
+        await query('SELECT pg_terminate_backend($1)', [lost]);
+        // The closed connection reaches the checked-out client while no statement of the read is active.
+        await new Promise((resolve) => { setTimeout(resolve, 250); });
+      };
+      const before = pool.totalCount;
+      // The route's own call (500, a fixed message) ...
+      const response = await get(URL);
+      expect(response.statusCode).toBe(500);
+      expect(response.body).not.toMatch(/terminat|connection/i);
+      expect(lost).toBeGreaterThan(0);
+      expect(pool.totalCount).toBe(before - 1);
+      // ... and the read itself: the error is the read's, not that of its ROLLBACK.
+      const direct = await readBodyTextBackfillPages({ limit: 100 }).catch((error: unknown) => error);
+      expect(direct).toBeInstanceOf(Error);
+      expect((direct as Error).message).toMatch(/not queryable|terminated|terminating connection/i);
+      listRead.between = null;
+      // Every connection the pool still holds works, and the list is read whole.
+      const pids = (await Promise.all(Array.from({ length: pool.totalCount + 1 }, () =>
+        query<{ pid: number }>('SELECT pg_backend_pid() AS pid, pg_sleep(0.05)')))).map((result) => result.rows[0]!.pid);
+      expect(pids).not.toContain(lost);
+      const after = await pages();
+      expect(after.items.map((item) => item.pageId)).toEqual([listed]);
+      // A late socket event would arrive after the request: give it a turn before reading the record.
+      await new Promise((resolve) => { setTimeout(resolve, 100); });
+      expect(escaped).toEqual([]);
+    } finally {
+      process.off('uncaughtException', onEscape);
+    }
   });
 });
 
