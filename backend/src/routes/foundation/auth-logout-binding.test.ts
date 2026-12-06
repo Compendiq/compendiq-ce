@@ -450,16 +450,32 @@ describe.skipIf(!dbAvailable)('POST /api/auth/logout bound to an account (#2179)
   });
 
   describe('a body that is not a sign-out request is a 400 and nothing is done', () => {
+    const multipart = 'multipart/form-data; boundary=X';
     it.each([
-      ['JSON null', 'null', 'application/json'],
-      ['a JSON array', '[]', 'application/json'],
-      ['a JSON string', '"x"', 'application/json'],
-      ['a JSON number', '42', 'application/json'],
-      ['a non-UUID field', '{"expectedUserId":"not-a-uuid"}', 'application/json'],
-      ['a numeric field', '{"expectedUserId":42}', 'application/json'],
-      ['a null field', '{"expectedUserId":null}', 'application/json'],
-      ['a non-empty text body', 'hello', 'text/plain'],
-    ])('%s', async (_label, payload, contentType) => {
+      ['JSON null', 'null', 'application/json', 'ValidationError'],
+      ['a JSON array', '[]', 'application/json', 'ValidationError'],
+      ['a JSON empty string', '""', 'application/json', 'ValidationError'],
+      ['a JSON string', '"x"', 'application/json', 'ValidationError'],
+      ['a JSON number', '42', 'application/json', 'ValidationError'],
+      ['a non-UUID field', '{"expectedUserId":"not-a-uuid"}', 'application/json', 'ValidationError'],
+      ['a numeric field', '{"expectedUserId":42}', 'application/json', 'ValidationError'],
+      ['a null field', '{"expectedUserId":null}', 'application/json', 'ValidationError'],
+      ['a non-empty text body', 'hello', 'text/plain', 'BadRequestError'],
+      [
+        'a multipart body with a field',
+        '--X\r\nContent-Disposition: form-data; name="expectedUserId"\r\n\r\n0b9f8a3e-5c1d-4e2a-9f3b-7c6d5e4f3a2b\r\n--X--\r\n',
+        multipart,
+        'BadRequestError',
+      ],
+      [
+        'a multipart body with a file and no field',
+        '--X\r\nContent-Disposition: form-data; name="f"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\nhi\r\n--X--\r\n',
+        multipart,
+        'BadRequestError',
+      ],
+      ['a multipart body with no parts', '--X--\r\n', multipart, 'BadRequestError'],
+      ['an empty multipart body', '', multipart, 'BadRequestError'],
+    ])('%s', async (_label, payload, contentType, error) => {
       const presented = await generateRefreshToken(claimsOf(a));
       const bearer = await generateAccessToken(claimsOf(a));
       const rowsBefore = await tokenRows();
@@ -468,7 +484,7 @@ describe.skipIf(!dbAvailable)('POST /api/auth/logout bound to an account (#2179)
       const reply = await logout({ bearer, cookie: presented.token, rawBody: { payload, contentType } });
 
       expect(reply.statusCode).toBe(400);
-      expect(reply.json()).toMatchObject({ error: 'ValidationError', statusCode: 400 });
+      expect(reply.json()).toMatchObject({ error, statusCode: 400 });
       expect(reply.headers['set-cookie']).toBeUndefined();
       expect(await tokenRows()).toEqual(rowsBefore);
       expect(await auditDelta(auditBefore)).toEqual([]);
@@ -481,6 +497,7 @@ describe.skipIf(!dbAvailable)('POST /api/auth/logout bound to an account (#2179)
     it.each([
       ['no body', {}],
       ['an empty text body', emptyTextBody],
+      ['an empty text body with a charset', { rawBody: { payload: '', contentType: 'text/plain;charset=UTF-8' } }],
       ['an empty object', { body: {} }],
       ['an object without the field', { body: { reason: 'user' } }],
     ])('%s, bearer of one account and cookie of another: the bearer account is revoked and the other cookie cleared', async (_label, request) => {
