@@ -661,7 +661,17 @@ lazy fill it reaches, the PUT, its readback, the observations of recovery)
 go through `ConfluenceClient.withResponseTextWithheld()`: a refusal or a 2xx
 that is not JSON is reported by status and class (`http_error`,
 `malformed`), never with an excerpt, in the error and in every log line.
-Every other caller keeps its diagnostics.
+A request the driver ended (a reply that is not HTTP, a body that is cut
+off, a dropped connection, a timeout) leaves that connection rebuilt
+(`withoutDriverText`, `confluence-withheld-error.ts`): `name`, `code`,
+`statusCode` and the nesting (`cause`, `AggregateError.errors`) with a fixed
+message, because the driver keeps the bytes it could not parse on its error
+and the logger writes every enumerable property of `err`. The retry decision
+reads exactly those identifiers, so it is unchanged; a new reader of such an
+error must not depend on anything else. Only a `ConfluenceError` (status and
+fixed sentence) and an `SsrfError` (raised before a request exists) leave
+unchanged. Attachment transfers report excerpts of their own and are refused
+on that connection. Every other caller keeps its diagnostics.
 *Limit of the promise.* In scope is what Compendiq itself reports and
 delivers: its log lines and process console, the error record, audit rows,
 HTTP answers, webhook payloads, intent records and trace export (console and

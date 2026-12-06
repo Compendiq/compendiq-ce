@@ -200,12 +200,16 @@ When Confluence refuses or fails a request of a restore (the PUT, the read
 that confirms it, the read of a version's body), the route answers with the
 status it used before and a fixed `message` that names the HTTP status only:
 `Confluence API error: HTTP 400. Confluence refused the request; what it
-answered is not shown for this operation.` (4xx), `… Confluence could not
-process the request; …` (5xx), or `Confluence API returned non-JSON response
-(HTTP 200); what it answered is not shown for this operation.` Confluence's
-own text can quote the content that was sent, so it is neither returned nor
-logged for a restore. 401, 403 and 404 keep their existing messages. Other
-page writes are unchanged.
+answered is not shown for this operation.` (4xx), `Confluence API error: HTTP
+502. Confluence could not process the request; …` (a 5xx other than 500), or
+`Confluence API returned non-JSON response (HTTP 200); what it answered is not
+shown for this operation.` An upstream 500 is answered like every other 500:
+`Internal Server Error`, with no provider sentence in the response. So is a
+request that ended without a readable answer (a reply that is not HTTP, a
+body that is cut off, a dropped connection, a timeout). Confluence's own text
+can quote the content that was sent, so it is neither returned nor logged for
+a restore. 401, 403 and 404 keep their existing messages. Other page writes
+are unchanged.
 
 ### Duplicate lookup
 
