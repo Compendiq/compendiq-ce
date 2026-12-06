@@ -26,7 +26,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getHeapStatistics } from 'node:v8';
-import type { PoolClient } from 'pg';
+import pg, { type PoolClient } from 'pg';
 import { z } from 'zod';
 import {
   BODY_TEXT_BACKFILL_LIMITS as BODY_TEXT_BACKFILL_PAGE_LIMITS,
@@ -354,16 +354,21 @@ class OutcomeRefused extends Error {
   }
 }
 
+/**
+ * The SQLSTATE of an error answer of the server. Decided by where the error
+ * comes from, not by the shape of its `code`: Node's own transport errors
+ * (`EPIPE`) carry five upper-case characters too and are no answer at all.
+ */
 function sqlState(error: unknown): string | undefined {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : undefined;
+  return error instanceof pg.DatabaseError && typeof error.code === 'string' ? error.code : undefined;
 }
 
 /**
  * A failed COMMIT: an error answer from the server (an SQLSTATE, e.g. the
  * FATAL of a terminated session) refused the transaction; a connection that
- * closed without any answer lost the acknowledgment. Diagnostic only: both
- * are settled by the reconciliation read.
+ * closed or failed without any answer (a transport error included) lost the
+ * acknowledgment. Diagnostic only: both are settled by the reconciliation
+ * read.
  */
 function commitAnswerLost(error: unknown): boolean {
   return sqlState(error) === undefined;

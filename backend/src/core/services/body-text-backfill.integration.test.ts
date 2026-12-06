@@ -6069,6 +6069,45 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
             expect(stored).toEqual(cut === 'acknowledgment' ? [failedId, earlier] : [earlier]);
           });
         }
+
+        it('PR review A8: a COMMIT that fails in the transport (EPIPE, no answer from the server) is failure_record_unconfirmed with no SQLSTATE; a COMMIT the server answers with an error is failure_record_failed with its SQLSTATE', async () => {
+          await corruptState();
+          const lines = recordJobLines();
+          // What pg reports when its write of COMMIT meets a closed socket: Node's system error, nothing of the server's.
+          const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE', errno: -32, syscall: 'write' });
+          let transportId = '';
+          const transport: unknown = await run({
+            hooks: {
+              beforeFailureRecord: (id) => { transportId = id; },
+              beforeCommit: (step, _ownerId, client) => {
+                if (step !== 'failure_record') return;
+                const send = client.query.bind(client) as (...args: unknown[]) => unknown;
+                vi.spyOn(client, 'query').mockImplementation(((...args: unknown[]) => {
+                  if (args[0] !== 'COMMIT') return send(...args);
+                  (client as unknown as { connection: { stream: Socket } }).connection.stream.destroy();
+                  return Promise.reject(epipe);
+                }) as never);
+              },
+            },
+          }).catch((error: unknown) => error);
+          expect(transport).toMatchObject({ name: 'BodyTextBackfillError', code: 'state_invalid' });
+          expect(lines.record()).toEqual([{
+            job: 'body_text_backfill', runId: transportId, code: 'failure_record_unconfirmed', sqlState: null,
+          }]);
+          // The COMMIT never reached the server.
+          expect(await failedAttempts()).toEqual([]);
+
+          // Beside it: the server's own refusal of the COMMIT, with its SQLSTATE.
+          await query(`CREATE FUNCTION zz_bt_refuse() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'refused by the fixture'; END $$ LANGUAGE plpgsql`);
+          await query(`CREATE CONSTRAINT TRIGGER zz_bt_refuse_commit AFTER INSERT ON body_text_backfill_failed_attempts
+                       DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION zz_bt_refuse()`);
+          let refusedId = '';
+          await expect(run({ hooks: { beforeFailureRecord: (id) => { refusedId = id; } } })).rejects.toMatchObject({ code: 'state_invalid' });
+          expect(lines.record().slice(1)).toEqual([{
+            job: 'body_text_backfill', runId: refusedId, code: 'failure_record_failed', sqlState: 'P0001',
+          }]);
+          expect(await failedAttempts()).toEqual([]);
+        });
       });
 
       it('(g) nothing but a failure writes: a completed run, a tick with nothing due, already_running and every interrupted outcome leave the table as it was', async () => {
