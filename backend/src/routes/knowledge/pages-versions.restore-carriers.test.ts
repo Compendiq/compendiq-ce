@@ -1424,6 +1424,15 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
     const isPut = (request: HistoryFixtureRequest): boolean => request.method === 'PUT';
     const isReadAfterPut = (request: HistoryFixtureRequest): boolean => request.method === 'GET' && confluence.sent('PUT').length > 0;
 
+    /** A restore that recovered the marker and died after Confluence accepted it; its writer is proven stopped. */
+    async function seedDispatchedRestore(confluenceId: string): Promise<{ pageId: number; intentId: string }> {
+      const pageId = await seedMarkedEvidence(confluenceId);
+      const intentId = await restoreThatDiesOnReadback(pageId, 3, 4);
+      expect(titleOf(confluence.updates()[0]!)).toBe(MARKER);
+      await retireWriterOf(intentId);
+      return { pageId, intentId };
+    }
+
     describe('at dispatch', () => {
       it.each([
         ['refused with 400', 400, REFUSED],
@@ -1538,15 +1547,6 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
     });
 
     describe('in recovery', () => {
-      /** A restore that recovered the marker and died after Confluence accepted it; its writer is proven stopped. */
-      async function seedDispatchedRestore(confluenceId: string): Promise<{ pageId: number; intentId: string }> {
-        const pageId = await seedMarkedEvidence(confluenceId);
-        const intentId = await restoreThatDiesOnReadback(pageId, 3, 4);
-        expect(titleOf(confluence.updates()[0]!)).toBe(MARKER);
-        await retireWriterOf(intentId);
-        return { pageId, intentId };
-      }
-
       it.each([
         ['refused with 400', quoting(400), 400, `Confluence API error: HTTP 400. ${REFUSED}`],
         ['answered with a 2xx that is not JSON', loginPage, 200,
@@ -1581,6 +1581,170 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
           'Confluence API transient error, retrying',
         ]]);
         await expectAnswerUnreported(pageId, logged, response.body);
+      });
+    });
+
+    describe('when the driver ends the request before an answer can be read (review C18)', () => {
+      // The driver keeps what it could not parse on its error (`data`), and a socket error keeps the socket; both
+      // are enumerable, so the production logger writes them under `err`.
+      const REPLIES = {
+        'bytes that are not HTTP': { raw: `NOT-HTTP ${MARKER}\r\n\r\n` },
+        'a body with an invalid chunk': { raw: `HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n${MARKER}\r\n` },
+        'a valid head and a body that is cut off': {
+          raw: `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{"id":"x","title":"${MARKER}`,
+        },
+        'a 2xx whose JSON is cut off': { status: 200, body: `{"id":"x","title":"${MARKER}` },
+      } satisfies Record<string, HistoryFixtureReply>;
+      const DRIVER_SENTENCE = (named: string): string =>
+        `Confluence request failed without a readable answer (${named}); what the connection reported is not shown for this operation.`;
+      const MALFORMED = 'Confluence API returned non-JSON response (HTTP 200); what it answered is not shown for this operation.';
+      /**
+       * Per reply: the status the application answers, the error it records, and how often a GET is sent (the
+       * client retries a dropped connection for a GET and nothing else here). A PUT is always sent once.
+       */
+      const CASES = [
+        ['bytes that are not HTTP', 500, 'HTTPParserError', DRIVER_SENTENCE('HTTPParserError'), 1],
+        ['a body with an invalid chunk', 500, 'HTTPParserError', DRIVER_SENTENCE('HTTPParserError'), 1],
+        ['a valid head and a body that is cut off', 500, 'SocketError', DRIVER_SENTENCE('SocketError UND_ERR_SOCKET'), 3],
+        ['a 2xx whose JSON is cut off', 200, 'ConfluenceError', MALFORMED, 1],
+      ] as const;
+
+      /** Answer every request `matches` with `reply`. */
+      function answerEvery(matches: (request: HistoryFixtureRequest) => boolean, reply: HistoryFixtureReply): void {
+        confluence.intercept = (request) => (matches(request) ? reply : undefined);
+      }
+
+      /** Every `err` the production logger wrote, with the members of an aggregate error. */
+      function loggedErrors(logged: unknown[][]): Array<Record<string, unknown>> {
+        const unfold = (err: Record<string, unknown>): Array<Record<string, unknown>> =>
+          [err, ...((err.aggregateErrors as Array<Record<string, unknown>> | undefined) ?? []).flatMap(unfold)];
+        return productionLogText(logged).split('\n').filter((line) => line !== '')
+          .map((line) => (JSON.parse(line) as { err?: Record<string, unknown> }).err)
+          .filter((err) => err !== undefined)
+          .flatMap(unfold);
+      }
+
+      /** Nothing of the reply was reported, and no logged error has a property beyond its identifiers. */
+      async function expectReplyUnreported(
+        pageId: number,
+        logged: unknown[][],
+        response: { statusCode: number; body: string; json(): unknown },
+        expected: { status: number; errorType: string; message: string },
+      ): Promise<void> {
+        expect(response.statusCode, response.body).toBe(expected.status);
+        // 500 is masked; the 2xx case keeps the status the application gave it before, with the fixed sentence.
+        expect(response.json()).toMatchObject({ message: expected.status === 500 ? 'Internal Server Error' : expected.message });
+        // What the production logger wrote under `err`: its identifiers and nothing else.
+        const errors = loggedErrors(logged);
+        for (const err of errors) {
+          for (const property of Object.keys(err)) {
+            expect(['type', 'message', 'stack', 'name', 'code', 'statusCode', 'aggregateErrors'], property).toContain(property);
+          }
+        }
+        // The error record is written after the answer; wait for it before reading what was recorded.
+        const record = expected.status === 500 ? (await productionReport(logged, response.body)).record : null;
+        await expectAnswerUnreported(pageId, logged, response.body);
+        expect(errors.map((err) => [err.type, err.message])).toContainEqual([
+          expected.errorType === 'ConfluenceError' ? 'ConfluenceError' : 'Error', expected.message,
+        ]);
+        if (record) expect(record).toMatchObject({ error_type: expected.errorType, message: expected.message });
+      }
+
+      it.each(CASES)('the PUT of a restore, answered with %s', async (name, status, errorType, message) => {
+        const pageId = await seedMarkedEvidence('put-driver');
+        const production = await productionApp();
+        const logged = captureLogs();
+        answerEvery(isPut, REPLIES[name]);
+
+        const response = await production.restore(pageId, 3, 4);
+
+        expect(titleOf(confluence.updates()[0]!)).toBe(MARKER);
+        await expectReplyUnreported(pageId, logged, response, { status, errorType, message });
+        // Exactly one PUT whatever the driver reported; its outcome is unknown, so the intent stays pending.
+        expect(confluence.sent('PUT')).toHaveLength(1);
+        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+        expect(await pins()).toHaveLength(1);
+        expect(await page(pageId)).toMatchObject({ version: 4, remote_version: 4 });
+      }, 30_000);
+
+      it.each(CASES)('the readback of a compact acknowledgment, answered with %s', async (name, status, errorType, message, reads) => {
+        const pageId = await seedMarkedEvidence('readback-driver');
+        const production = await productionApp();
+        const logged = captureLogs();
+        confluence.compactUpdateReply = true;
+        answerEvery(isReadAfterPut, REPLIES[name]);
+
+        const response = await production.restore(pageId, 3, 4);
+
+        await expectReplyUnreported(pageId, logged, response, { status, errorType, message });
+        expect(confluence.sent('PUT')).toHaveLength(1);
+        const afterPut = confluence.requests.slice(confluence.requests.findIndex(isPut) + 1);
+        expect(afterPut.map((request) => request.method)).toEqual(Array.from({ length: reads }, () => 'GET'));
+        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+        expect(await pins()).toHaveLength(1);
+      }, 30_000);
+
+      it.each(CASES)('an observation of a recovery, answered with %s', async (name, status, errorType, message, reads) => {
+        const { pageId, intentId } = await seedDispatchedRestore('observe-driver');
+        const production = await productionApp('admin');
+        const logged = captureLogs();
+        const before = confluence.requests.length;
+        answerEvery((request) => request.method === 'GET', REPLIES[name]);
+
+        const response = await production.reconcile(intentId);
+
+        await expectReplyUnreported(pageId, logged, response, { status, errorType, message });
+        expect(confluence.requests.slice(before).map((request) => request.method)).toEqual(Array.from({ length: reads }, () => 'GET'));
+        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+        expect(await pins(intentId)).toHaveLength(1);
+      }, 30_000);
+
+      // A complete JSON answer of another shape is not the client's to judge: the caller refuses it with a
+      // fixed reason, and nothing of the answer is in that refusal.
+      it('a readback of another shape is refused with a fixed reason', async () => {
+        const pageId = await seedMarkedEvidence('readback-shape');
+        const production = await productionApp();
+        const logged = captureLogs();
+        confluence.compactUpdateReply = true;
+        answerEvery(isReadAfterPut, { status: 200, body: { id: MARKER, title: { unexpected: MARKER }, results: [MARKER] } });
+
+        const response = await production.restore(pageId, 3, 4);
+
+        expect(response.statusCode, response.body).toBe(409);
+        expect(response.json()).toMatchObject({ error: 'PageWriteError', reason: 'intent_terminal_evidence_mismatch' });
+        await expectAnswerUnreported(pageId, logged, response.body);
+        expect(confluence.sent('PUT')).toHaveLength(1);
+        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+      });
+
+      it('an observation of another shape is refused with a fixed reason', async () => {
+        const { pageId, intentId } = await seedDispatchedRestore('observe-shape');
+        const production = await productionApp('admin');
+        const logged = captureLogs();
+        answerEvery((request) => request.method === 'GET', { status: 200, body: { id: MARKER, version: { number: MARKER } } });
+
+        const response = await production.reconcile(intentId);
+
+        expect(response.statusCode, response.body).toBe(409);
+        expect(response.json()).toMatchObject({ error: 'PageWriteError', reason: 'intent_remote_outcome_unknown' });
+        await expectAnswerUnreported(pageId, logged, response.body);
+        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+        expect(await pins(intentId)).toHaveLength(1);
+      });
+
+      it('control: an ordinary page save still logs what the driver kept, with the same status and a single PUT', async () => {
+        const pageId = await seedSyncedPage({ confluenceId: 'ordinary-driver', version: 3, storage: codeStorage('Version one'), html: LEGACY_CODE_HTML });
+        const production = await productionApp();
+        const logged = captureLogs();
+        answerEvery(isPut, REPLIES['bytes that are not HTTP']);
+
+        const response = await production.request('PUT', `/api/pages/${pageId}`, { title: 'Runbook', bodyHtml: LEGACY_CODE_HTML, version: 3 });
+
+        expect(response.statusCode, response.body).toBe(500);
+        expect(confluence.sent('PUT')).toHaveLength(1);
+        expect(loggedErrors(logged)).toContainEqual(expect.objectContaining({
+          type: 'HTTPParserError', data: `NOT-HTTP ${MARKER}\r\n\r\n`,
+        }));
       });
     });
 

@@ -24,9 +24,13 @@ export interface HistoryFixtureRequest {
   json: unknown;
 }
 
-/** An HTTP answer; `reset` closes the connection after the request was read; `hang` never answers. */
+/**
+ * An HTTP answer; `raw` writes exactly these bytes on the connection and closes it (a reply that is not HTTP, or a
+ * body that is cut off); `reset` closes the connection after the request was read; `hang` never answers.
+ */
 export type HistoryFixtureReply =
   | { status: number; body: unknown; headers?: Record<string, string> }
+  | { raw: string }
   | 'reset'
   | 'hang';
 
@@ -191,6 +195,10 @@ export class ConfluenceHistoryFixture {
     if (reply === 'hang') return;
     if (reply === 'reset') {
       response.destroy();
+      return;
+    }
+    if ('raw' in reply) {
+      incoming.socket.end(reply.raw);
       return;
     }
     response.writeHead(reply.status, { 'content-type': 'application/json', ...reply.headers });

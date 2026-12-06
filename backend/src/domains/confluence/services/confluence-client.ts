@@ -3,10 +3,11 @@ import { request } from 'undici';
 import { createWriteStream } from 'fs';
 import { pipeline } from 'stream/promises';
 import { unlink } from 'fs/promises';
-import { validateUrl, addAllowedBaseUrl, resolveConfluenceUrl } from '../../../core/utils/ssrf-guard.js';
+import { validateUrl, addAllowedBaseUrl, resolveConfluenceUrl, SsrfError } from '../../../core/utils/ssrf-guard.js';
 import { logger } from '../../../core/utils/logger.js';
 import { confluenceDispatcher } from '../../../core/utils/tls-config.js';
 import { acquireToken, tryAcquireToken } from './confluence-rate-limiter.js';
+import { withoutDriverText } from './confluence-withheld-error.js';
 
 interface ConfluenceSpace {
   key: string;
@@ -126,6 +127,28 @@ function withheldResponseReason(statusCode: number): string {
 }
 
 /**
+ * The rejection handler of one attempt on a connection whose response text is
+ * withheld (#2146). Two errors leave as they are: a `ConfluenceError`, which
+ * that path builds from a status and a fixed sentence only, and an
+ * `SsrfError`, which is raised before a request exists and names the
+ * connection URL at most. Everything else is what the driver or the runtime
+ * raised for the request or for reading its body, and leaves rebuilt
+ * ({@link withoutDriverText}): a parser error keeps the bytes it could not
+ * parse, and they would reach the log as a property of `err`.
+ */
+function rethrowWithoutDriverText(error: unknown): never {
+  throw error instanceof ConfluenceError || error instanceof SsrfError ? error : withoutDriverText(error);
+}
+
+/**
+ * Attachment transfers have their own requests and report response excerpts
+ * of their own. No caller of a withheld connection transfers attachments, so
+ * the connection does not offer them.
+ */
+const WITHHELD_TRANSFER_REFUSAL =
+  'Attachment transfers are not available on a Confluence connection whose response text is withheld';
+
+/**
  * How one storage evidence read ended (#2146). Fixed classes: the answer of a
  * read never carries a response body, a header or an error message.
  */
@@ -235,6 +258,11 @@ export class ConfluenceClient {
    * read uses (`http_error`, `malformed`), never with an excerpt of the
    * response: not in the error's message, not in a log line, and so not in
    * the retry line either. The 401, 403 and 404 messages were already fixed.
+   * A request the driver ended (a reply that is not HTTP, a body that is cut
+   * off, a dropped connection, a timeout) rejects with a rebuilt error that
+   * keeps its name, code and nesting and nothing else, so the retry decision
+   * and every other reader classify it as before. Attachment transfers are
+   * refused on this connection.
    */
   withResponseTextWithheld(): ConfluenceClient {
     if (this.responseTextWithheld) return this;
@@ -359,7 +387,12 @@ export class ConfluenceClient {
     body?: unknown;
     signal?: AbortSignal;
   } = {}): Promise<T> {
-    return withRetry(() => this.fetchOnce<T>(path, options), this.retryOpts, options.method);
+    const attempt = (): Promise<T> => this.fetchOnce<T>(path, options);
+    return withRetry(
+      this.responseTextWithheld ? () => attempt().catch(rethrowWithoutDriverText) : attempt,
+      this.retryOpts,
+      options.method,
+    );
   }
 
   async getSpaces(start = 0, limit = 100): Promise<PaginatedResponse<ConfluenceSpace>> {
@@ -577,6 +610,7 @@ export class ConfluenceClient {
   }
 
   async downloadAttachment(downloadPath: string): Promise<Buffer> {
+    if (this.responseTextWithheld) throw new Error(WITHHELD_TRANSFER_REFUSAL);
     return withRetry(() => this.downloadAttachmentOnce(downloadPath), this.retryOpts);
   }
 
@@ -663,6 +697,7 @@ export class ConfluenceClient {
     outputPath: string,
     maxSizeBytes = 50 * 1024 * 1024,
   ): Promise<void> {
+    if (this.responseTextWithheld) throw new Error(WITHHELD_TRANSFER_REFUSAL);
     const urls = buildDownloadUrlCandidates(downloadPath, this.baseUrl);
 
     let lastError: Error | undefined;
@@ -882,6 +917,7 @@ export class ConfluenceClient {
     data: Buffer,
     mimeType: string,
   ): Promise<ConfluenceAttachment> {
+    if (this.responseTextWithheld) throw new Error(WITHHELD_TRANSFER_REFUSAL);
     const url = `${this.baseUrl}/rest/api/content/${encodeURIComponent(pageId)}/child/attachment`;
 
     validateUrl(url);
