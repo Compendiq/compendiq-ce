@@ -2317,6 +2317,22 @@ rule for `url.query` (and `url.full` on client spans) (for example the OpenTelem
 release with tracing enabled should be rotated
 (`POST /api/admin/health-api/rotate`).
 
+#### Database error text in spans (#2146)
+
+A PostgreSQL client span (`pg.query`, `pg.connect`, `pg-pool.connect`) that
+ends in error keeps its ERROR status, but its status message is the fixed
+text `PostgreSQL error; the server text is not exported (SQLSTATE in the
+exception event)` instead of the server's message. The server's message can
+quote the row a statement was refused for, and for a page write that row is
+page content. The span's exception event still names the error type and the
+SQLSTATE, and the statement text is still in `db.query.text`; the values
+bound to a statement are never exported. This applies to every database
+span of the backend and does not depend on the exporter: OTLP, the console
+fallback and `OTEL_TRACES_EXPORTER` behave as before. An alert or dashboard
+that matched on the status message of a database span has to match on the
+SQLSTATE in the exception event instead. The server's full text is in the
+PostgreSQL server log.
+
 #### Stable semantic conventions (since the 0.221 OTel release)
 
 The OpenTelemetry instrumentations now emit **only** the stable semantic
@@ -2650,6 +2666,18 @@ Migrations run automatically on startup. If a migration fails:
 1. Check the backend logs: `docker compose -f docker/docker-compose.yml logs backend`
 2. Ensure the PostgreSQL user has sufficient privileges.
 3. The pgvector extension must be available (the `pgvector/pgvector:pg17` Docker image includes it).
+
+### A page write fails with a database error
+
+When PostgreSQL refuses a statement of a page write (save, publish, restore,
+sync of history, recovery), the backend log and the error record show
+`Database statement failed (SQLSTATE …)` with the constraint, table, column,
+type and server routine PostgreSQL named, and nothing else. The server's
+message, detail, hint and context are left out on purpose: they can quote the
+row, which is page content (#2146). Look up the SQLSTATE and the named
+constraint or table, and read the full text in the PostgreSQL server log
+(`docker compose -f docker/docker-compose.yml logs postgres`) at the same
+time. Connection failures are logged as before.
 
 ### High memory usage
 

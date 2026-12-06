@@ -617,19 +617,58 @@ actor's connection again at dispatch and readback (409
 `intent_restore_destination_changed`, before any provider read). The audit
 entry and the one log line carry `carriers` (evidence class, outcome, per-kind
 counts). What this feature adds — the evidence storage, the snapshot's storage
-digest (`source_storage_sha256`), the destination identity and everything the
-pin holds — and credentials appear in no log, audit row, effect or response.
-The effect keeps the intended-state digest (`intendedStateDigest`) it held
-before this feature; that digest is not new and is deliberately retained.
-Every statement that binds `source_storage_sha256` rejects through
-`rethrowWithoutRowContent` (`core/db/sanitized-database-error.ts`): an error
-the server reported leaves the writer as a `SanitizedDatabaseError` with the
-SQLSTATE and the constraint name only, because the DETAIL of a constraint
-failure is the row; driver and socket errors pass unchanged, so the
-connection class is still recognized. A new writer of the column does the
-same. A restore that stays local (standalone page or
-integration off) reads nothing, the lazy fill of a body-less row included,
-and answers no warning.
+digest (`source_storage_sha256`), the destination identity, everything the
+pin holds and what a restore recovered from the evidence before Confluence
+accepted it — and credentials appear in no log, error record, audit row,
+trace, effect or response. The effect keeps the intended-state digest
+(`intendedStateDigest`) it held before this feature; that digest is not new
+and is deliberately retained, as are the publication and observation digests
+of the receipt and the settlement proof. A restore that stays local
+(standalone page or integration off) reads nothing, the lazy fill of a
+body-less row included, and answers no warning.
+
+**Reporting boundaries of a version restore (#2146).** Four places keep that
+promise; a new writer goes through them, it does not add a fifth.
+(1) *Database errors.* An error the PostgreSQL server reported is replaced by
+a `SanitizedDatabaseError` (`core/db/sanitized-database-error.ts`: SQLSTATE,
+constraint, schema, table, column, type and source routine; no message,
+detail, hint, context or cause) at the exit of every page-write transaction
+(`inTransaction`, so also `withPageWriteTransaction`,
+`completePageWriteIntent`, recovery and every settlement, whose trigger
+deletes the pin), at each statement that binds `source_storage_sha256` or
+updates a history row that may hold one (`rethrowWithoutRowContent`), and at
+the COMMIT of the two transactions that are not `inTransaction` (draft
+publication in `pages-crud.ts`, the sync jump in `sync-service.ts`). Driver
+and socket errors pass unchanged, so the connection class is still
+recognized; a `PageWriteError` passes unchanged. Free-form server text is
+never a classification. One writer is best-effort and does not reject: the
+routine snapshot (`saveVersionSnapshotByPageId`) rolls back to its savepoint,
+logs the SQLSTATE only and returns `false`, so a history failure never fails
+the sync or save that called it; keep that behaviour.
+(2) *Traces.* `withholdPgErrorText` (`telemetry.ts`) wraps the tracer of the
+pg instrumentation: every PostgreSQL client span that ends in error exports a
+fixed status message, because the instrumentation copies the driver's message
+into the span before any application code runs. Bound values are never
+exported (`enhancedDatabaseReporting` is pinned off).
+(3) *Parser diagnostics.* JSDOM's default console forwards to the process
+console and quotes what it parsed. Every parse in `content-converter.ts` uses
+`SILENT_PARSER_CONSOLE`, as do the reconcile's parse, `holdsDrawioWrapper` and
+`materializeDrawioPreviews`; `htmlToText` keeps the forwarding default (the
+`body_text` backfill's control depends on it) and the restore callers pass
+the silent console. The console does not take part in parsing.
+(4) *Provider answers.* The provider calls of a Confluence-mode restore (the
+lazy fill it reaches, the PUT, its readback, the observations of recovery)
+go through `ConfluenceClient.withResponseTextWithheld()`: a refusal or a 2xx
+that is not JSON is reported by status and class (`http_error`,
+`malformed`), never with an excerpt, in the error and in every log line.
+Every other caller keeps its diagnostics.
+*Limit of the promise.* In scope is what Compendiq itself reports and
+delivers: its log lines and process console, the error record, audit rows,
+HTTP answers, webhook payloads, intent records and trace export (console and
+OTLP). The authorised Confluence PUT, the published page, the pin and history
+storage and database backups are the data path, not reporting. PostgreSQL's
+own server log, proxies, Confluence's logs and external tooling are outside
+what the application can guarantee; do not promise otherwise.
 
 **AI Improve keeps code-block title and options (#1958).** With `layoutTokens`
 an annotated `pre` that can travel (one `code` child without elements, not in

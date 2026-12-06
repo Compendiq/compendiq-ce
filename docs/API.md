@@ -196,6 +196,17 @@ was recorded: the request gets the ordinary 500 `Internal Server Error`,
 which does not establish that a retry is safe. This route answers 500 for
 other failures as well.
 
+When Confluence refuses or fails a request of a restore (the PUT, the read
+that confirms it, the read of a version's body), the route answers with the
+status it used before and a fixed `message` that names the HTTP status only:
+`Confluence API error: HTTP 400. Confluence refused the request; what it
+answered is not shown for this operation.` (4xx), `… Confluence could not
+process the request; …` (5xx), or `Confluence API returned non-JSON response
+(HTTP 200); what it answered is not shown for this operation.` Confluence's
+own text can quote the content that was sent, so it is neither returned nor
+logged for a restore. 401, 403 and 404 keep their existing messages. Other
+page writes are unchanged.
+
 ### Duplicate lookup
 
 `GET /api/pages/:id/duplicates` accepts a standalone page's internal numeric ID
