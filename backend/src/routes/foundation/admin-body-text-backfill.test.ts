@@ -1,8 +1,10 @@
 /**
- * #2115 — the two admin reads of the `body_text` backfill, through the real
- * app, the real queries and the real row mappers against seeded rows
- * (design B r9 §9: T2.7 status route, T2.8 list route). Nothing here builds a
- * row object by hand: every answer is read from PostgreSQL.
+ * #2115, #2116 — the admin routes of the `body_text` backfill, through the
+ * real app, the real queries and the real row mappers against seeded rows
+ * (design B r9 §9: T2.7 status route, T2.8 list route, and the pass request
+ * of T3.10 as the real app answers it; its races and uncertain claims are in
+ * section 12 of the job's integration test). Nothing here builds a row
+ * object by hand: every answer is read from PostgreSQL.
  */
 import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -565,5 +567,113 @@ describe.skipIf(!dbAvailable)('both reads share the admin rate limit', () => {
     await setAdminRateLimit(1);
     await get(url);
     expect((await get(url)).statusCode).toBe(429);
+  });
+});
+
+describe.skipIf(!dbAvailable)('POST /api/admin/body-text-backfill/pass (T3.10, the real app)', () => {
+  const URL = '/api/admin/body-text-backfill/pass';
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const post = (token: string | null = adminToken) =>
+    app.inject({ method: 'POST', url: URL, headers: token === null ? {} : { authorization: `Bearer ${token}` } });
+
+  /** Every audit row of a pass request, oldest first. */
+  async function passAudit() {
+    return (await query<{ username: string | null; action: string; resource_id: string | null; metadata: Record<string, unknown> }>(
+      `SELECT u.username, a.action, a.resource_id, a.metadata
+         FROM audit_log a LEFT JOIN users u ON u.id = a.user_id
+        WHERE a.resource_type = 'body_text_backfill' ORDER BY a.created_at, a.id`,
+    )).rows;
+  }
+
+  async function storedState(): Promise<Record<string, unknown> | null> {
+    const row = (await stateBytes())[0] as { setting_value: string } | undefined;
+    return row ? JSON.parse(row.setting_value) as Record<string, unknown> : null;
+  }
+
+  /** The pass a request started has ended in this process: its state is at rest and its invocation is over. */
+  async function passEnded(pass: number): Promise<void> {
+    await expect.poll(async () => {
+      const doc = await storedState();
+      return doc?.pass === pass && doc.owner === null;
+    }, { timeout: 30_000, interval: 20 }).toBe(true);
+    await stopBodyTextBackfill();
+    armBodyTextBackfill();
+  }
+
+  // No pass a case started outlives it.
+  afterEach(async () => {
+    await stopBodyTextBackfill();
+  });
+
+  it('401 without a token and 403 for a non-admin: nothing is claimed and no pass request is audited', async () => {
+    expect((await post(null)).statusCode).toBe(401);
+    expect((await post(await login('member'))).statusCode).toBe(403);
+    expect(await stateBytes()).toEqual([]);
+    expect(await passAudit()).toEqual([]);
+    expect((await query(`SELECT metadata FROM audit_log WHERE action = 'ADMIN_ACCESS_DENIED'`)).rows)
+      .toEqual([{ metadata: { decision: 'denied', reason: 'not_admin' } }]);
+  });
+
+  it('202 { started, pass }: the request claims a fresh pass in this backend and that pass runs; a request after it has ended starts the next one; each answer is audited', async () => {
+    await insertPage();
+    const first = await post();
+    expect(first.statusCode).toBe(202);
+    expect(first.json()).toEqual({ started: true, pass: 1 });
+    await passEnded(1);
+    expect(await storedState()).toMatchObject({ status: 'done', pass: 1, totals: { owners: 1 } });
+
+    const second = await post();
+    expect(second.statusCode).toBe(202);
+    expect(second.json()).toEqual({ started: true, pass: 2 });
+    await passEnded(2);
+    expect(await storedState()).toMatchObject({ status: 'done', pass: 2, totals: { owners: 2 } });
+
+    const audit = await passAudit();
+    expect(audit).toEqual([1, 2].map((pass) => ({
+      username: expect.stringMatching(/^backfill_admin_/), action: 'ADMIN_ACTION', resource_id: null,
+      metadata: { action: 'request_body_text_backfill_pass', requestId: expect.stringMatching(UUID), result: 'started', pass },
+    })));
+    expect(audit[0]!.metadata.requestId).not.toBe(audit[1]!.metadata.requestId);
+  });
+
+  it('an invalid stored state → 409 pass_not_started / state_invalid: the row is byte-identical, the answer is audited and the failed attempt recorded itself', async () => {
+    await seedState('{"v":2}');
+    const before = await stateBytes();
+    const response = await post();
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ code: 'pass_not_started', reason: 'state_invalid' });
+    await stopBodyTextBackfill();
+    expect(await stateBytes()).toEqual(before);
+    expect((await passAudit()).map((row) => row.metadata)).toEqual([{
+      action: 'request_body_text_backfill_pass', requestId: expect.stringMatching(UUID), result: 'not_started', reason: 'state_invalid',
+    }]);
+    expect((await query('SELECT code, phase FROM body_text_backfill_failed_attempts')).rows)
+      .toEqual([{ code: 'state_invalid', phase: 'state' }]);
+  });
+
+  it('a job owned under a live lease → 409 pass_not_started / lease_held: nothing is claimed, the state is byte-identical, and neither the answer nor its audit row names a holder or says pass_running', async () => {
+    await seedState(JSON.stringify({ ...base, status: 'running', owner: OWNER, lastOwner: null, cursor: 5120 }));
+    const before = await stateBytes();
+    const response = await post();
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ code: 'pass_not_started', reason: 'lease_held' });
+    expect(await stateBytes()).toEqual(before);
+    const audit = await passAudit();
+    expect(audit.map((row) => row.metadata)).toEqual([{
+      action: 'request_body_text_backfill_pass', requestId: expect.stringMatching(UUID), result: 'not_started', reason: 'lease_held',
+    }]);
+    expect(response.body + JSON.stringify(audit)).not.toMatch(new RegExp(`pass_running|${OWNER}`));
+    // Once that lease has run out, a request takes the job over with a fresh pass.
+    await query(`UPDATE admin_settings SET updated_at = NOW() - interval '16 minutes' WHERE setting_key = $1`, [BODY_TEXT_BACKFILL_STATE_KEY]);
+    expect((await post()).json()).toEqual({ started: true, pass: 3 });
+    await passEnded(3);
+  });
+
+  it('answers 429 beyond the admin limit, before anything is claimed', async () => {
+    await setAdminRateLimit(1);
+    await get('/api/admin/body-text-backfill');
+    expect((await post()).statusCode).toBe(429);
+    expect(await stateBytes()).toEqual([]);
+    expect(await passAudit()).toEqual([]);
   });
 });

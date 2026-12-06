@@ -414,6 +414,8 @@ export interface BodyTextBackfillHooks {
   }): Promise<void> | void;
   /** A failed invocation, after its terminal line and before a connection is asked for its record. */
   beforeFailureRecord?(attemptId: string): Promise<void> | void;
+  /** An uncertain claim (its connection was lost around COMMIT), before its reconciliation read. */
+  beforeClaimReconciliation?(): Promise<void> | void;
 }
 
 export interface BodyTextBackfillOptions {
@@ -2516,8 +2518,27 @@ async function processOwner(ctx: RunContext, ownerId: number): Promise<void> {
 
 type Claim =
   | { kind: 'claimed'; doc: BodyTextBackfillState; fresh: boolean }
-  | { kind: 'already_running' | 'already_completed' | 'waiting'; doc: BodyTextBackfillState }
+  /**
+   * `moved`: seen by the reconciliation read of an uncertain claim, as a row
+   * that is neither this claim's nor the one it replaced. Whether the claim
+   * committed before that write is not known.
+   */
+  | { kind: 'already_running'; doc: BodyTextBackfillState; moved: boolean }
+  | { kind: 'already_completed' | 'waiting'; doc: BodyTextBackfillState }
   | { kind: 'not_committed'; doc: BodyTextBackfillState | null; reason: 'transaction_refused' | 'acknowledgment_lost' };
+
+/**
+ * The reconciliation read of an uncertain claim ended without a verdict: the
+ * claim wrote the state row and whether it committed is not known. `cause`
+ * is the read's own error, which ends the invocation as it always did.
+ */
+class ClaimUnverified extends Error {
+  override readonly name = 'ClaimUnverified';
+
+  constructor(override readonly cause: unknown) {
+    super('claim unverified');
+  }
+}
 
 /** Read once per process; every later transaction can then set its whole-transaction deadline. */
 let serverVersion: number | null = null;
@@ -2624,7 +2645,7 @@ async function claim(
         let fresh = false;
         if (live) {
           await client.query('ROLLBACK');
-          return { kind: 'already_running', doc };
+          return { kind: 'already_running', doc, moved: false };
         }
         const owed = due(doc, now) && !scanUnfinished;
         if (restart || owed || doc.status === 'new') {
@@ -2674,14 +2695,20 @@ async function claim(
     const reason = acknowledgmentLost ? 'acknowledgment_lost' : 'transaction_refused';
     const tried = attempted.value;
     if (!tried) return { kind: 'not_committed', doc: null, reason };
-    const current = await reconcileClaim(limits);
+    await hooks.beforeClaimReconciliation?.();
+    let current: BodyTextBackfillState;
+    try {
+      current = await reconcileClaim(limits);
+    } catch (cause) {
+      throw new ClaimUnverified(cause);
+    }
     if (current.owner === runId && current.seq === tried.next.seq) {
       return { kind: 'claimed', doc: tried.next, fresh: tried.fresh };
     }
     if (current.owner === tried.previous.owner && current.seq === tried.previous.seq) {
       return { kind: 'not_committed', doc: current, reason };
     }
-    return { kind: 'already_running', doc: current };
+    return { kind: 'already_running', doc: current, moved: true };
   }
 }
 
@@ -2840,7 +2867,9 @@ function bootstrapCode(error: unknown): string {
  * One invocation. `runId` is the invocation id: the claim's owner id, the id
  * of every summary and terminal line, and the id of a failed attempt's record.
  */
-async function execute(options: BodyTextBackfillOptions, runId: string): Promise<BodyTextBackfillSummary> {
+async function execute(
+  options: BodyTextBackfillOptions, runId: string, onClaim?: ClaimObserver,
+): Promise<BodyTextBackfillSummary> {
   const limits: BodyTextBackfillLimits = { ...BODY_TEXT_BACKFILL_LIMITS, ...options.limits };
   const hooks = options.hooks ?? {};
   const restart = options.restart === true;
@@ -2868,18 +2897,37 @@ async function execute(options: BodyTextBackfillOptions, runId: string): Promise
     if (fast && fast.kind !== 'absent') return empty(fast.kind, fast.doc);
     if (fast) await ensureStateRow(limits);
     claimed = await claim(runId, restart, limits, hooks, heap, memory, maintainTables);
-  } catch (error) {
+  } catch (thrown) {
+    // An uncertain claim without a verdict ends the invocation as its
+    // reconciliation read's error does; only what a pass request hears differs.
+    const unverified = thrown instanceof ClaimUnverified;
+    const error: unknown = unverified ? thrown.cause : thrown;
+    const refused = (reason: string): BodyTextBackfillPassResult => (
+      unverified ? { result: 'unknown', reason: 'reconciliation_failed' } : { result: 'not_started', reason }
+    );
     if (error instanceof BodyTextBackfillError) {
       // The heap figures of a refused claim belong on its terminal line.
       if (error.code === 'parent_heap_limit') error.summary = empty('interrupted', null, error.code);
+      onClaim?.(refused(error.code));
       throw error;
     }
     const code = bootstrapCode(error);
+    onClaim?.(refused(code));
     if (code === 'claim_failed') throw new BodyTextBackfillError(code, 'claim', null);
     return empty('interrupted', null, code);
   }
-  if (claimed.kind === 'not_committed') return empty('interrupted', claimed.doc, `claim_${claimed.reason}`);
-  if (claimed.kind !== 'claimed') return empty(claimed.kind, claimed.doc);
+  if (claimed.kind === 'not_committed') {
+    onClaim?.({ result: 'not_started', reason: `claim_${claimed.reason}` });
+    return empty('interrupted', claimed.doc, `claim_${claimed.reason}`);
+  }
+  if (claimed.kind !== 'claimed') {
+    // Of these, a restart can only find the job running: it claims whatever rests.
+    if (claimed.kind === 'already_running') {
+      onClaim?.(claimed.moved ? { result: 'unknown', reason: 'state_moved' } : { result: 'not_started', reason: 'lease_held' });
+    }
+    return empty(claimed.kind, claimed.doc);
+  }
+  onClaim?.({ result: 'started', pass: claimed.doc.pass });
 
   const parser = new BodyTextBackfillParser(limits, options.parserEntry);
   activeParser = parser;
@@ -3036,9 +3084,11 @@ async function recordFailedAttempt(
  * says `failed`, the attempt's record. `activeRun` holds this promise, so a
  * stop waits for the record before the pool is closed.
  */
-async function invoke(options: BodyTextBackfillOptions, invocationId: string): Promise<BodyTextBackfillSummary> {
+async function invoke(
+  options: BodyTextBackfillOptions, invocationId: string, onClaim?: ClaimObserver,
+): Promise<BodyTextBackfillSummary> {
   try {
-    const summary = await execute(options, invocationId);
+    const summary = await execute(options, invocationId, onClaim);
     logTerminal(summary);
     return summary;
   } catch (error) {
@@ -3066,10 +3116,10 @@ async function invoke(options: BodyTextBackfillOptions, invocationId: string): P
 }
 
 /**
- * Run the job once: claim (or resume) a pass, process owners until the pass
- * or the retry tick ends, release. One run per process at a time.
+ * One invocation of this process, which runs one at a time. `onClaim` hears
+ * once what became of the invocation's own claim.
  */
-export async function runBodyTextBackfill(options: BodyTextBackfillOptions = {}): Promise<BodyTextBackfillSummary> {
+async function start(options: BodyTextBackfillOptions, onClaim?: ClaimObserver): Promise<BodyTextBackfillSummary> {
   // The invocation id exists before anything else: every summary and every
   // terminal line carries it, a failure before the claim included.
   const invocationId = randomUUID();
@@ -3078,15 +3128,81 @@ export async function runBodyTextBackfill(options: BodyTextBackfillOptions = {})
       outcome: 'already_running', runId: invocationId, pass: 0, phase: 'scan', counts: {}, bytesLoaded: 0,
     };
     logTerminal(summary);
+    onClaim?.({ result: 'not_started', reason: 'local_run_active' });
     return summary;
   }
-  const run = invoke(options, invocationId);
+  const run = invoke(options, invocationId, onClaim);
   activeRun = run;
   try {
     return await run;
   } finally {
     if (activeRun === run) activeRun = null;
   }
+}
+
+/**
+ * Run the job once: claim (or resume) a pass, process owners until the pass
+ * or the retry tick ends, release. One run per process at a time.
+ */
+export function runBodyTextBackfill(options: BodyTextBackfillOptions = {}): Promise<BodyTextBackfillSummary> {
+  return start(options);
+}
+
+// ─── Requested pass (#2116) ──────────────────────────────────────────────────
+
+/**
+ * What became of a pass request's own claim. `started`: it committed fresh
+ * pass `pass`. `not_started`: no claim of the request committed, for the
+ * fixed reason. `unknown`: the claim wrote the state row and whether it
+ * committed is not known. None of them says who holds the job now.
+ */
+export type BodyTextBackfillPassResult =
+  | { result: 'started'; pass: number }
+  | { result: 'not_started'; reason: string }
+  | { result: 'unknown'; reason: 'reconciliation_failed' | 'state_moved' };
+
+/** A pass request's answer: its claim's result, or that the claim had not settled in time (`settled` then tells). */
+export type BodyTextBackfillPassAnswer =
+  | BodyTextBackfillPassResult
+  | { result: 'unknown'; reason: 'still_deciding'; settled: Promise<BodyTextBackfillPassResult> };
+
+type ClaimObserver = (result: BodyTextBackfillPassResult) => void;
+
+/** Longest wait of a pass request for its own claim, which has no single deadline of its own. */
+const PASS_REQUEST_WAIT_MS = 60_000;
+
+export interface BodyTextBackfillPassOptions extends Omit<BodyTextBackfillOptions, 'restart'> {
+  /** Test seam: the longest wait for the request's own claim. */
+  waitMs?: number;
+}
+
+/**
+ * An administrator's request for a new full pass (#2116): one invocation
+ * with the explicit-restart option, in this process, answered with what
+ * became of its own claim. Nothing is enqueued, checked beforehand or
+ * repeated, and no answer says who holds the lease.
+ *
+ * A process already inside a run answers `local_run_active` at once, before
+ * any database read. A claim that has not settled within the wait is
+ * answered `still_deciding` and is not cancelled: when it settles, its run
+ * proceeds as if `started` had been answered, or ends.
+ *
+ * The invocation logs its own terminal line and records its own failure;
+ * the request only consumes its rejection. `options` is a test seam; the
+ * route passes none.
+ */
+export async function requestBodyTextBackfillPass(
+  options: BodyTextBackfillPassOptions = {},
+): Promise<BodyTextBackfillPassAnswer> {
+  const { waitMs = PASS_REQUEST_WAIT_MS, ...runOptions } = options;
+  const settled = new Promise<BodyTextBackfillPassResult>((resolve) => {
+    void start({ ...runOptions, restart: true }, resolve).catch(() => undefined);
+  });
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitMs); });
+  const result = await Promise.race([settled, deadline]);
+  clearTimeout(timer);
+  return result ?? { result: 'unknown', reason: 'still_deciding', settled };
 }
 
 /**
