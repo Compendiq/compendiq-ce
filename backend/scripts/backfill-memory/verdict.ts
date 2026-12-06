@@ -67,10 +67,23 @@ export interface Manifest {
     parserStarted: boolean;
     /** Corrected bytes that must be held when the last-key pair is handed to the parser. */
     heldAtLargeTransferBytes: number | null;
+    /**
+     * Seeded pairs that are streamed to the parser alone (a column above the
+     * large bound). The job counts a transfer when it begins, so the number
+     * is the same whatever the parser answers.
+     */
+    largeTransfers: number;
     /** UTF-8 bytes of the corrected text of the large evaluable pair. */
     largeTextBytes: number | null;
     /** Whether that text must have been taken (`equal`) or refused before any transfer (`below`). */
     largeTextTaken: 'equal' | 'below' | null;
+    /**
+     * UTF-8 bytes of the largest corrected text among the copies that are
+     * not of the large evaluable pair: the largest text taken by a pass that
+     * takes no text of that pair (it was refused, or reported unevaluable).
+     * Null when the input has no such pair.
+     */
+    largestOtherTextBytes: number | null;
     /**
      * The copies of the seeded large evaluable pair, and the result of a
      * pass whose parser could evaluate none of them; each one it did
@@ -279,25 +292,28 @@ export function judge(observed: Observed): Judgement {
 
   // ── A record is valid only if the job's own numbers show the intended load.
   if (held) {
-    // Measured when the transfer begins, so whatever the parser answered afterwards.
+    // Both are measured when a transfer begins, so whatever the parser answered afterwards.
+    if (held.largeTransfers !== want.largeTransfers) {
+      invalid.push(`large transfers: ${held.largeTransfers}, seeded pairs that are streamed: ${want.largeTransfers}`);
+    }
     const intended = want.heldAtLargeTransferBytes;
-    if (intended !== null && (held.largeTransfers < 1 || held.maxCorrectedBytesAtLargeTransfer < 0.98 * intended)) {
+    if (intended !== null && held.maxCorrectedBytesAtLargeTransfer < 0.98 * intended) {
       invalid.push(`held ${held.maxCorrectedBytesAtLargeTransfer} bytes at the large transfer (${held.largeTransfers} large transfers), intended ${intended}`);
     }
     const largeBytes = want.largeTextBytes;
-    if (want.largeTextTaken !== null && largeBytes === null) {
-      invalid.push('the manifest names no size for the large text');
-    } else if (without && evaluatedLarge === 0) {
-      // What an unevaluable pair explains is a text that was not taken, and nothing else.
-      if (largeBytes !== null && held.largestTextTakenBytes >= largeBytes) {
-        invalid.push(`a text of ${held.largestTextTakenBytes} bytes was taken although the large pair is reported unevaluable`);
-      }
-    } else if ((without || want.largeTextTaken === 'equal') && held.largestTextTakenBytes !== largeBytes) {
+    const otherBytes = want.largestOtherTextBytes;
+    // A text of the large pair was taken: as seeded, or by the copies the parser did evaluate.
+    const largeTaken = without ? evaluatedLarge > 0 : want.largeTextTaken === 'equal';
+    if (want.largeTextTaken !== null && (largeBytes === null || otherBytes === null)) {
+      invalid.push('the manifest names no size for the large text, or none for the largest text beside it');
+    } else if (want.largeTextTaken !== null && largeTaken && held.largestTextTakenBytes !== largeBytes) {
       invalid.push(`largest text taken is ${held.largestTextTakenBytes} bytes, the seeded large text has ${String(largeBytes)}`);
-    } else if (!without && want.largeTextTaken === 'below' && largeBytes !== null) {
-      if (held.largestTextTakenBytes >= largeBytes) {
-        invalid.push(`a text of ${held.largestTextTakenBytes} bytes was taken although the large text had to be refused`);
-      }
+    } else if (want.largeTextTaken !== null && !largeTaken && held.largestTextTakenBytes !== otherBytes) {
+      // A refused or unevaluable pair explains that its text was not taken, and nothing else:
+      // the other copies were still classified, and their texts taken.
+      invalid.push(`largest text taken is ${held.largestTextTakenBytes} bytes, expected ${String(otherBytes)}: the largest corrected text beside the large pair`);
+    }
+    if (!without && want.largeTextTaken === 'below') {
       // "Not taken" alone does not show a refusal: D12 must have counted the announced text.
       const refusedBytes = residual
         .filter((line) => line.kind === 'decision' && line.reason === 'page_too_large')

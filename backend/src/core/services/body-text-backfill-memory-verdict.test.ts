@@ -14,9 +14,16 @@ import { initialBodyTextBackfillState } from './body-text-backfill.js';
 
 const MIB = 1024 * 1024;
 const LARGE_TEXT_BYTES = 7_864_319;
+/** The largest ordinary copy of W4a–c (the copy that fills a window). */
+const FILLER_TEXT_BYTES = 4_150_000;
+/** The largest of the 190 history copies of W5. */
+const W5_HISTORY_TEXT_BYTES = 270_530;
 
 const done = (passTotals: Record<string, number>): Manifest['expect']['state'] => ({ status: 'done', pass: 1, tooLarge: 0, passTotals });
-const noLoad = { heldAtLargeTransferBytes: null, largeTextBytes: null, largeTextTaken: null, largeUnevaluable: null } as const;
+const noLoad = {
+  heldAtLargeTransferBytes: null, largeTextBytes: null, largeTextTaken: null, largeUnevaluable: null,
+  largeTransfers: 0, largestOtherTextBytes: null,
+} as const;
 const HEAP = { limitMib: 560, usedAtClaimMib: 161, peakUsedMib: 279, neededFreeMib: 224 };
 const PARSER = { starts: 1, heapLimitMib: 304 };
 const NO_PARSER = { starts: 0, heapLimitMib: null };
@@ -74,7 +81,10 @@ const RECORDS: Record<Input, Fixture> = {
   },
   W1: {
     largeHtmlMib: null, memoryPeakBytes: 648_335_360, seq: 3,
-    expect: { terminal: { outcome: 'done' }, state: done({ no_text: 1, unevaluable: 1, owners: 1 }), parserStarted: true, ...noLoad },
+    expect: {
+      terminal: { outcome: 'done' }, state: done({ no_text: 1, unevaluable: 1, owners: 1 }), parserStarted: true,
+      ...noLoad, largeTransfers: 1,
+    },
     terminal: {
       outcome: 'done', parentHeap: HEAP, parser: PARSER,
       held: { maxCorrectedBytes: 0, maxCorrectedBytesAtLargeTransfer: 0, largeTransfers: 1, largestTextTakenBytes: 0 },
@@ -102,6 +112,7 @@ const RECORDS: Record<Input, Fixture> = {
     expect: {
       terminal: { outcome: 'done' }, state: done({ no_text: 1, no_ampersand: 1, repaired: 192, unevaluable: 1, owners: 1 }),
       parserStarted: true, heldAtLargeTransferBytes: 67_039_050, largeTextBytes: null, largeTextTaken: null, largeUnevaluable: null,
+      largeTransfers: 1, largestOtherTextBytes: null,
     },
     terminal: {
       outcome: 'done', parentHeap: HEAP, parser: { starts: 2, heapLimitMib: 304 },
@@ -115,7 +126,7 @@ const RECORDS: Record<Input, Fixture> = {
     expect: {
       terminal: { outcome: 'waiting' }, state: { status: 'waiting', pass: 1, tooLarge: 1, passTotals: { page_too_large: 1 } },
       parserStarted: true, heldAtLargeTransferBytes: 63_897_590, largeTextBytes: LARGE_TEXT_BYTES, largeTextTaken: 'below',
-      largeUnevaluable: WITHOUT_LAST_KEY,
+      largeUnevaluable: WITHOUT_LAST_KEY, largeTransfers: 1, largestOtherTextBytes: FILLER_TEXT_BYTES,
     },
     terminal: {
       outcome: 'waiting', parentHeap: HEAP, parser: PARSER,
@@ -128,7 +139,7 @@ const RECORDS: Record<Input, Fixture> = {
     expect: {
       terminal: { outcome: 'done' }, state: done({ no_text: 1, no_ampersand: 1, repaired: 193, owners: 1 }),
       parserStarted: true, heldAtLargeTransferBytes: 58_654_540, largeTextBytes: LARGE_TEXT_BYTES, largeTextTaken: 'equal',
-      largeUnevaluable: WITHOUT_LAST_KEY,
+      largeUnevaluable: WITHOUT_LAST_KEY, largeTransfers: 1, largestOtherTextBytes: FILLER_TEXT_BYTES,
     },
     terminal: {
       outcome: 'done', parentHeap: HEAP, parser: PARSER,
@@ -141,6 +152,7 @@ const RECORDS: Record<Input, Fixture> = {
       terminal: { outcome: 'done' }, state: done({ repaired: 192, owners: 1 }),
       largeUnevaluable: { refs: ['p:1', 'd:1'], terminal: { outcome: 'done' }, state: done({ repaired: 190, unevaluable: 2, owners: 1 }) },
       parserStarted: true, heldAtLargeTransferBytes: null, largeTextBytes: LARGE_TEXT_BYTES, largeTextTaken: 'equal',
+      largeTransfers: 2, largestOtherTextBytes: W5_HISTORY_TEXT_BYTES,
     },
     terminal: {
       outcome: 'done', parentHeap: HEAP, parser: PARSER,
@@ -272,8 +284,23 @@ describe('memory evidence verdict (#2117, design B §4.1.8)', () => {
         verdict: 'invalid_fixture', repeat: false,
         invalid: [`largest text taken is 0 bytes, the seeded large text has ${LARGE_TEXT_BYTES}`],
       });
-      const taken = judge(withTerminal('W4b', (terminal) => { terminal.held!.largestTextTakenBytes = LARGE_TEXT_BYTES; }));
-      expect(taken).toMatchObject({ verdict: 'invalid_fixture', repeat: false });
+      // W4b: the large text is refused, so the largest text taken is the largest ordinary one, exactly.
+      for (const bytes of [LARGE_TEXT_BYTES, 0, FILLER_TEXT_BYTES - 1, FILLER_TEXT_BYTES + 1]) {
+        expect(judge(withTerminal('W4b', (terminal) => { terminal.held!.largestTextTakenBytes = bytes; })), String(bytes)).toMatchObject({
+          verdict: 'invalid_fixture', repeat: false,
+          invalid: [`largest text taken is ${bytes} bytes, expected ${FILLER_TEXT_BYTES}: the largest corrected text beside the large pair`],
+        });
+      }
+    });
+
+    it.each(POSITIVE)('%s: the number of large transfers is the number of seeded pairs that are streamed, exactly', (input) => {
+      const seeded = RECORDS[input].expect.largeTransfers;
+      for (const counted of [seeded + 1, seeded - 1].filter((value) => value >= 0)) {
+        expect(judge(withTerminal(input, (terminal) => { terminal.held!.largeTransfers = counted; })), String(counted)).toMatchObject({
+          verdict: 'invalid_fixture', repeat: false, failures: [],
+          invalid: [`large transfers: ${counted}, seeded pairs that are streamed: ${seeded}`],
+        });
+      }
     });
 
     it('W4b: "no large text taken" without a page_too_large decision above the byte limit does not show a refusal', () => {
@@ -368,10 +395,21 @@ describe('memory evidence verdict (#2117, design B §4.1.8)', () => {
       }
       // The copies of the large pair are untouched; every other copy is repaired.
       record.stored = Object.fromEntries(record.copies.map(({ ref, md5, md5IfLargeUnevaluable }) => [ref, md5IfLargeUnevaluable ?? md5]));
+      // Measured whatever the parser answered: the transfers as seeded; the largest text taken is the largest ordinary one.
       record.terminal = {
         ...record.terminal, outcome: 'done',
-        held: { ...(record.terminal!.held as object), largestTextTakenBytes: 4_150_000 },
+        held: { ...(record.terminal!.held as object), largestTextTakenBytes: input === 'W5' ? W5_HISTORY_TEXT_BYTES : FILLER_TEXT_BYTES },
       };
+      return record;
+    }
+    /** W5 with one of its two large copies unevaluable: the other one is repaired, counted, and its text taken. */
+    function oneOfTwo(unevaluable: 'published' | 'draft'): Observed {
+      const record = largeUnevaluable('W5');
+      const evaluated = unevaluable === 'published' ? 'd:1' : 'p:1';
+      record.residual = record.residual.filter((line) => line.column === unevaluable);
+      record.stored[evaluated] = `r:${evaluated}`;
+      record.state!.passTotals = { repaired: 191, unevaluable: 1, owners: 1 };
+      (record.terminal!.held as Record<string, number>).largestTextTakenBytes = LARGE_TEXT_BYTES;
       return record;
     }
     const UNEVALUABLE_NOTICE = 'the large pair (10 MiB of html) came back unevaluable: the record shows the pass without it, not the intended load';
@@ -449,7 +487,7 @@ describe('memory evidence verdict (#2117, design B §4.1.8)', () => {
         ['fewer bytes held than 98 % of the intended ones', (held: Record<string, number>) => { held.maxCorrectedBytesAtLargeTransfer = 50_000_000; },
           expect.stringMatching(/^held 50000000 bytes at the large transfer/)],
         ['no large transfer counted', (held: Record<string, number>) => { held.largeTransfers = 0; },
-          expect.stringMatching(/\(0 large transfers\)/)],
+          'large transfers: 0, seeded pairs that are streamed: 1'],
       ])('%s: measured before the parser answered, so the load was not the intended one and the record is final', (label, change, notice) => {
         for (const input of ['W4b', 'W4c'] as const) {
           const record = largeUnevaluable(input);
@@ -466,22 +504,15 @@ describe('memory evidence verdict (#2117, design B §4.1.8)', () => {
           (record.terminal!.held as Record<string, number>).largestTextTakenBytes = LARGE_TEXT_BYTES;
           const judged = judge(record);
           expectFinal(judged, 'invalid_fixture', input);
+          const other = input === 'W5' ? W5_HISTORY_TEXT_BYTES : FILLER_TEXT_BYTES;
           expect(judged.invalid, input).toEqual([
-            `a text of ${LARGE_TEXT_BYTES} bytes was taken although the large pair is reported unevaluable`, UNEVALUABLE_NOTICE,
+            `largest text taken is ${LARGE_TEXT_BYTES} bytes, expected ${other}: the largest corrected text beside the large pair`,
+            UNEVALUABLE_NOTICE,
           ]);
         }
       });
 
       it('W5 with one of its two large copies unevaluable: the other one is repaired and was taken, and only that is repeated', () => {
-        const oneOfTwo = (unevaluable: 'published' | 'draft'): Observed => {
-          const record = largeUnevaluable('W5');
-          const evaluated = unevaluable === 'published' ? 'd:1' : 'p:1';
-          record.residual = record.residual.filter((line) => line.column === unevaluable);
-          record.stored[evaluated] = `r:${evaluated}`;
-          record.state!.passTotals = { repaired: 191, unevaluable: 1, owners: 1 };
-          (record.terminal!.held as Record<string, number>).largestTextTakenBytes = LARGE_TEXT_BYTES;
-          return record;
-        };
         for (const column of ['published', 'draft'] as const) {
           expect(judge(oneOfTwo(column)), column).toMatchObject({ verdict: 'invalid_fixture', repeat: true, failures: [], invalid: [UNEVALUABLE_NOTICE] });
           // The copy that was evaluated must be repaired, counted, and its text taken.
@@ -501,6 +532,69 @@ describe('memory evidence verdict (#2117, design B §4.1.8)', () => {
         const otherPage = largeUnevaluable('W5');
         otherPage.residual = otherPage.residual.map((line) => ({ ...line, pageId: 2 }));
         expect(judge(otherPage)).toMatchObject({ verdict: 'fail', repeat: false });
+      });
+
+      describe('R3-A1: what the parser\'s answer cannot change is judged for the pass without the large pair too', () => {
+        const transfers = (seeded: number) => (counted: number) => `large transfers: ${counted}, seeded pairs that are streamed: ${seeded}`;
+        const largest = (expected: number) => (taken: number) => (
+          `largest text taken is ${taken} bytes, expected ${expected}: the largest corrected text beside the large pair`
+        );
+
+        it.each([
+          // The three single changes of the review, then their neighbours.
+          ['no large transfer although two large pairs were seeded', 'largeTransfers', 0, transfers(2)],
+          ['one large transfer of the two', 'largeTransfers', 1, transfers(2)],
+          ['no corrected text taken although 190 copies were repaired', 'largestTextTakenBytes', 0, largest(W5_HISTORY_TEXT_BYTES)],
+          ['a third large transfer', 'largeTransfers', 3, transfers(2)],
+          ['a largest text below the largest repaired copy', 'largestTextTakenBytes', W5_HISTORY_TEXT_BYTES - 130, largest(W5_HISTORY_TEXT_BYTES)],
+          ['a largest text above the largest repaired copy', 'largestTextTakenBytes', FILLER_TEXT_BYTES, largest(W5_HISTORY_TEXT_BYTES)],
+        ] as const)('W5 with both large copies unevaluable and %s is final, also beside a passing repeat', (label, field, value, notice) => {
+          const record = largeUnevaluable('W5');
+          (record.terminal!.held as Record<string, number>)[field] = value;
+          const judged = judge(record);
+          expectFinal(judged, 'invalid_fixture', label);
+          expect(judged).toMatchObject({ failures: [], invalid: [notice(value), UNEVALUABLE_NOTICE], mismatches: [] });
+        });
+
+        it('W5 with one large copy unevaluable still needs both transfers: each pair was handed over before the parser answered', () => {
+          for (const column of ['published', 'draft'] as const) {
+            for (const counted of [0, 1, 3]) {
+              const record = oneOfTwo(column);
+              (record.terminal!.held as Record<string, number>).largeTransfers = counted;
+              const judged = judge(record);
+              expectFinal(judged, 'invalid_fixture', `${column}: ${counted}`);
+              expect(judged.invalid, `${column}: ${counted}`).toEqual([transfers(2)(counted), UNEVALUABLE_NOTICE]);
+            }
+          }
+        });
+
+        it('W4b and W4c without their large pair: one transfer, and the largest text taken is the largest ordinary copy, exactly', () => {
+          for (const input of ['W4b', 'W4c'] as const) {
+            for (const counted of [0, 2]) {
+              const record = largeUnevaluable(input);
+              (record.terminal!.held as Record<string, number>).largeTransfers = counted;
+              const judged = judge(record);
+              expectFinal(judged, 'invalid_fixture', `${input}: ${counted} transfers`);
+              expect(judged.invalid, `${input}: ${counted} transfers`).toEqual([transfers(1)(counted), UNEVALUABLE_NOTICE]);
+            }
+            for (const taken of [0, FILLER_TEXT_BYTES - 1, FILLER_TEXT_BYTES + 1]) {
+              const record = largeUnevaluable(input);
+              (record.terminal!.held as Record<string, number>).largestTextTakenBytes = taken;
+              const judged = judge(record);
+              expectFinal(judged, 'invalid_fixture', `${input}: ${taken} bytes`);
+              expect(judged.invalid, `${input}: ${taken} bytes`).toEqual([largest(FILLER_TEXT_BYTES)(taken), UNEVALUABLE_NOTICE]);
+            }
+          }
+        });
+
+        it('an input with a large pair whose manifest names no largest other text is invalid, not passed', () => {
+          for (const input of INPUTS_WITH_LARGE) {
+            for (const record of [observed(input), largeUnevaluable(input)]) {
+              record.expect.largestOtherTextBytes = null;
+              expect(judge(record), input).toMatchObject({ verdict: 'invalid_fixture', repeat: false });
+            }
+          }
+        });
       });
     });
 

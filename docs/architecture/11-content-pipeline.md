@@ -1654,15 +1654,21 @@ passes only on what it observed: every measurement its input needs must be
 present and a non-negative integer (parser starts, the hold and take numbers,
 `memory.peak`), an input that must not start a parser must report zero starts,
 and the input whose large text must be refused needs the job's
-`page_too_large` decision above the byte limit. The negative run must leave
+`page_too_large` decision above the byte limit. Two numbers are fixed by the
+seed, whatever the parser answers: the count of large transfers equals the
+seeded pairs that are streamed (two for the page with a large published and a
+large draft text), and when no text of the large pair is taken (it was
+refused, or reported `unevaluable`) the largest text taken is exactly the
+largest corrected text of the other copies. The negative run must leave
 the whole neutral state document of the bootstrap, not only its header. One
 outcome is repeated, once, with a smaller pair: the job itself reports the
 seeded large pair `unevaluable`. That is judged as a result of its own, in
-full: the terminal line, the state, every stored text (the pair untouched,
-every other copy as the pass without it leaves it) and the bytes held when
-its transfer began must be exactly those of the pass without that pair, and
-only the text that was not taken is explained by it. A record with any other
-difference is final. The repeat is stored under its own name (`…-large8`)
+full: the terminal line, the state and every stored text (the pair untouched,
+every other copy as the pass without it leaves it) must be those of the pass
+without that pair, beside the load numbers above and the bytes held when the
+last-key transfer began; only the large text that was not taken is explained
+by it. A record with any other difference is final, also beside a passing
+repeat. The repeat is stored under its own name (`…-large8`)
 beside the first record; a failed record is never repeated or replaced. The
 run is decided from the stored records, so a missing record fails it.
 
