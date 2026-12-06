@@ -21,7 +21,7 @@ import { randomBytes } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { logger } from '../utils/logger.js';
 import { JSDOM } from 'jsdom';
-import { codeBlockElements, type LegacyCodeMetadataOp, type LexerCodeText } from './content-converter.js';
+import { codeBlockElements, SILENT_PARSER_CONSOLE, type LegacyCodeMetadataOp, type LexerCodeText } from './content-converter.js';
 import {
   CARRIER_KINDS,
   CARRIER_RECONCILE_MAX_UNITS,
@@ -105,7 +105,9 @@ export function lockstepStoredBody(row: CarrierRow): CarrierGate {
  * entity-spelled class is the same element, prose or code naming the class is none.
  */
 export function holdsDrawioWrapper(html: string): boolean {
-  return new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document.querySelector('.confluence-drawio') !== null;
+  // Silent (#2146): a parser diagnostic quotes the body, which on a restore is the saved version.
+  return new JSDOM(`<body>${html}</body>`, { contentType: 'text/html', virtualConsole: SILENT_PARSER_CONSOLE })
+    .window.document.querySelector('.confluence-drawio') !== null;
 }
 
 /** The kinds `storage` may carry, behind the length bound; none past it. */

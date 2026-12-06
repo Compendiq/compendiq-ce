@@ -1,5 +1,5 @@
 import type { ConfluenceClient } from './confluence-client.js';
-import { confluenceToHtml, htmlToText } from '../../../core/services/content-converter.js';
+import { confluenceToHtml, htmlToText, SILENT_PARSER_CONSOLE } from '../../../core/services/content-converter.js';
 import { materializeDrawioPreviews } from '../../../core/services/drawio-previews.js';
 import { upsertVersionMetadata, fillVersionBody } from '../../../core/services/version-snapshot.js';
 import { logger } from '../../../core/utils/logger.js';
@@ -47,7 +47,7 @@ export async function getHistoricalBody(
 ): Promise<{ bodyHtml: string; bodyText: string }> {
   const storage = await client.getHistoricalPageBody(confluenceId, versionNumber);
   const bodyHtml = (await materializeDrawioPreviews(confluenceToHtml(storage, confluenceId), confluenceId)).html;
-  const bodyText = htmlToText(bodyHtml);
+  const bodyText = htmlToText(bodyHtml, SILENT_PARSER_CONSOLE);
   await fillVersionBody(pageId, versionNumber, bodyHtml, bodyText, storage);
   return { bodyHtml, bodyText };
 }

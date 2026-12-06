@@ -7,7 +7,7 @@ import { asRevision, loadProviderMetadata } from '../../llm/services/ai-policy-a
 import { admitArticleStage, ArticleStageRefusedError, historicalVersionDigest } from '../../llm/services/article-stage-admission.js';
 import { isAiPolicy } from '../../../core/services/ai-policy-service.js';
 import { newAiOperation } from '../../../core/enterprise/ai-policy-hooks.js';
-import { htmlToMarkdown, htmlToText } from '../../../core/services/content-converter.js';
+import { htmlToMarkdown, htmlToText, SILENT_PARSER_CONSOLE } from '../../../core/services/content-converter.js';
 import { sanitizeLlmInput } from '../../../core/utils/sanitize-llm-input.js';
 import { getHistoricalBody } from '../../confluence/services/version-backfill.js';
 import type { ConfluenceClient } from '../../confluence/services/confluence-client.js';
@@ -273,7 +273,7 @@ export async function restoreVersion(
 
     const newVersion = live.version + 1;
     const restoredTitle = isVersionPlaceholderTitle(target.title, targetVersion) ? live.title : target.title;
-    const restoredBodyText = target.bodyText ?? htmlToText(target.bodyHtml);
+    const restoredBodyText = target.bodyText ?? htmlToText(target.bodyHtml, SILENT_PARSER_CONSOLE);
     await txClient.query(
       `UPDATE pages SET
          title = $2, body_html = $3, body_text = $4,

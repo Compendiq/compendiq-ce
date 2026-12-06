@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { JSDOM, type VirtualConsole } from 'jsdom';
+import { JSDOM as JsdomWithProcessConsole, VirtualConsole, type ConstructorOptions } from 'jsdom';
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
 import { Marked, Renderer, type Token, type Tokens } from 'marked';
@@ -45,6 +45,23 @@ import {
   derivationHas,
   type StorageDerivationFeatures,
 } from './storage-derivation.js';
+
+/**
+ * Where the parser diagnostics of a conversion go: nowhere (#2146). JSDOM's
+ * default console forwards to the process console, and a diagnostic quotes
+ * what was parsed (a stylesheet `@import` it cannot resolve is printed with its
+ * URL). The inputs of a conversion are page content, among them the evidence
+ * and the pinned inputs of a version restore. No listener is ever attached, so
+ * one instance serves every parse. Parsing itself does not depend on it.
+ */
+export const SILENT_PARSER_CONSOLE = new VirtualConsole();
+
+/** JSDOM for this module: silent unless a parse is given another console. */
+class JSDOM extends JsdomWithProcessConsole {
+  constructor(html?: string, options: ConstructorOptions = {}) {
+    super(html, { virtualConsole: SILENT_PARSER_CONSOLE, ...options });
+  }
+}
 
 // SECURITY: All innerHTML usage below is in server-side JSDOM context (Node.js),
 // NOT browser DOM. JSDOM is used purely as an HTML parser/transformer for
@@ -7569,10 +7586,10 @@ export async function markdownToHtml(markdown: string, options?: MarkdownToHtmlO
  * by the parser and nothing decodes it again (#1735). `virtualConsole` lets a
  * caller that parses untrusted stored HTML keep JSDOM diagnostics (for example
  * a CSS `@import` it cannot parse) out of the process console; omitted, the
- * JSDOM default applies.
+ * JSDOM default applies, which the `body_text` backfill's control relies on.
  */
 export function htmlTextContent(html: string, virtualConsole?: VirtualConsole): string {
-  const dom = new JSDOM(`<body>${html}</body>`, {
+  const dom = new JsdomWithProcessConsole(`<body>${html}</body>`, {
     contentType: 'text/html',
     ...(virtualConsole ? { virtualConsole } : {}),
   });
@@ -7594,9 +7611,11 @@ export function collapseBodyText(text: string): string {
  * (#1735). Whitespace runs (including `&nbsp;`) collapse to one space and the
  * result is trimmed — `embedding-chunking.test.ts` depends on that. The
  * `body_text` backfill (#1965) classifies stored rows with the same two halves.
+ * `virtualConsole` as for {@link htmlTextContent}; a version restore passes
+ * {@link SILENT_PARSER_CONSOLE} (#2146).
  */
-export function htmlToText(html: string): string {
-  return collapseBodyText(htmlTextContent(html));
+export function htmlToText(html: string, virtualConsole?: VirtualConsole): string {
+  return collapseBodyText(htmlTextContent(html, virtualConsole));
 }
 
 /**

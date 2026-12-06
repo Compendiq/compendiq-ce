@@ -26,6 +26,7 @@ import {
   codeBlockIdentityKey,
   confluenceToHtmlWithCarrierMarks,
   projectSourceCodeText,
+  SILENT_PARSER_CONSOLE,
   type CarrierMark,
   type CarrierMarkedConversion,
   type CarrierMarkKind,
@@ -1282,7 +1283,10 @@ function skip(report: CarrierReport, kind: CarrierKindId, reason: CarrierSkipRea
 }
 
 function parseHtml(html: string, locations = false): JSDOM {
-  return new JSDOM(`<body>${html}</body>`, { contentType: 'text/html', includeNodeLocations: locations });
+  // Silent (#2146): a parser diagnostic quotes the stored body, the target or the evidence's conversion.
+  return new JSDOM(`<body>${html}</body>`, {
+    contentType: 'text/html', includeNodeLocations: locations, virtualConsole: SILENT_PARSER_CONSOLE,
+  });
 }
 
 const BODY_PREFIX = '<body>'.length;
