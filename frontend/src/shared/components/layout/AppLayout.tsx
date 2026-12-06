@@ -11,6 +11,7 @@ import { CommandPalette } from './CommandPalette';
 import { KeyboardShortcutsModal } from './KeyboardShortcutsModal';
 import { ServiceStatus } from '../badges/ServiceStatus';
 import { TrialBanner } from '../banners/TrialBanner';
+import { SignOutIncompleteNotice } from './SignOutIncompleteNotice';
 import { SidebarTreeView } from './SidebarTreeView';
 import type { InspectorViewRequest } from '../article/ArticleRightPane';
 
@@ -536,6 +537,9 @@ export function AppLayout({ children }: { children: ReactNode }) {
 
       {/* Service status & notification banners — streamlined compact container */}
       <div className="shrink-0 space-y-1 px-3">
+        {/* #2182: the sign-out-did-not-complete state; first, because the
+            user is acting on it. Its status node is always mounted. */}
+        <SignOutIncompleteNotice />
         <ServiceStatus />
         <TrialBanner />
       </div>
