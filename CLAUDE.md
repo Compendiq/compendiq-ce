@@ -282,6 +282,28 @@ filter SQL. Keep raw strings, inclusive bounds and date-only `dateTo` at session
 midnight, not end-of-day. Exact formats and compatibility restrictions:
 `docs/API.md#page-date-filters`.
 
+**Keyword snippet restoration (#2111).** Keyword snippets restore tag-shaped
+text only through the `ts_parse` projection of
+`core/services/search-snippet-restoration.ts`; any doubt keeps PostgreSQL's
+snippet; marks inside restored text only for positive-term queries; never skip
+the projection by searching the raw text. Restoration is optional work: one
+statement, in its own short read-only transaction, after rows, facets and
+total are in hand. Never add a column to the keyword statement for it and
+never put a transaction around the keyword or facet statement. It sends
+nothing unless the checked-out client is idle on the server (`readyForQuery`
+and `getTransactionStatus() === 'I'`); a client that is not is destroyed,
+never rolled back and reused. The statement restores a row only if, in its own
+snapshot, the page is live, the caller may read it (its space check mirrors
+`getUserAccessibleSpaces` for one key and is pinned to it by a test: change
+both together) and `ts_headline` of the body it reads equals the first
+headline byte for byte; that is a statement about the headline, not that the
+page would be found again. Its limits are transaction-local
+(`set_config(…, true)`), taken from the session's effective values and never
+raised; never `SET`/`RESET` a pooled session for it. The transaction ends with
+`ROLLBACK`, and a connection goes back to the pool only once that is answered.
+Words inside tag-shaped text are not indexed (#2111); `pages.tsv` is
+unchanged.
+
 **Invitation password hand-over (#1737, ee#313).** `POST /api/admin/users`
 and the Enterprise bulk import send invitations through
 `deliverAccountInvitation` (`core/services/invitation-delivery.ts`): one

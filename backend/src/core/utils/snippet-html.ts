@@ -66,6 +66,13 @@ function headlineOptionsSql(start: number, stop: number): string {
 export const HEADLINE_OPTIONS_SQL = headlineOptionsSql(START, STOP);
 export const HEADLINE_ALT_OPTIONS_SQL = headlineOptionsSql(ALT_START, ALT_STOP);
 
+/**
+ * `ts_headline` options for the text of one restored tag (#2111): the whole
+ * text comes back, with the primary selectors around every word equal to a
+ * query operand.
+ */
+export const HEADLINE_ALL_OPTIONS_SQL = `'HighlightAll=true, StartSel=' || chr(${START}) || ', StopSel=' || chr(${STOP})`;
+
 /** SQL condition over a fixed text expression: true when it contains a primary selector character. */
 export function headlineNeedsAlternateSql(textExpr: string): string {
   return `(strpos(${textExpr}, chr(${START})) > 0 OR strpos(${textExpr}, chr(${STOP})) > 0)`;
@@ -110,6 +117,105 @@ export function keywordHeadlineHtml(headline: string, alternate: string | null):
     runStart = index + 1;
   }
   if (open) return escapeSnippetHtml(headline);
+  parts.push(escapeSnippetHtml(headline.slice(runStart)));
+  return parts.join('');
+}
+
+/** In a projected passage, the character standing where PostgreSQL wrote one space for a tag. */
+const TAG_SLOT = 0x01;
+const SPACE = 0x20;
+const LESS_THAN = 0x3c;
+const GREATER_THAN = 0x3e;
+const SLASH = 0x2f;
+
+/**
+ * One restored tag as HTML: its text escaped. `tagHeadline` is PostgreSQL's
+ * `HighlightAll` headline of the tag with `<`, `>` and the `/` of a leading
+ * `</` blanked; its selectors become marks only when every other character
+ * equals the tag's (or is the space of a blanked one). Any deviation gives the
+ * tag without marks.
+ */
+function restoredTagHtml(tag: string, tagHeadline: string | null): string {
+  if (tagHeadline === null) return escapeSnippetHtml(tag);
+  const parts: string[] = [];
+  let open = false;
+  let tagIndex = 0;
+  let runStart = 0;
+  for (let index = 0; index < tagHeadline.length; index++) {
+    const code = tagHeadline.charCodeAt(index);
+    if (code === START || code === STOP) {
+      if ((code === START) === open) return escapeSnippetHtml(tag);
+      open = code === START;
+      parts.push(escapeSnippetHtml(tag.slice(runStart, tagIndex)), open ? '<mark>' : '</mark>');
+      runStart = tagIndex;
+      continue;
+    }
+    if (tagIndex >= tag.length) return escapeSnippetHtml(tag);
+    const tagCode = tag.charCodeAt(tagIndex);
+    const blanked =
+      tagCode === LESS_THAN ||
+      tagCode === GREATER_THAN ||
+      (tagCode === SLASH && tagIndex === 1 && tag.charCodeAt(0) === LESS_THAN);
+    if (code !== tagCode && !(code === SPACE && blanked)) return escapeSnippetHtml(tag);
+    tagIndex++;
+  }
+  if (open || tagIndex !== tag.length) return escapeSnippetHtml(tag);
+  parts.push(escapeSnippetHtml(tag.slice(runStart)));
+  return parts.join('');
+}
+
+/**
+ * Render a keyword full-text headline with the tag-shaped text of its passage
+ * put back as text (#2111), in one pass over `headline`.
+ *
+ * `headline` is the `ts_headline` output with the primary selectors, over a
+ * body that holds no selector character. `passage` is the same stretch of the
+ * parser's token stream, with `chr(1)` where PostgreSQL wrote one space for a
+ * tag; `tags` are those tags in order. `tagHeadlines` are PostgreSQL's
+ * highlights of each tag's text; they are used only when `positive` says the
+ * query consists of positive terms.
+ *
+ * Returns `null`, and the caller keeps `keywordHeadlineHtml`, on any doubt: a
+ * nested start, a stop with no open mark, a mark still open at the end, a
+ * character that differs from the passage, a tag slot where the headline has
+ * no space or a mark is open, or a passage or tag list not consumed exactly.
+ */
+export function restoredKeywordHeadlineHtml(
+  headline: string,
+  passage: string,
+  tags: readonly string[],
+  tagHeadlines: ReadonlyArray<string | null> | null,
+  positive: boolean,
+): string | null {
+  const parts: string[] = [];
+  let open = false;
+  let passageIndex = 0;
+  let tagIndex = 0;
+  let runStart = 0;
+  for (let index = 0; index < headline.length; index++) {
+    const code = headline.charCodeAt(index);
+    if (code === START || code === STOP) {
+      if ((code === START) === open) return null;
+      open = code === START;
+      parts.push(escapeSnippetHtml(headline.slice(runStart, index)), open ? '<mark>' : '</mark>');
+      runStart = index + 1;
+      continue;
+    }
+    if (passageIndex >= passage.length) return null;
+    const passageCode = passage.charCodeAt(passageIndex++);
+    if (passageCode === TAG_SLOT) {
+      // PostgreSQL writes exactly one space for a tag token and never highlights it.
+      const tag = tags[tagIndex];
+      if (code !== SPACE || open || tag === undefined) return null;
+      const tagHeadline = positive && tagHeadlines !== null ? tagHeadlines[tagIndex] ?? null : null;
+      parts.push(escapeSnippetHtml(headline.slice(runStart, index)), restoredTagHtml(tag, tagHeadline));
+      tagIndex++;
+      runStart = index + 1;
+    } else if (passageCode !== code) {
+      return null;
+    }
+  }
+  if (open || passageIndex !== passage.length || tagIndex !== tags.length) return null;
   parts.push(escapeSnippetHtml(headline.slice(runStart)));
   return parts.join('');
 }
