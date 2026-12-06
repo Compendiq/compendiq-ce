@@ -28,6 +28,18 @@ import { fileURLToPath } from 'node:url';
 import { getHeapStatistics } from 'node:v8';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
+import {
+  BODY_TEXT_BACKFILL_LIMITS as BODY_TEXT_BACKFILL_PAGE_LIMITS,
+  BodyTextBackfillOutcomeBasisSchema,
+  type BodyTextBackfillCondition,
+  type BodyTextBackfillOutcomeBasis,
+  type BodyTextBackfillPageOutcome,
+  type BodyTextBackfillPagesResponse,
+  type BodyTextBackfillReason,
+  type BodyTextBackfillStatus,
+  type BodyTextBackfillWitnessKind,
+} from '@compendiq/contracts';
+import { BODY_TEXT_BACKFILL_FAILED_ATTEMPTS_LOCK_ID } from '../db/advisory-locks.js';
 import { getPool } from '../db/postgres.js';
 import { logger } from '../utils/logger.js';
 import {
@@ -95,8 +107,9 @@ export const BODY_TEXT_BACKFILL_LIMITS: Readonly<BodyTextBackfillLimits> = Objec
   windowBytes: 8 * MIB,
   statementBytes: 32 * MIB,
   scanRows: 1000,
-  maxAffectedCopies: 200,
-  maxCorrectedBytes: 64 * MIB,
+  // The two D12 limits live in the contracts package: the admin panel names the same numbers.
+  maxAffectedCopies: BODY_TEXT_BACKFILL_PAGE_LIMITS.maxAffectedCopies,
+  maxCorrectedBytes: BODY_TEXT_BACKFILL_PAGE_LIMITS.maxCorrectedMib * MIB,
   requestTimeoutMs: 240_000,
   handshakeTimeoutMs: 30_000,
   heartbeatMs: 60_000,
@@ -320,10 +333,23 @@ class ConnectionLost extends Error {
 /** Outcome of one owner that does not close it. */
 class OwnerUnresolved extends Error {
   override readonly name = 'OwnerUnresolved';
-  /** Identifying sizes for a `page_too_large` refusal, logged after its checkpoint commits. */
-  detail?: Record<string, unknown>;
+  /** Where the D12 check stopped for a `page_too_large` refusal: stored and logged once its checkpoint commits. */
+  detail?: { affectedCopies: number; correctedBytes: number };
 
   constructor(readonly reason: 'busy' | 'changed' | 'gone' | 'page_too_large') {
+    super(reason);
+  }
+}
+
+/**
+ * The outcome row of a `page_too_large` checkpoint could not be written: the
+ * page row is locked past the deadline (`busy`) or the page is deleted
+ * (`gone`). The checkpoint is rolled back and repeated as that reason.
+ */
+class OutcomeRefused extends Error {
+  override readonly name = 'OutcomeRefused';
+
+  constructor(readonly reason: 'busy' | 'gone') {
     super(reason);
   }
 }
@@ -364,7 +390,8 @@ function isConnectionError(error: unknown): boolean {
 
 // ─── Options, hooks, summary ─────────────────────────────────────────────────
 
-export type BodyTextBackfillStep = 'claim' | 'heartbeat' | 'close' | 'fenced_close' | 'checkpoint' | 'release';
+export type BodyTextBackfillStep =
+  | 'claim' | 'heartbeat' | 'close' | 'fenced_close' | 'checkpoint' | 'release' | 'failure_record';
 
 export interface BodyTextBackfillHooks {
   atOpen?(ownerId: number): Promise<void> | void;
@@ -385,6 +412,8 @@ export interface BodyTextBackfillHooks {
   onStreamSlice?(info: {
     ownerId: number; key: string; field: 'html' | 'text'; from: number; units: number; bytes: number;
   }): Promise<void> | void;
+  /** A failed invocation, after its terminal line and before a connection is asked for its record. */
+  beforeFailureRecord?(attemptId: string): Promise<void> | void;
 }
 
 export interface BodyTextBackfillOptions {
@@ -396,6 +425,13 @@ export interface BodyTextBackfillOptions {
   parserEntry?: URL;
   /** Test seam: the V8 heap figures the free-heap rule reads. */
   heapStatistics?: HeapReader;
+  /** Test seam: the process clock a failed invocation reads for its record. */
+  now?: () => Date;
+  /**
+   * Test seam: run as a backend without #2115 does. State writes only: no
+   * outcome row, no coverage row and no failed-attempt record is written.
+   */
+  legacyWriter?: boolean;
 }
 
 export type BodyTextBackfillOutcome =
@@ -986,6 +1022,8 @@ interface RunContext {
   bytesLoaded: number;
   heap: HeapReader;
   memory: RunMemory;
+  /** False for the legacy writer seam: the three #2115 tables are not touched. */
+  maintainTables: boolean;
 }
 
 /** Record the backend's used heap at a point where the job holds the most. */
@@ -1093,23 +1131,58 @@ interface LockedState {
   doc: BodyTextBackfillState;
   now: Date;
   updatedAt: Date;
+  /** md5 of the stored row as this transaction found it (the coverage chain compares it). */
+  md5: string;
 }
 
 async function readStateForUpdate(client: PoolClient, listMax: number): Promise<LockedState | null> {
-  const result = await client.query<{ setting_value: string; updated_at: Date; now: Date }>(
-    `SELECT setting_value, updated_at, NOW() AS now FROM admin_settings WHERE setting_key = $1 FOR UPDATE`,
+  const result = await client.query<{ setting_value: string; updated_at: Date; now: Date; md5: string }>(
+    `SELECT setting_value, updated_at, NOW() AS now, md5(setting_value) AS md5
+       FROM admin_settings WHERE setting_key = $1 FOR UPDATE`,
     [BODY_TEXT_BACKFILL_STATE_KEY],
   );
   const row = result.rows[0];
   if (!row) return null;
-  return { doc: parseState(row.setting_value, listMax), now: row.now, updatedAt: row.updated_at };
+  return { doc: parseState(row.setting_value, listMax), now: row.now, updatedAt: row.updated_at, md5: row.md5 };
 }
 
-async function writeState(client: PoolClient, doc: BodyTextBackfillState): Promise<void> {
-  await client.query(
-    `UPDATE admin_settings SET setting_value = $2, updated_at = NOW() WHERE setting_key = $1`,
+/** What a state write tells the list coverage (null: the legacy writer seam, which leaves it alone). */
+interface CoverageWrite {
+  /** md5 of the state row as the writing transaction found it under its lock. */
+  foundMd5: string;
+  /** This write is the claim of a fresh pass. */
+  freshClaim: boolean;
+  /** This write is a release that ends the pass's scan. */
+  endsScan: boolean;
+}
+
+/**
+ * The list coverage (#2115): one row, updated by every state write of a
+ * backend that maintains the outcome list, after the state write and under
+ * the same state row lock. The chain is intact when the stored md5 equals
+ * the md5 of the state row the transaction found ($1): the previous state
+ * write was then also made by such a backend. A fresh-pass claim ($3) keeps
+ * an intact series or starts one at its pass ($4); any other write of a
+ * broken chain clears both passes; a release that ends a scan ($5) inside a
+ * series records the pass. Always: the md5 of the row just written ($2).
+ */
+const COVERAGE_SQL = `
+  INSERT INTO body_text_backfill_list_coverage AS c (singleton, state_md5, since_pass, scanned_pass)
+  VALUES (TRUE, $2, CASE WHEN $3::boolean THEN $4::integer END, NULL)
+  ON CONFLICT (singleton) DO UPDATE SET state_md5 = EXCLUDED.state_md5,
+    since_pass   = CASE WHEN c.state_md5 = $1 AND c.since_pass IS NOT NULL THEN c.since_pass WHEN $3::boolean THEN $4::integer END,
+    scanned_pass = CASE WHEN c.state_md5 = $1 AND c.since_pass IS NOT NULL
+                        THEN CASE WHEN $5::boolean THEN $4::integer ELSE c.scanned_pass END END`;
+
+async function writeState(client: PoolClient, doc: BodyTextBackfillState, coverage: CoverageWrite | null): Promise<void> {
+  const written = await client.query<{ md5: string }>(
+    `UPDATE admin_settings SET setting_value = $2, updated_at = NOW() WHERE setting_key = $1
+     RETURNING md5(setting_value) AS md5`,
     [BODY_TEXT_BACKFILL_STATE_KEY, JSON.stringify(StateSchema.parse(doc))],
   );
+  const md5 = written.rows[0]?.md5;
+  if (!coverage || md5 === undefined) return;
+  await client.query(COVERAGE_SQL, [coverage.foundMd5, md5, coverage.freshClaim, doc.pass, coverage.endsScan]);
 }
 
 /** Read the state row `FOR UPDATE` and prove this run still owns it at `ctx.seq`. */
@@ -1155,6 +1228,8 @@ interface FencedResult {
   doc: BodyTextBackfillState;
   /** Counter deltas the step commits (reported only once it is known committed). */
   delta: Counts;
+  /** The step is a release that ends the pass's scan (list coverage). */
+  endsScan?: boolean;
 }
 
 /** The step's COMMIT outcome was settled as not committed (§7 uncertain commit). */
@@ -1201,10 +1276,11 @@ async function fencedTransaction(
         await beginTx(client, 'read_committed', ctx.limits, ctx.pgVersion);
         await admit?.(client);
         const state = await lockOwnState(ctx, client);
-        const { doc, delta } = await body(client, state);
+        const { doc, delta, endsScan } = await body(client, state);
         const next = { ...doc, seq: ctx.seq + 1 };
         try {
-          await writeState(client, next);
+          await writeState(client, next, ctx.maintainTables
+            ? { foundMd5: state.md5, freshClaim: false, endsScan: endsScan === true } : null);
         } catch (error) {
           if (isBusyState(sqlState(error))) throw new RunInterrupted('state_timeout');
           throw error;
@@ -1830,6 +1906,8 @@ class CloseTransaction {
   private readonly versionMembers: Affected[];
   /** The rows or columns a whole-page refusal rests on (logged after commit). */
   evidence: Record<string, unknown> = {};
+  /** The same, in the closed shape the outcome row stores. */
+  basis: BodyTextBackfillOutcomeBasis | null = null;
 
   constructor(
     private readonly ctx: RunContext,
@@ -1962,6 +2040,7 @@ class CloseTransaction {
       const seen = first.get(id);
       if (seen !== undefined && seen.corrected !== member.corrected) {
         this.evidence = { rule: 'b', members: [copyName(seen.ref), copyName(member.ref)] };
+        this.basis = { kind: 'equal_text_split', members: [copyName(seen.ref), copyName(member.ref)] };
         return true;
       }
       if (!seen) first.set(id, member);
@@ -1983,7 +2062,10 @@ class CloseTransaction {
       )).rows[0];
       const member = row ? memberTexts.get(`${textBytes}:${row.t}`) : undefined;
       if (member !== undefined) {
-        this.evidence = { rule: 'a', witness: column, member };
+        // A page column of a frozen page keeps its text by the freeze; any other page column is an ordinary copy.
+        const witnessKind: BodyTextBackfillWitnessKind = page.frozen ? 'frozen_page_text' : 'other_copy';
+        this.evidence = { rule: 'a', witness: column, witnessKind, member };
+        this.basis = { kind: 'witness', witness: column, witnessKind, member };
         return true;
       }
     }
@@ -2017,14 +2099,23 @@ class CloseTransaction {
         )).rows;
         for (const digest of digests) {
           if (digest.t === null || !memberTexts.has(`${digest.tl}:${digest.t}`)) continue;
-          const locked = await this.client.query(
-            `SELECT 1 FROM page_versions
-              WHERE id = $1::uuid AND octet_length(body_text) = $2 AND ${DIGEST('body_text')} = $3
-              FOR UPDATE NOWAIT`,
+          // The lock statement also says what kind of row the witness is:
+          // two booleans, which name the remedy. No text leaves the database.
+          const locked = await this.client.query<{ text_only: boolean; linked: boolean }>(
+            `SELECT pv.body_html IS NULL AS text_only,
+                    EXISTS (SELECT 1 FROM page_baselines b WHERE b.version_snapshot_id = pv.id) AS linked
+               FROM page_versions pv
+              WHERE pv.id = $1::uuid AND octet_length(pv.body_text) = $2 AND ${DIGEST('pv.body_text')} = $3
+              FOR UPDATE OF pv NOWAIT`,
             [digest.id, Number(digest.tl), digest.t],
           );
-          if (locked.rows.length === 1) {
-            this.evidence = { rule: 'a', witness: digest.id, member: memberTexts.get(`${digest.tl}:${digest.t}`) };
+          const row = locked.rows[0];
+          if (row) {
+            const member = memberTexts.get(`${digest.tl}:${digest.t}`)!;
+            const witnessKind: BodyTextBackfillWitnessKind = row.linked
+              ? 'baseline_snapshot' : row.text_only ? 'text_only_snapshot' : 'other_copy';
+            this.evidence = { rule: 'a', witness: digest.id, witnessKind, member };
+            this.basis = { kind: 'witness', witness: digest.id, witnessKind, member };
             return true;
           }
         }
@@ -2063,6 +2154,7 @@ class CloseTransaction {
     )).rows[0];
     if (!slot) return false;
     this.evidence = { rule: 'e', column: 'published', slot: slot.id };
+    this.basis = { kind: 'identity_slot', slot: slot.id };
     const hl = toNumber(slot.hl);
     const tl = toNumber(slot.tl);
     if (hl === null && tl === null) return !(slot.same_title && !slot.linked);
@@ -2209,42 +2301,102 @@ function progress(ctx: RunContext, ownerId: number | null, step: string, delta: 
   }, 'body_text backfill progress');
 }
 
-async function checkpointUnresolved(
-  ctx: RunContext, ownerId: number, reason: OwnerUnresolved['reason'], detail: Record<string, unknown> = {},
+/**
+ * The outcome list (#2115): one row per page a pass decided not to repair as
+ * a whole. Written and removed only in the body of the fenced transaction
+ * that records the decision in the state row, after `lockOwnState`: one
+ * COMMIT covers both, and a stale owner never reaches the write. Lock order:
+ * … state row → page row → history rows → outcome row → coverage row.
+ */
+async function writeOutcome(
+  ctx: RunContext, client: PoolClient, ownerId: number, pass: number,
+  outcome: { reason: BodyTextBackfillReason; copies: number; correctedBytes: number | null; basis: BodyTextBackfillOutcomeBasis },
 ): Promise<void> {
-  const { delta } = await fencedTransaction(ctx, 'checkpoint', ownerId, async (client, { doc, now }) => {
-    const next = pastOwner(doc, ownerId);
-    if (reason === 'gone') {
-      // A trashed page still exists; only an absent row is gone.
-      const exists = await client.query('SELECT 1 FROM pages WHERE id = $1', [ownerId]);
-      if (exists.rows.length > 0) {
-        return { doc: withCounts(withTransient(next, ownerId, ctx.limits.transientListMax), { changed: 1 }), delta: { changed: 1 } };
-      }
-      return { doc: withCounts(withoutTransient(next, ownerId), { gone: 1 }), delta: { gone: 1 } };
-    }
-    if (reason === 'page_too_large') {
-      // A refusal, not an exemption: counted once, never in the transient
-      // list, and it schedules the daily full pass from this pass's start —
-      // unless an earlier trigger is already stored (one an explicit restart
-      // carried), which this checkpoint must not postpone.
-      const passStart = Date.parse(doc.passStartedAt ?? now.toISOString());
-      const refused = withoutTransient(next, ownerId);
-      return {
-        doc: withCounts({
-          ...refused,
-          tooLarge: refused.tooLarge + 1,
-          nextFullPassAfter: earliest(refused.nextFullPassAfter, new Date(passStart + DAY_MS).toISOString()),
-        }, { page_too_large: 1 }),
-        delta: { page_too_large: 1 },
-      };
-    }
-    return {
-      doc: withCounts(withTransient(next, ownerId, ctx.limits.transientListMax), { [reason]: 1 }),
-      delta: { [reason]: 1 },
-    };
-  });
+  if (!ctx.maintainTables) return;
+  await client.query(
+    `INSERT INTO body_text_backfill_page_outcomes (page_id, reason, pass, copies, corrected_bytes, basis, decided_at)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW())
+     ON CONFLICT (page_id) DO UPDATE SET reason = EXCLUDED.reason, pass = EXCLUDED.pass, copies = EXCLUDED.copies,
+       corrected_bytes = EXCLUDED.corrected_bytes, basis = EXCLUDED.basis, decided_at = EXCLUDED.decided_at`,
+    [ownerId, outcome.reason, pass, outcome.copies, outcome.correctedBytes,
+      JSON.stringify(BodyTextBackfillOutcomeBasisSchema.parse(outcome.basis))],
+  );
+}
+
+/** The page was repaired, or has nothing to correct: it is no longer listed. */
+async function deleteOutcome(ctx: RunContext, client: PoolClient, ownerId: number): Promise<void> {
+  if (!ctx.maintainTables) return;
+  await client.query('DELETE FROM body_text_backfill_page_outcomes WHERE page_id = $1', [ownerId]);
+}
+
+async function checkpointUnresolved(
+  ctx: RunContext, ownerId: number, reason: OwnerUnresolved['reason'], detail?: OwnerUnresolved['detail'],
+): Promise<void> {
+  let committed: FencedResult;
+  try {
+    committed = await fencedTransaction(ctx, 'checkpoint', ownerId,
+      (client, { doc, now }) => checkpointBody(ctx, client, ownerId, reason, detail, doc, now));
+  } catch (error) {
+    if (!(error instanceof OutcomeRefused)) throw error;
+    // The page was not decided: the rolled-back checkpoint is repeated as a
+    // plain one, which writes no outcome row.
+    await checkpointUnresolved(ctx, ownerId, error.reason);
+    return;
+  }
+  const { delta } = committed;
   progress(ctx, ownerId, Object.keys(delta)[0] ?? reason, delta);
-  if (reason === 'page_too_large') logResidual(ctx, ownerId, 'decision', 'page_too_large', detail);
+  if (reason === 'page_too_large') logResidual(ctx, ownerId, 'decision', 'page_too_large', detail ?? {});
+}
+
+async function checkpointBody(
+  ctx: RunContext, client: PoolClient, ownerId: number, reason: OwnerUnresolved['reason'],
+  detail: OwnerUnresolved['detail'], doc: BodyTextBackfillState, now: Date,
+): Promise<FencedResult> {
+  const next = pastOwner(doc, ownerId);
+  if (reason === 'gone') {
+    // A trashed page still exists; only an absent row is gone.
+    const exists = await client.query('SELECT 1 FROM pages WHERE id = $1', [ownerId]);
+    if (exists.rows.length > 0) {
+      return { doc: withCounts(withTransient(next, ownerId, ctx.limits.transientListMax), { changed: 1 }), delta: { changed: 1 } };
+    }
+    return { doc: withCounts(withoutTransient(next, ownerId), { gone: 1 }), delta: { gone: 1 } };
+  }
+  if (reason === 'page_too_large') {
+    if (!detail) throw new Error('page_too_large without sizes');
+    // The figures are where the check stopped (the crossing copy included),
+    // not the page's totals. A new row's foreign-key check takes a key share
+    // lock on the page: a page held `FOR UPDATE` past the lock deadline, or
+    // deleted meanwhile, refuses the row, not the run.
+    try {
+      await writeOutcome(ctx, client, ownerId, doc.pass, {
+        reason: 'page_too_large', copies: detail.affectedCopies, correctedBytes: detail.correctedBytes,
+        basis: { kind: 'size', affectedCopies: detail.affectedCopies, correctedBytes: detail.correctedBytes },
+      });
+    } catch (error) {
+      const state = sqlState(error);
+      if (state === '55P03' || state === '57014' || state === '40P01') throw new OutcomeRefused('busy');
+      if (state === '23503') throw new OutcomeRefused('gone');
+      throw error;
+    }
+    // A refusal, not an exemption: counted once, never in the transient
+    // list, and it schedules the daily full pass from this pass's start —
+    // unless an earlier trigger is already stored (one an explicit restart
+    // carried), which this checkpoint must not postpone.
+    const passStart = Date.parse(doc.passStartedAt ?? now.toISOString());
+    const refused = withoutTransient(next, ownerId);
+    return {
+      doc: withCounts({
+        ...refused,
+        tooLarge: refused.tooLarge + 1,
+        nextFullPassAfter: earliest(refused.nextFullPassAfter, new Date(passStart + DAY_MS).toISOString()),
+      }, { page_too_large: 1 }),
+      delta: { page_too_large: 1 },
+    };
+  }
+  return {
+    doc: withCounts(withTransient(next, ownerId, ctx.limits.transientListMax), { [reason]: 1 }),
+    delta: { [reason]: 1 },
+  };
 }
 
 /** A empty: lock the page row FOR SHARE and close only if nothing moved since Open. */
@@ -2267,6 +2419,7 @@ async function fencedCloseEmpty(ctx: RunContext, observation: Observation): Prom
     }
     if (!row) throw new OwnerUnresolved('gone');
     if (row.c !== opened.c0 || row.l !== opened.l0 || row.version !== opened.version) throw new OwnerUnresolved('changed');
+    await deleteOutcome(ctx, client, opened.pageId);
     return { doc: withCounts(withoutTransient(pastOwner(doc, opened.pageId), opened.pageId), delta), delta };
   });
   progress(ctx, opened.pageId, 'closed', delta);
@@ -2293,7 +2446,7 @@ function mapAdmissionRefusal(error: PageWriteError): OwnerUnresolved | RunInterr
  * The closing transaction (§6) inside `withPageWriterOperation`, whose
  * `runtime_quiescing` refusal is thrown before a client is opened. Lock
  * order: epoch → hierarchy → lifecycle (admission) → state row → page row →
- * version rows.
+ * version rows → outcome row → coverage row.
  *
  * Before a close that holds more corrected text than one ordinary window,
  * the parser process is released: an idle healthy parser keeps hundreds of
@@ -2309,9 +2462,19 @@ async function closeOwner(ctx: RunContext, observation: Observation): Promise<vo
   try {
     result = await withPageWriterOperation(() => {
       let close: CloseTransaction | null = null;
-      return fencedTransaction(ctx, 'close', ownerId, async (_client, { doc }) => {
+      return fencedTransaction(ctx, 'close', ownerId, async (client, { doc }) => {
         const decision = await close!.run();
         decided = { decision, evidence: close!.evidence };
+        // The D9 savepoint is rolled back before the decision is final, so the row is outside it.
+        if (decision === 'write') {
+          await deleteOutcome(ctx, client, ownerId);
+        } else {
+          const basis = decision === 'unindexable' ? { kind: 'published_text' as const } : close!.basis;
+          if (!basis) throw new Error('whole-page decision without a basis');
+          await writeOutcome(ctx, client, ownerId, doc.pass, {
+            reason: decision, copies: observation.affected.length, correctedBytes: null, basis,
+          });
+        }
         const delta: Counts = { ...observation.counts, owners: 1 };
         count(delta, decision === 'write' ? 'repaired' : decision, observation.affected.length);
         return { doc: withCounts(withoutTransient(pastOwner(doc, ownerId), ownerId), delta), delta };
@@ -2432,7 +2595,7 @@ async function ensureStateRow(limits: BodyTextBackfillLimits): Promise<void> {
  */
 async function claim(
   runId: string, restart: boolean, limits: BodyTextBackfillLimits, hooks: BodyTextBackfillHooks,
-  heap: HeapReader, memory: RunMemory,
+  heap: HeapReader, memory: RunMemory, maintainTables: boolean,
 ): Promise<Claim> {
   const attempted: { value?: { next: BodyTextBackfillState; previous: { owner: string | null; seq: number }; fresh: boolean } } = {};
   let acknowledgmentLost = false;
@@ -2487,7 +2650,7 @@ async function claim(
           next = { ...doc, status: 'running', owner: runId, seq: doc.seq + 1 };
         }
         attempted.value = { next, previous: { owner: doc.owner, seq: doc.seq }, fresh };
-        await writeState(client, next);
+        await writeState(client, next, maintainTables ? { foundMd5: state.md5, freshClaim: fresh, endsScan: false } : null);
         await hooks.beforeCommit?.('claim', null, client);
         if (broken()) throw new ConnectionLost('broken');
         try {
@@ -2599,7 +2762,11 @@ const RELEASE_ATTEMPTS = 3;
 async function release(ctx: RunContext, finished: boolean): Promise<BodyTextBackfillState> {
   const { doc } = await fencedTransaction(ctx, 'release', null, async (_client, { doc: current, now }) => {
     const settled = finished ? endOfPass(current, now) : { ...current, status: 'idle' as const };
-    return { doc: { ...settled, owner: null, lastOwner: ctx.runId }, delta: {} };
+    // A finished scan moves the pass to retry, waiting or done: the list has then seen every page of it.
+    return {
+      doc: { ...settled, owner: null, lastOwner: ctx.runId }, delta: {},
+      endsScan: finished && current.phase === 'scan',
+    };
   });
   return doc;
 }
@@ -2669,11 +2836,15 @@ function bootstrapCode(error: unknown): string {
   return 'claim_failed';
 }
 
-async function execute(options: BodyTextBackfillOptions): Promise<BodyTextBackfillSummary> {
+/**
+ * One invocation. `runId` is the invocation id: the claim's owner id, the id
+ * of every summary and terminal line, and the id of a failed attempt's record.
+ */
+async function execute(options: BodyTextBackfillOptions, runId: string): Promise<BodyTextBackfillSummary> {
   const limits: BodyTextBackfillLimits = { ...BODY_TEXT_BACKFILL_LIMITS, ...options.limits };
   const hooks = options.hooks ?? {};
-  const runId = randomUUID();
   const restart = options.restart === true;
+  const maintainTables = options.legacyWriter !== true;
   const heap = options.heapStatistics ?? getHeapStatistics;
   const memory: RunMemory = {
     parentHeap: {
@@ -2696,7 +2867,7 @@ async function execute(options: BodyTextBackfillOptions): Promise<BodyTextBackfi
     const fast = restart ? { kind: 'absent' as const } : await nothingDue(limits);
     if (fast && fast.kind !== 'absent') return empty(fast.kind, fast.doc);
     if (fast) await ensureStateRow(limits);
-    claimed = await claim(runId, restart, limits, hooks, heap, memory);
+    claimed = await claim(runId, restart, limits, hooks, heap, memory, maintainTables);
   } catch (error) {
     if (error instanceof BodyTextBackfillError) {
       // The heap figures of a refused claim belong on its terminal line.
@@ -2714,7 +2885,7 @@ async function execute(options: BodyTextBackfillOptions): Promise<BodyTextBackfi
   activeParser = parser;
   const ctx: RunContext = {
     runId, seq: claimed.doc.seq, doc: claimed.doc, limits, hooks, pgVersion: serverVersion ?? 0,
-    lastStateWriteAt: performance.now(), parser, counts: {}, bytesLoaded: 0, heap, memory,
+    lastStateWriteAt: performance.now(), parser, counts: {}, bytesLoaded: 0, heap, memory, maintainTables,
   };
   let finished = false;
   let interruptCode: string | undefined;
@@ -2791,20 +2962,83 @@ function logTerminal(summary: BodyTextBackfillSummary, failure?: BodyTextBackfil
   logger.info({ job: 'body_text_backfill', ...summary }, 'body_text backfill run finished');
 }
 
+/** Failed attempts kept (#2115): the ten with the latest reported failure time. */
+const FAILED_ATTEMPTS_KEPT = 10;
+
 /**
- * Run the job once: claim (or resume) a pass, process owners until the pass
- * or the retry tick ends, release. One run per process at a time.
+ * A failed attempt records itself (#2115): the fixed code and phase of its
+ * terminal line, its invocation id and the time of that line on this
+ * process's clock, stored as given; the database adds its own clock as
+ * `recorded_at`. One transaction of its own, tried once, with the job's
+ * ordinary deadlines. It takes the recorders' advisory lock first, so its
+ * insert and prune see every committed record and the table holds at most
+ * ten rows after every commit: the ten with the latest `failed_at`, whoever
+ * recorded first (a late record of an earlier failure can remove itself and
+ * nothing later).
+ *
+ * The record has no authority: it reads no other table, takes no lock on the
+ * state row, and nothing in the claim, the lease, the release, the coverage
+ * or a pass request reads it. Only the status read does.
+ *
+ * Never throws and never retries. A record known not to be written is logged
+ * `failure_record_failed`; a COMMIT that got no answer may have committed or
+ * not and is logged `failure_record_unconfirmed`. Nothing reconciles either.
  */
-export async function runBodyTextBackfill(options: BodyTextBackfillOptions = {}): Promise<BodyTextBackfillSummary> {
-  if (activeRun) {
-    const summary: BodyTextBackfillSummary = { outcome: 'already_running', runId: '', pass: 0, phase: 'scan', counts: {}, bytesLoaded: 0 };
-    logTerminal(summary);
-    return summary;
-  }
-  const run = execute(options);
-  activeRun = run;
+async function recordFailedAttempt(
+  attempt: { attemptId: string; code: string; phase: string; failedAt: Date },
+  limits: BodyTextBackfillLimits, hooks: BodyTextBackfillHooks,
+): Promise<void> {
+  let unconfirmed = false;
   try {
-    const summary = await run;
+    await hooks.beforeFailureRecord?.(attempt.attemptId);
+    await withClient(async (client, broken) => {
+      try {
+        await beginBootstrap(client, 'read_committed', limits);
+        await client.query('SELECT pg_advisory_xact_lock($1)', [BODY_TEXT_BACKFILL_FAILED_ATTEMPTS_LOCK_ID]);
+        await client.query(
+          `INSERT INTO body_text_backfill_failed_attempts (attempt_id, code, phase, failed_at, recorded_at)
+           VALUES ($1::uuid, $2, $3, $4::timestamptz, clock_timestamp())
+           ON CONFLICT (attempt_id) DO NOTHING`,
+          [attempt.attemptId, attempt.code, attempt.phase, attempt.failedAt.toISOString()],
+        );
+        await client.query(
+          `DELETE FROM body_text_backfill_failed_attempts
+            WHERE attempt_id IN (SELECT attempt_id FROM body_text_backfill_failed_attempts
+                                  ORDER BY failed_at DESC, attempt_id DESC OFFSET $1)`,
+          [FAILED_ATTEMPTS_KEPT],
+        );
+        await hooks.beforeCommit?.('failure_record', null, client);
+        if (broken()) throw new ConnectionLost('broken');
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      }
+      try {
+        await client.query('COMMIT');
+      } catch (error) {
+        // An error answer refused the transaction. No answer at all: it may have committed.
+        if (!commitAnswerLost(error)) throw error;
+        unconfirmed = true;
+        throw new ConnectionLost('commit');
+      }
+    });
+  } catch (error) {
+    logger.warn({
+      job: 'body_text_backfill', runId: attempt.attemptId,
+      code: unconfirmed ? 'failure_record_unconfirmed' : 'failure_record_failed',
+      sqlState: sqlState(error) ?? null,
+    }, 'body_text backfill failure record');
+  }
+}
+
+/**
+ * The whole invocation: the run, its one terminal line and, when that line
+ * says `failed`, the attempt's record. `activeRun` holds this promise, so a
+ * stop waits for the record before the pool is closed.
+ */
+async function invoke(options: BodyTextBackfillOptions, invocationId: string): Promise<BodyTextBackfillSummary> {
+  try {
+    const summary = await execute(options, invocationId);
     logTerminal(summary);
     return summary;
   } catch (error) {
@@ -2812,19 +3046,223 @@ export async function runBodyTextBackfill(options: BodyTextBackfillOptions = {})
     const failure = error instanceof BodyTextBackfillError
       ? error
       : new BodyTextBackfillError(sqlState(error) ? `sql_${sqlState(error)}` : 'internal', 'run', null);
-    const summary = failure.summary
-      ?? { outcome: 'interrupted' as const, runId: '', pass: 0, phase: 'scan' as const, counts: {}, bytesLoaded: 0, interruptCode: failure.code };
+    const summary = failure.summary ?? {
+      outcome: 'interrupted' as const, runId: invocationId, pass: 0, phase: 'scan' as const, counts: {}, bytesLoaded: 0,
+      interruptCode: failure.code,
+    };
+    // The time of the failed terminal line on this process's clock, taken
+    // before any connection is asked for: records are ordered by it, however
+    // late one is stored.
+    const failedAt = options.now?.() ?? new Date();
     logTerminal(summary, failure);
+    if (options.legacyWriter !== true) {
+      await recordFailedAttempt(
+        { attemptId: invocationId, code: failure.code, phase: failure.phase, failedAt },
+        { ...BODY_TEXT_BACKFILL_LIMITS, ...options.limits }, options.hooks ?? {},
+      );
+    }
     throw failure;
+  }
+}
+
+/**
+ * Run the job once: claim (or resume) a pass, process owners until the pass
+ * or the retry tick ends, release. One run per process at a time.
+ */
+export async function runBodyTextBackfill(options: BodyTextBackfillOptions = {}): Promise<BodyTextBackfillSummary> {
+  // The invocation id exists before anything else: every summary and every
+  // terminal line carries it, a failure before the claim included.
+  const invocationId = randomUUID();
+  if (activeRun) {
+    const summary: BodyTextBackfillSummary = {
+      outcome: 'already_running', runId: invocationId, pass: 0, phase: 'scan', counts: {}, bytesLoaded: 0,
+    };
+    logTerminal(summary);
+    return summary;
+  }
+  const run = invoke(options, invocationId);
+  activeRun = run;
+  try {
+    return await run;
   } finally {
     if (activeRun === run) activeRun = null;
   }
 }
 
-/** BullMQ / legacy processor: returns the ≤ 500-character summary. */
-export async function processBodyTextBackfillJob(data: unknown): Promise<string> {
+/**
+ * BullMQ / legacy processor: returns the ≤ 500-character summary. `options`
+ * is a test seam; the queue and the timer pass none.
+ */
+export async function processBodyTextBackfillJob(data: unknown, options: BodyTextBackfillOptions = {}): Promise<string> {
   const restart = (data as { restart?: unknown } | null)?.restart === true;
-  return formatBodyTextBackfillSummary(await runBodyTextBackfill({ restart }));
+  return formatBodyTextBackfillSummary(await runBodyTextBackfill({ ...options, restart }));
+}
+
+// ─── Admin reads (#2115) ─────────────────────────────────────────────────────
+
+function isoTime(value: Date | string): string {
+  return new Date(value).toISOString();
+}
+
+/** Every counter by name, zero when the state document does not carry it. */
+function fullCounts(counts: Counts): Record<BodyTextBackfillCounter, number> {
+  return Object.fromEntries(COUNTERS.map((key) => [key, counts[key] ?? 0])) as Record<BodyTextBackfillCounter, number>;
+}
+
+/** What the job is, from the state document and its lease alone. */
+function conditionOf(doc: BodyTextBackfillState, leaseLive: boolean): BodyTextBackfillCondition {
+  switch (doc.status) {
+    case 'new': return 'not_started';
+    case 'running': return leaseLive ? 'running' : 'stalled';
+    case 'waiting': return 'waiting';
+    case 'done': return 'done';
+    default: return doc.phase === 'retry' ? 'retrying' : 'paused';
+  }
+}
+
+/**
+ * The status read: one statement, so the state row and the failed-attempt
+ * records come from one snapshot. It takes no row lock and waits for none,
+ * and it never bootstraps, claims or repairs. Every output column has its
+ * own name and nothing is compared: the answer relates no record to the
+ * state, and returns no owner id, sequence or digest.
+ */
+export async function readBodyTextBackfillStatus(): Promise<BodyTextBackfillStatus> {
+  const result = await getPool().query<{
+    setting_value: string | null;
+    updated_at: Date | null;
+    now: Date;
+    failed_attempts: { attemptId: string; code: string; phase: string; failedAt: string; recordedAt: string }[];
+  }>(
+    `SELECT s.setting_value, s.updated_at, NOW() AS now,
+            (SELECT COALESCE(jsonb_agg(jsonb_build_object('attemptId', x.attempt_id, 'code', x.code, 'phase', x.phase,
+                                                          'failedAt', x.failed_at, 'recordedAt', x.recorded_at)
+                                       ORDER BY x.failed_at DESC, x.attempt_id DESC), '[]'::jsonb)
+               FROM (SELECT attempt_id, code, phase, failed_at, recorded_at
+                       FROM body_text_backfill_failed_attempts
+                      ORDER BY failed_at DESC, attempt_id DESC LIMIT ${FAILED_ATTEMPTS_KEPT}) x) AS failed_attempts
+       FROM (SELECT 1) one
+       LEFT JOIN admin_settings s ON s.setting_key = $1`,
+    [BODY_TEXT_BACKFILL_STATE_KEY],
+  );
+  const row = result.rows[0]!;
+  const failedAttempts = row.failed_attempts.map((attempt) => ({
+    attemptId: attempt.attemptId, code: attempt.code, phase: attempt.phase,
+    failedAt: isoTime(attempt.failedAt), recordedAt: isoTime(attempt.recordedAt),
+  }));
+  const answer = (condition: BodyTextBackfillCondition, state: BodyTextBackfillStatus['state']): BodyTextBackfillStatus => ({
+    serverTime: row.now.toISOString(), condition, state, failedAttempts,
+    schedule: {
+      intervalMinutes: BODY_TEXT_BACKFILL_INTERVAL_MS / 60_000,
+      leaseMinutes: BODY_TEXT_BACKFILL_LIMITS.leaseMs / 60_000,
+    },
+  });
+  if (row.setting_value === null || row.updated_at === null) return answer('not_started', null);
+  let doc: BodyTextBackfillState;
+  try {
+    doc = parseState(row.setting_value, BODY_TEXT_BACKFILL_LIMITS.transientListMax);
+  } catch (error) {
+    if (error instanceof BodyTextBackfillError) return answer('invalid', null);
+    throw error;
+  }
+  const running = doc.status === 'running';
+  const leaseExpires = row.updated_at.getTime() + BODY_TEXT_BACKFILL_LIMITS.leaseMs;
+  return answer(conditionOf(doc, row.now.getTime() < leaseExpires), {
+    status: doc.status, pass: doc.pass, phase: doc.phase,
+    passStartedAt: doc.passStartedAt === null ? null : isoTime(doc.passStartedAt),
+    firstCompletedAt: doc.firstCompletedAt === null ? null : isoTime(doc.firstCompletedAt),
+    completedAt: doc.completedAt === null ? null : isoTime(doc.completedAt),
+    nextFullPassAfter: doc.nextFullPassAfter === null ? null : isoTime(doc.nextFullPassAfter),
+    progress: { cursor: doc.cursor, highWater: doc.highWater },
+    unresolved: { count: doc.unresolved.count, overflow: doc.unresolved.overflow, sample: doc.unresolved.sample },
+    tooLarge: doc.tooLarge,
+    passTotals: fullCounts(doc.passTotals),
+    totals: fullCounts(doc.totals),
+    heartbeatAt: running ? row.updated_at.toISOString() : null,
+    leaseExpiresAt: running ? new Date(leaseExpires).toISOString() : null,
+  });
+}
+
+export interface BodyTextBackfillPagesFilter {
+  reason?: BodyTextBackfillReason;
+  /** Rows after this page id. */
+  cursor?: number;
+  limit: number;
+}
+
+/**
+ * One page of the outcome list. Two statements in one `REPEATABLE READ READ
+ * ONLY` transaction, so the coverage, the count, the rows and the time are
+ * one snapshot and the answer is complete in itself. `total` counts the rows
+ * of the filter whatever the cursor: `items` can be empty while it is not,
+ * when the rows after the cursor were repaired or purged since the cursor
+ * was issued.
+ *
+ * A title and space key are returned for pages that are not in the trash
+ * (the administrator-only, corpus-wide precedent of the analytics routes);
+ * a trashed page is listed by id alone. No body, draft or history column is
+ * read. `between` is a test seam between the two statements.
+ */
+export async function readBodyTextBackfillPages(
+  filter: BodyTextBackfillPagesFilter, between?: () => Promise<void>,
+): Promise<BodyTextBackfillPagesResponse> {
+  const client = await getPool().connect();
+  let discard: Error | undefined;
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const reason = filter.reason ?? null;
+    const head = (await client.query<{
+      coverage_chain_intact: boolean; coverage_since_pass: number | null; coverage_scanned_pass: number | null;
+      now: Date; total: number;
+    }>(
+      `SELECT COALESCE(c.state_md5 = md5(s.setting_value), FALSE) AS coverage_chain_intact,
+              c.since_pass AS coverage_since_pass, c.scanned_pass AS coverage_scanned_pass, NOW() AS now,
+              (SELECT count(*) FROM body_text_backfill_page_outcomes o WHERE $2::text IS NULL OR o.reason = $2)::integer AS total
+         FROM (SELECT 1) one
+         LEFT JOIN admin_settings s ON s.setting_key = $1
+         LEFT JOIN body_text_backfill_list_coverage c ON TRUE`,
+      [BODY_TEXT_BACKFILL_STATE_KEY, reason],
+    )).rows[0]!;
+    await between?.();
+    const rows = (await client.query<{
+      page_id: number; reason: BodyTextBackfillReason; pass: number; copies: number; corrected_bytes: string | null;
+      basis: BodyTextBackfillPageOutcome['basis']; decided_at: Date; is_current: boolean; trashed: boolean;
+      title: string | null; space_key: string | null;
+    }>(
+      `SELECT o.page_id, o.reason, o.pass, o.copies, o.corrected_bytes, o.basis, o.decided_at,
+              ($4::boolean AND o.pass >= $5::integer) IS TRUE AS is_current,
+              p.deleted_at IS NOT NULL AS trashed,
+              CASE WHEN p.deleted_at IS NULL THEN p.title END AS title,
+              CASE WHEN p.deleted_at IS NULL THEN p.space_key END AS space_key
+         FROM body_text_backfill_page_outcomes o JOIN pages p ON p.id = o.page_id
+        WHERE o.page_id > $1 AND ($2::text IS NULL OR o.reason = $2)
+        ORDER BY o.page_id LIMIT $3 + 1`,
+      [filter.cursor ?? 0, reason, filter.limit, head.coverage_chain_intact, head.coverage_since_pass],
+    )).rows;
+    await client.query('COMMIT');
+    const shown = rows.slice(0, filter.limit);
+    const intact = head.coverage_chain_intact && head.coverage_since_pass !== null;
+    return {
+      items: shown.map((row) => ({
+        pageId: row.page_id, reason: row.reason, pass: row.pass, copies: row.copies,
+        correctedBytes: row.corrected_bytes === null ? null : Number(row.corrected_bytes),
+        basis: row.basis, decidedAt: row.decided_at.toISOString(), current: row.is_current,
+        trashed: row.trashed, title: row.title, spaceKey: row.space_key,
+      })),
+      nextCursor: rows.length > filter.limit ? shown[shown.length - 1]!.page_id : null,
+      total: head.total,
+      coverage: {
+        status: !intact ? 'unknown' : head.coverage_scanned_pass === null ? 'partial' : 'complete',
+        sincePass: head.coverage_since_pass, scannedPass: head.coverage_scanned_pass,
+      },
+      serverTime: head.now.toISOString(),
+    };
+  } catch (error) {
+    await client.query('ROLLBACK').catch((rollbackError: Error) => { discard = rollbackError; });
+    throw error;
+  } finally {
+    client.release(discard);
+  }
 }
 
 // ─── Lifecycle ───────────────────────────────────────────────────────────────
@@ -2849,18 +3287,21 @@ export async function stopBodyTextBackfill(): Promise<void> {
   if (run) await run.catch(() => undefined);
 }
 
-function legacyTick(): void {
-  // runBodyTextBackfill already logged this invocation's single terminal line
-  // (a failure included); the timer only consumes the rejection.
-  void processBodyTextBackfillJob({}).catch(() => undefined);
-}
-
-/** Legacy (USE_BULLMQ=false): first run after 30 s, then hourly. */
+/**
+ * Legacy (USE_BULLMQ=false): first run after 30 s, then hourly. `options` is
+ * a test seam; the queue service passes none.
+ */
 export function startBodyTextBackfillWorker(
   intervalMs = BODY_TEXT_BACKFILL_INTERVAL_MS, firstDelayMs = LEGACY_FIRST_RUN_DELAY_MS,
+  options: BodyTextBackfillOptions = {},
 ): void {
   stopBodyTextBackfillWorker();
   armBodyTextBackfill();
+  const legacyTick = () => {
+    // runBodyTextBackfill already logged this invocation's single terminal line
+    // (a failure included); the timer only consumes the rejection.
+    void processBodyTextBackfillJob({}, options).catch(() => undefined);
+  };
   legacyFirstTimer = setTimeout(() => {
     legacyFirstTimer = null;
     legacyTick();

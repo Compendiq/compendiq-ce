@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import he from 'he';
 import { JSDOM } from 'jsdom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BODY_TEXT_BACKFILL_LIMITS as BODY_TEXT_BACKFILL_PAGE_LIMITS } from '@compendiq/contracts';
 import {
   PARSER_CHUNK_UNITS,
   PARSER_PROCESS_MARKER,
@@ -859,5 +860,11 @@ describe('parser process (#2117, design B §4.1)', () => {
   it('T1.14: the free heap a claim needs is 224 MiB (twice the 64 MiB byte limit plus 96)', () => {
     expect(BODY_TEXT_BACKFILL_NEEDED_FREE_HEAP_MIB).toBe(224);
     expect(BODY_TEXT_BACKFILL_LIMITS.maxCorrectedBytes).toBe(64 * 1024 * 1024);
+  });
+
+  it('T2.10: the two whole-page limits the job uses are the contracts constant the admin panel names: 200 copies and 64 MiB', () => {
+    expect(BODY_TEXT_BACKFILL_PAGE_LIMITS).toEqual({ maxAffectedCopies: 200, maxCorrectedMib: 64 });
+    expect(BODY_TEXT_BACKFILL_LIMITS.maxAffectedCopies).toBe(BODY_TEXT_BACKFILL_PAGE_LIMITS.maxAffectedCopies);
+    expect(BODY_TEXT_BACKFILL_LIMITS.maxCorrectedBytes).toBe(BODY_TEXT_BACKFILL_PAGE_LIMITS.maxCorrectedMib * 1024 * 1024);
   });
 });
