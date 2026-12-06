@@ -41,6 +41,25 @@ export const REFRESH_BUSY_CODE = 'refresh_busy' as const;
 export const LOGOUT_BUSY_CODE = 'logout_busy' as const;
 
 /**
+ * Optional body of `POST /api/auth/logout` (#2179). `expectedUserId` names the
+ * account the sign-out is for. It is a precondition only: the server refuses
+ * the request when a presented credential names another account and never
+ * derives identity or authority from it. A request without the field keeps
+ * the legacy, unbound behaviour.
+ */
+export const LogoutRequestSchema = z.object({
+  expectedUserId: z.string().uuid().optional(),
+});
+export type LogoutRequest = z.infer<typeof LogoutRequestSchema>;
+/**
+ * `code` of the 409 body `POST /api/auth/logout` sends when the request named
+ * an account (`expectedUserId`) and a presented bearer token or refresh cookie
+ * names another one (#2179). Nothing was revoked or audited and the cookie
+ * was not cleared.
+ */
+export const LOGOUT_ACCOUNT_MISMATCH_CODE = 'logout_account_mismatch' as const;
+
+/**
  * Public registration policy (#1051). Returned by the unauthenticated
  * `GET /api/auth/registration-policy` so the SPA knows whether to render the
  * self-service signup toggle. Deliberately minimal — it exposes only the
