@@ -110,6 +110,19 @@ interface RetryOptions {
 interface ConfluenceClientOptions {
   /** Retry configuration for transient errors. */
   retry?: RetryOptions;
+  /** See {@link ConfluenceClient.withResponseTextWithheld}. */
+  withholdResponseText?: boolean;
+}
+
+/**
+ * What a request with its response text withheld says in place of Confluence's
+ * own reason (#2146): one fixed sentence per status class. The status itself
+ * is in the message and on the error.
+ */
+function withheldResponseReason(statusCode: number): string {
+  return statusCode >= 500
+    ? 'Confluence could not process the request; what it answered is not shown for this operation.'
+    : 'Confluence refused the request; what it answered is not shown for this operation.';
 }
 
 /**
@@ -188,8 +201,11 @@ export function confluenceDestinationId(storedUrl: string, effectiveBase: string
 
 export class ConfluenceClient {
   private baseUrl: string;
+  /** The connection URL as it was given, before the Docker rewrite: the input of {@link destinationId}. */
+  private readonly configuredUrl: string;
   private pat: string;
   private retryOpts: RetryOptions;
+  private readonly responseTextWithheld: boolean;
   /**
    * {@link confluenceDestinationId} of this client; null when the connection
    * URL has no identity. Not a secret, but never logged or returned to a user.
@@ -198,14 +214,31 @@ export class ConfluenceClient {
 
   constructor(baseUrl: string, pat: string, options?: ConfluenceClientOptions) {
     // Remove trailing slash; rewrite localhost for Docker networking
+    this.configuredUrl = baseUrl;
     this.baseUrl = resolveConfluenceUrl(baseUrl).replace(/\/+$/, '');
     this.pat = pat;
     this.retryOpts = options?.retry ?? {};
+    this.responseTextWithheld = options?.withholdResponseText === true;
     this.destinationId = confluenceDestinationId(baseUrl, this.baseUrl);
 
     // Register the base URL so the SSRF guard allows requests to this
     // Confluence instance even when it lives on a private network (#480).
     addAllowedBaseUrl(this.baseUrl);
+  }
+
+  /**
+   * This connection for requests whose answer may quote protected content
+   * (#2146): the provider calls of a version restore, where Confluence can
+   * answer with what was recovered from the evidence. Same destination,
+   * credentials, rate limit and retry rules. A refused request and a 2xx
+   * that is not JSON are reported with the status and the class the evidence
+   * read uses (`http_error`, `malformed`), never with an excerpt of the
+   * response: not in the error's message, not in a log line, and so not in
+   * the retry line either. The 401, 403 and 404 messages were already fixed.
+   */
+  withResponseTextWithheld(): ConfluenceClient {
+    if (this.responseTextWithheld) return this;
+    return new ConfluenceClient(this.configuredUrl, this.pat, { retry: this.retryOpts, withholdResponseText: true });
   }
 
   /**
@@ -256,18 +289,24 @@ export class ConfluenceClient {
       throw new ConfluenceError('Resource not found', 404);
     }
     if (statusCode >= 400) {
-      logger.error({ statusCode, url, body: text.slice(0, 500) }, 'Confluence API error');
-      // Extract Confluence error message from response for actionable diagnostics
-      let detail: string;
-      try {
-        const parsed = JSON.parse(text);
-        detail = parsed.message || parsed.reason || '';
-      } catch {
-        // Response may not be JSON; use raw excerpt
-        detail = text.slice(0, 200);
+      let error: ConfluenceError;
+      if (this.responseTextWithheld) {
+        logger.error({ statusCode, url, responseClass: 'http_error' satisfies StorageEvidenceClass }, 'Confluence API error');
+        error = new ConfluenceError(`Confluence API error: HTTP ${statusCode}. ${withheldResponseReason(statusCode)}`, statusCode);
+      } else {
+        logger.error({ statusCode, url, body: text.slice(0, 500) }, 'Confluence API error');
+        // Extract Confluence error message from response for actionable diagnostics
+        let detail: string;
+        try {
+          const parsed = JSON.parse(text);
+          detail = parsed.message || parsed.reason || '';
+        } catch {
+          // Response may not be JSON; use raw excerpt
+          detail = text.slice(0, 200);
+        }
+        const suffix = detail ? `: ${detail}` : '';
+        error = new ConfluenceError(`Confluence API error: HTTP ${statusCode}${suffix}`, statusCode);
       }
-      const suffix = detail ? `: ${detail}` : '';
-      const error = new ConfluenceError(`Confluence API error: HTTP ${statusCode}${suffix}`, statusCode);
 
       // Attach Retry-After delay for 429 responses so the retry wrapper can honour it
       if (statusCode === 429) {
@@ -291,6 +330,13 @@ export class ConfluenceClient {
     try {
       return JSON.parse(text) as T;
     } catch {
+      if (this.responseTextWithheld) {
+        logger.error({ statusCode, url, responseClass: 'malformed' satisfies StorageEvidenceClass }, 'Confluence API returned non-JSON response');
+        throw new ConfluenceError(
+          `Confluence API returned non-JSON response (HTTP ${statusCode}); what it answered is not shown for this operation.`,
+          statusCode,
+        );
+      }
       // A NON-empty 2xx response whose body isn't JSON (e.g. a reverse proxy or
       // SSO portal answering 200 with an HTML login page) must surface as a typed
       // ConfluenceError with a body excerpt — not a raw SyntaxError whose opaque

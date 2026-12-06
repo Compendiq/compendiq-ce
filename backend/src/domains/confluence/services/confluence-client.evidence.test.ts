@@ -347,3 +347,139 @@ describe('ConfluenceClient.destinationId (#2146)', () => {
     expect(id('https://example.invalid/wiki', 'wiki-a.invalid')).toBe(GOLDEN);
   });
 });
+
+/**
+ * #2146 (review B2) — the provider calls of a version restore go through
+ * `withResponseTextWithheld()`: a refusal can quote what the request sent,
+ * and what a restore sends holds what it recovered from the evidence.
+ * Against a real loopback HTTP server, like the read above.
+ */
+describe('ConfluenceClient.withResponseTextWithheld (#2146)', () => {
+  let server: Server;
+  let baseUrl = '';
+  let replies: Array<{ status: number; body: string; headers?: Record<string, string> }> = [];
+  let seen = 0;
+  const quoting = (status: number): { status: number; body: string } =>
+    ({ status, body: JSON.stringify({ statusCode: status, message: `Cannot store ${SENTINEL}` }) });
+
+  beforeAll(async () => {
+    server = createServer((_request, response) => {
+      const reply = replies[Math.min(seen, replies.length - 1)]!;
+      seen += 1;
+      response.writeHead(reply.status, { 'content-type': 'application/json', ...reply.headers });
+      response.end(reply.body);
+    });
+    await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => { server.close(() => resolve()); });
+  });
+
+  beforeEach(() => {
+    seen = 0;
+    vi.clearAllMocks();
+    setRateLimit(600);
+    resetRateLimiter();
+  });
+
+  /** Everything the client logged, at any level, as text. */
+  const loggedText = (): string => JSON.stringify(
+    (['info', 'warn', 'error', 'debug', 'trace', 'fatal'] as const).flatMap((level) => vi.mocked(logger[level]).mock.calls),
+  );
+  const failure = (run: Promise<unknown>): Promise<Error & { statusCode?: number; retryAfterMs?: number }> =>
+    run.then(() => { throw new Error('The request was not refused'); }, (error: Error) => error);
+
+  it('is the same connection: destination, and itself when asked twice', () => {
+    const client = new ConfluenceClient(baseUrl, 'pat');
+    const withheld = client.withResponseTextWithheld();
+    expect(withheld).not.toBe(client);
+    expect(withheld.destinationId).toBe(client.destinationId);
+    expect(withheld.withResponseTextWithheld()).toBe(withheld);
+  });
+
+  it.each([
+    [400, 'Confluence refused the request; what it answered is not shown for this operation.'],
+    [409, 'Confluence refused the request; what it answered is not shown for this operation.'],
+    [500, 'Confluence could not process the request; what it answered is not shown for this operation.'],
+  ])('reports a %i by its status and class, for a write and for a read', async (status, sentence) => {
+    replies = [quoting(status)];
+    const client = new ConfluenceClient(baseUrl, 'pat').withResponseTextWithheld();
+
+    const written = await failure(client.updatePage('42', 'Runbook', `<p>${SENTINEL}</p>`, 4));
+    const read = await failure(client.getPage('42'));
+
+    for (const error of [written, read]) {
+      expect(error).toMatchObject({ name: 'ConfluenceError', statusCode: status, message: `Confluence API error: HTTP ${status}. ${sentence}` });
+    }
+    expect(vi.mocked(logger.error).mock.calls[0]).toEqual([
+      { statusCode: status, url: `${baseUrl}/rest/api/content/42`, responseClass: 'http_error' }, 'Confluence API error',
+    ]);
+    expect(loggedText()).not.toContain(SENTINEL);
+    // Neither is retried: one request each.
+    expect(seen).toBe(2);
+  });
+
+  it('reports a 2xx that is not JSON as malformed', async () => {
+    replies = [{ status: 200, body: `<html>Sign in ${SENTINEL}</html>` }];
+    const client = new ConfluenceClient(baseUrl, 'pat').withResponseTextWithheld();
+
+    const error = await failure(client.updatePage('42', 'Runbook', '<p>b</p>', 4));
+
+    expect(error).toMatchObject({
+      name: 'ConfluenceError', statusCode: 200,
+      message: 'Confluence API returned non-JSON response (HTTP 200); what it answered is not shown for this operation.',
+    });
+    expect(vi.mocked(logger.error).mock.calls).toEqual([[
+      { statusCode: 200, url: `${baseUrl}/rest/api/content/42`, responseClass: 'malformed' }, 'Confluence API returned non-JSON response',
+    ]]);
+    expect(loggedText()).not.toContain(SENTINEL);
+  });
+
+  it('retries a rate-limited write as before; the retry line holds the fixed sentence', async () => {
+    replies = [{ ...quoting(429), headers: { 'retry-after': '0' } }, { status: 200, body: JSON.stringify({ id: '42', version: { number: 5 } }) }];
+    const client = new ConfluenceClient(baseUrl, 'pat').withResponseTextWithheld();
+
+    await expect(client.updatePage('42', 'Runbook', '<p>b</p>', 4)).resolves.toMatchObject({ id: '42' });
+
+    expect(seen).toBe(2);
+    expect(vi.mocked(logger.warn).mock.calls).toEqual([[
+      expect.objectContaining({
+        attempt: 1,
+        error: 'Confluence API error: HTTP 429. Confluence refused the request; what it answered is not shown for this operation.',
+      }),
+      'Confluence API transient error, retrying',
+    ]]);
+    expect(loggedText()).not.toContain(SENTINEL);
+  });
+
+  it.each([
+    [401, 'Invalid or expired PAT'],
+    [403, 'Insufficient permissions'],
+    [404, 'Resource not found'],
+  ])('keeps the fixed message of a %i', async (status, message) => {
+    replies = [quoting(status)];
+    const client = new ConfluenceClient(baseUrl, 'pat');
+
+    const plain = await failure(client.getPage('42'));
+    const withheld = await failure(client.withResponseTextWithheld().getPage('42'));
+
+    expect(plain).toMatchObject({ statusCode: status, message });
+    expect(withheld).toMatchObject({ statusCode: status, message });
+  });
+
+  it('control: the connection it was made from keeps its diagnostics', async () => {
+    replies = [quoting(400)];
+    const client = new ConfluenceClient(baseUrl, 'pat');
+    client.withResponseTextWithheld();
+
+    const error = await failure(client.updatePage('42', 'Runbook', '<p>b</p>', 4));
+
+    expect(error).toMatchObject({ statusCode: 400, message: `Confluence API error: HTTP 400: Cannot store ${SENTINEL}` });
+    expect(vi.mocked(logger.error).mock.calls).toEqual([[
+      { statusCode: 400, url: `${baseUrl}/rest/api/content/42`, body: quoting(400).body }, 'Confluence API error',
+    ]]);
+  });
+});

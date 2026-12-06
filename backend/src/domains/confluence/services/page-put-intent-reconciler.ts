@@ -5,6 +5,7 @@ import {
   hasOnlyUncarriedTasks,
   htmlToConfluence,
   htmlToText,
+  SILENT_PARSER_CONSOLE,
 } from '../../../core/services/content-converter.js';
 import { materializeDrawioPreviews } from '../../../core/services/drawio-previews.js';
 import { invalidateCollabDocAfterBodyWrite } from '../../../core/services/collab-guard.js';
@@ -616,7 +617,7 @@ export async function publishConfluencePagePut(
       confluenceToHtml(observed.bodyStorage, publication.confluenceId, page.space_key ?? ''),
       publication.confluenceId,
     )).html;
-    bodyText = htmlToText(bodyHtml);
+    bodyText = htmlToText(bodyHtml, SILENT_PARSER_CONSOLE);
   } catch {
     throw new PageWriteError(
       409,
@@ -715,10 +716,13 @@ const refuseUnsupportedRestoreDerivation: PageWriteIntentPreflight = (intent) =>
 
 const reconcilePagePut: PageWriteIntentReconciler = async (dbClient, intent) => {
   const publication = publicationFromRecoveryIntent(intent);
-  const confluence = await getClientForUser(publication.actorId, dbClient);
-  if (!confluence) {
+  const actorClient = await getClientForUser(publication.actorId, dbClient);
+  if (!actorClient) {
     throw new PageWriteError(409, 'intent_actor_credentials_unavailable', 'The original writer credentials are unavailable for reconciliation');
   }
+  // #2146: the observations of a restore read the storage it sent, which can hold what it
+  // recovered from the evidence; their answers are reported by status and class only.
+  const confluence = publication.kind === 'page.version_restore' ? actorClient.withResponseTextWithheld() : actorClient;
   // #2146: a restore that recovered carriers read its evidence from one
   // destination. Before anything is observed, the writer's connection must
   // still lead there; otherwise another server's page would be compared with

@@ -214,7 +214,9 @@ async function currentRestoreClient(
       'Confluence credentials changed before the remote write',
     );
   }
-  return confluence;
+  // #2146: the PUT and its readback can be answered with what the restore recovered from the
+  // evidence. Every provider call through this client reports a status and class, never the answer.
+  return confluence.withResponseTextWithheld();
 }
 
 /** What a Confluence-mode restore sends and says about the carriers of its target (#2146). */
@@ -611,7 +613,8 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
     if (targetBody?.bodyHtml === null && targetSource === 'confluence' && ctx.source === 'confluence' && ctx.confluenceId) {
       const historyClient = await getClientForUser(userId);
       if (historyClient) {
-        await getHistoricalBody(ctx.id, ctx.confluenceId, targetVersion, historyClient);
+        // #2146: as for the PUT below, the answer of this read is not reported.
+        await getHistoricalBody(ctx.id, ctx.confluenceId, targetVersion, historyClient.withResponseTextWithheld());
       }
     }
 
