@@ -51,6 +51,7 @@ import {
   type BodyTextBackfillHooks,
   type BodyTextBackfillLimits,
   type BodyTextBackfillOptions,
+  type BodyTextBackfillPassOptions,
   type BodyTextBackfillState,
   type BodyTextBackfillSummary,
 } from './body-text-backfill.js';
@@ -78,6 +79,8 @@ import { recordConfluenceVersionObservation } from '../../domains/confluence/ser
 import { restoreVersion } from '../../domains/knowledge/services/version-tracker.js';
 import { buildKnowledgeTestApp } from '../../routes/knowledge/pages.test-helpers.js';
 import { searchRoutes } from '../../routes/knowledge/search.js';
+import authPlugin, { generateAccessToken } from '../plugins/auth.js';
+import { adminBodyTextBackfillRoutes } from '../../routes/foundation/admin-body-text-backfill.js';
 
 const dbAvailable = await isDbAvailable();
 const redisAvailable = dbAvailable && await isRedisAvailable();
@@ -3817,6 +3820,1137 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
     });
   });
 
+  // ─── 12. Resolution paths (#2116) ─────────────────────────────────────────
+
+  describe('12. resolution paths (#2116)', () => {
+    const MIB = 1024 * 1024;
+    const DAY = 24 * 3600_000;
+    const pair = preFix();
+    const PASS_URL = '/api/admin/body-text-backfill/pass';
+    const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const LOCK_STATE = 'SELECT 1 FROM admin_settings WHERE setting_key = $1 FOR UPDATE';
+    /** What a repair of the published text changes in the page row: the statement's column and what the triggers derive. */
+    const PUBLISHED_REPAIR = [
+      'body_text', 'content_revision', 'tsv', 'summary_ai_operation_id', 'summary_ai_attempt',
+      'quality_ai_operation_id', 'quality_ai_attempt',
+    ];
+
+    interface Decision { page_id: number; reason: string; pass: number; basis: unknown }
+    /** Every stored whole-page outcome with what it rests on. */
+    async function decisions(): Promise<Decision[]> {
+      return (await query<Decision>(
+        'SELECT page_id, reason, pass, basis FROM body_text_backfill_page_outcomes ORDER BY page_id',
+      )).rows;
+    }
+
+    /** The state row byte for byte (null: no row). */
+    async function stateRow(): Promise<{ setting_value: string; updated_at: string } | null> {
+      return (await query<{ setting_value: string; updated_at: string }>(
+        'SELECT setting_value, updated_at::text AS updated_at FROM admin_settings WHERE setting_key = $1',
+        [BODY_TEXT_BACKFILL_STATE_KEY],
+      )).rows[0] ?? null;
+    }
+
+    /** The real retention with `RETENTION_VERSIONS_MAX = count`; resolves with the version rows it deleted. */
+    async function retention(count: number): Promise<number | undefined> {
+      const previous = process.env.RETENTION_VERSIONS_MAX;
+      process.env.RETENTION_VERSIONS_MAX = String(count);
+      try {
+        return (await runRetentionCleanup()).page_versions;
+      } finally {
+        if (previous === undefined) delete process.env.RETENTION_VERSIONS_MAX;
+        else process.env.RETENTION_VERSIONS_MAX = previous;
+      }
+    }
+
+    /** Give every version of the page the age of its number: retention then ranks them by it. */
+    async function ageByVersion(pageId: number): Promise<void> {
+      await query(
+        `UPDATE page_versions
+            SET edited_at = TIMESTAMPTZ '2026-01-01' + version_number * interval '1 hour',
+                synced_at = TIMESTAMPTZ '2026-01-01' + version_number * interval '1 hour'
+          WHERE page_id = $1`,
+        [pageId],
+      );
+    }
+
+    async function versionNumbers(pageId: number): Promise<number[]> {
+      return (await query<{ version_number: number }>(
+        'SELECT version_number FROM page_versions WHERE page_id = $1 ORDER BY version_number', [pageId],
+      )).rows.map((row) => row.version_number);
+    }
+
+    /** The stored re-check time has come (controlled database clock). */
+    async function dayOver(): Promise<void> {
+      await patchState({ nextFullPassAfter: new Date((await dbNow()) - 1000).toISOString() });
+    }
+
+    /** Run `pass` and prove it wrote nothing of these pages: each page row and every version row is byte-identical. */
+    async function leftAsItIs(pageIds: number[], pass: () => Promise<BodyTextBackfillSummary>): Promise<BodyTextBackfillSummary> {
+      const rows = async () => Promise.all(pageIds.map(async (id) => ({ page: await pageRow(id), versions: await versionRows(id) })));
+      const before = await rows();
+      const summary = await pass();
+      expect(await rows()).toEqual(before);
+      return summary;
+    }
+
+    /**
+     * What an ordinary save does to the published column: new html and the
+     * text the current converter derives from it, as one versioned write.
+     * Never a statement of the job.
+     */
+    async function savePublished(pageId: number, html: string): Promise<void> {
+      await query(
+        'UPDATE pages SET body_html = $2, body_storage = $2, body_text = $3, version = version + 1 WHERE id = $1',
+        [pageId, html, htmlToText(html)],
+      );
+    }
+
+    /** The pass route on the real authentication plugin; `seam` supplies the options of the pass a request starts. */
+    async function passApp(
+      routes: typeof adminBodyTextBackfillRoutes, seam: () => BodyTextBackfillPassOptions,
+    ): Promise<FastifyInstance> {
+      const instance = Fastify({ logger: false });
+      await instance.register(sensible);
+      await instance.register(authPlugin);
+      await instance.register(routes, { prefix: '/api', passOptions: seam });
+      await instance.ready();
+      return instance;
+    }
+
+    let app: FastifyInstance;
+    let passOptions: BodyTextBackfillPassOptions = {};
+
+    beforeAll(async () => {
+      app = await passApp(adminBodyTextBackfillRoutes, () => passOptions);
+    });
+
+    afterAll(async () => {
+      await app.close();
+    });
+
+    beforeEach(() => {
+      passOptions = {};
+    });
+
+    // No pass a request started outlives its case.
+    afterEach(async () => {
+      await stopBodyTextBackfill();
+    });
+
+    async function adminToken(): Promise<string> {
+      return generateAccessToken({ sub: await insertUser('admin'), username: 'backfill-admin', role: 'admin' });
+    }
+
+    /** The metadata of every audit row of a pass request, oldest first. */
+    async function passAudit(): Promise<Record<string, unknown>[]> {
+      return (await query<{ metadata: Record<string, unknown> }>(
+        `SELECT metadata FROM audit_log
+          WHERE action = 'ADMIN_ACTION' AND resource_type = 'body_text_backfill' ORDER BY created_at, id`,
+      )).rows.map((row) => row.metadata);
+    }
+
+    /** The pass a request started in this backend has ended: the state is at rest and the invocation is over. */
+    async function passEnded(pass: number): Promise<void> {
+      await expect.poll(async () => {
+        const doc = await state();
+        return doc.pass === pass && doc.owner === null;
+      }, { timeout: 30_000, interval: 20 }).toBe(true);
+      await stopBodyTextBackfill();
+      armBodyTextBackfill();
+    }
+
+    // ─── T3.1: page_too_large and retention ─────────────────────────────────
+
+    describe('T3.1 page_too_large and retention (R5-3; limits scaled, real runRetentionCleanup)', () => {
+      /** `count` affected history copies, each with its own text of 19 corrected bytes. */
+      async function affectedVersions(pageId: number, count: number): Promise<string[]> {
+        const ids: string[] = [];
+        for (let version = 1; version <= count; version += 1) {
+          ids.push(await insertVersion(pageId, { version, ...preFix(`w${version}`) }));
+        }
+        await ageByVersion(pageId);
+        return ids;
+      }
+      const BYTES = Buffer.byteLength(preFix('w1').fixed);
+
+      it('(a) an eligible set that retention does not reduce enough: the copies kept at the count in force are still over the byte limit → the next pass refuses the page again as page_too_large, the row carries the new pass, the state is waiting with the re-check a day later, and nothing of the page is written', async () => {
+        const limits = { maxCorrectedBytes: 30 };
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        await affectedVersions(pageId, 4);
+        const size = { kind: 'size', affectedCopies: 2, correctedBytes: 2 * BYTES };
+        const first = await leftAsItIs([pageId], () => run({ limits }));
+        expect(first.outcome).toBe('waiting');
+        expect(counts(first)).toMatchObject({ page_too_large: 1 });
+        expect(await decisions()).toEqual([{ page_id: pageId, reason: 'page_too_large', pass: 1, basis: size }]);
+
+        // Retention keeps the newest three: three eligible copies, 57 bytes of corrected text, the limit is 30.
+        expect(await retention(3)).toBe(1);
+        expect(await versionNumbers(pageId)).toEqual([2, 3, 4]);
+        await dayOver();
+        const second = await leftAsItIs([pageId], () => run({ limits }));
+        expect(second.outcome).toBe('waiting');
+        expect(counts(second)).toMatchObject({ page_too_large: 1 });
+        expect(counts(second).repaired ?? 0).toBe(0);
+        expect(await decisions()).toEqual([{ page_id: pageId, reason: 'page_too_large', pass: 2, basis: size }]);
+        const doc = await state();
+        expect(doc).toMatchObject({ status: 'waiting', pass: 2, tooLarge: 1 });
+        expect(Date.parse(doc.nextFullPassAfter!)).toBe(Date.parse(doc.passStartedAt!) + DAY);
+        expect(await versionNumbers(pageId)).toEqual([2, 3, 4]);
+      });
+
+      it('(b) made eligible by retention: over the byte limit before, inside it after → the next pass repairs every remaining copy in one transaction and deletes the row; done', async () => {
+        const limits = { maxCorrectedBytes: 60 };
+        const pageId = await insertPage({ html: pair.html, text: pair.text });
+        const ids = await affectedVersions(pageId, 3);
+        const first = await leftAsItIs([pageId], () => run({ limits }));
+        expect(counts(first)).toMatchObject({ page_too_large: 1 });
+        expect(await decisions()).toEqual([{
+          page_id: pageId, reason: 'page_too_large', pass: 1,
+          basis: { kind: 'size', affectedCopies: 4, correctedBytes: 4 * BYTES },
+        }]);
+
+        expect(await retention(2)).toBe(1);
+        expect(await versionNumbers(pageId)).toEqual([2, 3]);
+        const before = { page: await pageRow(pageId), versions: await versionRows(pageId) };
+        const texts = async () => [
+          (await pageRow(pageId)).body_text, ...(await versionRows(pageId)).map((row) => row.body_text),
+        ];
+        const old = await texts();
+        // Another session sees no corrected copy until the one closing transaction commits, then all of them.
+        const closes: unknown[][] = [];
+        await dayOver();
+        const second = await run({
+          limits,
+          hooks: { beforeCommit: async (step, ownerId) => { if (step === 'close' && ownerId === pageId) closes.push(await texts()); } },
+        });
+        expect(closes).toEqual([old]);
+        expect(second.outcome).toBe('done');
+        expect(counts(second)).toMatchObject({ repaired: 3 });
+        expect(counts(second).page_too_large ?? 0).toBe(0);
+        const after = { page: await pageRow(pageId), versions: await versionRows(pageId) };
+        expect(after.page.body_text).toBe(pair.fixed);
+        expectUnchangedExcept(before.page, after.page, PUBLISHED_REPAIR);
+        expect(after.versions.map((row) => [row.id, row.body_text]).sort()).toEqual([
+          [ids[1], preFix('w2').fixed], [ids[2], preFix('w3').fixed],
+        ].sort());
+        after.versions.forEach((row, index) => expectUnchangedExcept(before.versions[index]!, row, ['body_text']));
+        expect(await decisions()).toEqual([]);
+        expect(await state()).toMatchObject({ status: 'done', pass: 2, tooLarge: 0 });
+      });
+
+      it('(c) a link is not counted (differential): of two pages with the same versions, over the copy limit if all were counted, the one whose linked versions leave the unlinked ones inside the limit is repaired in the same pass that refuses the other; its linked versions are counted baseline_referenced and unchanged; after retention at count 1 the linked rows are still stored and one unlinked copy is eligible', async () => {
+        const limits = { maxAffectedCopies: 2 };
+        const actor = await insertUser();
+        const counted = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        await affectedVersions(counted, 4);
+        const linked = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const ids = await affectedVersions(linked, 4);
+        await insertBaseline(linked, actor, ids[0]!);
+        await insertBaseline(linked, actor, ids[1]!);
+        const linkedRows = [await versionRow(ids[0]!), await versionRow(ids[1]!)];
+        const linkedPage = await pageRow(linked);
+
+        const first = await leftAsItIs([counted], () => run({ limits }));
+        expect(first.outcome).toBe('waiting');
+        // `owners` counts the pages a pass closed: the refused page is counted as page_too_large alone.
+        expect(counts(first)).toMatchObject({ page_too_large: 1, repaired: 2, baseline_referenced: 2, owners: 1 });
+        expect(await decisions()).toEqual([{
+          page_id: counted, reason: 'page_too_large', pass: 1,
+          basis: { kind: 'size', affectedCopies: 3, correctedBytes: 3 * BYTES },
+        }]);
+        expect(await pageRow(linked)).toEqual(linkedPage);
+        expect([await versionRow(ids[0]!), await versionRow(ids[1]!)]).toEqual(linkedRows);
+        expect((await versionRow(ids[2]!))!.body_text).toBe(preFix('w3').fixed);
+        expect((await versionRow(ids[3]!))!.body_text).toBe(preFix('w4').fixed);
+
+        // Count 1 (E21): every version but the newest is ranked out; the linked ones are spared and stay stored.
+        expect(await retention(1)).toBe(4);
+        expect(await versionNumbers(counted)).toEqual([4]);
+        expect(await versionNumbers(linked)).toEqual([1, 2, 4]);
+        expect([await versionRow(ids[0]!), await versionRow(ids[1]!)]).toEqual(linkedRows);
+        await dayOver();
+        const second = await leftAsItIs([linked], () => run({ limits }));
+        expect(second.outcome).toBe('done');
+        // One eligible copy on each page: the refused page's is repaired, the other's is current already.
+        expect(counts(second)).toMatchObject({ repaired: 1, current: 1, baseline_referenced: 2, owners: 2 });
+        expect(counts(second).page_too_large ?? 0).toBe(0);
+        expect(await decisions()).toEqual([]);
+      });
+
+      it('(c) a linked version that holds the text of an affected copy: the page is inside the limit without it and is paired_exempt with witnessKind baseline_snapshot, which does not keep the state from done; where the linked versions are the newest, retention at their count deletes every unlinked version (E21)', async () => {
+        const limits = { maxAffectedCopies: 3 };
+        const actor = await insertUser();
+        // Published and two versions are affected; a fourth copy, linked, holds the published text.
+        const pageId = await insertPage({ html: pair.html, text: pair.text });
+        const witness = await insertVersion(pageId, { version: 1, html: pair.html, text: pair.text });
+        await insertVersion(pageId, { version: 2, ...preFix('w2') });
+        await insertVersion(pageId, { version: 3, ...preFix('w3') });
+        await insertBaseline(pageId, actor, witness);
+        await ageByVersion(pageId);
+        // Two old unlinked versions under three newer linked ones.
+        const newestLinked = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        await insertVersion(newestLinked, { version: 1, ...preFix('w1') });
+        await insertVersion(newestLinked, { version: 2, ...preFix('w2') });
+        for (const version of [3, 4, 5]) {
+          await insertBaseline(newestLinked, actor, await insertVersion(newestLinked, { version, ...preFix(`w${version}`) }));
+        }
+        await ageByVersion(newestLinked);
+
+        expect(await retention(3)).toBe(2);
+        expect(await versionNumbers(pageId)).toEqual([1, 2, 3]);
+        expect(await versionNumbers(newestLinked)).toEqual([3, 4, 5]);
+
+        const summary = await leftAsItIs([pageId, newestLinked], () => run({ limits }));
+        expect(summary.outcome).toBe('done');
+        expect(counts(summary)).toMatchObject({ paired_exempt: 3, baseline_referenced: 4, owners: 2 });
+        expect(counts(summary).page_too_large ?? 0).toBe(0);
+        expect(counts(summary).repaired ?? 0).toBe(0);
+        expect(await decisions()).toEqual([{
+          page_id: pageId, reason: 'paired_exempt', pass: 1,
+          basis: { kind: 'witness', witness, witnessKind: 'baseline_snapshot', member: 'published' },
+        }]);
+        expect(await state()).toMatchObject({ status: 'done', tooLarge: 0 });
+      });
+    });
+
+    // ─── T3.2: over the copy limit ──────────────────────────────────────────
+
+    describe('T3.2 over the copy limit → real retention → repaired', () => {
+      const limits = { maxAffectedCopies: 2 };
+
+      /** A page refused for three affected history copies, then reduced to two by the real retention. */
+      async function refusedThenReduced(): Promise<{ pageId: number; stored: string }> {
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        for (const version of [1, 2, 3]) await insertVersion(pageId, { version, ...preFix(`w${version}`) });
+        await ageByVersion(pageId);
+        const first = await leftAsItIs([pageId], () => run({ limits }));
+        expect(first.outcome).toBe('waiting');
+        expect(await decisions()).toEqual([{
+          page_id: pageId, reason: 'page_too_large', pass: 1, basis: { kind: 'size', affectedCopies: 3, correctedBytes: 57 },
+        }]);
+        const doc = await state();
+        expect(Date.parse(doc.nextFullPassAfter!)).toBe(Date.parse(doc.passStartedAt!) + DAY);
+        expect(await retention(2)).toBe(1);
+        expect(await versionNumbers(pageId)).toEqual([2, 3]);
+        return { pageId, stored: doc.nextFullPassAfter! };
+      }
+
+      async function expectRepaired(pageId: number): Promise<void> {
+        expect((await versionRows(pageId)).map((row) => row.body_text).sort())
+          .toEqual([preFix('w2').fixed, preFix('w3').fixed].sort());
+        expect(await decisions()).toEqual([]);
+      }
+
+      it("by the job's own pass: a tick before the day is over does nothing, the first tick after it repairs the page whole", async () => {
+        const { pageId } = await refusedThenReduced();
+        const resting = await stateRow();
+        const early = await leftAsItIs([pageId], () => run({ limits }));
+        expect(early).toMatchObject({ outcome: 'waiting', counts: {} });
+        expect(await stateRow()).toEqual(resting);
+        expect(await decisions()).toHaveLength(1);
+
+        await dayOver();
+        const daily = await run({ limits });
+        expect(daily.outcome).toBe('done');
+        expect(counts(daily)).toMatchObject({ repaired: 2 });
+        await expectRepaired(pageId);
+        expect(await state()).toMatchObject({ status: 'done', pass: 2, tooLarge: 0 });
+      });
+
+      it('by a requested pass before the day is over (POST …/pass): 202 with the pass number, the page is repaired whole and the stored re-check is kept', async () => {
+        const { pageId, stored } = await refusedThenReduced();
+        passOptions = { limits };
+        const response = await app.inject({
+          method: 'POST', url: PASS_URL, headers: { authorization: `Bearer ${await adminToken()}` },
+        });
+        expect(response.statusCode).toBe(202);
+        expect(response.json()).toEqual({ started: true, pass: 2 });
+        await passEnded(2);
+        await expectRepaired(pageId);
+        // The re-check the refused page stood for is still owed and earlier than this pass's own.
+        expect(await state()).toMatchObject({ status: 'done', pass: 2, tooLarge: 0, nextFullPassAfter: stored });
+        expect(await passAudit()).toEqual([{
+          action: 'request_body_text_backfill_pass', requestId: expect.stringMatching(UUID), result: 'started', pass: 2,
+        }]);
+      });
+    });
+
+    // ─── T3.3 – T3.8: one remedy per reason ─────────────────────────────────
+
+    it('T3.3 paired_exempt, baseline-linked witness: the baseline cannot be deleted, a newer baseline and retention change nothing and the page stays as it is; an ordinary write then makes the published text current while the linked snapshot keeps its text', async () => {
+      const actor = await insertUser();
+      const pageId = await insertPage({ html: pair.html, text: pair.text });
+      const old = await insertVersion(pageId, { version: 1, html: '<p>old</p>', text: 'old' });
+      const snapshot = await insertVersion(pageId, { version: 3, html: pair.html, text: pair.text });
+      const baselineId = await insertBaseline(pageId, actor, snapshot);
+      const decision = {
+        page_id: pageId, reason: 'paired_exempt',
+        basis: { kind: 'witness', witness: snapshot, witnessKind: 'baseline_snapshot', member: 'published' },
+      };
+      const first = await leftAsItIs([pageId], () => run());
+      expect(first.outcome).toBe('done');
+      expect(counts(first)).toMatchObject({ paired_exempt: 1, baseline_referenced: 1 });
+      expect(await decisions()).toEqual([{ ...decision, pass: 1 }]);
+
+      await expect(query('DELETE FROM page_baselines WHERE id = $1', [baselineId])).rejects.toThrow(/cannot be deleted/);
+      // A newer published baseline of the page, linking another snapshot: the first link stays.
+      const newer = await insertVersion(pageId, { version: 4, html: '<p>newer</p>', text: 'newer' });
+      await insertBaseline(pageId, actor, newer);
+      // Retention down to one version removes the unlinked old row and spares both linked ones.
+      await ageByVersion(pageId);
+      const linked = await versionRow(snapshot);
+      expect(await retention(1)).toBe(1);
+      expect(await versionRow(old)).toBeUndefined();
+      expect(await versionNumbers(pageId)).toEqual([3, 4]);
+      const second = await leftAsItIs([pageId], () => run({ restart: true }));
+      expect(second.outcome).toBe('done');
+      expect(counts(second)).toMatchObject({ paired_exempt: 1, baseline_referenced: 2 });
+      expect(await decisions()).toEqual([{ ...decision, pass: 2 }]);
+      expect((await pageRow(pageId)).body_text).toBe(pair.text);
+
+      // The remedy for search: an ordinary save. The job writes nothing of the page afterwards either.
+      const edited = `${pair.html}<p>edited</p>`;
+      await savePublished(pageId, edited);
+      const third = await leftAsItIs([pageId], () => run({ restart: true }));
+      expect(third.outcome).toBe('done');
+      expect(counts(third)).toMatchObject({ current: 1, baseline_referenced: 2 });
+      expect(counts(third).paired_exempt ?? 0).toBe(0);
+      expect(await decisions()).toEqual([]);
+      expect((await pageRow(pageId)).body_text).toBe(htmlToText(edited));
+      expect(await versionRow(snapshot)).toEqual(linked);
+      expect(linked!.body_text).toBe(pair.text);
+    });
+
+    it('T3.4 paired_exempt, text-only witness: once the real retention removes that row, the next pass repairs the page', async () => {
+      const pageId = await insertPage({ html: pair.html, text: pair.text });
+      const textOnly = await insertVersion(pageId, { source: 'confluence', version: 3, html: null, text: pair.text });
+      const keep = await insertVersion(pageId, { version: 5, html: '<p>newer</p>', text: 'newer' });
+      await ageByVersion(pageId);
+      const first = await leftAsItIs([pageId], () => run());
+      expect(first.outcome).toBe('done');
+      expect(counts(first)).toMatchObject({ paired_exempt: 1 });
+      expect(await decisions()).toEqual([{
+        page_id: pageId, reason: 'paired_exempt', pass: 1,
+        basis: { kind: 'witness', witness: textOnly, witnessKind: 'text_only_snapshot', member: 'published' },
+      }]);
+
+      expect(await retention(1)).toBe(1);
+      expect(await versionRow(textOnly)).toBeUndefined();
+      const before = { page: await pageRow(pageId), kept: await versionRow(keep) };
+      const second = await run({ restart: true });
+      expect(second.outcome).toBe('done');
+      expect(counts(second)).toMatchObject({ repaired: 1 });
+      const after = await pageRow(pageId);
+      expect(after.body_text).toBe(pair.fixed);
+      expectUnchangedExcept(before.page, after, PUBLISHED_REPAIR);
+      expect(await versionRow(keep)).toEqual(before.kept);
+      expect(await decisions()).toEqual([]);
+    });
+
+    it("T3.5 paired_exempt, a frozen page's own text: after the real thaw the page is still exempt, now under the freeze's own linked snapshot", async () => {
+      const admin = await freezingAdmin();
+      const pageId = await insertPage({ html: pair.html, text: pair.text, createdBy: admin });
+      const history = await insertVersion(pageId, { version: 3, html: pair.html, text: pair.text });
+      const frozen = await realFreeze(pageId, admin);
+      const first = await leftAsItIs([pageId], () => run());
+      expect(first.outcome).toBe('done');
+      expect(counts(first)).toMatchObject({ frozen: 1, paired_exempt: 1, baseline_referenced: 1 });
+      expect(await decisions()).toEqual([{
+        page_id: pageId, reason: 'paired_exempt', pass: 1,
+        basis: { kind: 'witness', witness: 'published', witnessKind: 'frozen_page_text', member: history },
+      }]);
+
+      await realThaw(pageId, admin, frozen);
+      const freezeSnapshot = (await query<{ id: string }>(
+        'SELECT version_snapshot_id::text AS id FROM page_baselines WHERE id = $1', [frozen.baselineId],
+      )).rows[0]!.id;
+      expect(freezeSnapshot).not.toBe(history);
+      const second = await leftAsItIs([pageId], () => run({ restart: true }));
+      expect(second.outcome).toBe('done');
+      expect(counts(second)).toMatchObject({ paired_exempt: 2, baseline_referenced: 1 });
+      expect(counts(second).repaired ?? 0).toBe(0);
+      expect(await decisions()).toEqual([{
+        page_id: pageId, reason: 'paired_exempt', pass: 2,
+        basis: { kind: 'witness', witness: freezeSnapshot, witnessKind: 'baseline_snapshot', member: expect.any(String) },
+      }]);
+      expect((await pageRow(pageId)).body_text).toBe(pair.text);
+      expect((await versionRow(history))!.body_text).toBe(pair.text);
+    });
+
+    it('T3.7 unindexable: after an ordinary edit that makes the published text fit, the next pass repairs the rest of the page', async () => {
+      // Old text: 90,000 tags (no lexemes). Corrected: 90,000 words, beyond the 1 MB tsvector limit.
+      const terms = Array.from({ length: 90_000 }, (_, index) => `w${index.toString(36)}xxxxxxxx`);
+      const huge = {
+        html: `<p>${terms.map((term) => `&amp;lt;${term}&amp;gt;`).join(' ')}</p>`,
+        text: terms.map((term) => `<${term}>`).join(' '),
+      };
+      const draft = preFix('em', 'Draft');
+      const history = preFix('code', 'Old');
+      const pageId = await insertPage({ html: huge.html, text: huge.text, draftHtml: draft.html, draftText: draft.text });
+      const versionId = await insertVersion(pageId, { version: 1, html: history.html, text: history.text });
+      const first = await leftAsItIs([pageId], () => run());
+      expect(first.outcome).toBe('done');
+      expect(counts(first)).toMatchObject({ unindexable: 3 });
+      expect(await decisions()).toEqual([{ page_id: pageId, reason: 'unindexable', pass: 1, basis: { kind: 'published_text' } }]);
+
+      await savePublished(pageId, '<p>short now</p>');
+      const before = { page: await pageRow(pageId), version: await versionRow(versionId) };
+      const second = await run({ restart: true });
+      expect(second.outcome).toBe('done');
+      expect(counts(second)).toMatchObject({ repaired: 2 });
+      expect(counts(second).unindexable ?? 0).toBe(0);
+      const after = { page: await pageRow(pageId), version: await versionRow(versionId) };
+      expect(after.page).toMatchObject({ body_text: 'short now', draft_body_text: draft.fixed });
+      expect(after.version!.body_text).toBe(history.fixed);
+      expectUnchangedExcept(before.page, after.page, [
+        'draft_body_text', 'content_revision', 'summary_ai_operation_id', 'summary_ai_attempt',
+        'quality_ai_operation_id', 'quality_ai_attempt',
+      ]);
+      expectUnchangedExcept(before.version!, after.version!, ['body_text']);
+      expect(await decisions()).toEqual([]);
+    });
+
+    it('T3.8 oversized (a single copy): counted, not listed and never loaded while the other copies are repaired; an ordinary write of that column replaces it and the page is then current', async () => {
+      const limits = { ceilingBytes: 4096 };
+      const big = `<p>&amp;lt;br&amp;gt; ${'z'.repeat(6000)}</p>`;
+      const pageId = await insertPage({ html: big, text: `<br> ${'z'.repeat(6000)}` });
+      const versionId = await insertVersion(pageId, { version: 1, html: pair.html, text: pair.text });
+      const page = await pageRow(pageId);
+      const first = await run({ limits });
+      expect(first.outcome).toBe('done');
+      expect(counts(first)).toMatchObject({ oversized: 1, repaired: 1 });
+      expect(await pageRow(pageId)).toEqual(page);
+      expect((await versionRow(versionId))!.body_text).toBe(pair.fixed);
+      expect(await decisions()).toEqual([]);
+      // Left alone it stays: the next pass counts it again.
+      expect(counts(await leftAsItIs([pageId], () => run({ restart: true, limits })))).toMatchObject({ oversized: 1, current: 1 });
+
+      const edited = '<p>short &amp;lt;br&amp;gt;</p>';
+      await savePublished(pageId, edited);
+      const third = await leftAsItIs([pageId], () => run({ restart: true, limits }));
+      expect(third.outcome).toBe('done');
+      expect(counts(third)).toMatchObject({ current: 2 });
+      expect(counts(third).oversized ?? 0).toBe(0);
+      expect((await pageRow(pageId)).body_text).toBe('short &lt;br&gt;');
+    });
+
+    it('T3.8 unevaluable (a single copy): counted in every pass, never listed and never written; the state still reaches done', async () => {
+      const copy = randomUUID();
+      // The parser answers this one pair `unevaluable` in place of its real outcome.
+      const entry = interceptingEntry(`
+        outgoing = (message) => (message.type !== 'result' ? message : {
+          ...message,
+          results: message.results.map((result: any) => (
+            result.key === 'v:${copy}' ? { key: result.key, outcome: 'unevaluable' } : result)),
+        });
+      `);
+      const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+      await insertVersion(pageId, { id: copy, version: 1, html: '<p>A &amp; B</p>', text: 'A & B' });
+      const repaired = await insertVersion(pageId, { version: 2, html: pair.html, text: pair.text });
+      const first = await run({ parserEntry: entry.url });
+      expect(first.outcome).toBe('done');
+      expect(counts(first)).toMatchObject({ unevaluable: 1, repaired: 1 });
+      expect((await versionRow(repaired))!.body_text).toBe(pair.fixed);
+      const second = await leftAsItIs([pageId], () => run({ restart: true, parserEntry: entry.url }));
+      expect(second.outcome).toBe('done');
+      expect(counts(second)).toMatchObject({ unevaluable: 1, current: 1 });
+      expect((await versionRow(copy))!.body_text).toBe('A & B');
+      expect(await decisions()).toEqual([]);
+      expect(await state()).toMatchObject({ status: 'done', pass: 2, totals: { unevaluable: 2 } });
+    }, 60_000);
+
+    it('T3.8 paired_exempt, the witness is another copy (a diverged draft: its stored text is neither derivation of its html): an ordinary write of that column ends the exemption and the next pass repairs the page', async () => {
+      const draftHtml = '<p>Use &amp;lt;br&amp;gt; here, rewritten</p>';
+      const pageId = await insertPage({ html: pair.html, text: pair.text, draftHtml, draftText: pair.text });
+      const first = await leftAsItIs([pageId], () => run());
+      expect(first.outcome).toBe('done');
+      expect(counts(first)).toMatchObject({ paired_exempt: 1, diverged: 1 });
+      expect(await decisions()).toEqual([{
+        page_id: pageId, reason: 'paired_exempt', pass: 1,
+        basis: { kind: 'witness', witness: 'draft', witnessKind: 'other_copy', member: 'published' },
+      }]);
+
+      // What an ordinary draft save does: the draft's text follows its html again.
+      await query('UPDATE pages SET draft_body_text = $2 WHERE id = $1', [pageId, htmlToText(draftHtml)]);
+      const before = await pageRow(pageId);
+      const second = await run({ restart: true });
+      expect(second.outcome).toBe('done');
+      expect(counts(second)).toMatchObject({ repaired: 1, current: 1 });
+      const after = await pageRow(pageId);
+      expect(after.body_text).toBe(pair.fixed);
+      expectUnchangedExcept(before, after, PUBLISHED_REPAIR);
+      expect(await decisions()).toEqual([]);
+    });
+
+    // ─── T3.10: request a pass ──────────────────────────────────────────────
+
+    describe.each([
+      { mode: 'USE_BULLMQ true (ticks through processBodyTextBackfillJob)', bullmq: true },
+      { mode: 'USE_BULLMQ false (ticks through the legacy timer)', bullmq: false },
+    ])('T3.10 request a pass — $mode', ({ bullmq }) => {
+      /** One backend process: its job module and the fields of every terminal line it has logged in this case. */
+      interface Backend {
+        job: Pick<typeof JobModule,
+          'processBodyTextBackfillJob' | 'startBodyTextBackfillWorker' | 'stopBodyTextBackfillWorker'
+          | 'stopBodyTextBackfill' | 'armBodyTextBackfill' | 'runBodyTextBackfill'>;
+        terminal: Record<string, unknown>[];
+      }
+      interface OtherBackend extends Backend {
+        app: FastifyInstance;
+        passOptions: BodyTextBackfillPassOptions;
+        close(): Promise<void>;
+      }
+      interface Answer { status: number; body: unknown }
+
+      function terminalLines(log: typeof logger): Record<string, unknown>[] {
+        const lines: Record<string, unknown>[] = [];
+        for (const level of ['info', 'warn', 'error'] as const) {
+          vi.spyOn(log, level).mockImplementation(((fields: Record<string, unknown>, message?: string) => {
+            if (fields?.job === 'body_text_backfill' && message === 'body_text backfill run finished') lines.push(fields);
+          }) as never);
+        }
+        return lines;
+      }
+
+      /** A second replica: fresh module instances with their own process state, pool, log and pass route. */
+      async function otherBackend(): Promise<OtherBackend> {
+        vi.resetModules();
+        const job = await import('./body-text-backfill.js');
+        const postgres = await import('../db/postgres.js');
+        const log = await import('../utils/logger.js');
+        const routes = await import('../../routes/foundation/admin-body-text-backfill.js');
+        vi.resetModules();
+        // Its pool exists before a case reroutes this backend's connections.
+        await postgres.query('SELECT 1');
+        const backend: OtherBackend = {
+          job, terminal: terminalLines(log.logger), passOptions: {},
+          app: await passApp(routes.adminBodyTextBackfillRoutes, () => backend.passOptions),
+          close: async () => {
+            await backend.app.close();
+            await job.stopBodyTextBackfill();
+            await postgres.closePool();
+          },
+        };
+        return backend;
+      }
+
+      let main: Backend;
+      let token = '';
+      let answers: string[] = [];
+      let previousMode: string | undefined;
+      /** Barriers of the case in work; its teardown opens them, so a failed case leaves no run waiting at one. */
+      const gates: { release: () => void }[] = [];
+      function gate<A extends unknown[]>() {
+        const held = pause<A>();
+        gates.push(held);
+        return held;
+      }
+      /** A promise a case awaits later: if the case fails first, its rejection is not left unhandled. */
+      function later<T>(promise: Promise<T>): Promise<T> {
+        promise.catch(() => undefined);
+        return promise;
+      }
+
+      beforeEach(async () => {
+        previousMode = process.env.USE_BULLMQ;
+        process.env.USE_BULLMQ = String(bullmq);
+        main = {
+          job: {
+            processBodyTextBackfillJob, startBodyTextBackfillWorker, stopBodyTextBackfillWorker,
+            stopBodyTextBackfill, armBodyTextBackfill, runBodyTextBackfill,
+          },
+          terminal: terminalLines(logger),
+        };
+        token = await adminToken();
+        answers = [];
+      });
+
+      afterEach(async () => {
+        for (const held of gates.splice(0)) held.release();
+        if (previousMode === undefined) delete process.env.USE_BULLMQ;
+        else process.env.USE_BULLMQ = previousMode;
+        // No answer and no audit row says that a pass is running.
+        expect(answers.join('\n') + JSON.stringify(await passAudit())).not.toContain('pass_running');
+      });
+
+      async function request(target: FastifyInstance = app, bearer: string | null = token): Promise<Answer> {
+        const response = await target.inject({
+          method: 'POST', url: PASS_URL, headers: bearer === null ? {} : { authorization: `Bearer ${bearer}` },
+        });
+        answers.push(response.body);
+        return { status: response.statusCode, body: response.json() };
+      }
+      const started = (pass: number): Answer => ({ status: 202, body: { started: true, pass } });
+      const notStarted = (status: 409 | 503, reason: string): Answer => ({ status, body: { code: 'pass_not_started', reason } });
+      const unknown = (reason: string): Answer => ({ status: 503, body: { code: 'pass_unknown', reason } });
+      const audited = (fields: Record<string, unknown>, action = 'request_body_text_backfill_pass') =>
+        ({ action, requestId: expect.stringMatching(UUID), ...fields });
+
+      /**
+       * One hourly tick of `backend` through the queue mode's entry point (on:
+       * the processor BullMQ calls; off: the legacy timer); resolves once the
+       * invocation has ended with `outcome`.
+       */
+      async function tick(
+        backend: Backend, outcome: BodyTextBackfillSummary['outcome'], options: BodyTextBackfillOptions = {},
+      ): Promise<void> {
+        const before = backend.terminal.length;
+        if (bullmq) {
+          await backend.job.processBodyTextBackfillJob({}, options);
+        } else {
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+          try {
+            backend.job.startBodyTextBackfillWorker(3_600_000, 1_000, options);
+            vi.advanceTimersByTime(1_000);
+            backend.job.stopBodyTextBackfillWorker();
+          } finally {
+            vi.useRealTimers();
+          }
+        }
+        await expect.poll(() => backend.terminal.slice(before).map((line) => line.outcome), { timeout: 60_000, interval: 20 })
+          .toContain(outcome);
+        if (!bullmq) {
+          // The run has logged its terminal line; the stop waits for what is left of the invocation.
+          await backend.job.stopBodyTextBackfill();
+          backend.job.armBodyTextBackfill();
+        }
+      }
+
+      /** The scaled lease of the stored state has run out on the database clock. */
+      async function leaseOver(leaseMs: number): Promise<void> {
+        await expect.poll(async () => (await query<{ over: boolean }>(
+          `SELECT NOW() - updated_at > $2 * interval '1 millisecond' AS over FROM admin_settings WHERE setting_key = $1`,
+          [BODY_TEXT_BACKFILL_STATE_KEY, leaseMs],
+        )).rows[0]!.over, { timeout: 15_000, interval: 50 }).toBe(true);
+      }
+
+      const atClaimCommit = (hook: () => Promise<void> | void): BodyTextBackfillHooks => ({
+        beforeCommit: async (step) => { if (step === 'claim') await hook(); },
+      });
+
+      it('401 without a token and 403 for a non-admin: nothing is claimed and no request is audited', async () => {
+        expect((await request(app, null)).status).toBe(401);
+        const member = await generateAccessToken({ sub: await insertUser(), username: 'backfill-user', role: 'user' });
+        expect((await request(app, member)).status).toBe(403);
+        expect(await stateRow()).toBeNull();
+        expect(await passAudit()).toEqual([]);
+      });
+
+      it('202 with the pass number from done, from waiting and from an unfinished (idle) pass, and that pass runs; a request after a pass has ended starts the next one', async () => {
+        const pageId = await insertPage();
+        const breakAgain = () => query('UPDATE pages SET body_text = $2 WHERE id = $1', [pageId, pair.text]);
+        await tick(main, 'done');
+        expect(await state()).toMatchObject({ status: 'done', pass: 1 });
+
+        // From done: the requested pass repairs what has become wrong since.
+        await breakAgain();
+        expect(await request()).toEqual(started(2));
+        await passEnded(2);
+        expect((await pageRow(pageId)).body_text).toBe(pair.fixed);
+        expect(await state()).toMatchObject({ status: 'done', pass: 2 });
+
+        // After it has ended: the next pass; this one refuses the page, so the state rests on waiting.
+        await breakAgain();
+        passOptions = { limits: { maxAffectedCopies: 0 } };
+        expect(await request()).toEqual(started(3));
+        await passEnded(3);
+        expect(await state()).toMatchObject({ status: 'waiting', pass: 3, tooLarge: 1 });
+
+        // From waiting.
+        passOptions = {};
+        expect(await request()).toEqual(started(4));
+        await passEnded(4);
+        expect((await pageRow(pageId)).body_text).toBe(pair.fixed);
+        expect(await state()).toMatchObject({ status: 'done', pass: 4, tooLarge: 0 });
+
+        // From idle: a pass stopped in its scan is not resumed, a fresh one starts.
+        await breakAgain();
+        expect((await run({ restart: true, hooks: { atOpen: () => { void stopBodyTextBackfill(); } } })).outcome).toBe('interrupted');
+        armBodyTextBackfill();
+        expect(await state()).toMatchObject({ status: 'idle', phase: 'scan', pass: 5 });
+        expect(await request()).toEqual(started(6));
+        await passEnded(6);
+        expect((await pageRow(pageId)).body_text).toBe(pair.fixed);
+        expect(await state()).toMatchObject({ status: 'done', pass: 6 });
+
+        expect(await passAudit()).toEqual([2, 3, 4, 6].map((pass) => audited({ result: 'started', pass })));
+      });
+
+      it('this process already inside a run (a tick held by a hook) → 409 pass_not_started / local_run_active at once, no statement of the job sent; 202 once the tick has ended', async () => {
+        await insertPage();
+        const held = gate<[number]>();
+        const ticking = later(tick(main, 'done', { hooks: { atOpen: held.hook } }));
+        await held.reached;
+        const before = await stateRow();
+        // Every statement any connection of this process sends while the request is answered.
+        const statements: string[] = [];
+        const send = pg.Client.prototype.query;
+        const spy = vi.spyOn(pg.Client.prototype, 'query').mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+          const config = (typeof args[0] === 'string' ? { text: args[0], values: args[1] } : args[0]) as { text?: string; values?: unknown };
+          statements.push(`${config.text} ${JSON.stringify(Array.isArray(config.values) ? config.values : [])}`);
+          return Reflect.apply(send, this, args) as never;
+        });
+        const answer = await request();
+        spy.mockRestore();
+        expect(answer).toEqual(notStarted(409, 'local_run_active'));
+        // Authentication and the audit row are the request's only statements: no transaction, nothing about the state.
+        expect(statements.length).toBeGreaterThan(0);
+        expect(statements.filter((sql) => /BEGIN|FOR UPDATE/.test(sql) || sql.includes(BODY_TEXT_BACKFILL_STATE_KEY))).toEqual([]);
+        expect(await stateRow()).toEqual(before);
+        held.release();
+        await ticking;
+        expect(await request()).toEqual(started(2));
+        await passEnded(2);
+        expect(await passAudit()).toEqual([
+          audited({ result: 'not_started', reason: 'local_run_active' }), audited({ result: 'started', pass: 2 }),
+        ]);
+      });
+
+      it("two replicas, the other's claim committed and its lease live → 409 pass_not_started / lease_held, the state unchanged", async () => {
+        await insertPage();
+        const other = await otherBackend();
+        try {
+          const held = gate<[number]>();
+          const ticking = later(tick(other, 'done', { hooks: { atOpen: held.hook } }));
+          await held.reached;
+          const before = await stateRow();
+          expect(await request()).toEqual(notStarted(409, 'lease_held'));
+          expect(await stateRow()).toEqual(before);
+          held.release();
+          await ticking;
+        } finally {
+          await other.close();
+        }
+        expect(await passAudit()).toEqual([audited({ result: 'not_started', reason: 'lease_held' })]);
+      });
+
+      it("two replicas, the other's tick held at its claim's COMMIT and then released → lease_held, never 202; held past the lock deadline → 503 pass_not_started / state_timeout", async () => {
+        await insertPage();
+        const other = await otherBackend();
+        try {
+          for (const released of [true, false]) {
+            // The second round needs a tick with a claim to make: the finished pass's re-check has come.
+            if (!released) await dayOver();
+            const held = gate<[]>();
+            const ticking = later(tick(other, 'done', { hooks: atClaimCommit(held.hook) }));
+            await held.reached;
+            const before = await stateRow();
+            passOptions = released ? {} : { limits: { lockTimeoutMs: 300 } };
+            const answering = request();
+            if (released) {
+              await expectBlockedBackend('%admin_settings%');
+              held.release();
+              expect(await answering).toEqual(notStarted(409, 'lease_held'));
+            } else {
+              expect(await answering).toEqual(notStarted(503, 'state_timeout'));
+              // Nothing of the request reached the row: it is as the other backend's open claim found it.
+              expect(await stateRow()).toEqual(before);
+              held.release();
+            }
+            await ticking;
+          }
+        } finally {
+          await other.close();
+        }
+        expect(await passAudit()).toEqual([
+          audited({ result: 'not_started', reason: 'lease_held' }), audited({ result: 'not_started', reason: 'state_timeout' }),
+        ]);
+      });
+
+      it("two replicas, the request's claim held at its COMMIT while the other's tick starts → 202, and the tick is already_running", async () => {
+        await insertPage();
+        // An unfinished pass, so that an ordinary tick has a claim to make.
+        expect((await run({ hooks: { atOpen: () => { void stopBodyTextBackfill(); } } })).outcome).toBe('interrupted');
+        armBodyTextBackfill();
+        const other = await otherBackend();
+        try {
+          const held = gate<[]>();
+          passOptions = { hooks: atClaimCommit(held.hook) };
+          const answering = request();
+          await held.reached;
+          const ticking = later(tick(other, 'already_running'));
+          await expectBlockedBackend('%admin_settings%');
+          held.release();
+          expect(await answering).toEqual(started(2));
+          await ticking;
+          await passEnded(2);
+        } finally {
+          await other.close();
+        }
+        expect(await state()).toMatchObject({ status: 'done', pass: 2 });
+        expect(await passAudit()).toEqual([audited({ result: 'started', pass: 2 })]);
+      });
+
+      it('two replicas requesting at the same time → exactly one 202; the other answers lease_held', async () => {
+        await insertPage();
+        const other = await otherBackend();
+        try {
+          // Whichever claims is held inside its pass until both have answered.
+          const held = [gate<[number]>(), gate<[number]>()];
+          passOptions = { hooks: { atOpen: held[0]!.hook } };
+          other.passOptions = { hooks: { atOpen: held[1]!.hook } };
+          const both = await Promise.all([request(app), request(other.app)]);
+          expect(both.map((answer) => answer.status).sort()).toEqual([202, 409]);
+          expect(both.find((answer) => answer.status === 202)).toEqual(started(1));
+          expect(both.find((answer) => answer.status === 409)).toEqual(notStarted(409, 'lease_held'));
+          for (const gate of held) gate.release();
+          await passEnded(1);
+          await other.job.stopBodyTextBackfill();
+        } finally {
+          await other.close();
+        }
+        expect(await state()).toMatchObject({ status: 'done', pass: 1 });
+        expect((await passAudit()).map((row) => row.result).sort()).toEqual(['not_started', 'started']);
+      });
+
+      it.each([
+        { holder: 'without renewing it', renews: false },
+        { holder: 'and renews it', renews: true },
+      ])('the lease runs out while the claim waits for the row, which a third session holds $holder (R4-5; lease scaled to 3 s) → lease_held, nothing claimed', async ({ renews }) => {
+        const LEASE = 3_000;
+        await insertPage();
+        await run();
+        // The job is owned, and its lease is live as of the start of the request's claim.
+        await patchState({ status: 'running', owner: randomUUID() });
+        passOptions = { limits: { leaseMs: LEASE, lockTimeoutMs: 20_000, statementTimeoutMs: 20_000 } };
+        const holder = await withHeldClient();
+        try {
+          await holder.client.query(LOCK_STATE, [BODY_TEXT_BACKFILL_STATE_KEY]);
+          const before = await stateRow();
+          const answering = request();
+          await expectBlockedBackend('%admin_settings%');
+          await leaseOver(LEASE);
+          if (renews) {
+            await holder.client.query(
+              'UPDATE admin_settings SET updated_at = clock_timestamp() WHERE setting_key = $1', [BODY_TEXT_BACKFILL_STATE_KEY],
+            );
+            await holder.client.query('COMMIT');
+          } else {
+            await holder.client.query('ROLLBACK');
+          }
+          // Judged as of the claim's own start, when the lease had not run out: true also now that it has.
+          expect(await answering).toEqual(notStarted(409, 'lease_held'));
+          expect((await stateRow())!.setting_value).toBe(before!.setting_value);
+          if (!renews) expect(await stateRow()).toEqual(before);
+        } finally {
+          await holder.done();
+        }
+        expect(await passAudit()).toEqual([audited({ result: 'not_started', reason: 'lease_held' })]);
+        if (renews) return;
+        // A claim that starts after the lease has run out takes the job over with a fresh pass.
+        expect(await request()).toEqual(started(2));
+        await passEnded(2);
+      });
+
+      it("a release committed before the claim reads the row → 202: the request's claim waited for the other backend's release", async () => {
+        await insertPage();
+        const other = await otherBackend();
+        try {
+          const held = gate<[]>();
+          const ticking = later(tick(other, 'done', {
+            hooks: { beforeCommit: async (step) => { if (step === 'release') await held.hook(); } },
+          }));
+          await held.reached;
+          const answering = request();
+          await expectBlockedBackend('%admin_settings%');
+          held.release();
+          expect(await answering).toEqual(started(2));
+          await ticking;
+          await passEnded(2);
+        } finally {
+          await other.close();
+        }
+        expect(await passAudit()).toEqual([audited({ result: 'started', pass: 2 })]);
+      });
+
+      it('state_invalid → 409 pass_not_started / state_invalid: the stored row is byte-identical', async () => {
+        await query(
+          `INSERT INTO admin_settings (setting_key, setting_value, updated_at) VALUES ($1, '{"v":2}', NOW())`,
+          [BODY_TEXT_BACKFILL_STATE_KEY],
+        );
+        const before = await stateRow();
+        expect(await request()).toEqual(notStarted(409, 'state_invalid'));
+        expect(await stateRow()).toEqual(before);
+        expect(await passAudit()).toEqual([audited({ result: 'not_started', reason: 'state_invalid' })]);
+      });
+
+      it('a low free heap → 409 pass_not_started / parent_heap_limit: nothing is claimed and the failed attempt recorded itself', async () => {
+        await insertPage();
+        await tick(main, 'done');
+        const before = await stateRow();
+        passOptions = { heapStatistics: () => ({ heap_size_limit: 300 * MIB, used_heap_size: 77 * MIB }) };
+        expect(await request()).toEqual(notStarted(409, 'parent_heap_limit'));
+        await stopBodyTextBackfill();
+        armBodyTextBackfill();
+        expect(await stateRow()).toEqual(before);
+        expect((await query('SELECT code, phase FROM body_text_backfill_failed_attempts')).rows)
+          .toEqual([{ code: 'parent_heap_limit', phase: 'claim' }]);
+        expect(await passAudit()).toEqual([audited({ result: 'not_started', reason: 'parent_heap_limit' })]);
+      });
+
+      it('the failed-attempt records decide nothing (T2.6 h): with ten records stored a request claims and is answered as with none, and no record changes', async () => {
+        const pageId = await insertPage();
+        const records = async () => (await query(
+          'SELECT * FROM body_text_backfill_failed_attempts ORDER BY failed_at DESC, attempt_id DESC',
+        )).rows;
+        await query(
+          `INSERT INTO body_text_backfill_failed_attempts (attempt_id, code, phase, failed_at, recorded_at)
+           SELECT gen_random_uuid(), 'parser_heap_limit', 'scan', NOW() + n * interval '1 minute', clock_timestamp()
+             FROM generate_series(1, 10) AS n`,
+        );
+        const stored = await records();
+        expect(stored).toHaveLength(10);
+        expect(await request()).toEqual(started(1));
+        await passEnded(1);
+        expect((await pageRow(pageId)).body_text).toBe(pair.fixed);
+        expect(await state()).toMatchObject({ status: 'done', pass: 1 });
+        expect(await records()).toEqual(stored);
+        expect(await passAudit()).toEqual([audited({ result: 'started', pass: 1 })]);
+      });
+
+      it('the stop latch → 503 pass_not_started / stopped: nothing is read or claimed', async () => {
+        await stopBodyTextBackfill();
+        expect(await request()).toEqual(notStarted(503, 'stopped'));
+        expect(await stateRow()).toBeNull();
+        expect(await passAudit()).toEqual([audited({ result: 'not_started', reason: 'stopped' })]);
+      });
+
+      it("an uncertain COMMIT of the claim that the reconciliation read settles: found committed → 202 and the pass runs; found not committed → 503 pass_not_started / claim_acknowledgment_lost, the state unchanged", async () => {
+        const pageId = await insertPage();
+        let answer!: Answer;
+        await withLostCommitAcknowledgment(async (arm) => {
+          passOptions = { hooks: atClaimCommit(arm) };
+          answer = await request();
+          await passEnded(1);
+        });
+        expect(answer).toEqual(started(1));
+        expect((await pageRow(pageId)).body_text).toBe(pair.fixed);
+
+        const before = await stateRow();
+        await withLostCommitAcknowledgment(async (arm) => {
+          passOptions = { hooks: atClaimCommit(arm) };
+          answer = await request();
+          await stopBodyTextBackfill();
+          armBodyTextBackfill();
+        }, 'request');
+        expect(answer).toEqual(notStarted(503, 'claim_acknowledgment_lost'));
+        expect(await stateRow()).toEqual(before);
+        expect(await passAudit()).toEqual([
+          audited({ result: 'started', pass: 1 }), audited({ result: 'not_started', reason: 'claim_acknowledgment_lost' }),
+        ]);
+      });
+
+      it.each([
+        { outcome: 'the claim committed', cut: 'acknowledgment' as const },
+        { outcome: 'the claim rolled back (its session ended before COMMIT)', cut: 'request' as const },
+      ])("no verdict (R2-7): the claim's COMMIT gets no answer and the reconciliation read cannot lock the row, $outcome → 503 pass_unknown / reconciliation_failed and no run in this process", async ({ cut }) => {
+        const LEASE = 2_000;
+        const pageId = await insertPage();
+        await tick(main, 'done');
+        await query('UPDATE pages SET body_text = $2 WHERE id = $1', [pageId, pair.text]);
+        const before = await stateRow();
+        const holder = await withHeldClient();
+        let answer!: Answer;
+        try {
+          await withLostCommitAcknowledgment(async (arm) => {
+            passOptions = {
+              limits: { lockTimeoutMs: 300, leaseMs: LEASE },
+              hooks: {
+                ...atClaimCommit(arm),
+                // The claim's session is gone; another session holds the row past the read's lock deadline.
+                beforeClaimReconciliation: async () => {
+                  await holder.client.query(LOCK_STATE, [BODY_TEXT_BACKFILL_STATE_KEY]);
+                },
+              },
+            };
+            answer = await request();
+            await stopBodyTextBackfill();
+            armBodyTextBackfill();
+          }, cut);
+        } finally {
+          await holder.done();
+        }
+        expect(answer).toEqual(unknown('reconciliation_failed'));
+        // The invocation is over: it ended interrupted without a verdict, and nothing of it runs here.
+        const invocation = main.terminal.at(-1)!;
+        expect(invocation).toMatchObject({ outcome: 'interrupted', interruptCode: 'reconciliation_failed' });
+        expect(await passAudit()).toEqual([audited({ result: 'unknown', reason: 'reconciliation_failed' })]);
+        expect((await pageRow(pageId)).body_text).toBe(pair.text);
+        if (cut === 'request') {
+          // Not claimed: the state is as it was, and a later tick finds nothing due.
+          expect(await stateRow()).toEqual(before);
+          await tick(main, 'already_completed');
+          expect(await stateRow()).toEqual(before);
+          return;
+        }
+        // Claimed under this invocation's id, which no process runs: after the lease a tick takes that fresh pass over.
+        expect(await state()).toMatchObject({ status: 'running', owner: invocation.runId, pass: 2, cursor: 0 });
+        await leaseOver(LEASE);
+        await tick(main, 'done', { limits: { leaseMs: LEASE } });
+        expect(await state()).toMatchObject({ status: 'done', pass: 2 });
+        expect((await pageRow(pageId)).body_text).toBe(pair.fixed);
+      });
+
+      it.each([
+        { other: 'keeps its lease', released: false },
+        { other: 'has released the job again', released: true },
+      ])("state moved: the claim's COMMIT is lost without committing and another backend, which $other, writes the state before the reconciliation read → 503 pass_unknown / state_moved", async ({ released }) => {
+        await insertPage();
+        await tick(main, 'done');
+        const other = await otherBackend();
+        const held = gate<[number]>();
+        let otherRun: Promise<BodyTextBackfillSummary> | null = null;
+        let answer!: Answer;
+        try {
+          await withLostCommitAcknowledgment(async (arm) => {
+            passOptions = {
+              hooks: {
+                ...atClaimCommit(arm),
+                beforeClaimReconciliation: async () => {
+                  otherRun = other.job.runBodyTextBackfill({ restart: true, hooks: released ? {} : { atOpen: held.hook } });
+                  if (released) await otherRun;
+                  else await held.reached;
+                },
+              },
+            };
+            answer = await request();
+            await stopBodyTextBackfill();
+            armBodyTextBackfill();
+          }, 'request');
+          expect(answer).toEqual(unknown('state_moved'));
+          expect(await state()).toMatchObject(released ? { status: 'done', owner: null, pass: 2 } : { status: 'running', pass: 2 });
+          held.release();
+          expect((await otherRun!).outcome).toBe('done');
+        } finally {
+          held.release();
+          await other.close();
+        }
+        expect(await passAudit()).toEqual([audited({ result: 'unknown', reason: 'state_moved' })]);
+      });
+
+      it('a claim that has not settled within the wait (60 s, scaled to 300 ms; the claim is held at its COMMIT) → 503 pass_unknown / still_deciding; the claim is not cancelled: once released the pass runs and the settled audit row records started', async () => {
+        const pageId = await insertPage();
+        const held = gate<[]>();
+        passOptions = { waitMs: 300, hooks: atClaimCommit(held.hook) };
+        expect(await request()).toEqual(unknown('still_deciding'));
+        const first = await passAudit();
+        expect(first).toEqual([audited({ result: 'unknown', reason: 'still_deciding' })]);
+        // Only the bootstrap's neutral row is committed: the claim is still open.
+        expect(await state()).toMatchObject({ status: 'new', pass: 0, owner: null });
+        held.release();
+        await passEnded(1);
+        expect((await pageRow(pageId)).body_text).toBe(pair.fixed);
+        await expect.poll(passAudit, { timeout: 10_000, interval: 20 }).toEqual([
+          first[0], audited({ result: 'started', pass: 1 }, 'request_body_text_backfill_pass_settled'),
+        ]);
+        // One request id ties the two rows.
+        const rows = await passAudit();
+        expect(rows[1]!.requestId).toBe(rows[0]!.requestId);
+      });
+    });
+  });
+
   // ─── 13. Persisted outcomes, list coverage, failed attempts (#2115) ──────
 
   describe('13. persisted outcomes, list coverage and failed attempts (#2115)', () => {
@@ -5325,6 +6459,53 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
             : { restore: 'reconciled_applied', written: false, reason: 1 });
         });
       }
+    });
+
+    // ─── 12. Resolution paths (#2116): identity_conflict ───────────────────
+
+    describe('12. resolution paths: identity_conflict (#2116)', () => {
+      it.each([
+        { body: 'an edited body', html: `${pair.html}<p>edited</p>`, text: `${pair.fixed}edited` },
+        { body: 'the unchanged body', html: pair.html, text: pair.fixed },
+      ])('T3.6 identity_conflict ends with an ordinary save: the real PUT /pages/:id with $body answers 200, makes the published text current and clears the local-edit markers; the next pass repairs the rest of the page', async ({ html, text }) => {
+        const users = await confluenceWriter(true);
+        const old = preFix('code', 'Old');
+        const pageId = await insertPage({
+          title: 'Guide', html: pair.html, text: pair.text, source: 'confluence', spaceKey: 'REC', version: 7, remoteVersion: 7,
+          localModifiedBy: users.writer, localModifiedAt: null,
+        });
+        const slotId = await insertVersion(pageId, { source: 'local', version: 7, title: 'Guide', html: '<p>unrelated</p>', text: 'unrelated' });
+        const historyId = await insertVersion(pageId, { source: 'confluence', version: 5, html: old.html, text: old.text });
+        const untouched = { page: await pageRow(pageId), versions: await versionRows(pageId) };
+        const first = await run();
+        expect(first.outcome).toBe('done');
+        expect(counts(first)).toMatchObject({ identity_conflict: 2 });
+        expect({ page: await pageRow(pageId), versions: await versionRows(pageId) }).toEqual(untouched);
+        expect((await query('SELECT page_id, reason, pass, basis FROM body_text_backfill_page_outcomes')).rows).toEqual([{
+          page_id: pageId, reason: 'identity_conflict', pass: 1, basis: { kind: 'identity_slot', slot: slotId },
+        }]);
+
+        const id = await confluenceId(pageId);
+        remote.set(id, { id, title: 'Guide', version: { number: 7 }, body: { storage: { value: '<p>remote</p>' } } });
+        const saved = await app.inject({ method: 'PUT', url: `/api/pages/${pageId}`, payload: { title: 'Guide', bodyHtml: html, version: 7 } });
+        expect(saved.statusCode, saved.body).toBe(200);
+        const afterSave = await pageRow(pageId);
+        expect(afterSave).toMatchObject({
+          version: 8, remote_version: 8, body_text: text, local_modified_at: null, local_modified_by: null,
+        });
+        const slot = await versionRow(slotId);
+
+        const second = await run({ restart: true });
+        expect(second.outcome).toBe('done');
+        expect(counts(second)).toMatchObject({ repaired: 1, current: 1 });
+        expect(counts(second).identity_conflict ?? 0).toBe(0);
+        // The published text is the save's; the job corrected the history copy and left the slot alone.
+        expect(await pageRow(pageId)).toEqual(afterSave);
+        expect((await versionRow(historyId))!.body_text).toBe(old.fixed);
+        expect(await versionRow(slotId)).toEqual(slot);
+        expect(await outcomeRows()).toEqual([]);
+        expect((await state()).status).toBe('done');
+      });
     });
   });
 });
