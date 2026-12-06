@@ -1519,7 +1519,10 @@ slice statements of a pair run on one connection in one `REPEATABLE READ READ
 ONLY` transaction and repeat the row predicates of a load, so the parser
 classifies one committed version of the row, complete; the snapshot takes no
 row lock and delays no writer. The transfer has a deadline of its own (30 s,
-the transaction deadline): on expiry, a deadline or lock wait of a statement or
+the transaction deadline), and it owns the transfer: at expiry, or when the
+parser ends for any other reason, the transfer is given up at once and its
+connection is closed with the open transaction, also under a statement whose
+answer never arrives. On expiry, a deadline or lock wait of a statement or
 a lost connection the owner is `busy`, which says nothing about the copy, and
 the parser is replaced. A row that no longer matches is `changed`. An
 `affected` classification of a row that changed after the snapshot is caught by
@@ -1534,7 +1537,10 @@ emits no `exit`). A stop latches, kills the parser and returns only after it
 has ended; a latched client never starts another. The parser ends itself when
 the backend is gone: on IPC `disconnect`, and through one thread that polls its
 parent process id every 500 ms, because a synchronous parse cannot see the
-disconnect. Before a close that holds more than 8 MiB of corrected text the
+disconnect. That thread is part of readiness: the parser announces `ready`
+only after the thread has acknowledged that its poll runs, and a thread that
+cannot be started, fails or ends at any time ends the parser (exit code 3), so
+no row is parsed without it. Before a close that holds more than 8 MiB of corrected text the
 parser is released and the next request starts a fresh one (under a second): an
 idle parser keeps hundreds of MiB resident while the write adds driver buffers.
 

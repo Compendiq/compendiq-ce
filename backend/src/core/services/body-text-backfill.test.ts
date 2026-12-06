@@ -17,6 +17,7 @@ import { BODY_TEXT_BACKFILL_LIMITS as BODY_TEXT_BACKFILL_PAGE_LIMITS } from '@co
 import {
   PARSER_CHUNK_UNITS,
   PARSER_PROCESS_MARKER,
+  PARSER_WATCHDOG_EXIT_CODE,
   classifyPair,
   preFix1e908b20,
   sha256Hex,
@@ -778,6 +779,114 @@ describe('parser process (#2117, design B §4.1)', () => {
       if (parserPid && alive(parserPid)) process.kill(parserPid, 'SIGKILL');
     }
   }, 120_000);
+
+  describe('parent-liveness watchdog is part of readiness (PR review A6)', () => {
+    /** The exit of every parser process the job spawned, in order. */
+    function exits(): { code: number | null; signal: string | null }[] {
+      const seen: { code: number | null; signal: string | null }[] = [];
+      spawned.hook = (child) => {
+        (child as ChildProcess).once('exit', (code, signal) => { seen.push({ code, signal }); });
+      };
+      return seen;
+    }
+
+    /**
+     * The real parser module in a process where the watchdog's thread (and
+     * only it: the logger starts a thread of its own) is created by
+     * `replacement`, the body of a function of `(source, options)` that
+     * throws or returns the thread.
+     */
+    const withWatchdogThread = (replacement: string) => wrappingEntry(() => `
+      import { EventEmitter } from 'node:events';
+      import { syncBuiltinESMExports } from 'node:module';
+      import workerThreads from 'node:worker_threads';
+      const RealWorker = workerThreads.Worker;
+      void EventEmitter;
+      (workerThreads as any).Worker = function (source: any, options: any) {
+        if (options?.eval !== true || options?.workerData?.ppid === undefined) return new RealWorker(source, options);
+        ${replacement}
+      };
+      syncBuiltinESMExports();
+      await import(${JSON.stringify(realParserUrl)});
+    `).url;
+
+    it('a thread the runtime refuses to create: the parser never announces ready, exits with its watchdog code, and the run ends parser_unavailable before any row is sent', async () => {
+      const seen = exits();
+      const client = parser({}, withWatchdogThread(`throw new Error('thread refused');`));
+      await expect(client.classify(ROW)).rejects.toMatchObject({ name: 'RunInterrupted', code: 'parser_unavailable' });
+      expect(client.heapLimitMib).toBeNull();
+      expect(seen).toEqual([{ code: PARSER_WATCHDOG_EXIT_CODE, signal: null }]);
+    });
+
+    it('a thread that fails while it starts (an asynchronous error, no acknowledgment): the same', async () => {
+      const seen = exits();
+      const client = parser({}, withWatchdogThread(`
+        const thread: any = new EventEmitter();
+        thread.unref = () => undefined;
+        setImmediate(() => thread.emit('error', new Error('thread failed')));
+        return thread;
+      `));
+      await expect(client.classify(ROW)).rejects.toMatchObject({ name: 'RunInterrupted', code: 'parser_unavailable' });
+      expect(client.heapLimitMib).toBeNull();
+      expect(seen).toEqual([{ code: PARSER_WATCHDOG_EXIT_CODE, signal: null }]);
+    });
+
+    it('a thread that never acknowledges: no ready, and the handshake deadline ends the run (parser_unavailable)', async () => {
+      const seen = exits();
+      const client = parser({ handshakeTimeoutMs: 3_000 }, withWatchdogThread(`
+        const thread: any = new EventEmitter();
+        thread.unref = () => undefined;
+        return thread;
+      `));
+      await expect(client.classify(ROW)).rejects.toMatchObject({ name: 'RunInterrupted', code: 'parser_unavailable' });
+      expect(client.heapLimitMib).toBeNull();
+      expect(seen).toEqual([{ code: null, signal: 'SIGKILL' }]);
+    });
+
+    it('a watchdog lost after the handshake ends the parser at once: the request in work fails by that exit (not by its deadline), and the next request is served by a new process with a watchdog of its own', async () => {
+      const seen = exits();
+      // The thread is the real one; a marked part ends it, and the classify
+      // of that request is withheld, so only the loss can end the request.
+      const { url, dir } = wrappingEntry((entryDir) => `
+        import { writeFileSync } from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        import workerThreads from 'node:worker_threads';
+        const RealWorker = workerThreads.Worker;
+        let watchdog: any = null;
+        (workerThreads as any).Worker = function (source: any, options: any) {
+          const thread = new RealWorker(source, options);
+          if (options?.eval === true && options?.workerData?.ppid !== undefined) watchdog = thread;
+          return thread;
+        };
+        syncBuiltinESMExports();
+        let losing = false;
+        const on = process.on.bind(process);
+        (process as any).on = (event: string, listener: (...args: any[]) => void) => on(event, event !== 'message'
+          ? listener
+          : (message: any) => {
+            if (message.type === 'part' && message.data.includes('zz-lose-watchdog')) {
+              losing = true;
+              writeFileSync(${JSON.stringify(join(entryDir, 'lost'))}, String(watchdog !== null));
+              void watchdog.terminate();
+            }
+            if (losing && message.type === 'classify') return;
+            listener(message);
+          });
+        await import(${JSON.stringify(realParserUrl)});
+      `);
+      const client = parser({ requestTimeoutMs: 20_000 }, url);
+      expect(await client.classify([{ key: 'warm', html: '<p>plain</p>', text: 'plain' }])).not.toBeNull();
+      const first = client.pid!;
+      const started = performance.now();
+      expect(await client.classify([{ key: 'lose', html: '<p>zz-lose-watchdog &amp;</p>', text: 'x' }])).toBeNull();
+      expect(performance.now() - started).toBeLessThan(10_000);
+      expect(readFileSync(join(dir, 'lost'), 'utf8')).toBe('true');
+      expect(alive(first)).toBe(false);
+      expect(seen).toEqual([{ code: PARSER_WATCHDOG_EXIT_CODE, signal: null }]);
+      expect(await client.classify([{ key: 'again', html: '<p>plain</p>', text: 'plain' }])).not.toBeNull();
+      expect(client.starts).toBe(2);
+    }, 90_000);
+  });
 
   it('T1.10: a window of 16 dense pairs of about 300 KiB is answered in one request by the same process (the parser yields between pairs)', async () => {
     // Dense short paragraphs: one JSDOM window of this shape needs tens of MiB,

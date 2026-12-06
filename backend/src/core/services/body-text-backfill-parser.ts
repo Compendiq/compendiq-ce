@@ -28,6 +28,8 @@ export const PARSER_PROTOCOL = 2;
 export const PARSER_CHUNK_UNITS = 1_048_576;
 /** How often the parser checks that its parent is still the process that started it. */
 const PARENT_WATCHDOG_MS = 500;
+/** Exit code of a parser that has no working parent watchdog (it could not be started, or it was lost). */
+export const PARSER_WATCHDOG_EXIT_CODE = 3;
 
 export type PairOutcome = 'current' | 'diverged' | 'affected';
 
@@ -157,21 +159,34 @@ function isUnits(value: unknown): value is number {
  * whose backend was killed would run on as an orphan. One thread polls the
  * parent process id and ends the process when it changed. The thread gets
  * that id and nothing else: no request data ever reaches it.
+ *
+ * The parser does not work without it. `armed` is called once the thread
+ * has acknowledged that its poll runs; a thread that cannot be created, or
+ * that fails or ends at any time afterwards, ends the process with
+ * `PARSER_WATCHDOG_EXIT_CODE` (before `ready` that fails the handshake,
+ * later the request in work).
  */
-function startParentWatchdog(): void {
+function startParentWatchdog(armed: () => void): void {
+  function lost(): never {
+    process.exit(PARSER_WATCHDOG_EXIT_CODE);
+  }
+  let watchdog: Worker;
   try {
-    const watchdog = new Worker(
-      `const { workerData } = require('node:worker_threads');
+    watchdog = new Worker(
+      `const { parentPort, workerData } = require('node:worker_threads');
        setInterval(() => {
          if (process.ppid !== workerData.ppid) process.kill(process.pid, 'SIGKILL');
-       }, workerData.intervalMs);`,
+       }, workerData.intervalMs);
+       parentPort.postMessage('armed');`,
       { eval: true, execArgv: [], workerData: { ppid: process.ppid, intervalMs: PARENT_WATCHDOG_MS } },
     );
-    watchdog.on('error', () => undefined);
-    watchdog.unref();
   } catch {
-    // Without the thread the parser still ends on `disconnect` between parses.
+    lost();
   }
+  watchdog.once('message', armed);
+  watchdog.on('error', lost);
+  watchdog.on('exit', lost);
+  watchdog.unref();
 }
 
 function runParserProcess(): void {
@@ -282,10 +297,12 @@ function runParserProcess(): void {
     queue = queue.then(() => handle(message)).catch(() => { process.exit(2); });
   });
   process.on('disconnect', () => { process.exit(0); });
-  startParentWatchdog();
-  process.send!({
-    type: 'ready', protocol: PARSER_PROTOCOL, heapSizeLimitMb: getHeapStatistics().heap_size_limit / (1024 * 1024),
-  } satisfies ParserResponse);
+  // `ready` is announced by a parser whose watchdog runs, and by no other.
+  startParentWatchdog(() => {
+    process.send!({
+      type: 'ready', protocol: PARSER_PROTOCOL, heapSizeLimitMb: getHeapStatistics().heap_size_limit / (1024 * 1024),
+    } satisfies ParserResponse);
+  });
 }
 
 if (process.argv[2] === PARSER_PROCESS_MARKER && typeof process.send === 'function') runParserProcess();
