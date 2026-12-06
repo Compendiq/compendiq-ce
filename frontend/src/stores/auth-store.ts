@@ -1,10 +1,10 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
-import { AI_POLICY_CLIENT_PROTOCOL_VERSION } from '@compendiq/contracts';
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
+import { AI_POLICY_CLIENT_PROTOCOL_VERSION, AuthResponseSchema } from '@compendiq/contracts';
 import { migrateStorageKey } from '../shared/lib/migrate-storage-key';
 // Used only at runtime (setAuth, the storage listener), so the import cycle
 // (editor-drafts reads this store) never touches an uninitialised binding.
-import { forgetDraftSignOut, SIGN_OUT_EPOCH_KEY } from '../shared/lib/editor-drafts';
+import { forgetDraftSignOut, SIGN_OUT_EPOCH_KEY, signOutEpochAccount } from '../shared/lib/editor-drafts';
 
 /**
  * The persisted auth key and the cross-tab channel carry the client protocol
@@ -99,6 +99,86 @@ export function peekPersistedSession(): boolean {
   }
 }
 
+/** The account id rule of a successful auth response: what a real session carries. */
+const UserIdSchema = AuthResponseSchema.shape.user.shape.id;
+
+/**
+ * The account a persisted auth blob positively names: exactly
+ * `isAuthenticated === true` with a valid user id. An absent, guest,
+ * malformed or id-less blob names nobody (null) and is evidence of nothing.
+ */
+function signedInUserIdOf(raw: string | null): string | null {
+  if (raw === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const state = typeof parsed === 'object' && parsed !== null && 'state' in parsed ? parsed.state : null;
+  if (typeof state !== 'object' || state === null) return null;
+  if (!('isAuthenticated' in state) || state.isAuthenticated !== true || !('user' in state)) return null;
+  const { user } = state;
+  const id = typeof user === 'object' && user !== null && 'id' in user ? user.id : null;
+  const valid = UserIdSchema.safeParse(id);
+  return valid.success ? valid.data : null;
+}
+
+/**
+ * The account the persisted auth blob names right now, or null when it names
+ * none or cannot be read (#2179 D4: only a positive answer is evidence that
+ * another account holds the browser's published session).
+ */
+export function readPersistedSignedInUserId(): string | null {
+  try {
+    return signedInUserIdOf(localStorage.getItem(AUTH_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The foreign-session barrier of this document (#2179 F1/F2). Raised when a
+ * sign-out ended this document's session because another account holds the
+ * browser's session; it is never shared and a new document starts without
+ * it. While it stands the document stays a guest: its persistence writes
+ * nothing (so no later `clearAuth()` can write a guest blob over another
+ * account's), it adopts no session from another tab and `api.ts` admits no
+ * automatic refresh. Only a deliberate `setAuth` (the login, registration,
+ * setup or OIDC page) lowers it; the refresh path never reaches `setAuth`
+ * for work admitted before the barrier.
+ */
+let sessionBarrier = false;
+
+export function isSessionBarrierUp(): boolean {
+  return sessionBarrier;
+}
+
+/**
+ * End this document's session without publishing anything (#2179 F1): raise
+ * the barrier, then clear the in-memory session. No blob write, no logout or
+ * token broadcast, no draft epoch or marker change. The mounted app reacts to
+ * the cleared state as to any session loss. The caller invalidates its
+ * outstanding refresh work first, in the same synchronous block.
+ */
+export function endSessionLocally(): void {
+  sessionBarrier = true;
+  useAuthStore.setState({ accessToken: null, user: null, isAuthenticated: false });
+}
+
+/** `localStorage`, except that nothing is written while the barrier stands. */
+function barrierAwareStorage(storage: Storage): StateStorage {
+  return {
+    getItem: (name) => storage.getItem(name),
+    setItem: (name, value) => {
+      if (!sessionBarrier) storage.setItem(name, value);
+    },
+    removeItem: (name) => {
+      if (!sessionBarrier) storage.removeItem(name);
+    },
+  };
+}
+
 interface User {
   id: string;
   username: string;
@@ -120,7 +200,9 @@ interface AuthState {
  */
 type AuthBroadcast =
   | { type: 'token'; accessToken: string; user: User }
-  | { type: 'logout' };
+  // `userId` (#2179) names the account whose session ended; older bundles
+  // send none.
+  | { type: 'logout'; userId?: string };
 
 // Same-origin, in-memory channel for propagating token adoption and logout
 // between tabs without ever writing the token to localStorage/sessionStorage.
@@ -159,6 +241,9 @@ export const useAuthStore = create<AuthState>()(
       user: null,
       isAuthenticated: false,
       setAuth: (accessToken, user) => {
+        // A deliberate publication of a session ends a foreign-session end
+        // of this document (#2179 F2); new refresh work is admitted again.
+        sessionBarrier = false;
         // A live session for this user lifts the draft refusal an explicit
         // sign-out left behind — on sign-in and on token refresh alike. A
         // refresh only succeeds while the server session is live (e.g. the
@@ -171,19 +256,23 @@ export const useAuthStore = create<AuthState>()(
         postAuthMessage({ type: 'token', accessToken, user });
       },
       clearAuth: () => {
-        const wasAuthenticated = get().isAuthenticated;
+        const { isAuthenticated: wasAuthenticated, user } = get();
         set({ accessToken: null, user: null, isAuthenticated: false });
         // Only broadcast on a genuine authenticated→unauthenticated transition
         // to avoid a logout-broadcast storm across tabs; a clear applied from
         // another tab (or a legacy tab's explicit sign-out) is not re-sent.
+        // The message names the account that ended, read before the clear,
+        // so a tab showing another account ignores it (#2179 F3).
         if (wasAuthenticated && !applyingRemote) {
-          postAuthMessage({ type: 'logout' });
+          postAuthMessage(user?.id ? { type: 'logout', userId: user.id } : { type: 'logout' });
           announceSignOutToUnversionedTabs();
         }
       },
     }),
     {
       name: AUTH_STORAGE_KEY,
+      // The default storage, except while the foreign-session barrier stands.
+      storage: createJSONStorage(() => barrierAwareStorage(window.localStorage)),
       // Bumped 0→1 to strip a legacy on-disk access token on first load after
       // upgrade (see `migrate`).
       version: 1,
@@ -207,38 +296,63 @@ export const useAuthStore = create<AuthState>()(
   ),
 );
 
+/** The account this document shows, or null for a guest. */
+function shownUserId(): string | null {
+  const { isAuthenticated, user } = useAuthStore.getState();
+  return isAuthenticated ? (user?.id ?? null) : null;
+}
+
 /**
  * Cross-tab coordination:
  *
  * 1. BroadcastChannel(AUTH_STORAGE_KEY) — in-memory, same-origin. Carries the
  *    access token (token adoption) and logout between tabs WITHOUT persisting
  *    the token. Received messages are applied with the re-entrancy guard so we
- *    don't echo them back.
+ *    don't echo them back. A logout naming its account (#2179) is ignored by
+ *    a tab showing another account and by a guest; one without a name (an
+ *    older bundle) is applied as before.
  * 2. `storage` event — retained purely as a logout fallback. Since only
  *    `user` + `isAuthenticated` persist, it can no longer carry a token; it
  *    still fires on logout (blob cleared, or isAuthenticated flips false).
+ *
+ * While the foreign-session barrier stands (#2179 F2) no session is adopted:
+ * no `token` message and no storage-event login.
  */
 if (authChannel) {
   authChannel.onmessage = (event: MessageEvent<AuthBroadcast>) => {
     const msg = event.data;
     if (!msg) return;
-    applyRemote(() => {
-      if (msg.type === 'token') {
-        // Memory only — partialize omits accessToken, so nothing is persisted.
-        useAuthStore.setState({
-          accessToken: msg.accessToken,
-          user: msg.user,
-          isAuthenticated: true,
-        });
-      } else if (msg.type === 'logout') {
-        useAuthStore.setState({
-          accessToken: null,
-          user: null,
-          isAuthenticated: false,
-        });
-      }
-    });
+    if (msg.type === 'token') {
+      if (sessionBarrier) return;
+      // Memory only — partialize omits accessToken, so nothing is persisted.
+      applyRemote(() => useAuthStore.setState({
+        accessToken: msg.accessToken,
+        user: msg.user,
+        isAuthenticated: true,
+      }));
+    } else if (msg.type === 'logout') {
+      // A qualified logout ends only its own account: a tab showing another
+      // account ignores it, and a guest has nothing to end (no write).
+      if (typeof msg.userId === 'string' && shownUserId() !== msg.userId) return;
+      applyRemote(() => useAuthStore.setState({
+        accessToken: null,
+        user: null,
+        isAuthenticated: false,
+      }));
+    }
   };
+}
+
+/**
+ * Ignore heuristic for a blob event that turns the persisted session guest or
+ * removes it (#2179 F3): the overwritten value (`oldValue`) positively named
+ * another account than the one this tab shows. That names the account whose
+ * blob was overwritten, not who ordered a logout; it infers no subject, and
+ * every other case (absent, guest, malformed, same account) applies as before.
+ */
+function overwroteAnotherAccount(oldValue: string | null): boolean {
+  const overwritten = signedInUserIdOf(oldValue);
+  return overwritten !== null && overwritten !== shownUserId();
 }
 
 if (typeof window !== 'undefined') {
@@ -246,8 +360,13 @@ if (typeof window !== 'undefined') {
     // Explicit sign-out in ANY build's tab advances the shared draft
     // sign-out epoch (GHSA-r652; unversioned on purpose). Only `logoutApi`
     // writes it — never a refused refresh — so this is the cross-build
-    // sign-out signal a pre-handshake tab can still deliver.
+    // sign-out signal a pre-handshake tab can still deliver. An updated
+    // sender names its account (`v2:<userId>:<nonce>`, #2179): only a tab
+    // showing that account acts on it. A legacy value names nobody and stays
+    // a sign-out command for every tab.
     if (event.key === SIGN_OUT_EPOCH_KEY && event.newValue !== null) {
+      const account = signOutEpochAccount(event.newValue);
+      if (account !== null && account !== shownUserId()) return;
       applyRemote(() => useAuthStore.getState().clearAuth());
       return;
     }
@@ -256,6 +375,7 @@ if (typeof window !== 'undefined') {
     if (event.newValue === null) {
       // localStorage was cleared (logout in another tab). Apply under the
       // re-entrancy guard so clearAuth doesn't re-broadcast a redundant logout.
+      if (overwroteAnotherAccount(event.oldValue)) return;
       applyRemote(() => useAuthStore.getState().clearAuth());
       return;
     }
@@ -267,8 +387,9 @@ if (typeof window !== 'undefined') {
 
       if (!synced.isAuthenticated) {
         // Other tab logged out.
+        if (overwroteAnotherAccount(event.oldValue)) return;
         applyRemote(() => useAuthStore.getState().clearAuth());
-      } else if (!authChannel && synced.user && !useAuthStore.getState().isAuthenticated) {
+      } else if (!authChannel && !sessionBarrier && synced.user && !useAuthStore.getState().isAuthenticated) {
         // BroadcastChannel unavailable (e.g. Safari < 15.4): propagate cross-tab
         // LOGIN via the storage event too, so a tab that was logged out reflects
         // a login in another tab without a manual reload. This carries only

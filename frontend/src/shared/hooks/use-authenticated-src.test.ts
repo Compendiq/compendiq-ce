@@ -7,6 +7,8 @@ vi.mock('../../stores/auth-store', () => ({
   useAuthStore: {
     getState: vi.fn(() => ({ accessToken: 'test-jwt-token', setAuth: vi.fn(), clearAuth: vi.fn() })),
   },
+  // Read by refreshAccessTokenOnce (#2179); no sign-out ended this session.
+  isSessionBarrierUp: () => false,
 }));
 
 describe('use-authenticated-src', () => {
