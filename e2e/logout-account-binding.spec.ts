@@ -61,15 +61,23 @@ async function signInThroughUi(page: Page, session: E2eUser): Promise<void> {
 /**
  * B signs in elsewhere in this browser: the login response sets B's cookie
  * in the shared jar, then B's page boots and publishes B (persisted blob,
- * cross-tab token message) after refreshing with that cookie.
+ * cross-tab token message) after refreshing with that cookie. With
+ * `controlledClock` B's timers run on Playwright's clock, which the test can
+ * hold (B's editor autosave included).
  */
-async function signInElsewhere(context: BrowserContext, session: E2eUser, path = '/'): Promise<Page> {
+async function signInElsewhere(
+  context: BrowserContext,
+  session: E2eUser,
+  path = '/',
+  { controlledClock = false } = {},
+): Promise<Page> {
   const login = await context.request.post('/api/auth/login', {
     data: { username: session.username, password: E2E_PASSWORD },
     headers: PROTOCOL_HEADER,
   });
   expect(login.ok()).toBe(true);
   const page = await context.newPage();
+  if (controlledClock) await page.clock.install();
   await page.goto(path);
   await expect(userMenu(page, session)).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), AUTH_KEY))
@@ -143,7 +151,7 @@ test.describe('A sign-out names its account (#2179)', () => {
 
         // B signs in elsewhere and starts a new page: one stored draft, then a
         // different pending edit, and a recent search in B's scope.
-        const pageB = await signInElsewhere(context, b, '/pages/new');
+        const pageB = await signInElsewhere(context, b, '/pages/new', { controlledClock: true });
         const editor = pageB.locator('.ProseMirror');
         await editor.click();
         await pageB.keyboard.type('Stored by B SB31');
@@ -151,6 +159,8 @@ test.describe('A sign-out names its account (#2179)', () => {
         await pageB.evaluate((id) => {
           localStorage.setItem(`compendiq-recent-searches:u:${id}`, JSON.stringify(['bob terms']));
         }, b.user.id);
+        // Hold B's clock: the second edit stays pending (2 s autosave) until released.
+        await pageB.clock.pauseAt(await pageB.evaluate(() => Date.now() + 50));
         await pageB.keyboard.type(' pending PB32');
 
         // A's tab still shows A and did not adopt B.
@@ -173,8 +183,12 @@ test.describe('A sign-out names its account (#2179)', () => {
         expect(logout.request().postDataJSON()).toEqual({ expectedUserId: a.user.id });
         await expect(pageA).toHaveURL(/\/login/, { timeout: 10_000 });
 
-        // B's pending edit is still written: no sign-out epoch reached B's page.
+        // At the refusal B's second edit is still pending, not stored.
+        expect((await localDataOf(pageB, b)).draft ?? '').not.toContain('PB32');
+        // Released, it is written: no sign-out epoch reached B's page.
+        await pageB.clock.runFor(2_500);
         await expect.poll(async () => (await localDataOf(pageB, b)).draft ?? '', { timeout: 10_000 }).toContain('PB32');
+        await pageB.clock.resume();
         // The server changed nothing; compared before any refresh is used.
         expect(await tokenRows(a, b)).toEqual(rowsBefore);
         expect(await refreshCookie(context)).toBe(cookieBefore);
