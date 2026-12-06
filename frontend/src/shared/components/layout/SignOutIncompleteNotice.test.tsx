@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { LOGOUT_BUSY_CODE } from '@compendiq/contracts';
 import { ApiError } from '../../lib/api';
@@ -74,7 +74,8 @@ async function showNotice() {
   act(() => requestSignOut(ALICE.id));
   act(() => requests[index]!.refuse());
   await settle();
-  expect(status()).toHaveTextContent(SIGN_OUT_INCOMPLETE_MESSAGE);
+  // A newly mounted status node receives its text a moment after mounting.
+  await waitFor(() => expect(status()).toHaveTextContent(SIGN_OUT_INCOMPLETE_MESSAGE));
 }
 
 describe('SignOutIncompleteNotice', () => {
@@ -146,7 +147,8 @@ describe('SignOutIncompleteNotice', () => {
       requests[0]!.refuse();
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(status()).toHaveTextContent(SIGN_OUT_INCOMPLETE_MESSAGE);
+    // Visible at once; the status node is still within its settling moment.
+    expect(screen.getByText(SIGN_OUT_INCOMPLETE_MESSAGE)).toBeInTheDocument();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5 * 60_000);
@@ -158,12 +160,73 @@ describe('SignOutIncompleteNotice', () => {
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
   });
 
-  it('survives its own unmount: a remounted layout shows the same state', async () => {
-    const first = renderNotice();
-    await showNotice();
-    first.unmount();
-    renderNotice();
-    expect(status()).toHaveTextContent(SIGN_OUT_INCOMPLETE_MESSAGE);
+  describe('a notice that exists before the layout mounts (restored after a reload)', () => {
+    /** The state the store holds after a reload, without any layout mounted. */
+    async function restoreWithoutLayout() {
+      act(() => requestSignOut(ALICE.id));
+      act(() => requests[0]!.refuse());
+      await settle();
+    }
+
+    it('shows its content at once but establishes the empty status node first, then updates it once', async () => {
+      await restoreWithoutLayout();
+      vi.useFakeTimers();
+      renderNotice();
+
+      const node = status();
+      const insertions: string[] = [];
+      new MutationObserver((records) => {
+        for (const record of records) insertions.push(record.target.textContent ?? '');
+      }).observe(node, { childList: true, characterData: true, subtree: true });
+
+      // First commit: the node is in the document and empty, the strip is fully visible.
+      expect(node).toBeEmptyDOMElement();
+      expect(screen.getByText(SIGN_OUT_INCOMPLETE_MESSAGE)).toBeInTheDocument();
+      expect(screen.getByText(SIGN_OUT_INCOMPLETE_MESSAGE)).toHaveAttribute('aria-hidden', 'true');
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(status()).toBe(node);
+      expect(node).toHaveTextContent(SIGN_OUT_INCOMPLETE_MESSAGE);
+      expect(await Promise.resolve(insertions)).toEqual([SIGN_OUT_INCOMPLETE_MESSAGE]);
+    });
+
+    it('announces nothing more on a Retry, a repeated refusal or an ordinary re-render', async () => {
+      await restoreWithoutLayout();
+      vi.useFakeTimers();
+      const { rerenderTree } = renderNotice();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+
+      const node = status();
+      const changes: MutationRecord[] = [];
+      const observer = new MutationObserver((records) => changes.push(...records));
+      observer.observe(node, { childList: true, characterData: true, subtree: true, attributes: true });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      act(() => requests[1]!.refuse());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      rerenderTree();
+
+      expect(observer.takeRecords()).toEqual([]);
+      expect(changes).toEqual([]);
+      expect(status()).toBe(node);
+      expect(node).toHaveTextContent(SIGN_OUT_INCOMPLETE_MESSAGE);
+    });
+
+    it('keeps the buttons outside the status node and the visible text out of the accessibility tree', async () => {
+      await restoreWithoutLayout();
+      renderNotice();
+      expect(status().contains(screen.getByRole('button', { name: 'Retry' }))).toBe(false);
+      expect(status().contains(screen.getByRole('button', { name: 'Dismiss' }))).toBe(false);
+      expect(document.querySelectorAll('[role="status"], [aria-live]')).toHaveLength(1);
+    });
   });
 
   describe('one live node', () => {
