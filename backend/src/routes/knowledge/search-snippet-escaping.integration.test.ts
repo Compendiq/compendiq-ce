@@ -5,9 +5,9 @@
  * it as HTML (`SanitizedHtml allowedTags={['mark']}`).
  *
  * Keyword full-text rows keep the passage and highlights PostgreSQL chose over
- * the unmodified body, as before #1964; they still omit text the parser treats
- * as a tag (a recorded limitation). Fuzzy-title, semantic and hybrid rows are
- * cut from stored text and show it.
+ * the unmodified body, as before #1964; tag-shaped text inside that passage is
+ * shown as text (#2111). Fuzzy-title, semantic and hybrid rows are cut from
+ * stored text and show it.
  *
  * Real PostgreSQL and real retrieval. Only auth, the space list and the
  * embedding HTTP boundary are controlled. Titles are neutral unless the case is
@@ -27,6 +27,7 @@ import { chooseLexicalParser } from '../../core/utils/lexical-query.js';
 import { flushSearchAnalytics } from '../../domains/llm/services/rag-service.js';
 import { invalidateRagFetchWidthCache } from '../../core/services/admin-settings-service.js';
 import { searchRoutes } from './search.js';
+import { collapseOntoReference } from './search-snippet.test-helpers.js';
 
 vi.mock('undici', async (importOriginal) => ({
   ...(await importOriginal<typeof import('undici')>()),
@@ -188,31 +189,39 @@ describe.skipIf(!dbAvailable)('search snippets are HTML-safe fragments (#1964)',
 
   describe('keyword full-text rows keep the dev passage and highlights', () => {
     const filler = 'ordinary introduction '.repeat(35);
-    it.each([
-      ['a quoted URL late in a long text', `${filler}See "https://example.com/docs" for the manual at the end`, '/docs'],
-      ['./config after <br>', 'Use <br>./config for settings', './config'],
-      ['a phrase across <br>', 'a line <br> break end', '"line break"'],
-      ['a phrase across <br> after an early partial operand', `line first ${filler}a line <br> break end`, '"line break"'],
-      ['an exclusion across <br>', 'a line <br> break end', 'line -br'],
-      ['an exclusion after an early partial operand', `break first ${filler}a line <br> other end`, 'line -br'],
-      ['mixed AND', 'line <br> other words then break', 'line break'],
-      ['a 2,048-character token next to a control character', `${'x'.repeat(2048)}\u0001 needle end`, 'needle'],
-      ['a run of 1,024 <', `${'<'.repeat(1024)} needle end`, 'needle'],
-      ['U+0001 alone', 'before \u0001 needle after', 'needle'],
-      ['U+0002 alone', 'before \u0002 needle after', 'needle'],
-      ['U+0003 alone', 'before \u0003 needle after', 'needle'],
-      ['U+0004 alone', 'before \u0004 needle after', 'needle'],
-      ['U+0001–U+0004 adjacent', 'needle\u0001\u0002\u0003\u0004 tail', 'needle'],
-      ['primary-selector-shaped text', 'x \u0001needle\u0002 and needle', 'needle'],
-      ['alternate-selector-shaped text', 'x \u0003needle\u0004 and needle', 'needle'],
-      ['an unbalanced selector-shaped text', 'x \u0002needle\u0001 and \u0001needle', 'needle'],
-    ])('%s', async (_case, body, search) => {
+    // The last column lists the tag-shaped stretches the snippet shows where the
+    // dev headline has one space (#2111); `[]` rows are byte-identical to dev.
+    it.each<[string, string, string, string[]]>([
+      ['a quoted URL late in a long text', `${filler}See "https://example.com/docs" for the manual at the end`, '/docs', []],
+      ['./config after <br>', 'Use <br>./config for settings', './config', ['<br>']],
+      ['a phrase across <br>', 'a line <br> break end', '"line break"', ['<br>']],
+      ['a phrase across <br> after an early partial operand', `line first ${filler}a line <br> break end`, '"line break"', ['<br>']],
+      ['an exclusion across <br>', 'a line <br> break end', 'line -br', ['<br>']],
+      ['an exclusion after an early partial operand', `break first ${filler}a line <br> other end`, 'line -br', ['<br>']],
+      ['mixed AND', 'line <br> other words then break', 'line break', ['<br>']],
+      ['a 2,048-character token next to a control character', `${'x'.repeat(2048)}\u0001 needle end`, 'needle', []],
+      ['a run of 1,024 <', `${'<'.repeat(1024)} needle end`, 'needle', []],
+      ['U+0001 alone', 'before \u0001 needle after', 'needle', []],
+      ['U+0002 alone', 'before \u0002 needle after', 'needle', []],
+      ['U+0003 alone', 'before \u0003 needle after', 'needle', []],
+      ['U+0004 alone', 'before \u0004 needle after', 'needle', []],
+      ['U+0001–U+0004 adjacent', 'needle\u0001\u0002\u0003\u0004 tail', 'needle', []],
+      ['primary-selector-shaped text', 'x \u0001needle\u0002 and needle', 'needle', []],
+      ['alternate-selector-shaped text', 'x \u0003needle\u0004 and needle', 'needle', []],
+      ['an unbalanced selector-shaped text', 'x \u0002needle\u0001 and \u0001needle', 'needle', []],
+    ])('%s', async (_case, body, search, stretches) => {
       await seedPage('Formatting notes', body);
       const parsed = parseFragment(await snippetFor(search, 'keyword'));
       const reference = await referenceHeadline(body, search);
       expect(reference.marks.length).toBeGreaterThan(0);
       expect(parsed.unexpected).toEqual([]);
-      expect({ text: parsed.text, marks: parsed.marks }).toEqual(reference);
+      // Collapse oracle: putting one space back for each stretch gives the dev
+      // headline, with the dev marks at the dev offsets and none inside a stretch.
+      expect(collapseOntoReference(parsed, reference)).toEqual({
+        stretches,
+        outsideMarks: reference.marks,
+        insideMarks: [],
+      });
     });
 
     it('highlights a quoted URL path late in a long document and keeps the quotes as text', async () => {
@@ -240,11 +249,10 @@ describe.skipIf(!dbAvailable)('search snippets are HTML-safe fragments (#1964)',
     });
 
     it.each([
-      // Tag-shaped text is omitted, exactly as before #1964 (recorded limitation).
-      ['Use <br> for a line break', 'br OR line', 'Use   for a <mark>line</mark> break'],
-      ['Use <br> for a line break', 'line', 'Use   for a <mark>line</mark> break'],
-      ['Example: <script>alert("x")</script> is blocked', 'example', '<mark>Example</mark>:  alert(&quot;x&quot;)  is blocked'],
-      ['Wrap the term in <mark>important</mark> tags', 'wrap', '<mark>Wrap</mark> the term in  important  tags'],
+      ['Use <br> for a line break', 'br OR line', 'Use &lt;<mark>br</mark>&gt; for a <mark>line</mark> break'],
+      ['Use <br> for a line break', 'line', 'Use &lt;br&gt; for a <mark>line</mark> break'],
+      ['Example: <script>alert("x")</script> is blocked', 'example', '<mark>Example</mark>: &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; is blocked'],
+      ['Wrap the term in <mark>important</mark> tags', 'wrap', '<mark>Wrap</mark> the term in &lt;mark&gt;important&lt;/mark&gt; tags'],
       ["It's \"quoted\" & done", 'done', 'It&#39;s &quot;quoted&quot; &amp; <mark>done</mark>'],
     ])('body %j searched for %j', async (body, search, expected) => {
       await seedPage('Formatting notes', body);
@@ -253,12 +261,12 @@ describe.skipIf(!dbAvailable)('search snippets are HTML-safe fragments (#1964)',
 
     it("keeps PostgreSQL's partial mark for a title/body split hit", async () => {
       await seedPage('blue', 'red <br> line');
-      expect(await snippetFor('blue red', 'keyword')).toBe('<mark>red</mark>   line');
+      expect(await snippetFor('blue red', 'keyword')).toBe('<mark>red</mark> &lt;br&gt; line');
     });
 
     it('shows the opening text with no mark for a pure title hit', async () => {
       await seedPage('blue', 'red <br> line');
-      expect(await snippetFor('blue', 'keyword')).toBe('red   line');
+      expect(await snippetFor('blue', 'keyword')).toBe('red &lt;br&gt; line');
     });
 
     it('returns a bounded excerpt with the true late highlight for a long ordinary-word document', async () => {

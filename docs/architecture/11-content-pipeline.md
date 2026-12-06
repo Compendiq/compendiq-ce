@@ -970,7 +970,7 @@ upload zones; the per-format rules live in
 | `pdf`  | `unpdf` → plain text + page count | leading `%PDF-` |
 | `docx` | `mammoth` → HTML → `htmlToMarkdown()` | `PK\x03\x04` **and** a `word/document.xml` entry |
 | `odt`  | `content.xml` → ODF `text:*` walk → Markdown-ish text | `PK\x03\x04` **and** a `mimetype` entry equal to `application/vnd.oasis.opendocument.text` |
-| `rtf`  | control-word scan → plain text (`\uN` replaces its `\ucN` fallback; `\'hh` decoded in the `\ansicpgN` code page, windows-1252 by default) | leading `{\rtf` |
+| `rtf`  | control-word scan → plain text (`\uN` replaces its `\ucN` fallback; `\'hh` decoded in the `\ansicpgN` code page, windows-1252 by default; raw CR/LF ignored) | leading `{\rtf` |
 | `md` / `txt` | read directly | UTF-8 decodes losslessly **and** carries no NUL byte |
 
 The filename extension states only what the caller *claims*; the sniffed format
@@ -1003,12 +1003,13 @@ the rest of the outer paragraph on a new line (#1734). Comments
 (`office:annotation`), forms, binary data and the rendered footnote mark
 (`text:note-citation`) are dropped, and so is the whole `text:tracked-changes`
 subtree: text deleted under change tracking is not extracted, inserted text is
-(elements are matched by their conventional `text:`/`office:` prefixes; XML
-namespaces are not resolved, so another prefix is not recognised).
+(elements are resolved to the OpenDocument namespaces per element from the
+`xmlns` declarations in scope, so another prefix or a default namespace is
+recognised; `text:`/`office:` that nothing declares read as ODF, #2113).
 At most 64 paragraphs are tracked open (deeper ones join the
 innermost), character references are decoded once with invalid code points
-read as U+FFFD, and no DTD is loaded or interpreted: a declared entity is never
-expanded.
+read as U+FFFD, and no DTD is loaded or interpreted and nothing a declaration
+holds is read: a declared entity is never expanded.
 
 **Where the text goes.** The response is never persisted; the frontend holds it
 and sends it back on the *next* LLM call, as a dedicated bounded field of that
@@ -1345,15 +1346,19 @@ Rows written before #1735 hold the twice-decoded text of their own HTML (an
 escaped `&amp;lt;br&amp;gt;` stored as `<br>`), so FTS, snippets and restores
 keep the wrong text until the next write. `core/services/body-text-backfill.ts`
 repairs them: `pages.body_text`, `pages.draft_body_text` and
-`page_versions.body_text`, live and trashed pages alike. It adds no route, env
-var, migration or trigger bypass; every write is an ordinary protected write.
+`page_versions.body_text`, live and trashed pages alike. It adds no env var and
+no trigger bypass; every write is an ordinary protected write. Its three
+tables (migration 168) and its two admin-only read routes (#2115) hold and
+return no page text; they are described under *What administrators can read*
+below.
 
 **Predicate (per copy, in order, one counter each).** `no_text` (html or text
 NULL; history rows with a NULL column are outside the job and not counted) →
 `oversized` (either column above 32 MiB: never loaded, never scanned) →
 `no_ampersand` (html without `&`: nothing can have been decoded twice; not a
-claim that the text is current) → parsed in the worker: `unevaluable` (time or
-memory limit, or the parse threw, on a worker that passed its canary) →
+claim that the text is current) → parsed in the parser process: `unevaluable`
+(time or memory limit, a crash, or the parse threw, on a parser that passed its
+canary) →
 `current` (stored = `htmlToText(html)`) → `diverged` (the text content holds no
 `&`, or stored ≠ the frozen pre-#1940 derivation `he.decode(textContent)`,
 collapsed) → **affected**, new value `htmlToText(html)`. The pre-fix function is
@@ -1396,10 +1401,10 @@ flowchart TD
   Next -->|none| Release["release: end-of-pass table"]
   Next --> Open["Open: REPEATABLE READ READ ONLY\nC0, L0, V, column lengths"]
   Open -->|absent| Gone["checkpoint: gone"]
-  Open --> Scan["Scan: ids, lengths, link flag (keyset, 1,000)\n& flags (<= 32 MiB per statement)\nloads (<= 8 MiB windows) -> parser worker"]
+  Open --> Scan["Scan: ids, lengths, link flag (keyset, 1,000)\n& flags (<= 32 MiB per statement)\nloads (<= 8 MiB windows), or one pair with a column > 4 MiB\nstreamed in slices inside one snapshot -> parser process\nD12 on the announced sizes, then the texts are taken"]
   Scan -->|A > 200 or > 64 MiB| TooLarge["checkpoint: page_too_large"]
   Scan -->|A empty| Fenced["fenced close: page FOR SHARE,\nC0/L0/V unchanged"]
-  Scan --> Close["closing transaction (READ COMMITTED):\nadmission -> state row -> page FOR UPDATE ->\nNULL-html rows FOR UPDATE NOWAIT -> members FOR UPDATE NOWAIT ->\nrules (b), (a), (e) -> write (D9 savepoint) -> state row"]
+  Scan --> Close["closing transaction (READ COMMITTED; the parser is released first when A > 8 MiB):\nadmission -> state row -> page FOR UPDATE ->\nNULL-html rows FOR UPDATE NOWAIT -> members FOR UPDATE NOWAIT ->\nrules (b), (a), (e) -> write (D9 savepoint) -> state row"]
   Close -->|refused / moved| Unresolved["rollback -> checkpoint: busy or changed"]
   Fenced --> Next
   Close --> Next
@@ -1415,7 +1420,8 @@ transaction: each observation statement is its own short read-only transaction,
 each body-touching statement (the `&` flags, loads, digests) selects ids whose
 expected bytes fit 32 MiB (a larger column alone) and re-checks both current
 lengths and, for history rows, the fresh "not linked" predicate, so a row that
-changed is not returned and the owner is `changed`. History is read by keyset
+changed is not returned and the owner is `changed`. A pair with a column above
+4 MiB is not loaded at all: it is streamed to the parser (below). History is read by keyset
 on the uuid column itself (no lower bound on the first read, compared and
 ordered as uuid). The one statement that may exceed the budget is the page
 update: the corrected published and draft texts are written in one statement
@@ -1522,34 +1528,149 @@ transient list (`busy`, `changed`) → hourly retries of exactly those owners
 `waiting` with a 1 h → 24 h doubling backoff (the daily cadence when a
 too-large owner exists). `status` is never `done` while a page is over the D12
 limit. **Clearing a blocked page** means reducing its history (the
-`page_versions_retention_days` window or `RETENTION_VERSIONS_MAX`) or raising
-the limit in code; the daily full pass re-examines it. Age has no history
-floor, but baseline-linked rows and pending-intent pages remain protected;
-body-less Confluence rows are age-exempt. An explicit restart before a stored, still-future re-check
+`page_versions_retention_days` window or `RETENTION_VERSIONS_MAX`; *Resolution
+paths* below); the daily full pass, or a requested one, checks it again. Age
+has no history floor, but baseline-linked rows and pending-intent pages remain
+protected; body-less Confluence rows are age-exempt. An explicit restart
+before a stored, still-future re-check
 keeps it: a too-large checkpoint stores the earlier of that time and
 `passStartedAt + 24 h`, and the release keeps the earlier of it and its own
 next time, also after the restarted pass is interrupted. A trigger that is due
 is consumed: its fresh pass starts with no stored time.
 
-**Parser worker and budget.** Every parse runs in a `worker_threads` worker
-(`body-text-backfill-parser.ts`, isolate `maxOldGenerationSizeMb = 256`,
-`maxYoungGenerationSizeMb = 32`) that must post `ready` and classify a built-in
-canary pair (30 s each) before any row is sent; it has no database access, logs
-nothing and parses with a `VirtualConsole` that forwards nothing. `ready`
-announces the worker's V8 heap limit; anything but old + 1.5 × young (±16 MiB)
-ends the run `parser_heap_limit` before a row is parsed. That happens when the
-process runs with `--max-old-space-size` (argv or `NODE_OPTIONS`): V8 flags are
-process-wide and override worker `resourceLimits` (measured on Node 24 and 26;
-no per-worker override exists). Windows carry
-at most 8 MiB of bodies; a column above 4 MiB is parsed alone. A request over
-240 s, a crash or the memory limit replaces the worker (its exit is awaited
-first; a stop terminates it and returns only after it exited); the pairs of a
-failed window are retried one per request, and a pair that fails alone is
-`unevaluable`. Measured: JSDOM needs more memory than the 256 MiB isolate for
-bodies from roughly 4–8 MiB upward (a single 8 MiB text node or comment, or a
-4 MiB body of short paragraphs, exceeds it), so such columns are in practice
-counted `unevaluable`. The compiled job loads the compiled worker next to it;
-source runs (`tsx`, vitest) load the TypeScript entry with `--import tsx`.
+**Parser process and budget (#2117).** Every parse runs in a child process
+(`body-text-backfill-parser.ts`) started with `spawn(process.execPath,
+['--max-old-space-size=256', '--max-semi-space-size=16', <entry>, <marker>])`:
+no shell, nothing of the backend's `execArgv`, and an environment that holds
+`NODE_ENV` only (the logger that a parser import pulls in reads it). Neither a
+`--max-old-space-size` of the backend (argv or `NODE_OPTIONS`) nor a secret,
+database URL or telemetry setting reaches it, so its heap bound holds whatever
+the backend runs with. Its stdio is ignored; the fourth descriptor is the IPC
+channel (V8 serialization: strings keep their exact code units). It has no
+database access, logs nothing and parses with a `VirtualConsole` that forwards
+nothing. It must announce `ready` (protocol 2, with its V8 heap limit) and
+classify a built-in canary pair (30 s each) before any row is sent. A limit
+other than old + 3 × semi = 304 MiB (±16) ends the run `parser_heap_limit`
+before a row is sent; the limit is on the parser's own command line, so this
+now means the runtime did not honour it, never that an operator set a flag. A
+parser that cannot be started, exits, does not answer in time or answers the
+canary wrongly ends the run `parser_unavailable`; a malformed message at any
+time ends it `parser_protocol`. The compiled job loads the compiled parser next
+to it; source runs (`tsx`, vitest) load the TypeScript entry with
+`--import tsx`, resolved from the entry's directory.
+
+*Requests (protocol 2).* A request sends its pairs as `part` messages of at
+most 1,048,576 UTF-16 code units, never between the halves of a surrogate pair
+(so the UTF-8 length of a text is the sum over its parts), each send awaited
+before the next, then `classify` with the units of every pair. The `result`
+holds one entry per pair, in order: the outcome and, for an affected pair, the
+two SHA-256 digests and the size of the corrected text in code units and bytes,
+never the text. The job decides D12 over those sizes (the affected copies it
+holds plus the request's entries in order, the same two thresholds, the refused
+copy counted): a request that crosses a limit ends `page_too_large` and
+transfers no text. Otherwise each text is asked for with `take` and received in
+parts; a part beyond the announced units or bytes is refused before it is
+retained, and the sizes must match at the `end`. The texts of a request are
+staged and join the owner's affected copies together when the last one has
+ended. A request that fails at any point (240 s over its sends, result and
+takes; a crash; the memory limit; a channel error) therefore publishes nothing:
+no member, byte, counter or log line. The parser is then replaced: killed, its
+end awaited (a deadline never waits for a send the parser no longer reads).
+The pairs of a failed window are requested again one per request, each against
+the affected copies as they were before the window, so a copy is never charged
+twice; a pair that fails alone is `unevaluable`. Between the pairs of a request
+the parser yields one macrotask: JSDOM windows created in one synchronous loop
+are not released.
+
+*Windows and streamed pairs.* An ordinary window carries at most 8 MiB of
+bodies, each pair loaded by one statement. A pair with a column above 4 MiB
+(or above the 32 MiB statement budget as a pair) is parsed alone and never
+loaded into the backend: the job reads `substr(column, from, 1048576)` in a
+loop, html then text, and forwards each slice before it reads the next. All
+slice statements of a pair run on one connection in one `REPEATABLE READ READ
+ONLY` transaction and repeat the row predicates of a load, so the parser
+classifies one committed version of the row, complete; the snapshot takes no
+row lock and delays no writer. The transfer has a deadline of its own (30 s,
+the transaction deadline), and it owns the transfer: at expiry, or when the
+parser ends for any other reason, the transfer is given up at once and its
+connection is closed with the open transaction, also under a statement whose
+answer never arrives. On expiry, a deadline or lock wait of a statement or
+a lost connection the owner is `busy`, which says nothing about the copy, and
+the parser is replaced. A row that no longer matches is `changed`. An
+`affected` classification of a row that changed after the snapshot is caught by
+the digest comparison under the row locks (`changed`); a `current` or
+`diverged` one was true of the version that was read, and the replaced copy is
+classified by the next pass. A streamed pair is never requested twice: once it
+is with the parser, a failed request makes it `unevaluable`.
+
+*Termination.* Every parser process has one end, settled by the first of
+`exit`, `close`, or the `error` of a child that never started (such a child
+emits no `exit`). A stop latches, kills the parser and returns only after it
+has ended; a latched client never starts another. The parser ends itself when
+the backend is gone: on IPC `disconnect`, and through a watchdog that polls its
+parent process id every 500 ms, because a synchronous parse cannot see the
+disconnect. The watchdog is two threads, each with that poll. Each also holds
+one end of a channel to the other, which the runtime closes when a thread
+ends, however it ends; the thread that is left kills the process at once. So
+neither the backend's end nor the loss of a watchdog thread needs the main
+thread, which the parse occupies. The watchdog is part of readiness: the
+parser announces `ready` only after both threads have reported that their
+poll runs and that they hear each other, and a thread that cannot be started,
+or that the main thread sees fail or end, ends the parser (exit code 3), so no
+row is parsed without it. Not covered: both threads ending during one
+synchronous parse, which the main thread sees only when that parse returns.
+Before a close that holds more than 8 MiB of corrected text the
+parser is released and the next request starts a fresh one (under a second): an
+idle parser keeps hundreds of MiB resident while the write adds driver buffers.
+
+*Backend heap.* The backend itself holds an owner's corrected texts (at most
+64 MiB, twice that as two-byte strings). A claim that would write therefore
+requires `heap_size_limit − used_heap_size ≥ 224 MiB` (2 × 64 + 96); otherwise it
+rolls back and the run fails `parent_heap_limit` with nothing claimed. A backend
+may thus run with `--max-old-space-size`, but with a limit that leaves less
+free heap (it uses about 140–160 MiB when idle) the job repairs nothing. The rule
+is a precondition, not a guarantee. History texts are written as one plain
+parameter per text (`VALUES ($1::uuid, $2::text), …`; at most 32 MiB and 30,000
+rows per statement), never as an array of texts: the driver builds an array
+parameter as one escaped literal in the heap, whose size depends on the text.
+
+*Measured (#2117).* Production image, `--memory=1024m` without swap, 2 CPUs,
+arm64 native, the backend started plain, with `--max-old-space-size=768` and
+with `NODE_OPTIONS=--max-old-space-size=768`, one page per input, every text
+two-byte: 200 history copies of 64 MiB corrected text in total; 64 MiB of
+copies followed by a 32 + 32 MiB pair; 61 MiB of copies followed by a single
+10 MiB text node (7.5 MiB corrected) that crosses the byte limit; 56 MiB
+followed by the same pair, repaired; published and draft of that shape with
+49 MiB of history. cgroup `memory.peak` stayed between 733 and 795 MiB (78 %
+of the limit at most), no OOM kill, every copy as expected; the parser
+announced 304 MiB in every configuration; with `--max-old-space-size=160` the
+run ended `parent_heap_limit` within seconds, claimed nothing and left every
+page as it was. Before #2117 the second of these shapes peaked at 946–974 MiB.
+A single text node of 10 MiB of html and a 4 MiB body of 2 KiB paragraphs are
+evaluated; a 32 MiB column is transferred but not evaluated (`unevaluable`).
+`scripts/backfill-memory-evidence.sh` repeats the runs;
+`.github/workflows/backfill-memory.yml` runs them on native amd64. A record
+passes only on what it observed: every measurement its input needs must be
+present and a non-negative integer (parser starts, the hold and take numbers,
+`memory.peak`), an input that must not start a parser must report zero starts,
+and the input whose large text must be refused needs the job's
+`page_too_large` decision above the byte limit. Two numbers are fixed by the
+seed, whatever the parser answers: the count of large transfers equals the
+seeded pairs that are streamed (two for the page with a large published and a
+large draft text), and when no text of the large pair is taken (it was
+refused, or reported `unevaluable`) the largest text taken is exactly the
+largest corrected text of the other copies. The negative run must leave
+the whole neutral state document of the bootstrap, not only its header. One
+outcome is repeated, once, with a smaller pair: the job itself reports the
+seeded large pair `unevaluable`. That is judged as a result of its own, in
+full: the terminal line, the state and every stored text (the pair untouched,
+every other copy as the pass without it leaves it) must be those of the pass
+without that pair, beside the load numbers above and the bytes held when the
+last-key transfer began; only the large text that was not taken is explained
+by it. A record with any other difference is final, also beside a passing
+repeat. The repeat is stored under its own name (`…-large8`)
+beside the first record; a failed record is never repeated or replaced. The
+run is decided from the stored records, so a missing record fails it.
 
 **Schedule.** BullMQ: queue `body-text-backfill`, concurrency 1, repeat every
 60 min, plus one non-throwing startup kick (an existing scheduler keeps its next
@@ -1563,17 +1684,213 @@ close, checkpoint: pass, phase, page id, step, bytes loaded, counter deltas);
 the claim, heartbeat and release are reported by the terminal line. Residual
 lines carry `kind`: `observation` for per-copy scan reasons as observed
 (`oversized`, `unevaluable`), `decision` for whole-page outcomes
-(`paired_exempt` with the witness and the matched member or the two rule-(b)
-members, `identity_conflict` with the occupied slot, `unindexable`,
+(`paired_exempt` with the witness, its `witnessKind` and the matched member, or
+the two rule-(b) members, `identity_conflict` with the occupied slot, `unindexable`,
 `page_too_large`), each logged only after the transaction recording it
 committed. Exactly one terminal line per invocation, including
 `already_running`, `already_completed`, `waiting`, interruptions and failures
 (at error level, outcome `failed` with code, phase and page id; a legacy timer
-invocation adds no second line). The
+invocation adds no second line). It also carries numbers about memory:
+`parentHeap` (the backend's heap limit, its use at the claim and at its peak,
+the free heap a claim needs), `parser` (processes started, the announced limit)
+and `held` (the most corrected text held, in bytes, also at the moment a
+streamed pair was handed over, and the largest text taken). The
 BullMQ processor returns a summary of at most 500 characters (stored in
 `job_history`; legacy mode stores nothing). Errors leaving the job carry a fixed
 code, phase and page id only — no page text and no raw parser or PostgreSQL
-error text.
+error text. Every invocation has one id, created before anything else: it is
+the claim's owner id and the `runId` of every summary and terminal line, a
+failure before the claim included.
+
+**What administrators can read (#2115).** Migration 168 adds three tables,
+none with a text column of a page, and
+`routes/foundation/admin-body-text-backfill.ts` two admin-only, read-only
+routes. Neither route bootstraps, claims or repairs anything.
+
+*Outcome rows* (`body_text_backfill_page_outcomes`, one row per page, `ON
+DELETE CASCADE`). A whole-page decision is stored in the body of the fenced
+transaction that counts it, after the state row lock and ownership check, so
+one COMMIT covers the state and the row, an uncertain COMMIT is settled for
+both by the existing reconciliation read, and a stale owner writes neither.
+A `write` decision and an empty close delete the row; `paired_exempt`,
+`identity_conflict` and `unindexable` upsert it with `copies` = the size of A
+and a `basis` of a closed shape (the witness with its `witnessKind`
+`baseline_snapshot` / `text_only_snapshot` / `frozen_page_text` /
+`other_copy`, taken from two booleans the witness lock statement returns; the
+two rule-(b) members; the occupied slot; `published_text`); a `page_too_large`
+checkpoint upserts it with the figures where the D12 check stopped, the
+crossing copy included (a page with 500 affected copies is stored with 201:
+nothing is scanned further to produce a total). `busy`, `changed` and `gone`
+write nothing: the page was not decided, and a row it had keeps its older
+`pass`. A new row's foreign-key check takes a key share lock on the page; if
+the page is held `FOR UPDATE` past the lock deadline the too-large checkpoint
+rolls back and is repeated as `busy`, and if the page is deleted meanwhile as
+`gone`. Lock order, extended at the end: … state row → page row → history
+rows → outcome row → coverage row.
+
+*List coverage* (`body_text_backfill_list_coverage`, one row). During a
+rolling upgrade, or with a replica left on an older version, a backend that
+does not know the tables can run a pass and writes only the state row: a
+listed page may since be repaired, and an empty list says nothing about the
+pages that backend refused. So every state write of this version (claim,
+every fenced transaction with the heartbeat, release) also stores the md5 of
+the state row it wrote, after the state write and under the same lock. The
+chain is intact when the stored md5 equals the md5 of the state row a
+transaction finds; a state write by anything else breaks it and is seen at
+the next read, not only at the next run. `since_pass` is the fresh pass whose
+claim began the unbroken series (kept by a later fresh claim of an intact
+series, cleared by any other write of a broken one); `scanned_pass` is the
+latest pass whose scan ended inside it. The list read reports `unknown` (no
+row, a broken chain, or no series: the list is historical; also the state
+after the upgrade until a pass of this version has run), `partial` (a series
+without a finished scan: a pass is rebuilding the list) or `complete`. Each
+row carries `current` = the chain is intact and `row.pass ≥ since_pass`; a
+row that is not current is shown as possibly out of date and is never deleted
+for that reason, so a partial pass cannot empty the list. A page that a pass
+of the series finds `busy` keeps its row: current if the row is from the
+series, marked if it is older.
+
+*Failed attempts* (`body_text_backfill_failed_attempts`, at most ten rows).
+An invocation has failed exactly when its terminal line says `failed`, in
+both queue modes. It then notes its process's clock (the time of that line,
+before any connection is asked for) and, after its release attempt and before
+it returns, stores the line's `code` and `failedPhase`, its id and that time
+in one transaction of its own: the recorders' transaction advisory lock
+(`BODY_TEXT_BACKFILL_FAILED_ATTEMPTS_LOCK_ID`), an insert that does nothing
+for an id already stored, and a delete of every row beyond the ten with the
+latest `failed_at`. The lock makes recorders run one after the other, so the
+table never holds more than ten rows after a commit. `failed_at` is stored as
+the process gave it and `recorded_at` is the database's clock beside it, so a
+record written late takes the place its failure time gives it and removes
+nothing later; either time can be the later one. The set and the routes use
+those reported times, also after a clock adjustment: the order is the order
+of the failures only where the reporting clocks are stable, advance and agree
+(one process is not enough if its clock is stepped back), nothing corrects
+for a difference, and two equal times have no known order (the attempt id
+only makes the kept one the same whoever records first). The record has no
+authority: it reads no other table and takes no lock on the state row, so it
+is written while another session holds that row and when no state row exists,
+and nothing in the claim, the lease, the release, the coverage or a later
+pass reads it. Only a failure writes; a completed run, a tick with nothing
+due, `already_running` and every `interrupted` outcome write nothing. It is
+tried once: a record known not to be written (no connection, a deadline, a
+refused statement, a COMMIT answered with an error) is logged
+`failure_record_failed` with the SQLSTATE; a COMMIT that got no answer may
+have committed or not and is logged `failure_record_unconfirmed`; neither is
+retried or reconciled, and the invocation's result is what it was. A process
+that dies first, and an older backend, leave no record: a failure can be in
+the log alone. The in-flight promise that a stop awaits includes this
+transaction.
+
+*`GET /api/admin/body-text-backfill`* is one statement, so the state row and
+the records come from one snapshot; it takes no row lock. `condition` comes
+from the state row and its lease alone: `invalid` (the stored document does
+not validate; the row is never rewritten), `not_started` (no row, or `new`),
+`running` / `stalled` (a running row whose lease, `updated_at` + 15 min on
+the database clock, is live or has run out), `paused` (`idle` in the scan
+phase), `retrying` (`idle` in the retry phase), `waiting`, `done`. The
+records are returned beside it, the latest reported failure first. The two
+are separate observations: no column, field or comparison relates a record
+to the state or says which is newer (the state row's `updated_at` is the
+start of its transaction and orders nothing), the lease state stays
+authoritative for what the job is, and a known failure stays visible with
+its own dates until ten later ones are recorded. Owner ids, `seq`, digests,
+anything about the list and anything about the answering process are not
+returned.
+
+*`GET /api/admin/body-text-backfill/pages`* reads the coverage, the count of
+the filter, the rows after the cursor and the time in one `REPEATABLE READ
+READ ONLY` transaction, so one response is complete in itself and needs no
+other answer to be read. `total` counts the rows of the filter whatever the
+cursor: a page without rows beside a `total` above 0 means the rows after the
+cursor were repaired or purged since the cursor was issued. A title and
+space key are returned for pages that are not in the trash (the
+administrator-only, corpus-wide precedent of the analytics routes); a trashed
+page is listed by id with `trashed: true`.
+
+**Resolution paths (#2116).** No path corrects one copy alone and none adds a
+writer: every way out is an existing ordinary write of the page (a versioned
+save, a draft save, the retention sweep) or the job's own whole-page
+transaction on a later pass. No statement was added that writes `body_text`,
+`draft_body_text` or `page_versions.body_text`. Nothing here promises a
+repair: each row names what changes the page, and the next pass decides
+again on what it then finds.
+
+| Reason, and what it rests on | What changes the page | If nothing is done |
+|---|---|---|
+| `page_too_large` | Fewer versions through the existing retention: the count cap `RETENTION_VERSIONS_MAX` and, on a backend in confirmed Community mode, the age window `page_versions_retention_days` (#2118, default 90 days). Each is one value for the whole installation. The next pass checks the page again | listed; the state stays short of `done`; checked again daily |
+| `paired_exempt`, the witness is a baseline-linked snapshot | Nothing through the job. A published baseline cannot be deleted (`protect_page_baseline_row`), a newer baseline does not unlink the older snapshot, and retention never deletes a linked snapshot. For search, an ordinary save rewrites the published text with the current converter; the linked snapshot keeps its text by design. No unlink or delete action exists | stays as it is while the page exists |
+| `paired_exempt`, the witness is a text-only snapshot | Nothing to do. It ends if retention removes that row: the installation-wide count cap for any such row, the age window (#2118) only for a Local one, because a body-less Confluence row is age-exempt; there is no targeted deletion | stays as it is |
+| `paired_exempt`, the witness is a frozen page's own text | Nothing while the page is frozen. A thaw does not end it: the freeze linked a snapshot with the same text, so the page is then the baseline-linked case | stays as it is |
+| `paired_exempt`, the witness is another copy (a diverged, current or no-`&` copy, a copy whose html is over the ceiling), or two affected copies share one stored text | An ordinary write of that column, or retention of that history row | stays as it is |
+| `identity_conflict` (Confluence pages only) | Open the page and save it: the save makes the published text current and clears the local-edit marker, and the next pass corrects the rest. It also ends at the next sync overwrite | stays as it is |
+| `unindexable` | An ordinary edit that shortens the published text to what PostgreSQL can index | permanent |
+| `oversized`, `unevaluable` (single copies: counted, never listed per page) | Never repaired by the job. The copy changes only when an ordinary write replaces that column or retention removes that history row. This is not a claim that every `unevaluable` copy becomes repairable | permanent; the other copies of the page are repaired, and the state still reaches `done` |
+
+*The two limits are fixed*: 200 affected copies and 64 MiB of corrected text
+per page (`BODY_TEXT_BACKFILL_LIMITS` in `packages/contracts`, the one place
+the job and the admin panel read them from). There is no setting and no write
+route: a backend at the minimum container already peaks close to its memory
+limit on a page at these limits, so a raised limit has no measured budget.
+They count the copies the job would write: the published text, the draft and
+versions that are not baseline-linked. A baseline-linked version is never
+counted (the scan counts it `baseline_referenced`); it can only be the
+witness of a `paired_exempt` decision, which does not keep the state from
+`done`. The remedy is fewer versions. The daily retention sweep keeps the
+newest `RETENTION_VERSIONS_MAX` versions of every page (default 50, minimum
+1) and, since #2118, also removes versions older than
+`page_versions_retention_days` (default 90 days, [7, 3650]; the later of
+`synced_at` and `edited_at` counts, there is no floor, and body-less
+Confluence rows are age-exempt). The age rule runs only in confirmed
+Community mode: an Enterprise, failed or not yet loaded loader, or an
+unreadable setting, leaves the count cap alone in force. Both rules spare
+baseline-linked versions, which still use up a rank, and every version of a
+page with a pending write intent; the sweep decides per page under the
+lifecycle try-lock, so a page whose lock is held (this job's closing
+transaction takes it) is left to the next sweep. The page is
+then repaired whole if its eligible copies are inside both limits and no
+other reason applies; otherwise it is listed again with the reason found
+then. What this does not reach: the count and the window are each one value
+for the whole installation, so lowering either can remove eligible versions
+on other pages, not just this one, and a page whose eligible copies are over a limit at the values
+in force (under the default count: over the byte limit with at most 52
+eligible copies) has no per-page remedy. It stays listed, and the state
+short of `done`, until its history shrinks.
+
+*Requesting a pass.* So that "the next pass" is not up to 30 days away,
+`POST /api/admin/body-text-backfill/pass` (admin-only, the shared admin rate
+limit, audited) calls `requestBodyTextBackfillPass()`. It enqueues nothing:
+it starts one invocation with the job's explicit-restart option in the
+backend process that received the request, and answers what became of that
+invocation's own claim. BullMQ, Redis and job ids are not involved, so both
+queue modes behave the same and no queued request exists that another
+process could consume. There is no check before the claim: `started` comes
+only from the request's own claim transaction under the state row lock.
+
+| Result | Established by | Answer |
+|---|---|---|
+| `started` | the request's claim committed a fresh pass, also when its uncertain COMMIT was reconciled as its own | 202 `{ started: true, pass }` |
+| `not_started` | no claim of the request committed: `local_run_active` (this process is already inside a run of the job; no claim was attempted and no statement sent), `lease_held` (the claim found the job owned under a lease that had not run out when the claim's transaction began, and rolled back), `state_invalid`, `parent_heap_limit`, `claim_failed` | 409 `{ code: 'pass_not_started', reason }` |
+| `not_started` | the same, interrupted or refused: `stopped`, `pool_unavailable`, `state_timeout`, `connection_lost`, `claim_transaction_refused`, `claim_acknowledgment_lost` | 503 `{ code: 'pass_not_started', reason }` |
+| `unknown` | the claim wrote the state row and whether it committed is not known: `reconciliation_failed` (the reconciliation read ended without a verdict), `state_moved` (that read found a row that is neither this claim's nor the one it replaced), or `still_deciding` (the claim had not settled within 60 s) | 503 `{ code: 'pass_unknown', reason }` |
+
+No answer says who holds the lease now. `lease_held` is in the past tense on
+purpose: the claim judges the lease against the start of its own
+transaction, which precedes any wait for the row lock, so the answer is true
+also when the lease runs out during that wait; whether a pass is running now
+is the status read's to say. After `reconciliation_failed` the pass either
+was not claimed (state unchanged) or was claimed under the invocation's id
+while this process has ended the run: the lease then runs out and a later
+tick resumes that fresh pass, as after a crash. A claim answered
+`still_deciding` is not cancelled: when it settles, its run proceeds as if
+202 had been sent, or ends. The server repeats nothing. Every answer writes
+an audit row (`ADMIN_ACTION` / `body_text_backfill`, action
+`request_body_text_backfill_pass`, with a request id, the result and the
+pass number or the fixed reason); a claim that settles after a
+`still_deciding` answer writes a second one,
+`request_body_text_backfill_pass_settled`, with the same request id (absent
+if the process ends first). A stored future re-check is kept by the restart's
+existing carry rule; no schedule field and no state field was added.
 
 **Consequences of a write.** Published text: `content_revision + 1`, `tsv`
 rebuilt (049), relationship-dirty marker (111), summary and quality operation

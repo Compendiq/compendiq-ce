@@ -169,10 +169,46 @@ the pre-#1940 `he.decode(textContent)` derivation frozen in
 affected rows stop matching. A page's stored texts (published, draft, history)
 are only ever rewritten together in one transaction under the page-writer
 admission and row locks, or not at all; never repair one copy alone. Every
-parse runs in the job's worker thread (256 MiB isolate, 240 s per request,
-canary handshake); columns above 32 MiB are never loaded. Do not start the
-backend with `--max-old-space-size`: it overrides the worker isolate
-process-wide and the job refuses to parse (`parser_heap_limit`).
+parse runs in the job's parser child process (#2117): its own command line
+sets its heap (256 MiB old space) and its environment is `NODE_ENV` only, so
+no V8 flag, `NODE_OPTIONS` or secret of the backend reaches it; 240 s per
+request, canary handshake. It announces `ready` only once both parent-watchdog
+threads run. Each thread kills the process when the backend is gone or the
+other thread ends, without the main thread, which a synchronous parse
+occupies; the main thread ends the process (exit code 3) when a thread cannot
+start or it sees one end. Never reduce the watchdog to one thread or to
+listeners on the main thread. Keep it a `spawn` with an explicit environment,
+never `fork` or an inherited one. Columns above 32 MiB are never loaded; a
+column above 4 MiB is streamed to the parser in slices inside one
+`REPEATABLE READ READ ONLY` transaction, never held in the backend and never
+read by separate transactions. That transfer belongs to its 30 s deadline and
+to the parser's life: when either ends it is abandoned and its connection
+closed at once, never awaited. Corrected texts are taken from the parser
+only after the D12 limits admitted their announced sizes, and a parser
+request is published as a whole or not at all. History texts are bound as
+plain parameters, never as an array. The backend may run with
+`--max-old-space-size`; a pass is claimed only with 224 MiB of free V8 heap
+(`parent_heap_limit`, nothing claimed). What a pass leaves unrepaired is
+stored for administrators (#2115, migration 168): outcome rows and the list
+coverage row are written only inside the job's fenced transactions, and every
+state write of the job updates the coverage row (a state write by anything
+else reads as `unknown`, and its rows as not current). A failed attempt
+records itself in a transaction of its own after it has ended, under its own
+advisory lock; only the status read reads the record, which never decides or
+describes the state or the lease. Records are kept per attempt (the ten
+latest), ordered by the failure time the failing process reported, stored as
+given; nothing orders a record against the state. No way out for an
+unrepaired page writes text (#2116): each is an ordinary write or the
+retention sweep, after which the next pass decides again, and the two D12
+limits stay constants. A copy named in an outcome's basis is any PostgreSQL
+`uuid` as `id::text` prints it, not only an RFC 4122 pattern. A requested pass (`POST
+/api/admin/body-text-backfill/pass`) is claimed by the backend that receives
+the request and nothing is enqueued; its answer says what became of that
+request's own claim and never who holds the lease. The panel sends that POST
+once, after a session check and outside `apiFetch`, whose 401 handler would
+send it again. The route answers a refusal with the status
+`bodyTextBackfillPassRefusedStatus` (contracts) gives it, and the panel reads
+a refusal only under that status.
 
 Backup archive members are connected with callback `pipeline`, never `.pipe()`
 (#1709): a source error must reach the archive, not crash the process. Compose
@@ -320,6 +356,28 @@ contracts `PageDateFilterSchema`; invalid/out-of-profile dates return400 before
 filter SQL. Keep raw strings, inclusive bounds and date-only `dateTo` at session
 midnight, not end-of-day. Exact formats and compatibility restrictions:
 `docs/API.md#page-date-filters`.
+
+**Keyword snippet restoration (#2111).** Keyword snippets restore tag-shaped
+text only through the `ts_parse` projection of
+`core/services/search-snippet-restoration.ts`; any doubt keeps PostgreSQL's
+snippet; marks inside restored text only for positive-term queries; never skip
+the projection by searching the raw text. Restoration is optional work: one
+statement, in its own short read-only transaction, after rows, facets and
+total are in hand. Never add a column to the keyword statement for it and
+never put a transaction around the keyword or facet statement. It sends
+nothing unless the checked-out client is idle on the server (`readyForQuery`
+and `getTransactionStatus() === 'I'`); a client that is not is destroyed,
+never rolled back and reused. The statement restores a row only if, in its own
+snapshot, the page is live, the caller may read it (its space check mirrors
+`getUserAccessibleSpaces` for one key and is pinned to it by a test: change
+both together) and `ts_headline` of the body it reads equals the first
+headline byte for byte; that is a statement about the headline, not that the
+page would be found again. Its limits are transaction-local
+(`set_config(…, true)`), taken from the session's effective values and never
+raised; never `SET`/`RESET` a pooled session for it. The transaction ends with
+`ROLLBACK`, and a connection goes back to the pool only once that is answered.
+Words inside tag-shaped text are not indexed (#2111); `pages.tsv` is
+unchanged.
 
 **Invitation password hand-over (#1737, ee#313).** `POST /api/admin/users`
 and the Enterprise bulk import send invitations through

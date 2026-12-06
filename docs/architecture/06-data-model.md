@@ -1595,6 +1595,57 @@ together, which matters most for #1114's query-side prefix.
   "recompute"; an empty array means "computed, no assets". This trigger is
   independent of the migration 060 `local_modified` trigger (disjoint columns).
 
+## `body_text` backfill outcome tables (migration 168, #2115)
+
+Three auxiliary tables of the `body_text` backfill job (#1965); none has a
+text column of a page. Flow, write points and the two read routes:
+[`11-content-pipeline.md`](./11-content-pipeline.md), *What administrators
+can read*.
+
+```mermaid
+erDiagram
+    pages ||--o| body_text_backfill_page_outcomes : "left unrepaired; CASCADE"
+
+    body_text_backfill_page_outcomes {
+        integer page_id PK "FK pages.id"
+        text reason "paired_exempt | identity_conflict | unindexable | page_too_large"
+        integer pass "the pass that decided, >= 1"
+        integer copies "copies to correct at the decision"
+        bigint corrected_bytes "page_too_large only"
+        jsonb basis "closed shapes: copy names, ids, sizes"
+        timestamptz decided_at
+    }
+    body_text_backfill_list_coverage {
+        boolean singleton PK "always TRUE: one row"
+        text state_md5 "md5 of the state row after the latest write that maintained the list"
+        integer since_pass "fresh pass that began the unbroken series"
+        integer scanned_pass "latest pass whose scan ended inside it"
+    }
+    body_text_backfill_failed_attempts {
+        uuid attempt_id PK "the failed invocation"
+        text code "fixed code of its terminal log line"
+        text phase "fixed phase of that line"
+        timestamptz failed_at "the failing process's clock, as given"
+        timestamptz recorded_at "the database's clock"
+    }
+```
+
+- **`body_text_backfill_page_outcomes`**: one row per page that a pass decided
+  not to repair as a whole, replaced in place, deleted when a pass repairs the
+  page or finds nothing to correct, and removed with the page. Index
+  `(reason, page_id)` for the filtered list. For `page_too_large`, `copies`
+  and `corrected_bytes` are where the check stopped, not the page's totals.
+  Written only by the job, inside the transaction that records the decision
+  in its state row.
+- **`body_text_backfill_list_coverage`**: no key to another table. It relates
+  to the job's state row (`admin_settings.body_text_backfill_1735`) by value
+  only: the stored md5 equals the md5 of that row exactly when the latest
+  state write was made by a backend that maintains the list.
+- **`body_text_backfill_failed_attempts`**: at most ten rows, the failed
+  attempts with the latest `failed_at`; no key to another table, and nothing
+  but the status read reads it. `failed_at` may be later than `recorded_at`
+  (a backend clock that runs ahead); no constraint relates the two.
+
 ## Enterprise article AI policy governance (EE migration 930, SPEC-EE-001)
 
 ```mermaid

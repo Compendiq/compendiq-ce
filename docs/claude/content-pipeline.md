@@ -192,7 +192,26 @@ stored text as a copy it would correct, or the repair would move the page's snap
 identity onto an occupied key, the whole page is left as it is and counted. Notion, folder,
 diverged and already-current rows, oversized (> 32 MiB) or unparseable columns,
 `page_baselines`, `page_relocation_preparations` and `pending_sync_versions` are never
-written. Design and limits: `docs/architecture/11-content-pipeline.md`.
+written. Parsing runs in a child process whose own command line sets its 256 MiB heap and
+whose environment is `NODE_ENV` only (#2117), so the backend's V8 flags never reach it; a
+column above 4 MiB is streamed to it inside one `REPEATABLE READ READ ONLY` transaction,
+corrected texts are taken only after the D12 limits admitted their announced sizes, a parser
+request is published whole or not at all, and history texts are bound as plain parameters
+(never an array). A pass is claimed only with 224 MiB of free V8 heap in the backend
+(`parent_heap_limit`). Administrators can read what the job is and what it left
+unrepaired (#2115, migration 168): a whole-page outcome row is written or removed only in
+the fenced transaction that records the decision; every state write of the job also
+updates the one list-coverage row, so a state write by a backend that does not maintain
+the list shows as `unknown`; and a failed attempt records itself afterwards in its own
+transaction (the ten latest by the failing process's own clock), which only the status
+read reads and which never decides anything. Neither admin read returns page text.
+A page left unrepaired has no remedy that writes text (#2116): an ordinary write or
+retention changes the page and the next pass decides again; the two D12 limits are
+constants. `POST /api/admin/body-text-backfill/pass` starts one invocation with the
+explicit-restart option in the receiving backend (nothing is enqueued) and answers what
+became of that request's own claim (`started`, `pass_not_started` with a reason,
+`pass_unknown`), never who holds the lease.
+Design and limits: `docs/architecture/11-content-pipeline.md`.
 
 PDF tables split tall rows at wrapped-line boundaries across pages, retaining
 column positions and borders. A fitting first header row repeats on continuation
@@ -941,12 +960,19 @@ ODT is read by one linear pass over `content.xml` that tracks element depth — 
 per element, which ended a paragraph at a nested note's `</text:p>` (#1734): a note or text
 box splits its paragraph in document order, at most 64 paragraphs are tracked open, and
 character references are decoded once (invalid code points become U+FFFD). It never loads
-or interprets a DTD and expands only the five XML entities and numeric references; do not
+or interprets a DTD, reads nothing a declaration holds, and expands only the five XML entities and numeric references; do not
 swap in an XML/DOM parser that expands declared entities (jsdom's XML mode does).
 ODT `text:tracked-changes` is skipped whole: text deleted under change tracking lives only there
 (`text:deletion`), inserted text stays inline in the body and is kept, and `text:track-changes="false"`
-needs no special case. Like every element the walk reads, it is matched by its conventional `text:` prefix
-(namespaces are not resolved), so the same element under another prefix is not recognised.
+needs no special case. Namespaces are resolved per element from the `xmlns` declarations in scope
+(#2113), so every element the walk reads is recognised under any prefix or a default namespace, and a
+declaration on an element ends with it. `text:`/`office:` that nothing declares read as the ODF
+namespaces; attributes (`text:c`, `text:outline-level`) must be prefixed, since a default namespace does
+not apply to them; a namespace given only by a DTD attribute default is not read; more than 1,024
+namespace binding changes in force at once is a 422. The text is the `office:body` element, found by
+namespace, from its start tag to its own end tag (a `</office:body>` written in a comment or CDATA section ends
+nothing, and nothing after the end tag is read or charged; the body starts after its start tag's own `>`,
+so a quoted `>` in an attribute value does not end the tag); a document whose body never ends is read whole.
 ODT `text:s` honours `text:c` (default one), with combined expansion bounded by
 the existing entry limit; do not expand each run without a shared budget.
 RTF is one linear token scan over the file's bytes (`rtfToText` takes a `Uint8Array`, never decoded text; a raw
@@ -955,7 +981,9 @@ fallback, `\'hh` bytes decode through `TextDecoder` in the `\ansicpgN` code page
 when absent or unsupported; 932/936/949/950 as double-byte runs, 949 as full Windows cp949, whose `C9`/`FE` rows decode to the private-use area U+E000–U+E0BB;
 per-font `\fcharsetN` is not read), `\binN` data is skipped (inside skipped groups too), a backslash followed by a line break (`\`+LF, CR or CRLF as
 one break, as TextEdit and `textutil` write every paragraph) is kept as a paragraph break like `\par`
-(silent in a skipped group), and malformed input never throws.
+(silent in a skipped group), a raw CR or LF without a backslash writes nothing (#2112: RTF ignores a
+line break except as a control-word delimiter, so a source line wrap never becomes a line break or a
+space; `\par`, `\line` and the backslash form still break), and malformed input never throws.
 Destination groups (#1967) drop whole with everything nested in them, under one decision table:
 an ignorable `{\*\name …}` group is **dropped** unless `name` is `shpinst` or `shptxt` (so bookmarks,
 `\fldinst` field codes such as `HYPERLINK "url"`, `\expandedcolortbl`, `\panose`, `\listtext`, rsid

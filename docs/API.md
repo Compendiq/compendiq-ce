@@ -234,6 +234,102 @@ Standalone rows' historical Confluence IDs are not source identifiers.
 `GET /api/admin/duplicates` scans the same caller-visible corpus, but its
 pair cap and average-to-average scoring differ from the per-page candidate scan.
 
+### Search text repair status (#2115)
+
+Two read-only routes for administrators (`401` without a token, `403` for
+other users, the shared admin rate limit). They describe the background job
+that corrects search text stored by versions before 0.10.0. Neither starts,
+claims or repairs anything, and neither returns page text.
+
+**`GET /api/admin/body-text-backfill`** returns
+
+| Field | Content |
+|---|---|
+| `serverTime` | the database's clock at the read |
+| `condition` | what the job is, from its stored state alone: `not_started`, `running`, `stalled` (claimed, and no progress reported for 15 minutes), `paused` (a pass is unfinished and continues at the next hourly run), `retrying` (the pass is retrying pages that were busy), `waiting`, `done`, or `invalid` (the stored state is not valid; the job does not run) |
+| `state` | `null` when no state is stored or it is invalid; otherwise `status`, `pass`, `phase`, `passStartedAt`, `firstCompletedAt`, `completedAt`, `nextFullPassAfter`, `progress { cursor, highWater }` (page ids), `unresolved { count, overflow, sample }` (at most 20 page ids), `tooLarge`, `passTotals` and `totals` (17 counters each), and `heartbeatAt` and `leaseExpiresAt`, both `null` unless `status` is `running` |
+| `failedAttempts` | at most ten records, the latest reported failure first: `attemptId`, `code` and `phase` (fixed identifiers), `failedAt`, `recordedAt` |
+| `schedule` | `intervalMinutes` (60) and `leaseMinutes` (15) |
+
+`condition` and `failedAttempts` are two separate observations. No field
+relates a record to the state or says which is newer: a failed attempt can be
+listed beside a later healthy state, and beside `running`. `failedAt` is the
+failing backend's own clock and `recordedAt` the database's; both are
+returned as stored, and `failedAt` can be the later one when a backend clock
+runs ahead. The records are ordered by `failedAt` as reported, also after a
+clock adjustment and across backends whose clocks differ. An empty array does
+not mean that no attempt failed: a failure whose record could not be written
+is in the backend log alone.
+
+**`GET /api/admin/body-text-backfill/pages`** lists the pages a pass left
+unrepaired as a whole. Query: `reason` (`paired_exempt`, `identity_conflict`,
+`unindexable` or `page_too_large`), `cursor` (a page id: rows after it) and
+`limit` (1 to 100, default 50); any other value or parameter is a `400`.
+
+```json
+{
+  "items": [{
+    "pageId": 4711, "reason": "page_too_large", "pass": 3, "copies": 201, "correctedBytes": 3250585,
+    "basis": { "kind": "size", "affectedCopies": 201, "correctedBytes": 3250585 },
+    "decidedAt": "2026-12-05T14:02:10.114Z", "current": true,
+    "trashed": false, "title": "Release notes", "spaceKey": "DOCS"
+  }],
+  "nextCursor": 4711,
+  "total": 312,
+  "coverage": { "status": "complete", "sincePass": 2, "scannedPass": 3 },
+  "serverTime": "2026-12-05T14:02:11.120Z"
+}
+```
+
+One response is complete in itself: its rows, `total`, `coverage` and
+`serverTime` come from one snapshot, and a client should show one response at
+a time rather than combine two.
+
+- `total` counts the rows of the filter whatever the cursor. A response with
+  no `items` and a `total` above 0 is not an empty list: the rows after the
+  cursor were repaired or removed since the cursor was issued. A request
+  without a cursor shows the rows that remain.
+- `coverage.status` says whether the list is known to match the pages:
+  `complete`, `partial` (a pass is rebuilding the list) or `unknown` (no pass
+  of this version has run yet, or a backend of an older version has run the
+  job since the list was written). `sincePass` and `scannedPass` are the
+  stored pass numbers behind it and are meaningful only when the status is
+  not `unknown`. A row with `current: false` was decided before the series of
+  passes that the coverage describes and may be out of date.
+- For `page_too_large`, `copies` and `correctedBytes` are where the check of
+  the page stopped (the first copy over a limit included), not the page's
+  totals. For the other reasons `correctedBytes` is `null`.
+- `basis` names what the decision rests on, by copy name (`published`,
+  `draft` or a history row id) and size only: `witness` (with `witnessKind`
+  `baseline_snapshot`, `text_only_snapshot`, `frozen_page_text` or
+  `other_copy`), `equal_text_split`, `identity_slot`, `published_text`, `size`.
+- `title` and `spaceKey` are returned for pages that are not in the trash. A
+  page in the trash is listed with `trashed: true` and both `null`.
+
+**`POST /api/admin/body-text-backfill/pass`** (#2116; no body; the same
+refusals and rate limit, audited) requests a new full pass. Nothing is
+queued: the backend that receives the request starts the pass itself and
+answers what became of **this request's own claim**. It writes no page text
+by itself and repeats nothing; a client sends it once and does not repeat it
+on any answer.
+
+| Status | Body | Meaning |
+|---|---|---|
+| `202` | `{ "started": true, "pass": 4 }` | The request's claim of fresh pass 4 committed. Nothing about how the pass ends |
+| `409` | `{ "code": "pass_not_started", "reason": … }` | No claim of the request committed: `lease_held` (the claim found the job owned under a lease that had not run out when the claim began), `local_run_active` (this backend process is already inside a run of the job; nothing was attempted), `state_invalid`, `parent_heap_limit`, `claim_failed` |
+| `503` | `{ "code": "pass_not_started", "reason": … }` | The same, interrupted or refused: `stopped`, `pool_unavailable`, `state_timeout`, `connection_lost`, `claim_transaction_refused`, `claim_acknowledgment_lost` |
+| `503` | `{ "code": "pass_unknown", "reason": … }` | Whether a pass started is not known: `reconciliation_failed`, `state_moved`, or `still_deciding` (the claim had not settled within 60 seconds; it is not cancelled) |
+
+A refusal counts only under the status of its row: the same body under
+another status is not an answer of this endpoint, and a client reads it as an
+unrecognised answer (it still does not repeat the request). No answer says
+who holds the job now, and none reports a running pass.
+`lease_held` and `local_run_active` state what the request found, not what
+is true afterwards: read `GET /api/admin/body-text-backfill` after every
+answer. After `pass_unknown`, do not request again while the status shows a
+running pass; a pass that started and that no backend is running is taken
+over by an hourly run once its 15-minute lease has ended.
+
 ## Example Requests
 
 ### Health Check
@@ -591,10 +687,28 @@ image-only page with descriptive alt text).
    words, a limit on words, not characters; punctuation at the excerpt's edges
    can be clipped), including a partial or no highlight when the page matched
    through its title.
-3. **Limitation: keyword full-text snippets omit text PostgreSQL's parser
-   treats as a tag.** For the page text `Use <br> for a line break` the
-   snippet is `Use   for a <mark>line</mark> break`, and words inside such text
-   are not indexed, so the page is not found by `br` alone. Typo-tolerant
+3. **Tag-shaped text inside the passage is shown as text.** For the page text
+   `Use <br> for a line break` searched for `line`, the snippet is
+   `Use &lt;br&gt; for a <mark>line</mark> break`. This is a best-effort step
+   after the search itself: it is limited to 400 ms and never fails a search
+   or changes its rows, their order or the total. The snippet omits such text
+   as before (`Use   for a <mark>line</mark> break`) when the text cannot be
+   placed with certainty (the same passage text occurs twice in the page, the
+   page text is longer than 65,536 bytes or contains U+0001 or U+0002, the
+   passage is longer than 4,096 UTF-16 code units, or it holds more than 64
+   such tags or more than 4,096 bytes of them), when the page was trashed or
+   hidden from the caller in the meantime, when it was changed so that the
+   passage or its highlights for the query differ, or when the step does not
+   finish. A change that leaves passage and highlights identical is shown with
+   the page's current tag text; the result row itself is the one the search
+   found and is not searched again. Marks inside such text appear only for
+   queries made of plain terms (no `-`, no quotes, no compound words such as
+   `my-widget`).
+4. **Words inside tag-shaped text are not indexed.** A page showing `<br>` is
+   not found by `br` alone and is not excluded by `-br`. A mark inside such
+   text means the word is in the shown text, not that the page matched through
+   it: `br OR line` finds that page through `line` and shows
+   `Use &lt;<mark>br</mark>&gt; for a <mark>line</mark> break`. Typo-tolerant
    title snippets (the first 300 characters of the page text) and semantic and
    hybrid snippets (the first 300 characters of the matched chunk, flattened
    from Markdown) can display such text when it falls in the excerpt, but never

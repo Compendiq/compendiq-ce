@@ -19,10 +19,14 @@ as the `body_text` repair can add several hundred MiB for a short time. The
 default caps of all services add up to about 4 GiB; the 6 GB host minimum
 leaves room for the operating system and Docker. Both figures were measured
 without users working on the system: plan for more with active users, large
-syncs or a local LLM on the same host. Do not start the backend with Node's
-`--max-old-space-size`
-(for example through `NODE_OPTIONS`): the `body_text` repair job then
-refuses to run.
+syncs or a local LLM on the same host. The backend may be started with Node's
+`--max-old-space-size` (for example through `NODE_OPTIONS`): the `body_text`
+repair job parses in a process of its own, whose memory bound does not depend
+on that setting. The job starts a pass only when the backend has 224 MiB of
+free JavaScript heap. An idle backend uses about 150 MiB of heap, so a limit
+below roughly 400 MiB leaves too little: the job then logs
+`parent_heap_limit` and repairs nothing until the backend is restarted with a
+larger limit or none.
 
 Additionally, the backend needs at least one OpenAI-compatible `/v1` endpoint —
 local **Ollama** / LM Studio / vLLM, or a hosted API such as **OpenAI** or
@@ -2398,6 +2402,180 @@ Compendiq logs user actions and system events. Query audit logs via the admin AP
 - Page operations (create, update, delete)
 - Admin actions (role changes, settings updates)
 - Sync operations
+
+## Search text repair
+
+Versions before 0.10.0 stored the search text of some pages wrongly: text
+that a page shows as `<br>` was stored as a tag and could not be found. A
+background job corrects such pages by itself, hourly, a whole page with its
+drafts and version history at a time. Two administrator-only reads show what
+it is doing and which pages it left as they are
+(`GET /api/admin/body-text-backfill` and
+`GET /api/admin/body-text-backfill/pages`, see `docs/API.md`). Neither
+returns page text.
+The same reads and the pass request are on **Settings → AI Models → Search
+text repair** (administrators only). The panel refreshes the job status by
+itself (every 5 seconds while a pass runs, otherwise every 30), but reads the
+list of pages only when you press First page, Next or Refresh or change the
+reason; each list shows the time it was read.
+
+### What the job is, and failed attempts
+
+The status has two parts, and they are separate observations.
+
+- **The condition** comes from the job's stored state alone: not started,
+  running, no progress (a pass is claimed and no backend has reported
+  progress for 15 minutes; the next hourly run takes it over), paused,
+  retrying, waiting, complete, or *not valid*. A state that is not valid is
+  never overwritten by the job, and the job does not run (every attempt fails
+  with `state_invalid`) until the stored row (`admin_settings`, key
+  `body_text_backfill_1735`) is repaired.
+- **Failed attempts** are records that a failed run writes about itself: a
+  fixed code, the phase, and two times. The ten latest are kept.
+
+Neither part says which is newer, and nothing compares them. A failed attempt
+can stand beside a state that says *running* (a run failed and could not
+release the job; the state says *running* until the 15-minute lease has run
+out) and beside a later *complete* state (the failure happened earlier and
+stays listed, with its date, until ten later failures have been recorded).
+Go by the date of the record.
+
+About the two times of a record:
+
+- The first is when the attempt failed, by the clock of the backend that
+  failed. The second is when the database stored the record, by the
+  database's clock. Both are shown as stored.
+- When a backend's clock runs ahead of the database's, the failure time is
+  the later of the two. Nothing corrects for this.
+- The ten kept records, and their order, follow the reported failure times.
+  That is the order in which the attempts failed only as far as the
+  reporting clocks are stable and agree: after a clock adjustment on one
+  backend, or between backends whose clocks differ, the order can differ from
+  the true one, and two failures with the same reported time have no known
+  order.
+
+A failure is in the backend log alone, and not in the status, when its
+record could not be written (the log line `body_text backfill failure
+record` with the code `failure_record_failed`), when the backend process
+died first, or when the failing backend runs an older version. The code
+`failure_record_unconfirmed` means that the record may or may not exist: the
+database connection ended before it confirmed the write. An empty list of
+failed attempts therefore does not prove that no attempt failed; the terminal
+log line `body_text backfill run finished` with `outcome: failed` is the
+complete record.
+
+### Pages left unrepaired
+
+A page is listed when a pass decided not to correct it as a whole. One row
+per page; the row is replaced when a later pass decides the page again and
+removed when a pass corrects the page, finds nothing left to correct, or the
+page is deleted. A page in the trash is listed by its id without its title.
+
+| Reason | Meaning |
+|---|---|
+| `paired_exempt` | Another copy of the page that the job never rewrites (for example a baseline-linked or text-only version, or the text of a frozen page) holds the same stored text as a copy it would correct. Correcting one and not the other would make them differ, so the page is left as it is |
+| `identity_conflict` | Correcting the published text would move the page's current version onto a version slot that is already occupied |
+| `unindexable` | The corrected published text is too long for the keyword index |
+| `page_too_large` | The page has more than 200 copies to correct, or more than 64 MiB of corrected text. Both limits are fixed. They count copies the job would write: the published text, the draft and versions that are not baseline-linked |
+
+For `page_too_large` the row's figures (copies and corrected bytes) are where
+the check of the page stopped, the first copy over a limit included. They are
+not the page's totals: a page with 500 affected versions is listed with 201,
+and the copies after that point were not checked.
+
+**What the list covers.** Each answer says whether the list is known to
+match the pages:
+
+- *complete*: every page has been visited by a pass of this version, and no
+  other backend has written the job's state since.
+- *partial*: such a pass is rebuilding the list. Rows from earlier passes are
+  marked as possibly out of date.
+- *unknown*: the list is historical. This is the state directly after the
+  upgrade, until a pass of this version has run, and again after a backend of
+  an older version has run the job (during a rolling upgrade, or with one
+  replica left on an older version). An empty list then means "not known",
+  not "no pages"; a listed page may have been repaired by the older backend,
+  and a page that backend left as it is may be missing. The next full pass of
+  this version rebuilds the list.
+
+The list does not refresh by itself: each answer carries the time it was
+read, and a row can be overtaken while it is on screen.
+
+### What to do about a listed page
+
+No action here corrects a page directly, and none writes search text. Each
+one changes the page in an ordinary way; the next pass then checks the page
+again and decides on what it finds. It may correct the page, or list it
+again, for the same reason or another.
+
+| Listed as | What changes the page | If you do nothing |
+|---|---|---|
+| `page_too_large` | Keep fewer versions (see *The two limits* below) | The page stays listed, the job does not reach *complete* and checks the page again once a day |
+| `paired_exempt`, held by a baseline-linked version | Nothing makes the job correct it: a published baseline cannot be deleted, a newer baseline does not release the older version, and retention keeps a linked version. To make the page findable, open it and save it: the save stores the published text correctly. The linked version keeps its text | Stays as it is while the page exists |
+| `paired_exempt`, held by a text-only version | Nothing to do. It ends if version retention removes that version | Stays as it is |
+| `paired_exempt`, held by the text of a frozen page | Nothing while the page is frozen. Thawing does not end it, because freezing linked a version with the same text; the page is then the baseline-linked case | Stays as it is |
+| `paired_exempt`, held by another copy of the page | Save the page or the draft that holds that copy, or let version retention remove that version | Stays as it is |
+| `identity_conflict` (Confluence pages) | Open the page and save it | Stays as it is; it also ends when the next sync overwrites the page |
+| `unindexable` | Shorten the published text of the page | Permanent |
+
+Two more outcomes concern single copies, not whole pages. They are counted in
+the status (`oversized`, `unevaluable`) and never listed per page: a column
+above 32 MiB is never loaded, and a copy the parser could not evaluate is
+skipped. The job never repairs such a copy. The other copies of the page are
+corrected, and the job still reaches *complete*. The copy changes only when
+an ordinary save replaces it or version retention removes that version; a
+copy that could not be evaluated is not certain to be repairable afterwards.
+
+**The two limits.** A page is `page_too_large` with more than 200 copies to
+correct or more than 64 MiB of corrected text. Both numbers are fixed; there
+is no setting. They count what the job would write: the published text, the
+draft and the versions that are not linked to a baseline. A baseline-linked
+version is never counted.
+
+The only remedy is version retention, and it is not per page. It has two
+rules, each one value for the whole installation, and the daily retention
+run applies them to **every** page. `RETENTION_VERSIONS_MAX` (default 50,
+minimum 1) deletes all but the newest that many versions of a page. On
+Community Edition, `page_versions_retention_days` (default 90, 7 to 3650;
+see *Background Job Queue (BullMQ)*) also deletes versions older than that
+many days, including a page's last one; on Enterprise this window is not
+applied. Neither rule deletes a version that a baseline is linked to,
+although such a
+version still takes one of the kept places, or any version of a page with
+an unfinished write. After retention has run, the next pass checks the page
+again. It is corrected whole only if its remaining copies are then inside
+both limits and no other reason applies; this is not promised.
+
+A page whose remaining copies are still over a limit at the retention values
+in force has no remedy of its own. Under the default count that is a page
+with more than 64 MiB of corrected text in at most 52 copies. It stays
+listed, and the job stays short of *complete*, until its history shrinks.
+
+### Requesting a pass
+
+The job starts a full pass by itself: a day after a pass that listed a
+`page_too_large` page, a day after its first completion, and every 30 days
+after later ones. To have a page checked again sooner, an administrator can
+request a pass (`POST /api/admin/body-text-backfill/pass`). The backend that
+receives the request starts the pass itself and answers what became of its
+own attempt. The request is written to the audit log
+(`ADMIN_ACTION`, resource `body_text_backfill`).
+
+| Answer | Meaning |
+|---|---|
+| `202`, `started` with a pass number | This request started that pass. It says nothing about how the pass ends: read the status |
+| `409 pass_not_started`, `lease_held` | No new pass was started: the job was claimed by a run. Request again when the status shows it has finished |
+| `409 pass_not_started`, `local_run_active` | No new pass was started: this backend is inside a run of the job (an hourly run that has nothing to do is over within milliseconds). Request again |
+| `409 pass_not_started`, `state_invalid` | The stored job state is not valid; see *What the job is* above |
+| `409 pass_not_started`, `parent_heap_limit` | The backend has less than 224 MiB of free JavaScript heap. Nothing was started; the failed attempt is listed in the status |
+| `409 pass_not_started`, `claim_failed` | The database refused the attempt. Nothing was started; see the backend log |
+| `503 pass_not_started` with another reason | The attempt was interrupted (the backend is shutting down, no database connection, a lock or statement deadline, a lost connection). Nothing was started |
+| `503 pass_unknown` | The backend could not confirm whether a pass started. The status shows what happened. Do not request again while a pass is shown as running; if a pass started and no backend is running it, its lease ends within 15 minutes and the first hourly run after that takes it over |
+
+No answer says which backend holds the job, and none says that a pass is
+running: that is what the status is for. The backend repeats nothing by
+itself, and a request is never queued, so with several replicas the pass
+runs in the replica that answered `202`.
 
 ## Managing Users
 

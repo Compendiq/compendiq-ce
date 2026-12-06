@@ -9,6 +9,7 @@ import { getUserAccessibleSpacesMemoized as getUserAccessibleSpaces } from '../.
 import { getFtsLanguage } from '../../core/services/fts-language.js';
 import { chooseLexicalParser } from '../../core/utils/lexical-query.js';
 import { visiblePagesPredicate } from '../../core/services/page-visibility.js';
+import { restoreKeywordSnippets } from '../../core/services/search-snippet-restoration.js';
 import { toPageIcon } from '../../core/services/page-icon.js';
 import { freezeSummary } from '../../core/services/page-baseline-service.js';
 import {
@@ -767,6 +768,13 @@ export async function searchRoutes(fastify: FastifyInstance) {
     const total = totalRow ? parseInt(totalRow.total_count, 10) : 0;
     const totalPages = Math.ceil(total / limit);
 
+    // #2111: optional work, started only now that rows, facets and total are
+    // in hand. It never rejects and can only replace a snippet by its restored
+    // form (tag-shaped text of the passage shown as text); a row it leaves out
+    // keeps PostgreSQL's snippet. Nothing may be added to the statements above
+    // for it, and nothing put around them.
+    const restoredSnippets = await restoreKeywordSnippets(dataResult.rows, { ftsLang, parser, q, userId });
+
     // Every row maps to one item: the statement already deduplicated and paged
     // the union, and each page row reads author, lastModifiedAt and labels from
     // `pages` whichever leg found it.
@@ -785,7 +793,7 @@ export async function searchRoutes(fastify: FastifyInstance) {
       // reaches the headline decoder.
       snippet: row.fuzzy
         ? escapeSnippetHtml(row.fuzzy_text ?? '')
-        : keywordHeadlineHtml(row.headline ?? '', row.headline_alternate),
+        : restoredSnippets.get(row.id) ?? keywordHeadlineHtml(row.headline ?? '', row.headline_alternate),
       icon: toPageIcon(row.icon_kind, row.icon_value, row.icon_color, row.icon_filled),
     }));
 

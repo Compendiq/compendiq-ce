@@ -88,3 +88,12 @@ export const PAGE_WRITE_INVALIDATION_LOCK_ID = 279_003;
  * This also covers creation, whose new page has no lifecycle key yet.
  */
 export const PAGE_HIERARCHY_LOCK_ID = 279_004;
+
+/**
+ * Transaction mutex of the `body_text` backfill's failed-attempt recorders
+ * (#2115): each takes it first, so an insert and its prune see every
+ * committed record and the table never holds more than ten rows after a
+ * commit. Used for nothing else: no state, lease or page transaction takes
+ * it, so a recorder never waits for the job's state and never delays it.
+ */
+export const BODY_TEXT_BACKFILL_FAILED_ATTEMPTS_LOCK_ID = 2_161_001;
