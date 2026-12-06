@@ -2264,6 +2264,11 @@ it is doing and which pages it left as they are
 (`GET /api/admin/body-text-backfill` and
 `GET /api/admin/body-text-backfill/pages`, see `docs/API.md`). Neither
 returns page text.
+The same reads and the pass request are on **Settings → AI Models → Search
+text repair** (administrators only). The panel refreshes the job status by
+itself (every 5 seconds while a pass runs, otherwise every 30), but reads the
+list of pages only when you press First page, Next or Refresh or change the
+reason; each list shows the time it was read.
 
 ### What the job is, and failed attempts
 
