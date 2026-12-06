@@ -8,6 +8,9 @@ const EmbeddingTab = lazy(() => import('../panels/EmbeddingTab').then((m) => ({ 
 const WorkersTab = lazy(() => import('../WorkersTab').then((m) => ({ default: m.WorkersTab })));
 const RetrievalTab = lazy(() => import('../panels/RetrievalTab').then((m) => ({ default: m.RetrievalTab })));
 const ClientInferenceTab = lazy(() => import('../panels/ClientInferenceTab').then((m) => ({ default: m.ClientInferenceTab })));
+const BodyTextBackfillPanel = lazy(() =>
+  import('../panels/BodyTextBackfillPanel').then((m) => ({ default: m.BodyTextBackfillPanel })),
+);
 
 /**
  * "AI Models" wrapper — folds LLM provider config, embedding-model config,
@@ -63,6 +66,15 @@ export function AiModelsWrapper() {
       render: () => (
         <Suspense fallback={<SkeletonFormFields />}>
           <WorkersTab />
+        </Suspense>
+      ),
+    },
+    {
+      id: 'search-text-repair',
+      label: 'Search text repair',
+      render: () => (
+        <Suspense fallback={<SkeletonFormFields />}>
+          <BodyTextBackfillPanel />
         </Suspense>
       ),
     },
