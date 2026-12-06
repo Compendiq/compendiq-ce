@@ -414,9 +414,11 @@ The refresh token travels in the HttpOnly `kb_refresh` cookie. Besides `200`
 
 | Status | Route | Meaning |
 |--------|-------|---------|
+| `400` | logout | The body is not a JSON object, or `expectedUserId` is not a UUID string (see [Logout request body](#logout-request-body)). Nothing was done. |
 | `401` | login | Wrong credentials or a deactivated account. |
 | `401` | refresh | No cookie (`No refresh token`), or the presented token is the reason (`Invalid refresh token`): it is not a well-formed compact JWT, fails verification (signature, expiry, issuer, algorithm other than HS256, not a refresh token, malformed `sub`/`jti`/`family`), or names an unknown, reused or revoked token, or a missing or deactivated user. Sign in again. |
 | `403` `registration_disabled` | register | Self-registration is closed. A read that lost its database connection never produces this answer. |
+| `409` with `"code": "logout_account_mismatch"` | logout | The request named an account (`expectedUserId`) and a presented, verified bearer token or refresh cookie names another one. Nothing was revoked or audited and the cookie was kept. |
 | `409` | register, setup-admin | The username or email is taken, or (setup-admin) an administrator already exists. |
 | `429` | login, register, setup-admin, setup-status | Rate limited. |
 | `503` with `"code": "refresh_busy"` | refresh | The rotation timed out and was rolled back. The same cookie is still valid; retrying is safe. |
@@ -458,6 +460,76 @@ Logout answers the marked `503` when a connection failure prevented the lookup
 or the revocation. Other faults there (a non-connection database error, a
 configuration fault) keep the legacy best-effort `200` with the cookie
 cleared, so a `200` is not proof that every token was revoked.
+
+#### Logout request body
+
+`POST /api/auth/logout` takes an optional JSON body that names the account
+the sign-out is for (#2179):
+
+```bash
+curl -X POST http://localhost:3051/api/auth/logout \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer eyJhbG..." \
+  --cookie "kb_refresh=eyJhbG..." \
+  -d '{ "expectedUserId": "0b9f8a3e-5c1d-4e2a-9f3b-7c6d5e4f3a2b" }'
+```
+
+- **Unbound** (no body, an empty body, or a JSON object without
+  `expectedUserId`): the legacy behaviour, unchanged. The subject is the
+  valid bearer's account, else the refresh cookie's; all of its refresh
+  tokens are revoked and the presented cookie is cleared. This keeps the
+  legacy exposure: with a bearer of one account and the cookie of another,
+  the bearer's account is signed out and the other account's cookie is
+  cleared; with only another account's cookie, that account is signed out.
+- **Bound** (`expectedUserId` is a UUID): the account is a precondition only.
+  It never names the subject, is no secret, and is not a CSRF defence (the
+  CORS allow-list, the `HttpOnly`/`SameSite=Lax` cookie and the JSON boundary
+  are unchanged). Each presented credential is verified once: the bearer as
+  an access token, the cookie by signature, algorithm, issuer, `typ`, expiry
+  and claim shape, without database access. A credential that fails
+  verification names nobody; its unverified claims neither refuse nor
+  authorize anything. Account ids are compared as UUIDs, regardless of
+  letter case.
+  - A verified bearer or cookie of another account: `409` with
+    `"code": "logout_account_mismatch"` and a fixed message that names no
+    account.
+  - Otherwise, a valid bearer of the named account: all of that account's
+    refresh tokens are revoked (no reuse handling runs for the cookie),
+    cookie cleared, `200`.
+  - Otherwise, a cookie of the named account: a live token signs the account
+    out as above; an unknown token revokes nothing; a revoked token is
+    reuse, which revokes and reports that token's own family only. Cookie
+    cleared, `200`.
+  - Otherwise (no accepted credential): nothing is revoked or audited; the
+    unusable or absent cookie is still cleared; `200`.
+  - The `logout_busy` and best-effort rules above apply to a bound request
+    that is not refused.
+- Any other body (JSON `null`, an array, a string, a number, a non-empty text
+  body, or an `expectedUserId` that is not a UUID string): `400`, nothing
+  done. The web app never falls back to a second, unbound request.
+
+Bounds of the refusal:
+
+- It is decided before the logout handler's first database access, so it is
+  a deterministic `409` also during a database outage. Global middleware
+  (request logging, rate limiting, the client-version check) is unchanged.
+- "Nothing changed" means no session, audit or cookie effect: no
+  revocation, no token lookup, no reuse-driven family revocation, no audit
+  row and no `Set-Cookie`. The route logs one fixed line that carries the
+  request's correlation id and no user id; request and error logging and
+  rate accounting are unchanged.
+- It tells the holder of the presented credentials whether their **signed
+  subject** equals `expectedUserId`, also for an unknown or revoked refresh
+  token (which `/api/auth/refresh` does not disclose). It tells nothing about
+  any other account and is no account-existence lookup.
+- It covers the credentials **presented on that request**. A `Set-Cookie`
+  that clears `kb_refresh` is not a conditional delete: a cookie another flow
+  installs after the request was sent and before its successful answer
+  arrives (for example the Enterprise OIDC callback navigation, which the web
+  app's cookie lock does not serialize) is still replaced.
+- Deploy the server first, or together with the web app. An older server
+  ignores the body and answers as for an unbound request, so a newer web app
+  gets no server-side binding from it.
 
 ### Download an article PDF
 
