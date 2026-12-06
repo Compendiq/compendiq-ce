@@ -2,10 +2,11 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { PoolClient } from 'pg';
 import { createHash, randomUUID } from 'node:crypto';
 import { query, getPool } from '../../core/db/postgres.js';
+import { rethrowWithoutRowContent, withoutRowContent } from '../../core/db/sanitized-database-error.js';
 import { withEmbeddingDraftContinuity } from '../../core/services/embedding-draft-continuity.js';
 import { observeIngestionAdmission, publishIngestionPolicyOnClient } from '../../core/services/ai-policy-deferred-ingestion.js';
 import { admitAutomaticIngestionPolicy, FreshPublicationDeferredError } from '../../core/services/ai-policy-ingestion.js';
-import { livePageVersion, snapshotLocalVersionBeforeOverwrite } from '../../core/services/version-snapshot.js';
+import { coResidentStorageDigest, livePageVersion, snapshotLocalVersionBeforeOverwrite } from '../../core/services/version-snapshot.js';
 import { getFtsLanguage } from '../../core/services/fts-language.js';
 import { RedisCache } from '../../core/services/redis-cache.js';
 import { isConfluenceEnabled } from '../../core/services/confluence-integration.js';
@@ -72,6 +73,7 @@ import {
   PageSubtreeFrozenError,
 } from '../../core/services/page-subtree.js';
 import { invalidateCollabDocAfterBodyWrite, rejectIfLiveCollabRoom } from '../../core/services/collab-guard.js';
+import { isStaleEditBase, pageEditBase } from '../../core/services/page-edit-base.js';
 import { STANDALONE_TRASH_RETENTION_DAYS } from '../../core/services/data-retention-service.js';
 import {
   ATTACHMENT_SNAPSHOT_LOCK_ID,
@@ -91,7 +93,7 @@ import {
 import { visiblePagesPredicate } from '../../core/services/page-visibility.js';
 import { pageAiPolicyRoutes } from './page-ai-policy.js';
 import { toPageIcon } from '../../core/services/page-icon.js';
-import { PageListQuerySchema, PageTreeQuerySchema, CreatePageSchema, UpdatePageSchema, SaveDraftSchema, TrashListResponseSchema, RestorePageBodySchema, PagePrimaryKeySchema, type PageLifecycleState } from '@compendiq/contracts';
+import { PageListQuerySchema, PageTreeQuerySchema, CreatePageSchema, UpdatePageSchema, SaveDraftSchema, TrashListResponseSchema, RestorePageBodySchema, PagePrimaryKeySchema, type PageEditBase, type PageLifecycleState } from '@compendiq/contracts';
 import { z } from 'zod';
 import { logger } from '../../core/utils/logger.js';
 import pLimit from 'p-limit';
@@ -1356,6 +1358,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       body_html: string;
       body_text: string;
       version: number;
+      content_revision: string;
       parent_id: string | null;
       labels: string[];
       author: string | null;
@@ -1400,7 +1403,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       `SELECT cp.id, cp.confluence_id, cp.space_key, cp.title, cp.page_type,
               cp.body_storage, cp.body_html, cp.body_text,
               cp.ai_policy, cp.ai_policy_revision::text, cp.ai_policy_block_reason,
-              cp.version, cp.parent_id, cp.labels, cp.author, cp.last_modified_at, cp.last_synced,
+              cp.version, cp.content_revision::text, cp.parent_id, cp.labels, cp.author, cp.last_modified_at, cp.last_synced,
               cp.embedding_dirty, cp.embedding_status, cp.embedded_at, cp.embedding_error,
               cp.quality_score, cp.quality_status, cp.quality_completeness, cp.quality_clarity,
               cp.quality_structure, cp.quality_accuracy, cp.quality_readability,
@@ -1545,6 +1548,10 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       verifiedAt: row.verified_at,
       icon: toPageIcon(row.icon_kind, row.icon_value, row.icon_color, row.icon_filled),
       ...lifecycleState,
+      // #2175: from the row read that supplied `title` and `bodyHtml` above. The
+      // lifecycle read's `contentRevision` is a later snapshot and can be newer
+      // than this body, which would pass a stale save.
+      editBase: pageEditBase(row),
       // Article AI policy (#280): the stored authority, its optimistic
       // revision, whether THIS caller may change it, and whether enforcement
       // is live or the deployment is foundation-only.
@@ -2587,12 +2594,12 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       visibility: string; confluence_id: string | null; deleted_at: Date | null;
       page_type: string;
       content_revision: string; lifecycle_revision: string;
-      body_storage: string | null; body_html: string | null;
+      title: string; body_storage: string | null; body_html: string | null;
       local_modified_at: Date | null; has_collab_doc: boolean;
     }>(
       `SELECT id, version, remote_version, space_key, source, created_by_user_id, visibility,
               confluence_id, deleted_at, page_type, content_revision::text,
-              lifecycle_revision::text, body_storage, body_html,
+              lifecycle_revision::text, title, body_storage, body_html,
               local_modified_at, ${CARRIER_HAS_COLLAB_DOC_SQL} AS has_collab_doc
          FROM pages p WHERE ${primaryKey !== null ? 'id = $1' : 'confluence_id = $1'}`,
       [primaryKey ?? id],
@@ -2638,6 +2645,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       const runtimeId = await getPageWriterRuntimeId();
       const writeClient = await getPool().connect();
       let newVersion = existingPage.version;
+      let editBase: PageEditBase | undefined;
       let authoredContentChanged = false;
       let visibilityChanged = false;
       let committedVisibility = existingPage.visibility;
@@ -2666,9 +2674,10 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
           created_by_user_id: string | null;
           space_key: string | null;
           page_type: string;
+          content_revision: string;
         }>(
           `SELECT title, body_html, version, visibility, deleted_at,
-                  source, created_by_user_id, space_key, page_type
+                  source, created_by_user_id, space_key, page_type, content_revision::text
              FROM pages
             WHERE id = $1
             FOR UPDATE`,
@@ -2722,13 +2731,19 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
             );
           }
           newVersion = current.version;
+          editBase = pageEditBase(current);
         } else {
           await lockPageWrites(writeClient, [existingPage.id]);
           await rejectIfLiveCollabRoom(
             existingPage.id,
             (message) => fastify.httpErrors.conflict(message),
           );
-          if (body.version !== undefined && body.version < current.version) {
+          // #2175: an inbound write can replace the content and keep `version`,
+          // so the editor's base is tested beside it, with the same answer.
+          if (
+            (body.version !== undefined && body.version < current.version)
+            || (body.editBase !== undefined && isStaleEditBase(body.editBase, current))
+          ) {
             throw fastify.httpErrors.conflict(
               'Page has been modified since you loaded it. Please refresh and try again.',
             );
@@ -2738,7 +2753,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
           newVersion = current.version + 1;
           const userIdParamIndex = body.visibility ? 7 : 6;
           const versionGuardIndex = body.visibility ? 8 : 7;
-          const updateResult = await writeClient.query(
+          const updateResult = await writeClient.query<{ content_revision: string }>(
             `UPDATE pages SET
                title = $2, body_html = $3, body_text = $4,
                version = $5, last_modified_at = NOW(), embedding_dirty = TRUE,
@@ -2751,16 +2766,21 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
                quality_status = 'pending', quality_retry_count = 0,
                local_modified_at = NOW(), local_modified_by = $${userIdParamIndex}
                ${body.visibility ? ', visibility = $6' : ''}
-             WHERE id = $1 AND version = $${versionGuardIndex}`,
+             WHERE id = $1 AND version = $${versionGuardIndex}
+             RETURNING content_revision::text`,
             body.visibility
               ? [existingPage.id, body.title, body.bodyHtml, bodyText, newVersion, body.visibility, userId, current.version]
               : [existingPage.id, body.title, body.bodyHtml, bodyText, newVersion, userId, current.version],
           );
-          if ((updateResult.rowCount ?? 0) === 0) {
+          const written = updateResult.rows[0];
+          if (!written) {
             throw fastify.httpErrors.conflict(
               'Page has been modified since you loaded it. Please refresh and try again.',
             );
           }
+          editBase = pageEditBase({
+            content_revision: written.content_revision, title: body.title, body_html: body.bodyHtml,
+          });
           authoredContentChanged = true;
         }
         if (body.aiPolicy !== undefined) {
@@ -2813,7 +2833,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
         },
       });
 
-      return { id: existingPage.id, title: body.title, version: newVersion, source: committedSource };
+      return { id: existingPage.id, title: body.title, version: newVersion, source: committedSource, editBase };
     }
 
     // --- Confluence article: existing flow ---
@@ -2825,6 +2845,18 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       }
     }
 
+    const expectedRevision: PageRevision = {
+      contentRevision: existingPage.content_revision,
+      lifecycleRevision: existingPage.lifecycle_revision,
+    };
+    // #2175: a request that carries an edit base learns whether the page changed
+    // only after the page's own entries admit the actor, so a space member the
+    // page denies is answered 403 and never a conflict that confirms a change.
+    // Without the field the order below is the previous one.
+    if (body.editBase !== undefined) {
+      await assertContentWriteAuthorizedBeforePreparation(existingPage.id, userId, expectedRevision);
+    }
+
     await rejectIfLiveCollabRoom(existingPage.id, (m) => fastify.httpErrors.conflict(m));
 
     const client = await getClientForUser(userId);
@@ -2832,8 +2864,12 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       throw fastify.httpErrors.badRequest('Confluence not configured');
     }
 
-    // Version conflict check
-    if (body.version !== undefined && body.version < existingPage.version) {
+    // Version conflict check, and the editor's content base beside it (#2175):
+    // an inbound write that kept `version` still replaced what was edited.
+    if (
+      (body.version !== undefined && body.version < existingPage.version)
+      || (body.editBase !== undefined && isStaleEditBase(body.editBase, existingPage))
+    ) {
       throw fastify.httpErrors.conflict('Page has been modified since you loaded it. Please refresh and try again.');
     }
 
@@ -2871,13 +2907,11 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
     // write-back refuses (ConfluenceStorageRefusedError) therefore leaves no
     // intent, no attachment and no page change, and the effect below sends
     // exactly the string that was judged here.
-    const expectedRevision: PageRevision = {
-      contentRevision: existingPage.content_revision,
-      lifecycleRevision: existingPage.lifecycle_revision,
-    };
     // The page-level authorization comes first: no file is planned and no storage derived for an
-    // actor the page denies.
-    await assertContentWriteAuthorizedBeforePreparation(existingPage.id, userId, expectedRevision);
+    // actor the page denies. A request with an edit base was authorized above.
+    if (body.editBase === undefined) {
+      await assertContentWriteAuthorizedBeforePreparation(existingPage.id, userId, expectedRevision);
+    }
     // #1953: carriers of a page synced before v0.10.0 are recovered into the HTML this request writes, after the
     // page-level authorization and before the image plan, so the plan and the one derivation follow the final HTML.
     const carriers = reconcileStoredCarriers({ row: existingPage, targetHtml: body.bodyHtml });
@@ -3001,6 +3035,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
     // page). The post-commit work — collab invalidation, cache, audit,
     // `page.updated` webhook — runs ONCE on every settled path.
     const settlement: { refusal: AiPolicyRefusalError | PageWriteError | null } = { refusal: null };
+    let publishedEditBase: PageEditBase | undefined;
     const publishedVersion = await completePageWriteIntent(writeIntent, async (writeClient) => {
       // Policy lock precedes the row lock `loadAuthorizedContentWriteState` takes.
       if (body.aiPolicy !== undefined) await lockAiPolicyForPages(writeClient, [existingPage.id]);
@@ -3022,7 +3057,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
           ? new PageWriteError(404, 'page_not_found', 'Page not found')
           : err;
       }
-      const updated = await writeClient.query<{ version: number }>(
+      const updated = await writeClient.query<{ version: number; content_revision: string }>(
         `UPDATE pages SET
            title = $2, body_storage = $3, body_html = $4, body_text = $5,
            version = GREATEST(version + 1, $6), remote_version = $6, last_synced = NOW(), embedding_dirty = TRUE,
@@ -3036,7 +3071,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
            quality_status = 'pending', quality_retry_count = 0,
            local_modified_at = NULL, local_modified_by = NULL
          WHERE id = $1 AND version = $7 AND COALESCE(remote_version, version) = $8
-         RETURNING version`,
+         RETURNING version, content_revision::text`,
         [existingPage.id, confPage.title, confPage.body.storage.value,
          bodyHtml, bodyText, confPage.version.number, expectedVersions.local, expectedVersions.remote],
       );
@@ -3044,6 +3079,11 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
         throw new PageWriteError(409, 'stale_content_revision', 'The page revision changed before publication');
       }
       const version = updated.rows[0].version;
+      // The base of the editor's next save describes what the row now holds:
+      // Confluence's title and the HTML derived from its storage (#2175).
+      publishedEditBase = pageEditBase({
+        content_revision: updated.rows[0].content_revision, title: confPage.title, body_html: bodyHtml,
+      });
       await enqueuePageWriteInvalidation(writeClient, writeIntent.id);
       if (authorityLost !== null) {
         settlement.refusal = authorityLost;
@@ -3118,7 +3158,10 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       });
     }
 
-    return { id: existingPage.id, title: body.title, version: publishedVersion, source: 'confluence' };
+    return {
+      id: existingPage.id, title: body.title, version: publishedVersion, source: 'confluence',
+      editBase: publishedEditBase,
+    };
   }));
 
   // DELETE /api/pages/:id
@@ -3723,14 +3766,21 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       // #1953 (Y7): before the lineage is invalidated and the page changes, the row must still be a lockstep row.
       if (carriers?.changed) await assertCarrierRecoveryEligible(writeClient, page.id);
       remoteVersion = current.remoteVersion;
+      // #2146: a Confluence-identity snapshot records the digest of the storage its HTML is
+      // stored with, read before the invalidation removes the collaborative document.
+      const snapshotSource = livePageVersion(current).source;
+      const snapshotStorageDigest = snapshotSource === 'confluence' && page.body_html !== null
+        ? await coResidentStorageDigest(writeClient, page.id, page.body_html)
+        : null;
       await invalidateCollabDocAfterBodyWrite(page.id, writeClient);
       publishedVisibility = current.visibility;
       await writeClient.query(
-        `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text, synced_at)
-         VALUES ($1, $6, $2, $3, $4, $5, NOW())
+        `INSERT INTO page_versions
+           (page_id, source, version_number, title, body_html, body_text, synced_at, source_storage_sha256)
+         VALUES ($1, $6, $2, $3, $4, $5, NOW(), $7)
          ON CONFLICT (page_id, source, version_number) DO NOTHING`,
-        [page.id, page.version, page.title, page.body_html, page.body_text, livePageVersion(current).source],
-      );
+        [page.id, page.version, page.title, page.body_html, page.body_text, snapshotSource, snapshotStorageDigest],
+      ).catch(rethrowWithoutRowContent);
       await writeClient.query(
         `UPDATE pages SET
           body_html = $2, body_text = COALESCE($4::text, draft_body_text),
@@ -3778,11 +3828,13 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
         });
         await writeClient.query('COMMIT');
       } catch (error) {
-        await writeClient.query('ROLLBACK');
+        // #2146: this transaction wrote a snapshot with its storage digest. What the server
+        // reported, at COMMIT or at a ROLLBACK that fails in its place, leaves without its text.
+        await writeClient.query('ROLLBACK').catch(rethrowWithoutRowContent);
         if (carriers && isStaleCarrierReservation(error)) {
           logStoredCarriers({ pageId: page.id, writer: 'draft_publish', result: carriers, final: 'stale' });
         }
-        throw error;
+        throw withoutRowContent(error);
       } finally {
         writeClient.release();
       }

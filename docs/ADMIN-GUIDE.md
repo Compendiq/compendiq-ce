@@ -448,6 +448,46 @@ Compendiq uses BullMQ (Redis-backed) for reliable background job processing. Six
 - `webhook_deliveries_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Webhook delivery attempts retention** under Retention windows (below), or as `webhookDeliveriesRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_WEBHOOK_DELIVERIES_DAYS` when the row is absent): the daily `maintenance` retention sweep prunes `webhook_deliveries` attempt rows older than this, in batches of 10 000, and always emits a `RETENTION_PRUNED` heartbeat (zero-row runs included). Only attempts of finished deliveries (`webhook_outbox.status` `done`/`dead`) are pruned, because the delivery worker counts a pending item's ledger rows to pick its next attempt number. `webhook_outbox` rows are never deleted by this sweep.
 - `job_history_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Job history retention** under Retention windows (below), or as `jobHistoryRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_JOB_HISTORY_DAYS` only while the row is absent): the daily `maintenance` retention sweep deletes `job_history` rows older than this, in batches of 10 000, and always emits a `RETENTION_PRUNED` heartbeat (zero-row runs included). Every `job_history` row records a finished job (`completed` or `failed`), so age alone decides; no other table is touched. If the setting cannot be read, the sweep is skipped and logged instead of running with a default. **Upgrading deletes `job_history` rows older than 90 days at the first sweep unless you set the window first (see the upgrade paragraph below).**
 - `notifications_read_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Read notifications retention** under Retention windows (below), or as `notificationsReadRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_NOTIFICATIONS_READ_DAYS` only while the row is absent): the same sweep deletes notifications that have been read (`is_read = TRUE`) and are older than this, in batches of 10 000, with its own `RETENTION_PRUNED` heartbeat (zero-row runs included). **Unread notifications are never deleted, whatever their age**, and `notification_preferences` is untouched. If the setting cannot be read, the sweep is skipped and logged instead of running with a default. **Upgrading deletes read notifications older than 90 days at the first sweep unless you set the window first (see the upgrade paragraph below).**
+- `page_versions_retention_days` (default 90, whole days [7, 3650], env fallback `RETENTION_PAGE_VERSIONS_DAYS`): **Page version history retention** / `pageVersionsRetentionDays` in `GET`/`PUT /api/admin/settings`. Automated purge of stored page versions older than the window. Age counts from when Compendiq stored a version, or from its Confluence edit time if that is later; downloading its content later does not restart that time. Local versions are included and cannot be recovered once removed, and a page's only stored version can expire. Reusing an identical Local snapshot does not restart its retention period. Versions a frozen baseline refers to and all versions of a page with an unfinished write are protected from both limits. Confluence history entries whose content was never downloaded are kept whatever their age, but the per-page limit still applies. That limit (`RETENTION_VERSIONS_MAX`, default 50, minimum 1) removes excess versions even when they are younger than the window. Batches remove up to 10 000 available versions per page, skipping busy pages and versions without waiting. Each run emits one `RETENTION_PRUNED` with committed totals, separate age/per-page-limit counts (the per-page limit takes precedence on overlap), busy-page count, window and limit; a later failure adds `partial: true` without losing earlier committed counts. An unreadable setting switches off age-based removal for that run, not the per-page limit. Invalid, zero or empty stored values fall back to the environment, then 90; they do not switch off age-based removal.
+
+**Upgrading to page-version age retention (#2118).** Before starting this
+release, stop **every previous-release backend process**, including its timers
+and BullMQ workers, and verify that no producer can reconnect or submit work.
+Drain any intermediary that can still submit previously accepted work too.
+Then, from a separate fresh operator connection, confirm the application's
+database role has no session left in `pg_stat_activity` other than your own:
+
+```sql
+SELECT pid, state, query
+FROM pg_stat_activity
+WHERE usename = 'your_application_role' AND pid <> pg_backend_pid();
+```
+
+Use the actual application role. If previous-release sessions cannot be told
+apart from other sessions, stop the whole application fleet and confirm the
+role has no session at all (except your operator connection if using that
+role). **Ambiguity keeps the maintenance hold.** A connected process that has
+not sent a visible statement, a blocked DELETE, and an idle session after
+rollback all keep the hold. A search for a visible previous-release
+`page_versions` DELETE is diagnostic only, never the release criterion.
+Nothing is cancelled automatically and the new backend does not wait for this
+precondition; its migration would wait behind a previous-release delete.
+Starting it earlier is unsupported: old sweeps can still prune a pending
+restore target or baseline snapshot. Already-pending restores keep the old
+behaviour: a previously pruned target can yield
+`intent_restore_target_unavailable`; draining is not a repair operation.
+Set `RETENTION_PAGE_VERSIONS_DAYS` **before the first upgraded sweep** if 90
+days is too short (a stored row wins; no migration seeds it). The first sweep
+can delete many snapshots and removed Local versions cannot be recovered.
+Confluence bodies can be fetched again only if Confluence still has them.
+Run the **same edition on every replica sharing a database**: a missing
+Enterprise package on one server does not establish the edition of the fleet.
+
+**Rolling updates — page-version history.** This release requires the offline
+producer-stop **and** database-session-end boundary above, not merely draining
+HTTP traffic or finding no running old DELETE. Do not start any upgraded
+replica until both conditions hold; stop the whole fleet if session ownership
+is ambiguous. This is a one-time operator precondition, not a startup gate.
 
 **Upgrading to the job history and read notification windows.** Migration 154
 seeds both windows at 90 days, so the first daily sweep after the upgrade
@@ -467,24 +507,49 @@ is right at start, so inserting the rows first is the only guaranteed way. The
 windows also apply to restored data: after a restore, the next sweep deletes
 restored `job_history` rows and read notifications older than the window.
 
-**Retention windows.** **Settings → Governance → Data & Compliance → Retention**
-opens with a *Retention windows* section holding the single-table windows
-the daily sweep applies: **Admin access-denied audit retention**
+**Retention windows (Enterprise screen).** **Settings → Governance → Data & Compliance → Retention**
+is part of the Enterprise Data & Compliance area and is not available to
+Community administrators. It opens with a *Retention windows* section holding
+the single-table windows: **Admin access-denied audit retention**
 (`admin_access_denied_retention_days`, `ADMIN_ACCESS_DENIED` rows of
 `audit_log`), **Webhook delivery attempts retention**
 (`webhook_deliveries_retention_days`), **Job history retention**
-(`job_history_retention_days`) and **Read notifications retention**
-(`notifications_read_retention_days`). All take whole days from 7 to 3650;
+(`job_history_retention_days`), **Read notifications retention**
+(`notifications_read_retention_days`) and **Page version history retention**
+(`page_versions_retention_days`). All take whole days from 7 to 3650;
 an out-of-range or fractional value is rejected inline and cannot be saved.
 Each window has its own **Save** (or Enter in its field), which sends only
 that one setting, so saving one never changes another window or any other admin
 setting. A failed save keeps the typed value and shows the server's reason.
 If the settings cannot be read, the section says so and offers **Retry**
 instead of showing defaults. The section sits above, and is independent of,
-the Enterprise per-table policy matrix. The Retention tab itself is shown only
-under an Enterprise licence with the `data_retention_policies` feature; other
-deployments set these windows through `PUT /api/admin/settings` (or the env
-fallbacks while the rows are absent).
+the Enterprise per-table policy matrix.
+
+**Community page-version window.** Set `RETENTION_PAGE_VERSIONS_DAYS` before
+the first run (only a valid stored row takes precedence), or use
+`PUT /api/admin/settings` with `{"pageVersionsRetentionDays": N}`. For example,
+to retain 120 days with an administrator's access token:
+
+```bash
+curl -X PUT -H "Authorization: Bearer <admin-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"pageVersionsRetentionDays": 120}' \
+  http://localhost:8081/api/admin/settings
+```
+
+This page-version window applies age-based removal only on a Community server.
+The API reports this as `pageVersionsAgeRule: "active"`; it does not report
+whether the last sweep succeeded. On the Enterprise Retention windows screen,
+the page-version window is shown but not applied: the age of page versions is
+governed by the Page Versions policy under Data Retention Policies (a licensed
+feature). This value is saved but has no effect there, and the per-page limit still
+applies. Other inactive notes explain a failed Enterprise package load that
+requires checking the backend log, or a server that has not finished starting.
+The API supplies the reason as `pageVersionsAgeRuleReason`. An older
+server without these fields is shown as not supporting age-based removal,
+not as a default 90. Saving is confirmed only when PUT echoes the submitted
+value in `applied.pageVersionsRetentionDays`; an older server's “No changes”
+is not success.
 
 ### LLM Request Queue
 
@@ -1273,15 +1338,17 @@ Confluence is the system of record for synced pages, but Compendiq supports loca
 
 **Important fall-through**: the policy only kicks in when there are *actual* local edits (`local_modified_at > last_synced`). If the page has no local edits, both `compendiq-wins` and `manual-review` transparently fall through to `confluence-wins` — there's nothing to preserve, so the queue isn't padded with non-conflicts and the routine sync rate isn't degraded.
 
-**Where the policy applies**: a page's **Re-sync** / **Force re-sync** (`POST /api/pages/bulk/sync`), and the scheduled or manual space sync, including when Confluence's version of the page moved ahead of the last recorded Confluence number (see *Upstream version jumps* below). Edits made while the Confluence integration was switched off are local edits too.
+**Where the policy applies**: a page's **Re-sync** / **Force re-sync** (`POST /api/pages/bulk/sync`), and the scheduled or manual space sync, including when Confluence's version of the page moved ahead of the last recorded Confluence number (see *Upstream version jumps* below). Edits made while the Confluence integration was switched off are local edits too. Under `Confluence wins` every overwrite of a local edit saves it to Version History first, whether the scheduled sync finds a newer Confluence version or the same one, or a page's Re-sync runs (see *Overwriting a local edit* below).
 
-**Upstream version jumps (#1772)**: the policy also applies when the Confluence version moved since the last sync. On such a version jump a local rename counts as a local edit even when the body still matches Confluence; a local save that left title and body equal to Confluence's new version does not. When the version moved and the policy keeps or queues the local edit, sync also leaves the page's cached attachments alone and downloads nothing. The local edit stays in place and its counter advances only if needed to record the Confluence number. While bodies differ, later runs that fetch the page record the conflict again: one `SYNC_CONFLICT_DETECTED` per run under `Compendiq wins`, one more queued version per run under `Manual review`. Incremental runs re-fetch pages edited in Confluence during the last 24 hours. Pages with draw.io diagrams are also re-walked by the missing-attachment retry on every incremental run, so they can record the conflict twice per run and keep recording it, beyond those 24 hours, until it is resolved. Under `Confluence wins`, sync overwrites a local edit only if its version can be preserved in Version History. Sync saves the edit in Local history and advances the live revision past it. It can reuse a body-less Local placeholder if no baseline references it, or accept an identical Local snapshot already stored. A history collision or storage error leaves the local edit in place and counts as a per-page failure. To resolve a history collision, save the page with the Confluence integration off to give the edit a new version number. Sync re-evaluates the page the next time it is fetched.
+**Upstream version jumps (#1772)**: the policy also applies when the Confluence version moved since the last sync. On such a version jump a local rename counts as a local edit even when the body still matches Confluence; a local save that left title and body equal to Confluence's new version does not. When the version moved and the policy keeps or queues the local edit, sync also leaves the page's cached attachments alone and downloads nothing. The local edit stays in place and its counter advances only if needed to record the Confluence number. While bodies differ, later runs that fetch the page record the conflict again: one `SYNC_CONFLICT_DETECTED` per run under `Compendiq wins`, one more queued version per run under `Manual review`. Incremental runs re-fetch pages edited in Confluence during the last 24 hours. Pages with draw.io diagrams are also re-walked by the missing-attachment retry on every incremental run, so they can record the conflict twice per run and keep recording it, beyond those 24 hours, until it is resolved.
+
+**Overwriting a local edit under `Confluence wins` (#2091)**: sync overwrites a local edit only if its version can be preserved in Version History. This holds for a scheduled sync when Confluence's version moved ahead, for one where the version did not change since the last sync (a page edited in Confluence within the last 24 hours and then locally, a full walk after a standalone period, or a page whose draw.io diagrams are re-walked on each run), and for Re-sync. Sync saves the edit in Local history and advances the live revision past it, so the saved copy appears as non-current **Local** history and an editor that opened the page before the overwrite must reload. It can reuse a body-less Local placeholder if no baseline references it, or accept an identical Local snapshot already stored. A history collision or storage error leaves the local edit in place: title, content and version stay as they were, the sync still records the Confluence version, applies the page's AI policy label and refreshes its restrictions, the page counts as a per-page failure, and no overwrite audit event is written. The log names only a fixed reason, never page content. To resolve a history collision, save the page with the Confluence integration off to give the edit a new version number. Sync re-evaluates the page the next time it is fetched. A page without a local edit is refreshed as before, with no history entry and no change to its version number.
 
 **Rename-only conflicts under Manual review** have an empty body diff because the bodies match. New queue entries record the incoming Confluence title. The review dialog shows both titles when they differ and the deployed Enterprise API supplies the queued title. **Take Confluence** applies the queued body, version and title in one write. An entry with no queued title that Take Confluence accepts keeps the local title. An entry queued before migration 155 also predates migration 163, so its binding is unknown and Take Confluence refuses it without touching the page (see the upgrade note below). **Keep local** keeps the local title.
 
 **Re-sync specifics**. Under **Confluence wins**, a re-sync commits the overwritten edit and its Confluence replacement together. The local revision advances past the saved edit, even when Confluence's version is equal or lower. The saved edit appears immediately as **Local** in **Version history** with its original title and body. Restore publishes it to Confluence when the integration is on and restores it locally when the integration is off. A collision with different content in Local history leaves the edit in place and counts as a per-page failure. To give the edit a new version number, save it with the integration off. Kept and queued pages count as re-synced, and the audit records who triggered the re-sync.
 
-**Publishing after local edits**. Compendiq keeps a local revision for editing and a separate last observed Confluence version for publishing. Older pages whose provider counter was initialized from a higher local revision heal on the next scheduled fetch or **Re-sync**. A fresh fetch applies the configured conflict policy. **Confluence wins** can replace local edits. After a Re-sync or an upstream version jump, you can restore the saved Local entry and publish it using Confluence’s next version. **Compendiq wins** preserves the local edit and records the upstream number, so publishing the kept edit replaces the observed upstream content. **Manual review** queues the conflict and blocks all Confluence publishing until a reviewer resolves it. You can still save locally with the integration off.
+**Publishing after local edits**. Compendiq keeps a local revision for editing and a separate last observed Confluence version for publishing. Older pages whose provider counter was initialized from a higher local revision heal on the next scheduled fetch or **Re-sync**. A fresh fetch applies the configured conflict policy. **Confluence wins** can replace local edits. After any `Confluence wins` overwrite (scheduled sync or Re-sync), you can restore the saved Local entry and publish it using Confluence’s next version. **Compendiq wins** preserves the local edit and records the upstream number, so publishing the kept edit replaces the observed upstream content. **Manual review** queues the conflict and blocks all Confluence publishing until a reviewer resolves it. You can still save locally with the integration off.
 
 **Resolution flow (manual-review)**
 
@@ -1338,6 +1405,12 @@ Saving a new policy publishes on the `sync:conflict:policy:changed` cache-bus ch
 **Lost-update guard**
 
 The conflict-detection branch in `sync-service.ts::syncPage` runs the inbound-update UPDATE inside a transaction that opens with `SELECT … FOR UPDATE`. Two concurrent sync runs that touch the same page now serialise on the row lock — the second caller blocks until the first commits, then re-reads and either short-circuits (the first run already applied the same content) or queues a fresh `pending_sync_versions` row reflecting the post-merge truth. Without this lock, a second concurrent run could read the same `local_modified_at` snapshot, decide independently to apply the policy-driven UPDATE, and silently clobber the first run's writes. When the Confluence version moved, the policy decision takes the same lock before the cached attachments are touched, and the later write re-reads the row under its own lock. If a local save landed while attachments were downloading, that run writes nothing and the next sync decides on the new edit.
+
+### Editor save conflicts
+
+With collaborative editing off, a save is refused with *Version conflict detected* when the page's title or text changed after the editor was opened. This includes a change that a Confluence sync or Re-sync applied without raising the local version number (#2175). A sync that changed only tags, the icon or an attachment does not refuse the save.
+
+**Rolling updates.** The content check applies to an editing session that was opened on this release and whose save is handled by a backend replica running this release. A replica still running the previous release ignores the check and tests the version number only, and an editor tab opened before the update keeps the version check alone until the user reloads the page and presses **Edit** again. During a rolling backend update, an inbound overwrite that keeps the local version can therefore still be saved over until the old replicas have drained and open editors were reloaded. If a save reaches an old replica, the editor of this release sends no further save from that session and shows the same conflict message; **Reload** keeps the draft.
 
 ### Version History titles
 
@@ -1597,6 +1670,18 @@ Pick one of the following when upgrading an existing install:
   command line (no state in a volume), so setting a new `REDIS_PASSWORD`
   and running `up -d` re-creates it with the new password.
 
+### Behaviour change: version restores to Confluence follow no redirect (#2146)
+
+Until now every request to Confluence followed redirects, so a connection
+whose stored URL only works through one (`http://` that redirects to
+`https://`, an old host name, a moved context path) worked everywhere. A
+version restore to Confluence no longer follows a redirect, because what it
+sends is bound to the address of the connection. Such a connection keeps
+syncing and saving, but every restore to Confluence is refused until the
+stored URL is the final address. Check the connections of your users before
+or after the upgrade; see
+[A version restore is refused because the Confluence address redirects](#a-version-restore-is-refused-because-the-confluence-address-redirects).
+
 ### Docker Compose Upgrade
 
 1. **Pull the latest images:**
@@ -1672,12 +1757,38 @@ settlement; it is not a timeout-based cancellation. Conditional Confluence
 recovery reads exact provider history and atomically publishes the matching
 local content and completion metadata before clearing the intent. It never
 reissues an unknown remote mutation.
+A version restore reserved by this release publishes from the inputs pinned
+beside its intent (`page_restore_recovery_inputs`; page content at rest,
+included in backups, removed when the intent settles), so recovery reproduces
+the reserved bytes whatever the live page holds by then (#2146). Three
+refusals leave such an intent pending and publish nothing:
+`intent_restore_evidence_unavailable` (the pinned row is gone and the
+reserved bytes cannot be reproduced; do not delete rows of that table),
+`intent_restore_destination_changed` (the original writer's Confluence URL,
+or `CONFLUENCE_DOCKER_HOST`, no longer leads to the server the restore read
+from; restore that connection and retry, nothing was read from the other
+server) and `intent_restore_target_changed` (the history row or a pinned
+input no longer reproduces the digest). A backend of the previous release
+refuses these intents with `intent_restore_derivation_unsupported` before it
+takes ownership; recover them on a backend of this release.
 Recovery itself belongs to the process performing it: quiescence waits for its
 verification, repair and settlement. If that process dies, fence its new runtime
 ID before retrying. A failed provider read after an acknowledged page PUT keeps
 the acknowledgment and retries only observation/local publication, never PUT.
 Committed local changes and hard deletes also retain cache-publication work
 through Redis outages; the worker retries it after Redis returns.
+
+Migration 167 of this release adds a nullable column to `page_versions` and
+its CHECK constraint (`page_versions_source_storage_sha256_check`) as
+`NOT VALID`: the upgrade takes its exclusive lock on the history table for a
+catalog change only and does not scan the table, however much history there
+is, and the check applies to every row written afterwards. Nothing is
+validated later and nothing needs to be: every row that existed before the
+upgrade holds NULL, which satisfies the check. The constraint therefore
+shows as not validated in `pg_constraint`. An operator who wants it marked
+valid can run `ALTER TABLE page_versions VALIDATE CONSTRAINT
+page_versions_source_storage_sha256_check` at a quiet time; that scans the
+table once without blocking reads or writes.
 
 The complete activation, storage, canonical digest, capacity, API, recovery,
 and backup procedure is
@@ -2222,6 +2333,22 @@ rule for `url.query` (and `url.full` on client spans) (for example the OpenTelem
 release with tracing enabled should be rotated
 (`POST /api/admin/health-api/rotate`).
 
+#### Database error text in spans (#2146)
+
+A PostgreSQL client span (`pg.query`, `pg.connect`, `pg-pool.connect`) that
+ends in error keeps its ERROR status, but its status message is the fixed
+text `PostgreSQL error; the server text is not exported (SQLSTATE in the
+exception event)` instead of the server's message. The server's message can
+quote the row a statement was refused for, and for a page write that row is
+page content. The span's exception event still names the error type and the
+SQLSTATE, and the statement text is still in `db.query.text`; the values
+bound to a statement are never exported. This applies to every database
+span of the backend and does not depend on the exporter: OTLP, the console
+fallback and `OTEL_TRACES_EXPORTER` behave as before. An alert or dashboard
+that matched on the status message of a database span has to match on the
+SQLSTATE in the exception event instead. The server's full text is in the
+PostgreSQL server log.
+
 #### Stable semantic conventions (since the 0.221 OTel release)
 
 The OpenTelemetry instrumentations now emit **only** the stable semantic
@@ -2724,6 +2851,56 @@ Migrations run automatically on startup. If a migration fails:
 1. Check the backend logs: `docker compose -f docker/docker-compose.yml logs backend`
 2. Ensure the PostgreSQL user has sufficient privileges.
 3. The pgvector extension must be available (the `pgvector/pgvector:pg17` Docker image includes it).
+
+### A page write fails with a database error
+
+When PostgreSQL refuses a statement of a page write (save, publish, restore,
+sync of history, recovery), the backend log and the error record show
+`Database statement failed (SQLSTATE …)` with the constraint, table, column,
+type and server routine PostgreSQL named, and nothing else. The server's
+message, detail, hint and context are left out on purpose: they can quote the
+row, which is page content (#2146). Look up the SQLSTATE and the named
+constraint or table, and read the full text in the PostgreSQL server log
+(`docker compose -f docker/docker-compose.yml logs postgres`) at the same
+time. Connection failures are logged as before.
+
+### A version restore is refused because the Confluence address redirects
+
+**How to recognise it.** The user sees: *The Confluence address stored for
+this connection answers with a redirect. Version restores do not follow
+redirects. No update was sent and the live page was not changed. …* The
+backend log has
+`Version restore refused: the Confluence address answers with a redirect`
+with `responseClass: "redirect"`, the page id and the request that was
+answered with the redirect (`lazy_fill`, `evidence` or `probe`). Nothing was
+reserved, no update was sent and the live page is as it was. One thing can
+have changed: a version that was known by its metadata only may have had its
+body filled from Confluence, if that first read was answered before a later
+one met the redirect. The log never shows where the redirect points.
+
+**Remedy.** Store the final address. The owner of the connection opens
+**Settings → Confluence** and enters the URL Confluence actually answers on
+(the scheme, host and context path after the redirect), then repeats the
+restore. To find it, ask for any REST resource of the stored URL outside the
+application and read the `Location` header, for example
+`curl -sI <stored URL>/rest/api/space`. Changing the URL removes that user's
+own space role assignments, as every change of the URL or the token does;
+they set up their spaces again.
+
+**A restore left unfinished by a redirect.** A redirect that appears only on
+the update itself (a proxy that redirects `PUT` but not `GET`, or an address
+that started to redirect in that moment) cannot be seen beforehand. The user
+then gets `Internal Server Error`, the log has `Confluence API error` with
+the 3xx `statusCode` and `responseClass: "redirect"`, the error record has
+the type `ConfluenceRedirectError`, and the page keeps a pending write of
+unknown outcome. Nothing was sent to the address the redirect names. Recover
+that write with the page-write recovery procedure described under
+[Immutable Page Baseline Foundation](#immutable-page-baseline-foundation)
+(`/api/admin/page-write-recovery`): it publishes the restore if Confluence
+applied the update, and otherwise leaves the write pending, as for any page
+write whose outcome is unknown. Recover it while the connection still has the
+address the restore was made with: a restore that recovered details from
+Confluence refuses another address with `intent_restore_destination_changed`.
 
 ### High memory usage
 

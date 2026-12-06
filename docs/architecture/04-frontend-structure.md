@@ -518,6 +518,23 @@ flowchart TB
   toast's **Reload** leaves edit mode with the local draft intact and the next
   Edit offers it. A newer version this session did not write — another user,
   another tab, a version restore or an inbound sync — is a conflict.
+- **The same session holds an edit base (#2175).** Beside the version, the
+  three seed sites capture `pageEditBaseState(page)` and Save sends its
+  `editBase`, so an inbound write that kept the version is refused too. The
+  base is `unprotected` (the detail has no `editBase`: version fence only),
+  `protected`, or `unconfirmed`. Only the session's own successful PUT
+  replaces it, with the successor the reply names; a protected PUT whose
+  successful response is unreadable or names no valid successor makes the
+  session unconfirmed, independent of the label write that follows. An
+  unconfirmed session sends no content PUT: Save shows the
+  conflict toast, and Reload plus a new session is the only way on.
+  `useUpdatePage` marks the optimistic `['pages', id]` entry unconfirmed
+  (`editBaseUnconfirmed`) until a detail read replaces it and never writes the
+  reply's base into the cache, because a Confluence save stores normalized
+  bytes. An unreadable/unusable successful response leaves that cache entry
+  unconfirmed too; a rejection or transport failure restores the previous
+  entry and keeps the session's version and base (#1746). `DiagramMode`
+  reads the same state and saves through `useUpdatePage`.
 - **Save sends only the session's own tag delta (#1931).** The three session
   seeding points (Edit, Restore draft, Edit published version) capture a label
   baseline next to `draftLabels`: in React state for the render-time dirty

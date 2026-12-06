@@ -11,6 +11,7 @@ import type {
   PageVersionRef,
   PageVersionSource,
   PageSemanticDiffRequest,
+  RestoreVersionResponse,
 } from '@compendiq/contracts';
 import { apiFetch, ApiError } from '../../shared/lib/api';
 import { ArticleViewer } from '../../shared/components/article/ArticleViewer';
@@ -21,6 +22,7 @@ import { cn } from '../../shared/lib/cn';
 import { useSettings } from '../../shared/hooks/use-settings';
 import { SETTINGS_PANELS } from '../settings/settings-nav';
 import { markFormattedVersionDiff, versionContentAsHtml } from './version-formatted-diff';
+import { RESTORE_WARNING_INK_CLASS, restoreCarrierWarningText } from './restore-carrier-warning';
 
 // Response/type shapes are the single source of truth in @compendiq/contracts
 // (PageVersionsResponseSchema / PageVersionDetailSchema). Don't re-declare them.
@@ -64,15 +66,6 @@ function useVersionDetail(pageId: string | undefined, version: PageVersionRef | 
     queryFn: () => apiFetch(`/pages/${pageId}/versions/${version!.versionNumber}?source=${version!.source}`),
     enabled: !!pageId && version !== null,
   });
-}
-
-interface RestoreResponse {
-  id: number;
-  title: string;
-  version: number;
-  restoredFrom: number;
-  source: string;
-  pushedToConfluence: boolean;
 }
 
 interface VersionHistoryProps {
@@ -200,7 +193,7 @@ export function VersionHistory({
 
   const restoreMutation = useMutation({
     mutationFn: ({ version, expected }: { version: PageVersionRef; expected?: number }) =>
-      apiFetch<RestoreResponse>(`/pages/${pageId}/versions/${version.versionNumber}/restore?source=${version.source}`, {
+      apiFetch<RestoreVersionResponse>(`/pages/${pageId}/versions/${version.versionNumber}/restore?source=${version.source}`, {
         method: 'POST',
         body: JSON.stringify(expected !== undefined ? { version: expected } : {}),
       }),
@@ -211,11 +204,23 @@ export function VersionHistory({
         queryClient.invalidateQueries({ queryKey: ['pages', pageId] }),
         queryClient.invalidateQueries({ queryKey: ['pages', pageId, 'versions'] }),
       ]);
-      toast.success(
-        result.pushedToConfluence
-          ? `Restored v${result.restoredFrom} as v${result.version} (pushed to Confluence).`
-          : `Restored v${result.restoredFrom} as new version v${result.version}.`,
-      );
+      const restored = result.pushedToConfluence
+        ? `Restored v${result.restoredFrom} as v${result.version} (pushed to Confluence).`
+        : `Restored v${result.restoredFrom} as new version v${result.version}.`;
+      if (result.carrierWarning) {
+        // #2146: one toast. The restore did succeed, so its result stays the headline; the
+        // warning is the line under it. It is long enough to need time and a way to dismiss it.
+        toast.warning(restored, {
+          description: restoreCarrierWarningText(result.carrierWarning),
+          duration: 20_000,
+          closeButton: true,
+          // Headline and sentences in body ink: the toast's own warning hue measures 3.1:1 in
+          // Paper, which the icon can carry and text of this size cannot.
+          classNames: { title: RESTORE_WARNING_INK_CLASS, description: RESTORE_WARNING_INK_CLASS },
+        });
+      } else {
+        toast.success(restored);
+      }
       setSelectedVersion(null);
     },
     onError: (error) => {

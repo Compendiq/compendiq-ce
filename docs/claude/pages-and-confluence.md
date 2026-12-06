@@ -443,10 +443,31 @@ upstream edit brings it into the incremental walk or during a full walk.
 A queued manual-review conflict blocks all Confluence content publication and
 leaves local-mode saves available.
 
-Bulk Re-sync and scheduled version jumps save overwritten edits in Local
-history under the same transaction and page row lock. Advance the live
-revision past a stored snapshot even when the provider version is lower.
-Scheduled version-unchanged sync retains its existing overwrite behavior.
+Bulk Re-sync, scheduled version jumps and scheduled version-unchanged
+overwrites save overwritten edits in Local history under the same transaction
+and page row lock. Advance the live revision past a stored snapshot even when
+the provider version is lower. The version-unchanged path takes a savepoint
+after the decision's locks; a refused snapshot (also a SQL failure) rolls back
+only the snapshot, holds the page like `kept_local`, still commits the
+observation and AI policy, runs restriction sync, then fails the page with a
+fixed, content-free error (#2091). Without a local edit it stays a routine
+refresh with no history and a level version.
+
+**Editor save fence (#2175).** A routine refresh that keeps `version` level
+still replaces the title or body, so the version test alone would pass a save
+based on the replaced content. `GET /pages/:id` and a successful
+`PUT /pages/:id` answer `editBase` (`content_revision` and a SHA-256 of title
+and `body_html`, from the same row read as the body); the editor sends it
+back. The PUT answers the version test's 409 when the row's revision differs
+**and** its digest differs, so a label, icon, attachment or counter write is
+not a conflict and content changed back saves. It is tested where the version
+is: on the Confluence path before the AI-policy check, any derivation, intent
+or egress (the locked `content_revision` equality checks carry it to
+publication); on the local path under the row lock, only when authored content
+changes. With the field, page-level authority is decided first; without it
+every answer and its order are the previous ones. The digest is an optimistic
+check, never authority. Bulk Re-sync, draft publish, restore and AI Apply keep
+their own fences.
 
 The three inbound publications that replace the body of an existing page
 (scheduled version-jump upsert, scheduled conflict-policy update, bulk Re-sync
@@ -469,6 +490,17 @@ admission fence and pin historical comparisons to their saved snapshot IDs.
 
 Restoring a version titled exactly `vN` at version `N` keeps the live title (#2038).
 Confluence restore and recovery complete a body-less placeholder at the superseded live version with its title and body.
+
+A restore decides its mode once (`staysLocal`) and both of its Confluence
+reads follow that decision (#2146): the lazy fill of a body-less target and
+the evidence read happen only on the remote path, so a request that decided
+to stay local contacts nothing even when the integration is switched on
+before it finishes; such a target answers the ordinary unavailable-body
+error. On the remote path the restore reads the selected version's storage
+once to recover the details a version saved before v0.10.0 lost, and answers
+`carrierWarning` when it could not check or place them; the reply's other
+fields, the mode and authority rechecks and the #2038 title rule are
+unchanged. Gates, pin and replay: `docs/claude/content-pipeline.md`.
 
 **The mode changes where a write lands, never who may make it.** The toggle
 belongs to the caller, so it must not relax page authority. Every local write

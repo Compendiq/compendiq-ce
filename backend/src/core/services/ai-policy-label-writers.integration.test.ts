@@ -521,11 +521,12 @@ describe.skipIf(!dbAvailable)('label writers → applyPageLabelsOnClient (#281)'
         actor: owner, admin, pageId: id, confluenceId, priorLabels: ['one'], targetLabels: ['one', 'no-ai'],
       });
       await query(`CREATE FUNCTION lw_refuse_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN RAISE EXCEPTION 'settlement refused by test'; END $$`);
+        BEGIN RAISE EXCEPTION 'settlement refused by test' USING CONSTRAINT = 'lw_refuse_settlement'; END $$`);
       await query(`CREATE TRIGGER lw_settlement_hook BEFORE UPDATE ON page_write_intents
         FOR EACH ROW WHEN (NEW.status = 'reconciled_applied') EXECUTE FUNCTION lw_refuse_settlement()`);
       await expect(reconcilePageWriteIntent(intentId, { actorId: admin, reason: 'Recover into a refused settlement' }))
-        .rejects.toThrow(/settlement refused by test/);
+        // The injected refusal, by the identifiers a page-write transaction keeps of a database error (#2146).
+        .rejects.toMatchObject({ name: 'SanitizedDatabaseError', code: 'P0001', constraint: 'lw_refuse_settlement' });
       // Policy, purge, labels and typed evidence all roll back together.
       expect((await query('SELECT payload FROM lw_typed_evidence')).rows).toEqual([]);
       expect(await state(id)).toMatchObject({ labels: ['one'], ai_policy: 'all', ai_policy_revision: '0', embedding_status: 'embedded' });

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ALL_STORAGE_DERIVATION_FEATURES,
   NO_STORAGE_DERIVATION_FEATURES,
+  STORAGE_DERIVATION_FEATURES,
   assertStorageDerivationFeatures,
   decodeStorageDerivationFeatures,
   encodeStorageDerivationFeatures,
@@ -21,6 +23,14 @@ describe('storage-derivation features (#1953)', () => {
   it('records nothing for the empty set', () => {
     expect(shipped.encode(shipped.none)).toBeUndefined();
     expect(encodeStorageDerivationFeatures(NO_STORAGE_DERIVATION_FEATURES)).toBeUndefined();
+  });
+
+  it('registers empty-elements (#2147) after the shipped names and records every feature sorted', () => {
+    expect(STORAGE_DERIVATION_FEATURES.slice(0, 4)).toEqual(['cell-align', 'nested-tasks', 'link-kinds', 'empty-elements']);
+    expect(encodeStorageDerivationFeatures(ALL_STORAGE_DERIVATION_FEATURES)?.slice(0, 4))
+      .toEqual(['cell-align', 'empty-elements', 'link-kinds', 'nested-tasks']);
+    expect(decodeStorageDerivationFeatures(['cell-align', 'link-kinds', 'nested-tasks']))
+      .toEqual({ ok: true, features: new Set(['cell-align', 'link-kinds', 'nested-tasks']) });
   });
 
   it('reads a partial subset back as exactly that subset, never as every registered feature', () => {

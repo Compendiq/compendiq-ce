@@ -30,13 +30,17 @@ Local space settings distinguish unresolved and failed list reads from an
 authoritative missing key. A failed refetch retains the cached form and its
 unsaved edits; keep form seeding once per space key, not per query result.
 
-Scheduled version jumps and bulk Re-sync use the same history snapshot
-helper before overwriting local edits (#2037, #1918). Store the edit in the
+Scheduled version jumps, scheduled version-unchanged overwrites and bulk
+Re-sync use the same history snapshot helper before overwriting local edits
+(#2037, #1918, #2091). Store the edit in the
 Local namespace under the page row lock in the caller's transaction. If a
 snapshot is preserved, use `GREATEST(version + 1, incoming)` for the live
 revision. Refuse collisions with different history and preserve baseline-linked
 placeholders. A version jump whose title and body already match upstream
-saves history on a best-effort basis.
+saves history on a best-effort basis. A refused version-unchanged overwrite
+rolls back only its savepoint, holds the page, still commits the observation
+and AI policy, runs restriction sync and then fails the page; log only the
+fixed reason and SQLSTATE, never the database error.
 
 A collaborative join that never synced is not a read-only draft (#1895):
 until the first sync the editor shows one message per close reason (4403
@@ -271,6 +275,27 @@ publication. Recheck the stored title and body before dispatch. Publication
 and recovery use the live title when completing a body-less placeholder at
 the superseded version.
 
+A restore to Confluence recovers the carriers a saved version lost only from
+Confluence's own storage of that version (#2146, migration 167), as separate
+gates: the snapshot's `page_versions.source_storage_sha256` (written by the
+writer that stored the HTML beside that storage; NULL for every older row,
+Local rows and Enterprise archive re-inserts), one bounded read through
+`readStorageEvidence` with the actor's client, digest equality, and the
+matcher's whole-version check (`requireExplainedTarget`). A gate that does not
+hold sends the version as saved with a `carrierWarning`; nothing is rebuilt
+from the live page, and `unverified` names no kind or count. Every new remote
+restore records `pinned-inputs` and inserts its `page_restore_recovery_inputs`
+row in the intent's transaction; `restore-carriers` and the evidence columns
+only when recovery changed the HTML. Replay derives from the pin; a missing
+recovered pin or another `ConfluenceClient.destinationId` refuses before any
+provider read, and an intent that records neither name keeps the live-row
+path. The destination identity form is frozen. Inputs are pinned, not bytes:
+for an intent that records `restore-carriers` the carrier matcher and the
+forward conversion are replay-critical, so a change to what either produces
+from the same inputs must be a new storage-derivation feature. A restore that
+decided to stay local reads nothing from Confluence, the lazy history fill
+included. See `docs/claude/content-pipeline.md`.
+
 The sidebar's space-home projection detaches the configured homepage from its
 actual parent before promoting its children to roots. Keep the original page
 IDs for keyboard navigation, and retain the sole-homepage fallback (#1815).
@@ -455,6 +480,24 @@ or any other failure keeps it, so a stale draft is refused until the user
 reconciles it (Reload, then Restore draft or Edit published version). The
 server's `version < current` rule and the collaborative commit are unchanged.
 
+**Edit base beside the version (#2175).** An inbound write that stores no
+snapshot keeps `pages.version`, so the session also holds the `editBase` of
+the detail that seeded it (`contentRevision` + SHA-256 of title ‖ NUL ‖
+`body_html`, built by `core/services/page-edit-base.ts` from the same row read
+as the body, never from the lifecycle `contentRevision`). `PUT /pages/:id`
+refuses with the same 409 only when the revision moved **and** the digest
+differs; absent `editBase` = version fence only, byte for byte. With the field,
+page authority (space and `userCanAccessPage`) precedes both stale answers.
+The session base has three states (`PageEditBaseState` in `use-pages.ts`):
+`unprotected` (detail without the field), `protected`, `unconfirmed`. An
+unconfirmed session sends no content PUT and shows the conflict notice; only a
+new session ends it. A protected PUT whose reply has no valid successor makes
+the session unconfirmed, whatever the label write did: never reuse the base
+from before the session's own write. `useUpdatePage` marks the optimistic
+cache entry unconfirmed until the next detail read and never copies the
+reply's base into it (a Confluence save stores normalized bytes); `DiagramMode`
+follows the same states. Collab commit, AI Apply and restore are unchanged.
+
 ## Writer upgrade retirement (#2063)
 
 Migration `151b_page_writer_upgrade_retirement.sql` retires every pre-upgrade
@@ -577,11 +620,21 @@ are ignored. The controls preserve edits made during a save, distinguish
 unreadable settings from cached settings, and retain Retry focus through
 recovery. Use the shared `nm-input` treatment, not structural border tokens.
 
-**Retention sweeps (#1760).** `job_history` and **read** notifications are pruned
-under `job_history_retention_days` / `notifications_read_retention_days`
-(default 90, [7, 3650]); unread notifications are never deleted. The sweeps use
-the strict resolvers (a failed settings read skips the sweep; only an absent row
-falls back to env, then 90) and write one `RETENTION_PRUNED` row per run.
+**Retention sweeps (#1760, #2118).** `job_history` and **read** notifications
+use their strict 90-day windows ([7, 3650]); unread notifications never expire.
+`page_versions_retention_days` uses the same row → env → 90 cascade (invalid
+or empty is not off). Only confirmed `community` loader state permits age
+deletion; Enterprise, failed and unloaded states keep the count cap only.
+A failed setting read skips age only. Age is `GREATEST(synced_at, edited_at)`,
+with no floor, including Local overwrite snapshots; body-less Confluence rows
+are age-exempt, not count-exempt. Both limits protect baseline links and
+pending-intent pages. Discover advisory candidates, then re-decide under
+`inTransaction` and the lifecycle try-lock; only `freeze_busy` means skip.
+Lock available history rows before limiting, and recheck their timestamps,
+body presence and baseline links; changed inputs defer this statement only.
+Emit one `RETENTION_PRUNED` heartbeat including committed counts and `partial`
+on a later failure. Upgrade requires previous-release producers stopped and
+their database sessions ended, not an empty statement search.
 
 **Rate limits soft-fail (#1755).** `getRateLimits()` never rejects: on a failed
 or slow (> 1 s) settings read it serves the last loaded limits, else the

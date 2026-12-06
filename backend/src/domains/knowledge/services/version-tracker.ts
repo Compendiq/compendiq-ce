@@ -1,4 +1,5 @@
 import { query, getPool } from '../../../core/db/postgres.js';
+import { rethrowWithoutRowContent } from '../../../core/db/sanitized-database-error.js';
 import type { PoolClient } from 'pg';
 import { resolveUsecase } from '../../llm/services/llm-provider-resolver.js';
 import { chat, type TransportContext } from '../../llm/services/openai-compatible-client.js';
@@ -6,12 +7,17 @@ import { asRevision, loadProviderMetadata } from '../../llm/services/ai-policy-a
 import { admitArticleStage, ArticleStageRefusedError, historicalVersionDigest } from '../../llm/services/article-stage-admission.js';
 import { isAiPolicy } from '../../../core/services/ai-policy-service.js';
 import { newAiOperation } from '../../../core/enterprise/ai-policy-hooks.js';
-import { htmlToMarkdown, htmlToText } from '../../../core/services/content-converter.js';
+import { htmlToMarkdown, htmlToText, SILENT_PARSER_CONSOLE } from '../../../core/services/content-converter.js';
 import { sanitizeLlmInput } from '../../../core/utils/sanitize-llm-input.js';
 import { getHistoricalBody } from '../../confluence/services/version-backfill.js';
 import type { ConfluenceClient } from '../../confluence/services/confluence-client.js';
 import { PageWriteError } from '../../../core/services/page-write-admission.js';
-import { isVersionPlaceholderTitle, livePageVersion, type PageVersionSource } from '../../../core/services/version-snapshot.js';
+import {
+  coResidentStorageDigest,
+  isVersionPlaceholderTitle,
+  livePageVersion,
+  type PageVersionSource,
+} from '../../../core/services/version-snapshot.js';
 
 import type { PageVersionRef } from '@compendiq/contracts';
 
@@ -27,6 +33,8 @@ interface PageVersion {
   title: string;
   bodyHtml: string | null;
   bodyText: string | null;
+  /** #2146: the digest of the storage this snapshot's HTML was stored with; null when none was recorded. */
+  sourceStorageSha256: string | null;
   syncedAt: Date;
   editedAt: Date | null;
   author: string | null;
@@ -46,7 +54,7 @@ const PREFERRED_VERSION_SOURCE = `CASE WHEN p.source = 'confluence' THEN 'conflu
  */
 export async function getVersionHistory(
   pageId: number,
-): Promise<Omit<PageVersion, 'bodyHtml' | 'bodyText'>[]> {
+): Promise<Omit<PageVersion, 'bodyHtml' | 'bodyText' | 'sourceStorageSha256'>[]> {
   const result = await query<{
     id: string;
     page_id: number;
@@ -102,13 +110,14 @@ export async function getVersion(
     title: string;
     body_html: string | null;
     body_text: string | null;
+    source_storage_sha256: string | null;
     synced_at: Date;
     edited_at: Date | null;
     author: string | null;
     message: string | null;
   }>(
     `SELECT pv.id, pv.page_id, p.confluence_id, pv.version_number, pv.source, pv.title, pv.body_html, pv.body_text,
-            pv.synced_at, pv.edited_at, pv.author, pv.message
+            pv.source_storage_sha256, pv.synced_at, pv.edited_at, pv.author, pv.message
      FROM page_versions pv
      JOIN pages p ON pv.page_id = p.id
      WHERE pv.page_id = $1
@@ -131,6 +140,7 @@ export async function getVersion(
     title: row.title,
     bodyHtml: row.body_html,
     bodyText: row.body_text,
+    sourceStorageSha256: row.source_storage_sha256,
     syncedAt: row.synced_at,
     editedAt: row.edited_at ?? null,
     author: row.author ?? null,
@@ -249,16 +259,21 @@ export async function restoreVersion(
 
     // Ordinary history only. Never overwrite a same-version row: it may differ
     // from the current payload, and the immutable baseline remains authoritative.
+    // #2146: a Confluence-identity row is stored with the digest of its storage.
+    const storageDigest = liveIdentity.source === 'confluence' && live.body_html !== null
+      ? await coResidentStorageDigest(txClient, pageId, live.body_html)
+      : null;
     await txClient.query(
-      `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text, synced_at)
-       VALUES ($1, $6, $2, $3, $4, $5, NOW())
+      `INSERT INTO page_versions
+         (page_id, source, version_number, title, body_html, body_text, synced_at, source_storage_sha256)
+       VALUES ($1, $6, $2, $3, $4, $5, NOW(), $7)
        ON CONFLICT (page_id, source, version_number) DO NOTHING`,
-      [pageId, live.version, live.title, live.body_html, live.body_text, liveIdentity.source],
-    );
+      [pageId, live.version, live.title, live.body_html, live.body_text, liveIdentity.source, storageDigest],
+    ).catch(rethrowWithoutRowContent);
 
     const newVersion = live.version + 1;
     const restoredTitle = isVersionPlaceholderTitle(target.title, targetVersion) ? live.title : target.title;
-    const restoredBodyText = target.bodyText ?? htmlToText(target.bodyHtml);
+    const restoredBodyText = target.bodyText ?? htmlToText(target.bodyHtml, SILENT_PARSER_CONSOLE);
     await txClient.query(
       `UPDATE pages SET
          title = $2, body_html = $3, body_text = $4,

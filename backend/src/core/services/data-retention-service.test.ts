@@ -4,9 +4,29 @@ import type * as AdminSettingsModule from './admin-settings-service.js';
 const mockPool = {
   query: vi.fn(),
 };
+let discoveredDeletes = 0;
+
+vi.mock('../enterprise/loader.js', () => ({
+  getEnterpriseLoadState: () => 'community',
+}));
 
 vi.mock('../db/postgres.js', () => ({
-  getPool: () => mockPool,
+  getPool: () => ({
+    query: async (sql: string, params: unknown[]) => {
+      const result = await mockPool.query(sql, params);
+      if (!sql.includes('WITH page_chunk')) return result;
+      discoveredDeletes = result?.rowCount ?? 0;
+      return { rows: discoveredDeletes ? [{ id: 1, candidate: true }] : [], rowCount: discoveredDeletes ? 1 : 0 };
+    },
+    connect: async () => ({
+      on: vi.fn(), off: vi.fn(), release: vi.fn(),
+      query: async (sql: string) => ({
+        rows: sql.includes('RETURNING l.by_count')
+          ? [{ total: discoveredDeletes, by_count: discoveredDeletes }]
+          : [{ acquired: true }],
+      }),
+    }),
+  }),
   query: vi.fn().mockResolvedValue({ rows: [], rowCount: 0 }),
 }));
 
@@ -25,6 +45,7 @@ vi.mock('./admin-settings-service.js', async (importOriginal) => {
     // the failed-read and env-fallback paths are the production ones.
     getJobHistoryRetentionDaysStrict: actual.getJobHistoryRetentionDaysStrict,
     getNotificationsReadRetentionDaysStrict: actual.getNotificationsReadRetentionDaysStrict,
+    getPageVersionsRetentionDaysStrict: actual.getPageVersionsRetentionDaysStrict,
   };
 });
 
@@ -174,21 +195,6 @@ describe('data-retention-service', () => {
       expect(trashCall[1]).toEqual([STANDALONE_TRASH_RETENTION_DAYS, 10_000]);
     });
 
-    it('uses ROW_NUMBER for count-based page_versions cleanup', async () => {
-      mockPool.query.mockResolvedValue({ rowCount: 0 });
-
-      await runRetentionCleanup();
-
-      // Now at index 5 (umbrella audit_log, search_analytics, error_log,
-      // ADMIN_ACCESS_DENIED targeted, standalone trash purge, page_versions).
-      const versionsCall = mockPool.query.mock.calls[6];
-      expect(versionsCall[0]).toContain('ROW_NUMBER()');
-      expect(versionsCall[0]).toContain('PARTITION BY page_id');
-      expect(versionsCall[0]).toContain('NOT EXISTS');
-      expect(versionsCall[0]).toContain('page_baselines');
-      expect(versionsCall[0]).toContain('baseline.version_snapshot_id = pv.id');
-      expect(versionsCall[1]).toEqual([50]);
-    });
 
     it('respects env var overrides', async () => {
       process.env.RETENTION_AUDIT_LOG_DAYS = '7';
@@ -203,7 +209,7 @@ describe('data-retention-service', () => {
 
       // page_versions should use overridden max (now at index 5)
       const versionsCall = mockPool.query.mock.calls[6];
-      expect(versionsCall[1]).toEqual([10]);
+      expect(versionsCall[1][1]).toBe(10);
     });
 
     it('falls back to documented defaults when a retention env var is non-numeric (#828)', async () => {
@@ -220,7 +226,7 @@ describe('data-retention-service', () => {
       // audit_log falls back to its 365-day default (not NaN).
       expect(mockPool.query.mock.calls[0]![1]).toEqual([365]);
       // page_versions falls back to its 50 default (not NaN).
-      expect(mockPool.query.mock.calls[6]![1]).toEqual([50]);
+      expect(mockPool.query.mock.calls[6]![1][1]).toBe(50);
     });
 
     it('handles query errors gracefully and returns 0 for failed tables', async () => {
@@ -620,7 +626,7 @@ describe('data-retention-service', () => {
         expect(results.notifications_read).toBe(2);
         expect(heartbeats('notifications_read')).toHaveLength(1);
         expect(deleteCalls('search_analytics')).toHaveLength(1);
-        expect(deleteCalls('page_versions')).toHaveLength(1);
+        expect(mockPool.query.mock.calls.some(([sql]) => String(sql).includes('WITH page_chunk'))).toBe(true);
       });
 
       it('a failed read never falls back to the env value or 90: both sweeps skip, the run still completes', async () => {

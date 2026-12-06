@@ -117,6 +117,7 @@ export type ConfluenceStorageRefusal =
   | StorageReadFailure
   | 'unapproved-link'
   | 'changed-link-target'
+  | 'unverified-link-target'
   | 'unapproved-code-macro';
 
 const REFUSAL_MESSAGE: Readonly<Record<ConfluenceStorageRefusal, string>> = {
@@ -128,7 +129,9 @@ const REFUSAL_MESSAGE: Readonly<Record<ConfluenceStorageRefusal, string>> = {
   'unapproved-link':
     'This page cannot be saved to Confluence: its content holds a link to a non-web address in a place where it cannot be verified or removed. Nothing was changed.',
   'changed-link-target':
-    'This page cannot be saved to Confluence: a link to a blog post, a space, a shortcut, a content entity or a web address would be saved with a different target than Confluence holds. Edit the link in Confluence, then sync the page. Nothing was changed.',
+    'This page cannot be saved to Confluence: a link would be saved with a different target than Confluence holds. Edit the link in Confluence, then sync the page. Nothing was changed.',
+  'unverified-link-target':
+    'This page cannot be saved to Confluence: a link to a page, an attachment or an anchor holds a target that could not be verified. Sync the page if it comes from Confluence; otherwise edit the link in Confluence, then sync. Nothing was changed.',
   'unapproved-code-macro':
     'This page cannot be saved to Confluence: the AI Improve result holds a code block whose title or options the page does not account for. Nothing was changed.',
 };

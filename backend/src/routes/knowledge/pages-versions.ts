@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { FastifyInstance } from 'fastify';
 import { query } from '../../core/db/postgres.js';
-import { isVersionPlaceholderTitle, livePageVersion } from '../../core/services/version-snapshot.js';
+import { isVersionPlaceholderTitle, livePageVersion, utf8Sha256 } from '../../core/services/version-snapshot.js';
 import {
   getVersionHistory,
   getVersion,
@@ -14,14 +14,28 @@ import { visiblePagesPredicate } from '../../core/services/page-visibility.js';
 import { isConfluenceEnabled } from '../../core/services/confluence-integration.js';
 import { getClientForUser } from '../../domains/confluence/services/sync-service.js';
 import { type ConfluenceClient } from '../../domains/confluence/services/confluence-client.js';
+import { ConfluenceRedirectError } from '../../domains/confluence/services/confluence-withheld-error.js';
 import { CONFLUENCE_DISABLED_MESSAGE } from '../../domains/confluence/services/standalone-mode.js';
 import {
-  deriveVersionRestoreStorage,
+  AS_SAVED_RESTORE_DERIVATION_FEATURES,
+  deriveRestoreStorageFromInputs,
   describeConfluencePagePut,
   publishConfluencePagePut,
   registerConfluencePagePutIntentReconcilers,
+  restoreDerivationInputs,
 } from '../../domains/confluence/services/page-put-intent-reconciler.js';
-import { ALL_STORAGE_DERIVATION_FEATURES } from '../../core/services/storage-derivation.js';
+import { ALL_STORAGE_DERIVATION_FEATURES, type StorageDerivationFeatures } from '../../core/services/storage-derivation.js';
+import { CARRIER_RECONCILE_MAX_UNITS } from '../../core/services/confluence-carrier-reconcile.js';
+import {
+  logRestoreCarriers,
+  reconcileRestoreCarriers,
+  restoreCarrierSummary,
+  restoreCarrierWarning,
+  restoreEvidenceExclusion,
+  unverifiedRestoreWarning,
+  type RestoreCarrierSummary,
+} from '../../core/services/confluence-carrier-recovery.js';
+import { ConfluenceStorageRefusedError } from '../../core/services/confluence-storage-reader.js';
 import {
   confirmPagePublication,
   pagePublicationReceipt,
@@ -31,6 +45,8 @@ import {
   getHistoricalBody,
 } from '../../domains/confluence/services/version-backfill.js';
 import { logAuditEvent } from '../../core/services/audit-service.js';
+import { sqlStateOf } from '../../core/db/sanitized-database-error.js';
+import { logger } from '../../core/utils/logger.js';
 import { emitWebhookEvent } from '../../core/services/webhook-emit-hook.js';
 import { RedisCache } from '../../core/services/redis-cache.js';
 import { toPageIdInt4 } from '../../core/utils/page-id-text.js';
@@ -39,19 +55,26 @@ import {
   assertNoPendingSyncConflict,
   cancelPageWriteIntentBeforeEffect,
   completePageWriteIntent,
+  getPageWriterRuntimeId,
+  inTransaction,
+  lockPageLifecycle,
+  lockPageWriterRuntime,
   PageWriteError,
-  reservePageWriteIntent,
+  releaseRolledBackPageWriteIntent,
+  reservePageWriteIntentInTransaction,
   runPageWriteIntentEffect,
   withPageWriteTransaction,
   type PageWriteIntent,
 } from '../../core/services/page-write-admission.js';
 import {
   RestoreVersionSchema,
+  RestoreVersionResponseSchema,
   PageVersionsResponseSchema,
   PageVersionDetailSchema,
   PageVersionSourceSchema,
   PageSemanticDiffRequestSchema,
   type PageVersionSource,
+  type RestoreCarrierWarning,
   type VersionBackfillStatus,
 } from '@compendiq/contracts';
 import { z } from 'zod';
@@ -79,6 +102,37 @@ function throwPublicRestoreError(fastify: FastifyInstance, error: unknown): neve
     throw fastify.httpErrors.conflict(RESTORE_STALE_MESSAGE);
   }
   throw error;
+}
+
+/**
+ * The answer to a restore whose Confluence address redirects (#2146). Fixed:
+ * where the redirect points is received data and is never read. It claims
+ * what holds in every case: no update was sent and the live page is as it
+ * was. A history row known by its metadata only may have been filled by a
+ * first read that was answered before a later one met the redirect.
+ */
+const RESTORE_REDIRECT_MESSAGE =
+  'The Confluence address stored for this connection answers with a redirect. Version restores do not follow '
+  + 'redirects. No update was sent and the live page was not changed. The connection must be set to the final '
+  + 'Confluence address; ask an administrator if you cannot change it.';
+
+/**
+ * Refuse a restore that learned, before it reserved anything, that its
+ * destination redirects (#2146). A redirect met later, on the PUT or after
+ * it, leaves a dispatched intent of unknown outcome; met here it leaves no
+ * intent and no update. `request` names which request of the restore was
+ * answered 3xx.
+ */
+function refuseRedirectedRestore(
+  fastify: FastifyInstance,
+  pageId: number,
+  request: 'lazy_fill' | 'evidence' | 'probe',
+): never {
+  logger.warn(
+    { pageId, request, responseClass: 'redirect' },
+    'Version restore refused: the Confluence address answers with a redirect',
+  );
+  throw fastify.httpErrors.conflict(RESTORE_REDIRECT_MESSAGE);
 }
 
 /**
@@ -113,11 +167,17 @@ interface PageContext {
   lifecycleRevision: string;
 }
 
+/**
+ * `evidenceDestinationId` is set for a restore that recovered carriers from
+ * evidence (#2146): the connection resolved here must lead to the destination
+ * that evidence was read from, or nothing is sent or read back through it.
+ */
 async function currentRestoreClient(
   client: PoolClient,
   intent: PageWriteIntent,
   context: PageContext,
   userId: string,
+  evidenceDestinationId: string | null,
 ): Promise<ConfluenceClient> {
   const actor = await client.query(
     'SELECT 1 FROM users WHERE id = $1 AND deactivated_at IS NULL',
@@ -179,15 +239,107 @@ async function currentRestoreClient(
     );
   }
   const confluence = await getClientForUser(userId, client);
-  if (!confluence) {
+  if (!confluence || (evidenceDestinationId !== null && confluence.destinationId !== evidenceDestinationId)) {
     throw new PageWriteError(
       409,
       'confluence_connection_changed',
       'Confluence credentials changed before the remote write',
     );
   }
-  return confluence;
+  // #2146: the PUT and its readback can be answered with what the restore recovered from the
+  // evidence. Every provider call through this client reports a status and class, never the answer.
+  return confluence.withResponseTextWithheld();
 }
+
+/** What a Confluence-mode restore sends and says about the carriers of its target (#2146). */
+interface RestoreCarrierPlan {
+  /** The historical HTML to derive: as saved, or with recovered carriers. */
+  html: string;
+  /** The evidence the recovered HTML came from; null unless recovery changed the HTML. */
+  evidence: { storage: string; destinationId: string } | null;
+  warning: RestoreCarrierWarning | null;
+  summary: RestoreCarrierSummary;
+  /**
+   * Whether the evidence read reached Confluence: `not_sent` (a gate before
+   * it, or no rate-limit token), `sent` (any answer or failure that is not a
+   * redirect) or `redirect` (answered 3xx; the restore is refused).
+   */
+  evidenceRead: 'not_sent' | 'sent' | 'redirect';
+}
+
+/**
+ * Decide whether the carriers of a restore target can be recovered (#2146),
+ * as separate gates in this order: the snapshot was stored with the digest of
+ * its storage; it is within the bound and holds no draw.io wrapper; the
+ * actor's connection has a destination identity; one bounded read of that
+ * exact version with the actor's own client answers; its storage has that
+ * digest; and it explains the whole snapshot. A gate that does not hold sends
+ * the version as saved and says so; nothing is reconstructed from the live
+ * page. Never throws for a failed read and logs nothing.
+ */
+async function planRestoreCarriers(input: {
+  confluence: ConfluenceClient;
+  confluenceId: string;
+  spaceKey: string | null;
+  targetVersion: number;
+  targetSource: PageVersionSource;
+  /** Whether the target is the version Confluence currently serves. */
+  targetIsRemoteCurrent: boolean;
+  targetHtml: string;
+  sourceStorageSha256: string | null;
+}): Promise<RestoreCarrierPlan> {
+  const { targetHtml } = input;
+  const asSaved = (
+    reason: Parameters<typeof unverifiedRestoreWarning>[0],
+    evidence: string,
+    evidenceRead: RestoreCarrierPlan['evidenceRead'] = 'not_sent',
+  ): RestoreCarrierPlan => ({
+    html: targetHtml,
+    evidence: null,
+    warning: unverifiedRestoreWarning(reason),
+    summary: restoreCarrierSummary(evidence, null, false),
+    evidenceRead,
+  });
+  const exclusion = restoreEvidenceExclusion({
+    source: input.targetSource,
+    sourceStorageSha256: input.sourceStorageSha256,
+    bodyHtml: targetHtml,
+  });
+  if (exclusion) return asSaved(exclusion, exclusion);
+  const destinationId = input.confluence.destinationId;
+  if (destinationId === null) return asSaved('evidence_unavailable', 'no_destination');
+  const read = await input.confluence.readStorageEvidence(input.confluenceId, input.targetVersion, {
+    current: input.targetIsRemoteCurrent,
+    maxStorageUnits: CARRIER_RECONCILE_MAX_UNITS,
+  });
+  // A redirect is for the caller to refuse; this plan of it is never used.
+  if (read.class === 'redirect') return asSaved('evidence_unavailable', read.class, 'redirect');
+  if (read.class !== 'ok') {
+    return asSaved(
+      read.class === 'too_large' ? 'too_large' : 'evidence_unavailable',
+      read.class,
+      read.class === 'quota_exhausted' ? 'not_sent' : 'sent',
+    );
+  }
+  if (utf8Sha256(read.storage) !== input.sourceStorageSha256) return asSaved('provenance_mismatch', 'digest_mismatch', 'sent');
+  const reconciled = reconcileRestoreCarriers({
+    targetHtml,
+    evidenceStorage: read.storage,
+    confluenceId: input.confluenceId,
+    spaceKey: input.spaceKey,
+    features: ALL_STORAGE_DERIVATION_FEATURES,
+  });
+  return {
+    html: reconciled.html,
+    evidence: reconciled.changed ? { storage: read.storage, destinationId } : null,
+    warning: restoreCarrierWarning(reconciled.report),
+    summary: restoreCarrierSummary('ok', reconciled.report, reconciled.changed),
+    evidenceRead: 'sent',
+  };
+}
+
+/** The fixed failure of a reservation whose COMMIT failed: it replaces the database error wherever it is reported. */
+const RESTORE_RESERVATION_UNKNOWN_MESSAGE = 'Version restore reservation has an unknown commit outcome';
 
 export async function pagesVersionRoutes(fastify: FastifyInstance) {
   registerConfluencePagePutIntentReconcilers();
@@ -505,16 +657,29 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
     // Metadata-only history rows may be filled by a remote READ. Analysis and
     // historical reads remain available while frozen; no authored state is
     // mutated here, and restore admission still happens before any remote write.
-    const targetBody = await getVersion(ctx.id, targetVersion, { source: targetSource });
+    // #2146: only for a request that decided above to go to Confluence. The
+    // client resolution reads the integration toggle again, so without this
+    // a request already committed to local mode could contact Confluence
+    // when the integration is switched on in between.
+    const targetBody = staysLocal ? null : await getVersion(ctx.id, targetVersion, { source: targetSource });
+    // Whether a request of this restore reached Confluence before the reservation (#2146).
+    let lazyFillSent = false;
     if (targetBody?.bodyHtml === null && targetSource === 'confluence' && ctx.source === 'confluence' && ctx.confluenceId) {
       const historyClient = await getClientForUser(userId);
       if (historyClient) {
-        await getHistoricalBody(ctx.id, ctx.confluenceId, targetVersion, historyClient);
+        // #2146: as for the PUT below, the answer of this read is not reported.
+        await getHistoricalBody(ctx.id, ctx.confluenceId, targetVersion, historyClient.withResponseTextWithheld())
+          .catch((error: unknown) => {
+            if (error instanceof ConfluenceRedirectError) refuseRedirectedRestore(fastify, ctx.id, 'lazy_fill');
+            throw error;
+          });
+        lazyFillSent = true;
       }
     }
 
     let pushedToConfluence = false;
     let result: RestoreResult | null;
+    let carriers: RestoreCarrierPlan | null = null;
 
     if (staysLocal) {
       try {
@@ -540,7 +705,8 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
       if (!ctx.confluenceId) throw fastify.httpErrors.badRequest('Page is missing confluence_id');
       // Preserve the existing early configuration error. The admitted resolver
       // below re-reads mode and credentials from its held transaction.
-      if (!await getClientForUser(userId)) {
+      const evidenceClient = await getClientForUser(userId);
+      if (!evidenceClient) {
         throw fastify.httpErrors.badRequest('Confluence not configured');
       }
 
@@ -551,20 +717,76 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
       if (intendedHistorical.bodyHtml === null) {
         throw fastify.httpErrors.conflict('Historical version body is unavailable');
       }
-      // #1751: tasks keep the ids Confluence has, as publication re-derives
-      // the digest from this same stored page (publishConfluencePagePut).
-      // #1953: the intent records the storage-derivation features in force
-      // here, and publication derives with that record.
-      const current = await query<{ body_storage: string | null; body_html: string | null }>(
-        'SELECT body_storage, body_html FROM pages WHERE id = $1',
+      // #1751: tasks keep the ids Confluence has. #2146: that storage and the
+      // row's task shape are pinned with the intent, so they must be those of
+      // the revision the intent reserves; publication derives from the pin.
+      const current = await query<{
+        body_storage: string | null;
+        body_html: string | null;
+        space_key: string | null;
+        contentRevision: string;
+      }>(
+        `SELECT body_storage, body_html, space_key, content_revision::text AS "contentRevision"
+           FROM pages WHERE id = $1 AND deleted_at IS NULL`,
         [ctx.id],
       );
-      const derivationFeatures = ALL_STORAGE_DERIVATION_FEATURES;
-      const storageBody = deriveVersionRestoreStorage(
-        intendedHistorical.bodyHtml,
-        current.rows[0] ?? { body_storage: null, body_html: null },
-        derivationFeatures,
-      );
+      const live = current.rows[0];
+      if (!live || live.contentRevision !== ctx.contentRevision) {
+        throw fastify.httpErrors.conflict(RESTORE_STALE_MESSAGE);
+      }
+      const inputs = restoreDerivationInputs(live);
+      // #2146: carriers the saved version lost are recovered only from
+      // Confluence's own storage of that version, read once, before any lock
+      // and before the intent.
+      const plan = await planRestoreCarriers({
+        confluence: evidenceClient,
+        confluenceId: ctx.confluenceId,
+        spaceKey: live.space_key,
+        targetVersion,
+        targetSource,
+        targetIsRemoteCurrent: targetSource === 'confluence' && targetVersion === ctx.remoteVersion,
+        targetHtml: intendedHistorical.bodyHtml,
+        sourceStorageSha256: intendedHistorical.sourceStorageSha256,
+      });
+      // #2146: an address that redirects is refused here, before anything is
+      // reserved or sent. The lazy fill above and the evidence read have
+      // asked already when they were sent; a restore that sent neither asks
+      // once, for the resource its PUT goes to.
+      if (plan.evidenceRead === 'redirect') refuseRedirectedRestore(fastify, ctx.id, 'evidence');
+      if (
+        !lazyFillSent && plan.evidenceRead === 'not_sent'
+        && await evidenceClient.withResponseTextWithheld().answersWithRedirect(ctx.confluenceId)
+      ) {
+        refuseRedirectedRestore(fastify, ctx.id, 'probe');
+      }
+      // #1953: the intent records the storage-derivation features in force
+      // here, and publication derives with that record. `restore-carriers` is
+      // recorded, and the evidence pinned, only when recovery changed the HTML.
+      let derivationFeatures: StorageDerivationFeatures = AS_SAVED_RESTORE_DERIVATION_FEATURES;
+      let recoveredStorage: string | null = null;
+      if (plan.evidence) {
+        try {
+          recoveredStorage = deriveRestoreStorageFromInputs(plan.html, inputs, ALL_STORAGE_DERIVATION_FEATURES);
+          derivationFeatures = ALL_STORAGE_DERIVATION_FEATURES;
+        } catch (error) {
+          // The write-back refuses the recovered HTML: fall back to the
+          // version as saved, which must derive on its own or the restore
+          // fails as it always did.
+          if (!(error instanceof ConfluenceStorageRefusedError)) throw error;
+        }
+      }
+      carriers = recoveredStorage !== null || !plan.evidence
+        ? plan
+        : {
+          ...plan,
+          html: intendedHistorical.bodyHtml,
+          evidence: null,
+          warning: unverifiedRestoreWarning('evidence_unreadable'),
+          summary: { ...plan.summary, recovered: {} },
+        };
+      const pinnedEvidence = carriers.evidence;
+      const storageBody = recoveredStorage
+        ?? deriveRestoreStorageFromInputs(intendedHistorical.bodyHtml, inputs, derivationFeatures);
       // The live title comes from the same read as the revision pinned by
       // the intent. Placeholder restores keep that title through publication.
       const restoredTitle = isVersionPlaceholderTitle(intendedHistorical.title, targetVersion)
@@ -583,23 +805,85 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
         targetSource,
         derivationFeatures,
       });
-      const intent = await reservePageWriteIntent({
-        pageIds: [ctx.id],
-        kind: publication.kind,
-        actorId: userId,
-        expectedRevisions: {
-          [ctx.id]: {
-            contentRevision: ctx.contentRevision,
-            lifecycleRevision: ctx.lifecycleRevision,
-          },
-        },
-        effect: publication.effect,
-      });
+      // The intent and its pinned inputs commit together or not at all.
+      const runtimeId = await getPageWriterRuntimeId();
+      let reserved: PageWriteIntent | null = null;
+      let commitMayHaveBeenSent = false;
+      let pinWriteFailure: string | null = null;
+      let intent: PageWriteIntent;
+      try {
+        intent = await inTransaction(async (reservationClient) => {
+          await lockPageWriterRuntime(reservationClient, runtimeId);
+          await lockPageLifecycle(reservationClient, [ctx.id]);
+          const reservation = await reservePageWriteIntentInTransaction(reservationClient, {
+            pageIds: [ctx.id],
+            kind: publication.kind,
+            actorId: userId,
+            expectedRevisions: {
+              [ctx.id]: {
+                contentRevision: ctx.contentRevision,
+                lifecycleRevision: ctx.lifecycleRevision,
+              },
+            },
+            effect: publication.effect,
+          });
+          reserved = reservation;
+          try {
+            await reservationClient.query(
+              `INSERT INTO page_restore_recovery_inputs
+                 (intent_id, previous_storage, legacy_tasks,
+                  evidence_version, evidence_storage, evidence_destination_sha256, evidence_space_key)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+              [
+                reservation.id,
+                live.body_storage,
+                inputs.legacyTasks,
+                pinnedEvidence ? targetVersion : null,
+                pinnedEvidence?.storage ?? null,
+                pinnedEvidence?.destinationId ?? null,
+                pinnedEvidence ? live.space_key : null,
+              ],
+            );
+          } catch (error) {
+            pinWriteFailure = sqlStateOf(error);
+            throw error;
+          }
+          commitMayHaveBeenSent = true;
+          return reservation;
+        });
+      } catch (error) {
+        // Without a COMMIT the reservation is known to be gone, so its
+        // process-local entries are released. After a COMMIT that failed the
+        // intent may exist, and they stay.
+        if (reserved && !commitMayHaveBeenSent) releaseRolledBackPageWriteIntent(reserved);
+        if (pinWriteFailure !== null) {
+          // The SQLSTATE only: a constraint failure's detail holds the row.
+          logger.error(
+            { pageId: ctx.id, reason: 'restore_pin_write_failed', sqlState: pinWriteFailure },
+            'Version restore could not pin its derivation inputs',
+          );
+          throw fastify.httpErrors.serviceUnavailable('The restore could not be prepared. Nothing was changed; try again.');
+        }
+        if (commitMayHaveBeenSent) {
+          // A deferred constraint or trigger reports at COMMIT, and its error
+          // can hold the pinned row as the INSERT's does. Whether the intent
+          // exists is not known here, so the failure claims neither a
+          // rollback nor a retry and carries the SQLSTATE only.
+          logger.error(
+            { pageId: ctx.id, reason: 'restore_reservation_commit_unknown', sqlState: sqlStateOf(error) },
+            RESTORE_RESERVATION_UNKNOWN_MESSAGE,
+          );
+          throw fastify.httpErrors.internalServerError(RESTORE_RESERVATION_UNKNOWN_MESSAGE);
+        }
+        throw error;
+      }
+      logRestoreCarriers(ctx.id, carriers.summary);
+      const evidenceDestinationId = pinnedEvidence?.destinationId ?? null;
 
       let admittedClient: ConfluenceClient;
       try {
         admittedClient = await withPageWriteTransaction([ctx.id], async (lockedClient) => {
-          const confluence = await currentRestoreClient(lockedClient, intent, ctx, userId);
+          const confluence = await currentRestoreClient(lockedClient, intent, ctx, userId, evidenceDestinationId);
           if (expectedVersion !== undefined && expectedVersion < ctx.version) {
             throw new PageWriteError(
               409,
@@ -614,7 +898,8 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
             !historical ||
             historical.id !== intendedHistorical.id ||
             historical.bodyHtml !== intendedHistorical.bodyHtml ||
-            historical.title !== intendedHistorical.title
+            historical.title !== intendedHistorical.title ||
+            historical.sourceStorageSha256 !== intendedHistorical.sourceStorageSha256
           ) {
             throw new PageWriteError(
               409,
@@ -653,7 +938,7 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
         },
       );
       const confirmed = await withPageWriteTransaction([ctx.id], async (lockedClient) => {
-        const currentClient = await currentRestoreClient(lockedClient, intent, ctx, userId);
+        const currentClient = await currentRestoreClient(lockedClient, intent, ctx, userId, evidenceDestinationId);
         return confirmPagePublication(
           currentClient,
           publicationResult.receipt,
@@ -684,6 +969,8 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
       title: result.title,
       source: ctx.source,
       pushedToConfluence,
+      // #2146: fixed names and counts; never a digest, a destination or content.
+      ...(carriers ? { carriers: carriers.summary } : {}),
     }, request);
 
     emitWebhookEvent({
@@ -696,13 +983,14 @@ export async function pagesVersionRoutes(fastify: FastifyInstance) {
       },
     });
 
-    return {
+    return RestoreVersionResponseSchema.parse({
       id: ctx.id,
       title: result.title,
       version: result.newVersion,
       restoredFrom: targetVersion,
       source: ctx.source,
       pushedToConfluence,
-    };
+      ...(carriers?.warning ? { carrierWarning: carriers.warning } : {}),
+    });
   });
 }

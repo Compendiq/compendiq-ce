@@ -26,6 +26,7 @@ import {
   codeBlockIdentityKey,
   confluenceToHtmlWithCarrierMarks,
   projectSourceCodeText,
+  SILENT_PARSER_CONSOLE,
   type CarrierMark,
   type CarrierMarkedConversion,
   type CarrierMarkKind,
@@ -42,6 +43,7 @@ import {
   type ConfluenceLinkTarget,
 } from './confluence-link.js';
 import { readConfluenceStorage, resemblesStorageName, type StorageElement } from './confluence-storage-reader.js';
+import type { StorageDerivationFeatures } from './storage-derivation.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -72,6 +74,8 @@ export type CarrierOutcome =
   | 'storage_unreadable'
   | 'storage_reading_differs'
   | 'storage_unconvertible'
+  /** `requireExplainedTarget` only: the target is not, node for node, the legacy projection of the conversion. */
+  | 'target_unexplained'
   | 'failed';
 
 /** Deterministic work counters (numbers only): what the early exits are asserted with. */
@@ -177,6 +181,18 @@ export interface ReconcileCarrierOptions {
   spaceKey?: string;
   /** Improve only: #1958's witnesses, one per element of `codeBlockElements` of the body of `T`. */
   codeWitnesses?: ReadonlyArray<LexerCodeText | null>;
+  /**
+   * The storage-derivation set the marked conversion derives with (#2147 r2 M4): required, so no caller converts
+   * with an implicit set. The live writers pass every feature.
+   */
+  features: StorageDerivationFeatures;
+  /**
+   * Version restore only (#2146), where the stored body is the target: recover nothing unless the whole target is,
+   * node for node, the legacy projection of today's conversion of the storage ({@link sameTree}); otherwise the
+   * outcome is `target_unexplained`. An empty stored body is then compared too instead of ending `none`. The live
+   * writers do not set it and are unchanged.
+   */
+  requireExplainedTarget?: boolean;
   /** Tests: another registry. */
   registry?: readonly CarrierKind[];
   /** Tests: small limits. */
@@ -998,6 +1014,123 @@ function project(el: Element, mark: CarrierMark): { element: Element | null; anc
 }
 
 // ---------------------------------------------------------------------------
+// Whole-target equality (#2146)
+// ---------------------------------------------------------------------------
+
+const COMMENT_NODE = 8;
+const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
+
+/**
+ * The next item of a child list from `start`: the text of a maximal run of adjacent text nodes (so a split or an
+ * empty text node is no difference; nothing is collapsed), or the one node that is not text. Each text node is
+ * charged before its text is appended.
+ */
+function treeItem(start: ChildNode | null, work: Work): { text: string | null; node: ChildNode | null; next: ChildNode | null } {
+  let node = start;
+  let text = '';
+  while (node !== null && node.nodeType === TEXT_NODE) {
+    const data = (node as Text).data;
+    work.charge(data.length + 1);
+    text += data;
+    node = node.nextSibling;
+  }
+  if (text !== '') return { text, node: null, next: node };
+  return { text: null, node, next: node === null ? null : node.nextSibling };
+}
+
+/**
+ * The same element identity (namespace and local name) and the same attributes: identity and value, any order.
+ * The attributes of `b` are indexed once by namespace and local name, so no attribute list is searched once per
+ * attribute. An index entry is charged its name, a lookup its name and the value it compares.
+ */
+function sameElement(a: Element, b: Element, work: Work): boolean {
+  if (a.namespaceURI !== b.namespaceURI || a.localName !== b.localName) return false;
+  const attributesA = a.attributes;
+  const attributesB = b.attributes;
+  if (attributesA.length !== attributesB.length) return false;
+  if (attributesA.length === 0) return true;
+  const index = new Map<string | null, Map<string, string>>();
+  for (const attribute of attributesB) {
+    work.charge(attribute.localName.length + 1);
+    let names = index.get(attribute.namespaceURI);
+    if (names === undefined) {
+      names = new Map();
+      index.set(attribute.namespaceURI, names);
+    }
+    names.set(attribute.localName, attribute.value);
+  }
+  for (const attribute of attributesA) {
+    work.charge(attribute.localName.length + attribute.value.length + 1);
+    // An element holds an attribute identity at most once, so equal counts and this make the sets equal.
+    if (index.get(attribute.namespaceURI)?.get(attribute.localName) !== attribute.value) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether two parsed bodies are the same tree: the same node types in the same order at every level, the same
+ * elements ({@link sameElement}), the same comments and the same text ({@link treeItem}). The content of an HTML
+ * `template` lives in its content fragment, not among its children, and is part of the tree, nested templates
+ * too. A node of any other type cannot be compared, so the trees differ. DOM equality, not equality of a
+ * serialization. Linear: every node, attribute and text is charged to `work` before it is read or queued, and a
+ * spent budget throws like any other stage. It answers only yes or no; no name, value or position leaves it.
+ */
+function sameTree(a: ParentNode, b: ParentNode, work: Work): boolean {
+  const pending: Array<readonly [ParentNode, ParentNode]> = [[a, b]];
+  while (pending.length > 0) {
+    const [parentA, parentB] = pending.pop()!;
+    let nodeA = parentA.firstChild;
+    let nodeB = parentB.firstChild;
+    for (;;) {
+      const itemA = treeItem(nodeA, work);
+      const itemB = treeItem(nodeB, work);
+      if (itemA.text !== itemB.text) return false;
+      if (itemA.text === null) {
+        const childA = itemA.node;
+        const childB = itemB.node;
+        if (childA === null || childB === null) {
+          if (childA !== childB) return false;
+          break;
+        }
+        work.charge(1);
+        if (childA.nodeType !== childB.nodeType) return false;
+        if (childA.nodeType === COMMENT_NODE) {
+          const data = (childA as Comment).data;
+          work.charge(data.length);
+          if (data !== (childB as Comment).data) return false;
+        } else if (childA.nodeType === ELEMENT_NODE) {
+          const elementA = childA as Element;
+          const elementB = childB as Element;
+          if (!sameElement(elementA, elementB, work)) return false;
+          pending.push([elementA, elementB]);
+          if (elementA.namespaceURI === HTML_NAMESPACE && elementA.localName === 'template') {
+            const contentA = (elementA as Partial<HTMLTemplateElement>).content;
+            const contentB = (elementB as Partial<HTMLTemplateElement>).content;
+            if (!contentA || !contentB) return false;
+            pending.push([contentA, contentB]);
+          }
+        } else {
+          return false;
+        }
+      }
+      nodeA = itemA.next;
+      nodeB = itemB.next;
+    }
+  }
+  return true;
+}
+
+/** Tests: {@link sameTree} of two parsed bodies under a work limit; `bound` when the limit stops it. */
+export function _sameTreeForTest(a: ParentNode, b: ParentNode, limit: number): boolean | 'bound' {
+  try {
+    return sameTree(a, b, new Work(limit));
+  } catch (error) {
+    if (error instanceof CarrierBoundStop) return 'bound';
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Operations and the splice
 // ---------------------------------------------------------------------------
 
@@ -1102,8 +1235,10 @@ export function reconcileConfluenceCarriers(
   try {
     const stored = storedBodyHtml;
     const storage = storedBodyStorage;
-    // Step 1.
-    if (!storage || !stored) return end('none');
+    // Step 1. An empty stored body has nothing to attach to; only a caller that must account for the whole
+    // target goes on with it, since storage that carries details does not explain an empty target (#2146).
+    if (!storage || stored === null || stored === undefined) return end('none');
+    if (stored === '' && options.requireExplainedTarget !== true) return end('none');
     // Step 2 (stage 0): before any scan, probe, read or parse.
     const budget: CarrierBudget = { ...DEFAULT_CARRIER_BUDGET, ...options.budget };
     if (stored.length > budget.length || storage.length > budget.length || targetHtml.length > budget.length) return end('bound');
@@ -1125,6 +1260,7 @@ export function reconcileConfluenceCarriers(
         tree: read.tree,
         marker: options.marker,
         limits: { marks: budget.marks, passes: budget.passes, html: 2 * budget.length, work: budget.workFactor * storage.length },
+        features: options.features,
       });
     } catch {
       return end('storage_unconvertible');
@@ -1147,7 +1283,10 @@ function skip(report: CarrierReport, kind: CarrierKindId, reason: CarrierSkipRea
 }
 
 function parseHtml(html: string, locations = false): JSDOM {
-  return new JSDOM(`<body>${html}</body>`, { contentType: 'text/html', includeNodeLocations: locations });
+  // Silent (#2146): a parser diagnostic quotes the stored body, the target or the evidence's conversion.
+  return new JSDOM(`<body>${html}</body>`, {
+    contentType: 'text/html', includeNodeLocations: locations, virtualConsole: SILENT_PARSER_CONSOLE,
+  });
 }
 
 const BODY_PREFIX = '<body>'.length;
@@ -1224,6 +1363,9 @@ function reconcileMarked(
     }
   }
   for (const marked of cDoc.body.querySelectorAll(`[${marker}]`)) marked.removeAttribute(marker);
+  // #2146: before any key, correspondence or splice. C is now the conversion with every supported record of a
+  // legacy kind in its legacy shape; a target that differs from it anywhere is not explained by this storage.
+  if (options.requireExplainedTarget === true && !sameTree(cDoc.body, tDoc.body, work)) return end('target_unexplained');
   if (evaluated.size === 0) return end('none');
   if (records.length === 0) return end('evaluated');
 
