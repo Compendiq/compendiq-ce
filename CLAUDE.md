@@ -443,7 +443,8 @@ account, else the cookie's (`checkRefreshTokenJti` on the decoded payload), is
 signed out as before. No body, a zero-byte `text/plain` body or a JSON object
 without the field is the legacy path, unchanged (decided from the request's
 framing and media type, not the decoded value); every other body, including
-a JSON empty string and multipart, is 400. `verifyRefreshToken`
+a JSON empty string and multipart, is 400, and a media type without a parser
+gets Fastify's 415 before the handler; neither has any effect. `verifyRefreshToken`
 stays decode + check for every other caller. `logoutApi` sends the field
 whenever it has an account (one request, never a second unbound one) and
 decides, in order: `account_changed`; marked `logout_busy` (the only
@@ -457,9 +458,10 @@ refresh work rejects with `RefreshInvalidatedError`, never `null`, clears
 nothing, installs no fence), then clears memory; only a deliberate `setAuth`
 whose answer passes `AuthResponseSchema` with a nonblank token lowers it (a
 malformed one throws first and changes nothing). Every refresh consumer
-captures `captureRefreshGeneration()` before its first send and checks it
-before a 401 admits a refresh and again, synchronously, before it resends,
-uses the token or clears auth. The account's drafts and recent searches stay in its scope and a
+captures `captureRefreshGeneration()` once at operation entry, before its
+first await, and checks it before every deferred authenticated send, before a
+401 admits a refresh and again, synchronously, before it resends, uses the
+token or clears auth; a snapshot taken behind the barrier never matches. The account's drafts and recent searches stay in its scope and a
 reload boots from the persisted blob (accepted by the owner, 2026-12-06). The
 versioned `logout` message carries the pre-clear `userId` and the draft epoch
 is `v2:<userId>:<nonce>`; a tab of another account ignores both, while

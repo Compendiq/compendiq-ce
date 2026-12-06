@@ -259,12 +259,16 @@ sibling-token shortcut and before dispatch), before publishing and before
 returning a token. Every consumer of the refresh (`apiFetch`, `fetchJson`,
 `streamSSE`, the document, image, PDF, authenticated-image and draw.io
 loaders, presence, collaboration and `useSessionInit`) captures the
-generation (`captureRefreshGeneration`) before its request is first sent,
-checks it before a `401` admits a refresh, and checks it again as the first
-step of the continuation that receives the result, before it resends, uses
-the token or clears auth. A request in flight across the end, even one whose
-first `401` arrives after a later deliberate sign-in, therefore neither
-replays under the new account's token nor clears it.
+generation (`captureRefreshGeneration`) once, at the entry of its operation
+before its first await or send, checks it before every deferred authenticated
+send (a draw.io fallback candidate, an image upload after downscaling, a
+presence or collaboration reconnect), before a `401` admits a refresh, and
+again as the first step of the continuation that receives the result, before
+it resends, uses the token or clears auth. A snapshot taken while the barrier
+stands never matches, so work begun behind it (the sign-in page's probes)
+stays inadmissible after a deliberate sign-in. A request in flight across the
+end, even one whose first `401` arrives after a later deliberate sign-in,
+therefore neither replays under the new account's token nor clears it.
 Invalidated work rejects with `RefreshInvalidatedError` (a
 `RefreshUnavailableError`): it never resolves `null`, clears nothing and
 installs no fence, and an old flight's completion never releases a newer
@@ -467,7 +471,9 @@ is revoked and the cookie is cleared. The `logout_busy` rules are
 unchanged. No body, a zero-byte `text/plain` body or a JSON object without
 the field is the unbound legacy path (decided from the request's framing and
 media type, not the decoded value); every other body, including a JSON empty
-string and multipart, is `400`. The guarantee covers the
+string and multipart, is `400`, and a media type the server has no parser for
+gets Fastify's `415` before the handler runs; neither has any session, audit
+or cookie effect. The guarantee covers the
 credentials presented on the request: a cookie another flow installs
 before the `200` arrives (Enterprise OIDC callback) is still replaced.
 
@@ -476,6 +482,7 @@ flowchart TD
     R[POST /api/auth/logout] --> B{body}
     B -- none / zero-byte text/plain / JSON object without expectedUserId --> L[legacy unbound path]
     B -- any other body, JSON empty string, multipart or bad UUID --> E400[400, nothing done]
+    R -- media type without a parser --> E415[415 from Fastify before the handler, nothing done]
     B -- expectedUserId E --> V[verify bearer + decode cookie, no DB]
     V -- decoder fault --> E500[masked 500, nothing done]
     V -- bearer or cookie names another account --> E409[409 logout_account_mismatch, nothing done]
