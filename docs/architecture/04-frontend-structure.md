@@ -37,7 +37,7 @@ flowchart TB
     subgraph shared["shared/"]
         direction LR
         sEnt["enterprise/<br/>context · loader · types · hook"]
-        sComp["components/<br/>layout · article · diagrams · effects ·<br/>banners (TrialBanner) · feedback ·<br/>badges/ VisionBadge (#1154) ·<br/>upload/ DocumentUploadZone (#1131) ·<br/>ImageAttachZone · composer-row (#1154)"]
+        sComp["components/<br/>layout · article · diagrams · effects ·<br/>banners (TrialBanner) · feedback ·<br/>layout/ SignOutIncompleteNotice (#2182,<br/>chassis banner slot) ·<br/>badges/ VisionBadge (#1154) ·<br/>upload/ DocumentUploadZone (#1131) ·<br/>ImageAttachZone · composer-row (#1154)"]
         sHooks["hooks/<br/>useSessionInit · useTokenRefreshTimer ·<br/>useThemeEffect · useSetupStatus ·<br/>useAttachments · usePrepareImage (#1154) ·<br/>useOnboarding / useOnboardingActions (#1402)"]
         sLib["lib/ (api client, utils)<br/>downscale-image (#1154)"]
     end
@@ -52,6 +52,7 @@ flowchart TB
         zDock["ai-dock (ephemeral)"]
         zCmd["command-palette"]
         zKb["keyboard-shortcuts"]
+        zSo["sign-out-incomplete (#2182)<br/>observes auth; module-level owner"]
     end
 
     features --> stores
@@ -63,7 +64,7 @@ flowchart TB
     class providers,qp,rp,ep,shell prov
     class features,fAuth,fPages,fSpaces,fAI,fGraph,fOnboarding,fSettings,fAdmin feat
     class shared,sEnt,sComp,sHooks,sLib sh
-    class stores,zAuth,zTheme,zUI,zAV,zDock,zCmd,zKb st
+    class stores,zAuth,zTheme,zUI,zAV,zDock,zCmd,zKb,zSo st
 ```
 
 ## Stream completion and partial output (#1801)
