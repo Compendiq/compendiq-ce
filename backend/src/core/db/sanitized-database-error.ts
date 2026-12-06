@@ -1,17 +1,20 @@
 /**
- * Reporting boundary for statements that bind page content (#2146).
+ * Reporting boundary for statements and transactions that hold page content
+ * (#2146).
  *
  * An error the PostgreSQL server reports can hold the row it refused: the
  * DETAIL of a constraint failure lists the row's values, the message of a
  * raised exception and the CONTEXT of a failing function can quote them. The
  * generic request logger and the error record serialize whatever error they
- * are given, so a statement that binds a version's body and storage digest
- * replaces such an error before it leaves the writer.
+ * are given, so such an error is replaced before it leaves the writer: at a
+ * statement that binds a version's body and storage digest, and at the exit
+ * of a page-write transaction (`inTransaction`).
  *
  * Only errors the server reported (`pg.DatabaseError`) are replaced. Errors
  * the driver or the socket raise hold nothing of a row and pass unchanged,
  * because `isDatabaseConnectionUnavailableError` recognizes the code-less
- * ones by their exact message.
+ * ones by their exact message. The server's full text is in the PostgreSQL
+ * server log, which this module does not govern.
  */
 import pg from 'pg';
 
@@ -23,37 +26,76 @@ export function sqlStateOf(error: unknown): string {
   return typeof error.code === 'string' && SQLSTATE.test(error.code) ? error.code : 'unknown';
 }
 
-/**
- * A server-reported database error without the text the server wrote: the
- * SQLSTATE and the constraint name, which callers classify on (connection
- * class, deadlines, serialization, the AI policy runtime guard), and a fixed
- * message. It holds no message, detail, hint, context, query or position of
- * the original, and never the original as `cause`.
- */
-export class SanitizedDatabaseError extends Error {
+/** What a {@link SanitizedDatabaseError} keeps of the server's error. */
+export interface DatabaseErrorIdentifiers {
   /** SQLSTATE, under the name the driver uses. */
-  readonly code: string | undefined;
-  /** The violated or raising constraint: a schema identifier. */
-  readonly constraint: string | undefined;
+  code?: string;
+  /** The violated or raising constraint. */
+  constraint?: string;
+  schema?: string;
+  table?: string;
+  column?: string;
+  dataType?: string;
+  /** The server source routine that reported the error. */
+  routine?: string;
+}
 
-  constructor(code: string | undefined, constraint: string | undefined) {
-    super(
-      `Database statement failed (SQLSTATE ${code ?? 'unknown'}`
-      + `${constraint === undefined ? '' : `, constraint ${constraint}`})`,
-    );
+const IDENTIFIERS = ['code', 'constraint', 'schema', 'table', 'column', 'dataType', 'routine'] as const;
+
+function describe(kept: DatabaseErrorIdentifiers): string {
+  const table = kept.table === undefined ? undefined : `${kept.schema === undefined ? '' : `${kept.schema}.`}${kept.table}`;
+  const parts = [
+    `SQLSTATE ${kept.code ?? 'unknown'}`,
+    ...(kept.constraint === undefined ? [] : [`constraint ${kept.constraint}`]),
+    ...(table === undefined ? [] : [`table ${table}`]),
+    ...(kept.column === undefined ? [] : [`column ${kept.column}`]),
+    ...(kept.dataType === undefined ? [] : [`type ${kept.dataType}`]),
+    ...(kept.routine === undefined ? [] : [`routine ${kept.routine}`]),
+  ];
+  return `Database statement failed (${parts.join(', ')})`;
+}
+
+/**
+ * A server-reported database error without the text the server wrote. It
+ * keeps the SQLSTATE and the constraint name, which callers classify on
+ * (connection class, deadlines, serialization, the AI policy runtime guard),
+ * and the schema identifiers and source routine the server named, so a log
+ * line still says what failed; its message is built from those alone. It
+ * holds no message, detail, hint, context, query or position of the
+ * original, and never the original as `cause`.
+ */
+export class SanitizedDatabaseError extends Error implements DatabaseErrorIdentifiers {
+  declare readonly code?: string;
+  declare readonly constraint?: string;
+  declare readonly schema?: string;
+  declare readonly table?: string;
+  declare readonly column?: string;
+  declare readonly dataType?: string;
+  declare readonly routine?: string;
+
+  constructor(kept: DatabaseErrorIdentifiers) {
+    super(describe(kept));
     this.name = 'SanitizedDatabaseError';
-    this.code = code;
-    this.constraint = constraint;
+    // Only what the server named becomes a property: a reporter prints own properties.
+    for (const identifier of IDENTIFIERS) {
+      const value = kept[identifier];
+      if (value !== undefined) Object.defineProperty(this, identifier, { value, enumerable: true });
+    }
   }
 }
 
 /** `error` itself unless the server reported it; then its {@link SanitizedDatabaseError}. */
 export function withoutRowContent(error: unknown): unknown {
   if (!(error instanceof pg.DatabaseError)) return error;
-  return new SanitizedDatabaseError(
-    error.code !== undefined && SQLSTATE.test(error.code) ? error.code : undefined,
-    error.constraint,
-  );
+  return new SanitizedDatabaseError({
+    code: error.code !== undefined && SQLSTATE.test(error.code) ? error.code : undefined,
+    constraint: error.constraint,
+    schema: error.schema,
+    table: error.table,
+    column: error.column,
+    dataType: error.dataType,
+    routine: error.routine,
+  });
 }
 
 /**

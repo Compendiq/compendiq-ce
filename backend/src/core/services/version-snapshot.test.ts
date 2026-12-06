@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import pino from 'pino';
-import type { PoolClient } from 'pg';
+import pg, { type PoolClient } from 'pg';
 import { setupTestDb, teardownTestDb, truncateAllTables, isDbAvailable } from '../../test-db-helper.js';
 import { getPool, query } from '../db/postgres.js';
 import { logger, PINO_REDACT_PATHS } from '../utils/logger.js';
@@ -363,6 +363,98 @@ describe.skipIf(!dbAvailable)('snapshot storage digest (#2146)', () => {
       await query('ALTER TABLE page_versions DROP CONSTRAINT snapshot_log_test_refuse');
     }
     expect(await digestOf(pageId, 'confluence', 5)).toBe(utf8Sha256(STORAGE));
+  });
+
+  /** An error as the production logger writes it under `err`. */
+  function productionLine(error: unknown): string {
+    const lines: string[] = [];
+    pino({ redact: { paths: [...PINO_REDACT_PATHS] } }, { write: (line: string) => { lines.push(line); } })
+      .error({ err: error }, 'Request failed');
+    return lines.join('');
+  }
+
+  it('a metadata import the database refuses on a row that holds a body and its digest rejects without the row', async () => {
+    const BODY = '<p>SENTINEL-2146</p>';
+    const pageId = await seedConfluencePage({ html: BODY });
+    await query(
+      `INSERT INTO page_versions (page_id, source, version_number, title, body_html, source_storage_sha256)
+       VALUES ($1, 'confluence', 9, 'Synced', $2, $3)`,
+      [pageId, BODY, utf8Sha256(STORAGE)],
+    );
+    // The import inserts a row without a body; what a refusal quotes is the existing row its conflict arm updates.
+    await query(
+      `CREATE FUNCTION snapshot_metadata_test_refuse() RETURNS trigger AS $$
+       BEGIN
+         RAISE EXCEPTION 'refused update of %', NEW.body_html USING ERRCODE = '23514', CONSTRAINT = 'snapshot_metadata_test_refuse',
+           DETAIL = format('Failing row contains (%s, %s).', NEW.body_html, NEW.source_storage_sha256);
+       END;
+       $$ LANGUAGE plpgsql`,
+    );
+    await query(
+      `CREATE TRIGGER snapshot_metadata_test_refuse BEFORE UPDATE ON page_versions
+         FOR EACH ROW EXECUTE FUNCTION snapshot_metadata_test_refuse()`,
+    );
+    try {
+      const refused = await upsertVersionMetadata(pageId, 9, 'v9', { editedAt: null, author: 'Ann', message: null })
+        .then(() => { throw new Error('The import was not refused'); }, (error: unknown) => error);
+
+      expect(refused).toMatchObject({
+        name: 'SanitizedDatabaseError', code: '23514', constraint: 'snapshot_metadata_test_refuse',
+        message: expect.stringMatching(/^Database statement failed \(SQLSTATE 23514, constraint snapshot_metadata_test_refuse/),
+      });
+      expect(refused).not.toHaveProperty('detail');
+      for (const hidden of ['SENTINEL-2146', utf8Sha256(STORAGE), 'Failing row', 'refused update']) {
+        expect(productionLine(refused)).not.toContain(hidden);
+      }
+    } finally {
+      await query('DROP TRIGGER snapshot_metadata_test_refuse ON page_versions');
+      await query('DROP FUNCTION snapshot_metadata_test_refuse()');
+    }
+  });
+
+  it('a Local overwrite snapshot the database refuses rejects without the row', async () => {
+    const BODY = '<p>SENTINEL-2146 local edit</p>';
+    const pageId = await seedConfluencePage({ html: BODY });
+    await query(`ALTER TABLE page_versions ADD CONSTRAINT snapshot_overwrite_test_refuse CHECK (title <> 'Refused') NOT VALID`);
+    try {
+      const refused = await onClient(async (client) => snapshotLocalVersionBeforeOverwrite(client, {
+        id: pageId, version: 4, title: 'Refused', body_html: BODY, body_text: 'SENTINEL-2146 local edit',
+      }, 'local').then(() => { throw new Error('The snapshot was not refused'); }, (error: unknown) => error));
+
+      expect(refused).toMatchObject({ name: 'SanitizedDatabaseError', code: '23514', constraint: 'snapshot_overwrite_test_refuse' });
+      for (const hidden of ['SENTINEL-2146', 'Failing row']) expect(productionLine(refused)).not.toContain(hidden);
+    } finally {
+      await query('ALTER TABLE page_versions DROP CONSTRAINT snapshot_overwrite_test_refuse');
+    }
+  });
+
+  it.each([
+    ['ROLLBACK TO SAVEPOINT routine_version_snapshot'],
+    ['RELEASE SAVEPOINT routine_version_snapshot'],
+  ])('the routine writer’s own cleanup cannot report a row either: %s', async (statement) => {
+    // No statement of a real server makes these two fail with a row in the error, so the client is a stand-in:
+    // it refuses the snapshot and then the cleanup statement, each with a server error that quotes the row.
+    const serverError = (): Error => Object.assign(new pg.DatabaseError('refused SENTINEL-2146', 64, 'error'), {
+      code: '23514', detail: 'Failing row contains (SENTINEL-2146).', severity: 'ERROR', routine: 'ExecConstraints',
+    });
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        if (sql === statement || sql.startsWith('INSERT INTO page_versions')) throw serverError();
+        return { rows: [], rowCount: 0 };
+      }),
+    } as unknown as PoolClient;
+    const logged = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    try {
+      const refused = await saveVersionSnapshotByPageId(1, 4, 'Synced', '<p>b</p>', 'b', 'local', client)
+        .then(() => { throw new Error('The cleanup was not refused'); }, (error: unknown) => error);
+
+      expect(refused).toMatchObject({ name: 'SanitizedDatabaseError', code: '23514', routine: 'ExecConstraints' });
+      expect(productionLine(refused)).not.toContain('SENTINEL-2146');
+      // Whatever the writer logged before its cleanup failed names the SQLSTATE only.
+      for (const [fields] of logged.mock.calls) expect(fields).toEqual({ pageId: 1, versionNumber: 4, sqlState: '23514' });
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   it('the Local overwrite helper records no digest', async () => {

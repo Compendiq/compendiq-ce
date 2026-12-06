@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { PoolClient } from 'pg';
 import { createHash, randomUUID } from 'node:crypto';
 import { query, getPool } from '../../core/db/postgres.js';
-import { rethrowWithoutRowContent } from '../../core/db/sanitized-database-error.js';
+import { rethrowWithoutRowContent, withoutRowContent } from '../../core/db/sanitized-database-error.js';
 import { withEmbeddingDraftContinuity } from '../../core/services/embedding-draft-continuity.js';
 import { observeIngestionAdmission, publishIngestionPolicyOnClient } from '../../core/services/ai-policy-deferred-ingestion.js';
 import { admitAutomaticIngestionPolicy, FreshPublicationDeferredError } from '../../core/services/ai-policy-ingestion.js';
@@ -3828,11 +3828,13 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
         });
         await writeClient.query('COMMIT');
       } catch (error) {
-        await writeClient.query('ROLLBACK');
+        // #2146: this transaction wrote a snapshot with its storage digest. What the server
+        // reported, at COMMIT or at a ROLLBACK that fails in its place, leaves without its text.
+        await writeClient.query('ROLLBACK').catch(rethrowWithoutRowContent);
         if (carriers && isStaleCarrierReservation(error)) {
           logStoredCarriers({ pageId: page.id, writer: 'draft_publish', result: carriers, final: 'stale' });
         }
-        throw error;
+        throw withoutRowContent(error);
       } finally {
         writeClient.release();
       }

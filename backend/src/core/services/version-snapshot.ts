@@ -40,6 +40,7 @@ export async function upsertVersionMetadata(
   title: string,
   meta: { editedAt: string | Date | null; author: string | null; message: string | null },
 ): Promise<void> {
+  // An existing row of this version can already hold a body and its storage digest (#2146).
   await query(
     `INSERT INTO page_versions (page_id, source, version_number, title, edited_at, author, message)
      VALUES ($1, 'confluence', $2, $3, $4, $5, $6)
@@ -48,7 +49,7 @@ export async function upsertVersionMetadata(
        author    = COALESCE(page_versions.author, EXCLUDED.author),
        message   = COALESCE(page_versions.message, EXCLUDED.message)`,
     [pageId, versionNumber, title, meta.editedAt, meta.author, meta.message],
-  );
+  ).catch(rethrowWithoutRowContent);
 }
 
 /** Version-list imports label title-less history with the row's own version number. */
@@ -178,12 +179,12 @@ export async function saveVersionSnapshotByPageId(
     const result = client ? await client.query(sql, params) : await query(sql, params);
     return result.rowCount === 1;
   } catch (err) {
-    if (client) await client.query('ROLLBACK TO SAVEPOINT routine_version_snapshot');
+    if (client) await client.query('ROLLBACK TO SAVEPOINT routine_version_snapshot').catch(rethrowWithoutRowContent);
     // The SQLSTATE only (#2146): a constraint failure's detail holds the row, its body and storage digest included.
     logger.error({ pageId, versionNumber, sqlState: sqlStateOf(err) }, 'Failed to save version snapshot');
     return false;
   } finally {
-    if (client) await client.query('RELEASE SAVEPOINT routine_version_snapshot');
+    if (client) await client.query('RELEASE SAVEPOINT routine_version_snapshot').catch(rethrowWithoutRowContent);
   }
 }
 
@@ -246,7 +247,7 @@ export async function snapshotLocalVersionBeforeOverwrite(
        WHERE page_versions.body_html IS NULL
          AND NOT EXISTS (SELECT 1 FROM page_baselines b WHERE b.version_snapshot_id = page_versions.id)`,
     [row.id, row.version, row.title, row.body_html, row.body_text, source],
-  );
+  ).catch(rethrowWithoutRowContent);
   if ((stored.rowCount ?? 0) > 0) return;
   const preserved = await client.query(
     `SELECT 1 FROM page_versions

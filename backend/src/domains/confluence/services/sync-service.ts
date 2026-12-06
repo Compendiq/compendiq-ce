@@ -3,6 +3,7 @@ import { observeIngestionAdmission, publishIngestionPolicyOnClient } from '../..
 import { randomUUID } from 'node:crypto';
 import { materializeDrawioPreviews } from '../../../core/services/drawio-previews.js';
 import { query, getPool } from '../../../core/db/postgres.js';
+import { rethrowWithoutRowContent } from '../../../core/db/sanitized-database-error.js';
 import {
   ConfluenceClient,
   ConfluencePage,
@@ -1115,7 +1116,7 @@ async function syncPage(
     }
     if (movedSinceDecision) {
       // No content write; COMMIT keeps only the AI-policy publication above.
-      await txClient.query('COMMIT');
+      await txClient.query('COMMIT').catch(rethrowWithoutRowContent);
       upsert = { rowCount: 0, rows: [] };
     } else {
       const run = (sql: string, params: unknown[]) =>
@@ -1191,7 +1192,7 @@ async function syncPage(
       }
       const restricted = upsert.rows.filter((row) => row.ai_policy === 'none').map((row) => row.id);
       if (restricted.length) await purgeDerivedAiState(txClient, restricted);
-      await txClient.query('COMMIT');
+      await txClient.query('COMMIT').catch(rethrowWithoutRowContent);
     }
   } catch (err) {
     if (txClient) await txClient.query('ROLLBACK').catch(() => undefined);

@@ -3,6 +3,7 @@ import type { PoolClient } from 'pg';
 import type { RedisClientType } from 'redis';
 import { PAGE_HIERARCHY_LOCK_ID, PAGE_LIFECYCLE_LOCK_KEY } from '../db/advisory-locks.js';
 import { getPool, query } from '../db/postgres.js';
+import { withoutRowContent } from '../db/sanitized-database-error.js';
 import { logger } from '../utils/logger.js';
 import { vitestIntOr } from '../utils/safe-int.js';
 import { flushPageWriteInvalidations, withPagePublicationTransaction } from './page-write-invalidation.js';
@@ -904,6 +905,16 @@ function recoveryIntentFromRow(row: IntentRow): PageWriteRecoveryIntent {
   };
 }
 
+/**
+ * One READ COMMITTED transaction of a page write. An error the PostgreSQL
+ * server reported leaves it without the server's text (#2146,
+ * `withoutRowContent`): the operation's statements, the settlement of an
+ * intent (whose trigger deletes a restore's pinned inputs) and COMMIT can
+ * all report a row of page content, and what leaves here goes to the request
+ * logger and the error record. The SQLSTATE and the schema identifiers are
+ * kept; a `PageWriteError`, a driver error and a socket error pass as they
+ * are. A COMMIT that failed stays a failure with an unknown outcome.
+ */
 export async function inTransaction<T>(operation: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await getPool().connect();
   let discard: Error | undefined;
@@ -931,7 +942,7 @@ export async function inTransaction<T>(operation: (client: PoolClient) => Promis
         discard = rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError));
       }
     }
-    throw error;
+    throw withoutRowContent(error);
   } finally {
     client.release(discard);
     client.off('error', recordConnectionError);

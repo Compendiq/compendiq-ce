@@ -35,7 +35,7 @@ async function rejectionOf(statement: string, params: unknown[] = []): Promise<u
 describe('sqlStateOf', () => {
   it('answers the SQLSTATE of an error that carries one, and nothing else of it', () => {
     expect(sqlStateOf(Object.assign(new Error(`row holds ${SENTINEL}`), { code: '23514' }))).toBe('23514');
-    expect(sqlStateOf(new SanitizedDatabaseError('57P01', undefined))).toBe('57P01');
+    expect(sqlStateOf(new SanitizedDatabaseError({ code: '57P01' }))).toBe('57P01');
   });
 
   it.each([
@@ -85,11 +85,16 @@ describe.skipIf(!available)('errors the server reports leave a content-bearing s
 
     if (!(sanitized instanceof SanitizedDatabaseError)) throw new Error('The server error was not replaced');
     expect(sanitized).not.toBeInstanceOf(pg.DatabaseError);
-    // Its own properties are these three; the message is fixed and nothing of the original is attached.
+    // Its own properties are the SQLSTATE and the identifiers the server named; the message is built from
+    // them alone and nothing of the original is attached.
     expect({ ...sanitized }).toEqual({
       name: 'SanitizedDatabaseError', code: '23514', constraint: 'sanitized_error_probe_refuse',
+      schema: 'public', table: 'sanitized_error_probe', routine: 'ExecConstraints',
     });
-    expect(sanitized.message).toBe('Database statement failed (SQLSTATE 23514, constraint sanitized_error_probe_refuse)');
+    expect(sanitized.message).toBe(
+      'Database statement failed (SQLSTATE 23514, constraint sanitized_error_probe_refuse, '
+      + 'table public.sanitized_error_probe, routine ExecConstraints)',
+    );
     expect(sanitized.cause).toBeUndefined();
     for (const hidden of [SENTINEL, 'Failing row', 'refused']) expect(reportedText(sanitized)).not.toContain(hidden);
   });
@@ -158,7 +163,7 @@ describe.skipIf(!available)('errors the server reports leave a content-bearing s
     const socket = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
     const driver = new Error('Connection terminated unexpectedly');
     const refusal = Object.assign(new Error('Historical version changed before restore could begin'), { statusCode: 409, reason: 'restore_target_changed' });
-    for (const error of [socket, driver, refusal, new SanitizedDatabaseError('23514', undefined), 'text', undefined]) {
+    for (const error of [socket, driver, refusal, new SanitizedDatabaseError({ code: '23514' }), 'text', undefined]) {
       expect(withoutRowContent(error)).toBe(error);
     }
     expect(isDatabaseConnectionUnavailableError(withoutRowContent(socket))).toBe(true);

@@ -11,11 +11,13 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
+import { inspect } from 'node:util';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import pino from 'pino';
 import sensible from '@fastify/sensible';
 import * as Y from 'yjs';
+import { JSDOM } from 'jsdom';
 import { createClient, type RedisClientType } from 'redis';
 import { insertTestRuntime, isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '../../test-db-helper.js';
 import { isRedisAvailable } from '../../test-redis-helper.js';
@@ -53,7 +55,11 @@ import {
 import { ALL_STORAGE_DERIVATION_FEATURES } from '../../core/services/storage-derivation.js';
 import { __internal as syncInternal } from '../../domains/confluence/services/sync-service.js';
 import { buildKnowledgeTestApp } from './pages.test-helpers.js';
-import { ConfluenceHistoryFixture, type HistoryFixtureRequest } from './confluence-history-fixture.test-helpers.js';
+import {
+  ConfluenceHistoryFixture,
+  type HistoryFixtureReply,
+  type HistoryFixtureRequest,
+} from './confluence-history-fixture.test-helpers.js';
 
 // Deterministic points inside a request: each runs the real function afterwards, or in its place where it says so.
 const hooks = vi.hoisted(() => ({
@@ -349,7 +355,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
   const RECOVERED = [...AS_SAVED, 'restore-carriers'].sort();
 
   /** Move a pending intent to a writer that is proven stopped, as an operator recovery finds it. */
-  async function recover(intentId: string) {
+  async function retireWriterOf(intentId: string): Promise<void> {
     const runtimeId = `retired-restore-carriers-${randomUUID()}`;
     await query(
       `INSERT INTO page_writer_runtimes (runtime_id, deployment_identity, fenced_at, fenced_by, fence_reason, fence_proof)
@@ -358,6 +364,10 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       [runtimeId, adminId],
     );
     await query('UPDATE page_write_intents SET runtime_id = $2 WHERE id = $1', [intentId, runtimeId]);
+  }
+
+  async function recover(intentId: string) {
+    await retireWriterOf(intentId);
     return reconcilePageWriteIntent(intentId, { actorId: adminId, reason: 'Recover the acknowledged restore from its pinned inputs' });
   }
 
@@ -415,7 +425,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
    * The real application: its error handler writes the production log line and the error record. Loaded here, like
    * the routes above, after the hoisted block set the attachment root the route graph reads at module load.
    */
-  async function productionApp() {
+  async function productionApp(as: 'actor' | 'admin' = 'actor') {
     const { buildApp } = await import('../../app.js');
     const production = await buildApp();
     onTestFinished(async () => {
@@ -423,13 +433,20 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       // The application installed its own Redis client for the process and closed it; the file's client is back.
       setRedisClient(redis);
     });
-    const token = await generateAccessToken({ sub: actorId, username: `restore-carriers-actor-${sequence}`, role: 'user' });
-    const send = (url: string, payload?: Record<string, unknown>) =>
-      production.inject({ method: 'POST', url, headers: { authorization: `Bearer ${token}` }, ...(payload ? { payload } : {}) });
+    const token = as === 'admin'
+      ? await generateAccessToken({ sub: adminId, username: `restore-carriers-admin-${sequence}`, role: 'admin' })
+      : await generateAccessToken({ sub: actorId, username: `restore-carriers-actor-${sequence}`, role: 'user' });
+    const request = (method: 'POST' | 'PUT', url: string, payload?: Record<string, unknown>) =>
+      production.inject({ method, url, headers: { authorization: `Bearer ${token}` }, ...(payload ? { payload } : {}) });
+    const send = (url: string, payload?: Record<string, unknown>) => request('POST', url, payload);
     return {
+      request,
       send,
       restore: (pageId: number, version: number, expected: number) =>
         send(`/api/pages/${pageId}/versions/${version}/restore?source=confluence`, { version: expected }),
+      /** The operator's recovery of an intent whose writer is proven stopped. */
+      reconcile: (intentId: string) =>
+        send(`/api/admin/page-write-recovery/intents/${intentId}/reconcile`, { reason: 'Recover the acknowledged restore from its pinned inputs' }),
     };
   }
 
@@ -975,7 +992,10 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
 
   describe('a write that stores a version’s body and storage digest, refused by the database, is reported without its row (review C11)', () => {
     const REFUSAL = 'restore_test_refuse_sentinel';
-    const SANITIZED = `Database statement failed (SQLSTATE 23514, constraint ${REFUSAL})`;
+    /** The SQLSTATE and the identifiers the server named: the table for a CHECK, the raising routine for a trigger. */
+    const SANITIZED = new RegExp(
+      `^Database statement failed \\(SQLSTATE 23514, constraint ${REFUSAL}(, table public\\.page_versions)?, routine \\w+\\)$`,
+    );
 
     /**
      * While `run` runs the history table refuses a body that holds the sentinel. A CHECK failure is row-bearing:
@@ -1019,6 +1039,33 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       }
     }
 
+    /**
+     * The same refusal reported at COMMIT (review C16): a deferred constraint trigger, so the statement that wrote
+     * the row succeeds and the transaction fails when it commits, with the row in the message and the DETAIL.
+     */
+    async function refusingSentinelAtCommit<T>(run: () => Promise<T>): Promise<T> {
+      await query(
+        `CREATE FUNCTION ${REFUSAL}() RETURNS trigger AS $$
+         BEGIN
+           RAISE EXCEPTION 'refused version holding % %', NEW.body_html, NEW.source_storage_sha256 USING
+             ERRCODE = '23514', CONSTRAINT = '${REFUSAL}',
+             DETAIL = format('Failing row contains (%s, %s).', NEW.body_html, NEW.source_storage_sha256);
+         END;
+         $$ LANGUAGE plpgsql`,
+      );
+      await query(
+        `CREATE CONSTRAINT TRIGGER ${REFUSAL} AFTER INSERT OR UPDATE ON page_versions
+           DEFERRABLE INITIALLY DEFERRED
+           FOR EACH ROW WHEN (NEW.body_html LIKE '%${SENTINEL}%') EXECUTE FUNCTION ${REFUSAL}()`,
+      );
+      try {
+        return await run();
+      } finally {
+        await query(`DROP TRIGGER ${REFUSAL} ON page_versions`);
+        await query(`DROP FUNCTION ${REFUSAL}()`);
+      }
+    }
+
     /** The request failed as it did before; what was logged and recorded names the SQLSTATE and the constraint only. */
     async function expectReportedWithoutRow(
       logged: unknown[][],
@@ -1030,10 +1077,14 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       const reported = await productionReport(logged, response.body);
       for (const hidden of [SENTINEL, sha256(storage), 'Failing row']) expect(reported.text).not.toContain(hidden);
       expect(logged.filter((line) => line[1] === 'Request error')).toEqual([[
-        { err: expect.objectContaining({ name: 'SanitizedDatabaseError', message: SANITIZED, code: '23514', constraint: REFUSAL }) },
+        {
+          err: expect.objectContaining({
+            name: 'SanitizedDatabaseError', message: expect.stringMatching(SANITIZED), code: '23514', constraint: REFUSAL,
+          }),
+        },
         'Request error',
       ]]);
-      expect(reported.record).toMatchObject({ error_type: 'SanitizedDatabaseError', message: SANITIZED });
+      expect(reported.record).toMatchObject({ error_type: 'SanitizedDatabaseError', message: expect.stringMatching(SANITIZED) });
     }
 
     /** A page at v4 whose v2 is known by its metadata only; Confluence holds `storage` for it. */
@@ -1062,7 +1113,10 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       expect(await page(pageId)).toEqual(before);
     });
 
-    it('the snapshot of the live version in a restore that stays local', async () => {
+    it.each([
+      ['by its statement', refusingSentinelBodies],
+      ['at COMMIT', refusingSentinelAtCommit],
+    ] as const)('the snapshot of the live version in a restore that stays local, refused %s', async (_when, refusing) => {
       const live = codeStorage('Version two', SENTINEL);
       const pageId = await seedLegacyHistory('local-refused', { v4: live });
       await connect(confluence.url, PAT, false);
@@ -1070,7 +1124,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       const production = await productionApp();
       const logged = captureLogs();
 
-      const response = await refusingSentinelBodies(() => production.restore(pageId, 3, 4));
+      const response = await refusing(() => production.restore(pageId, 3, 4));
 
       await expectReportedWithoutRow(logged, response, live);
       expect(confluence.requests).toEqual([]);
@@ -1078,7 +1132,10 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       expect(await page(pageId)).toEqual(before);
     });
 
-    it('the snapshot of the live version in a draft publication', async () => {
+    it.each([
+      ['by its statement', refusingSentinelBodies],
+      ['at COMMIT', refusingSentinelAtCommit],
+    ] as const)('the snapshot of the live version in a draft publication, refused %s', async (_when, refusing) => {
       const live = `<p>${SENTINEL}</p>`;
       const pageId = await seedSyncedPage({ confluenceId: 'publish-refused', version: 3, storage: live, html: live });
       await query(
@@ -1090,7 +1147,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       const production = await productionApp();
       const logged = captureLogs();
 
-      const response = await refusingSentinelBodies(() => production.send(`/api/pages/${pageId}/draft/publish`));
+      const response = await refusing(() => production.send(`/api/pages/${pageId}/draft/publish`));
 
       await expectReportedWithoutRow(logged, response, live);
       // Rolled back with its reservation: the draft is still a draft and nothing was sent.
@@ -1109,6 +1166,8 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
     it.each([
       ['inserts', refusingSentinelBodies, false],
       ['completes from a placeholder', refusingSentinelUpdates, true],
+      ['inserts, refused at COMMIT', refusingSentinelAtCommit, false],
+      ['completes from a placeholder, refused at COMMIT', refusingSentinelAtCommit, true],
     ] as const)('the snapshot of the live version that the publication of a restore to Confluence %s', async (_statement, refusing, placeholder) => {
       const live = codeStorage('Version two', SENTINEL);
       const pageId = await seedLegacyHistory('snapshot-refused', { v4: live });
@@ -1128,6 +1187,59 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       expect(await pins()).toHaveLength(1);
       expect(await page(pageId)).toMatchObject({ version: 4, remote_version: 4, body_storage: live });
       expect((await snapshot(pageId, 4))?.body_html ?? null).toBeNull();
+    });
+
+    it('the settlement of a restore, whose trigger deletes the pinned inputs', async () => {
+      // The pin holds the live storage; what refuses its deletion quotes it, as a failing trigger or function does.
+      const live = codeStorage('Version two', SENTINEL);
+      const pageId = await seedLegacyHistory('settle-refused', { v4: live });
+      onTestFinished(async () => {
+        await query(`DROP TRIGGER IF EXISTS ${REFUSAL} ON page_restore_recovery_inputs`);
+        await query(`DROP FUNCTION IF EXISTS ${REFUSAL}()`);
+      });
+      await query(
+        `CREATE FUNCTION ${REFUSAL}() RETURNS trigger AS $$
+         BEGIN
+           RAISE EXCEPTION 'refused release of pin holding %', OLD.previous_storage
+             USING ERRCODE = '23514', CONSTRAINT = '${REFUSAL}';
+         END;
+         $$ LANGUAGE plpgsql`,
+      );
+      await query(
+        `CREATE TRIGGER ${REFUSAL} BEFORE DELETE ON page_restore_recovery_inputs FOR EACH ROW EXECUTE FUNCTION ${REFUSAL}()`,
+      );
+      const production = await productionApp();
+      const logged = captureLogs();
+
+      const response = await production.restore(pageId, 3, 4);
+
+      await expectReportedWithoutRow(logged, response, live);
+      expect(productionLogText(logged)).not.toContain('refused release');
+      // The statement that settles the intent failed after Confluence accepted the PUT: nothing was published
+      // locally, and the intent and its pin are still there for recovery.
+      expect(confluence.sent('PUT')).toHaveLength(1);
+      expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+      expect(await pins()).toHaveLength(1);
+      expect(await page(pageId)).toMatchObject({ version: 4, remote_version: 4, body_storage: live });
+    });
+
+    it('the scheduled sync jump that snapshots the live version, refused at COMMIT', async () => {
+      const live = `<p>${SENTINEL}</p>`;
+      await seedSyncedPage({ confluenceId: 'sync-refused', version: 3, storage: live, html: live });
+      confluence.setVersion('sync-refused', 4, { title: 'Runbook', storage: '<p>Moved on</p>' });
+      const logged = captureLogs();
+
+      const jump = refusingSentinelAtCommit(() => syncInternal.syncPage(
+        new ConfluenceClient(confluence.url, PAT), actorId, SPACE, { id: 'sync-refused' }, new Date(), new Map(),
+        { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 }, randomUUID(),
+      ));
+
+      // The sync fails as it did; what it throws and logs names the SQLSTATE and the constraint only.
+      await expect(jump).rejects.toMatchObject({ name: 'SanitizedDatabaseError', code: '23514', constraint: REFUSAL });
+      const reported = [productionLogText(logged), productionLogText([[{ err: await jump.catch((error: unknown) => error) }, 'Sync failed']])].join('\n');
+      for (const hidden of [SENTINEL, sha256(live), 'refused version holding', 'Failing row']) expect(reported).not.toContain(hidden);
+      expect(await page((await query<{ id: number }>(`SELECT id FROM pages WHERE confluence_id = 'sync-refused'`)).rows[0]!.id))
+        .toMatchObject({ version: 3, body_storage: live });
     });
 
     it('a refusal the application classifies keeps its answer: the AI policy runtime guard still answers 409', async () => {
@@ -1168,6 +1280,327 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
         'AI policy tightening refused: incompatible runtime active',
       ]]);
       for (const hidden of [SENTINEL, 'guard refused']) expect(productionLogText(logged)).not.toContain(hidden);
+    });
+  });
+
+  describe('the parser diagnostics of a restore reach no console (review B1)', () => {
+    /** JSDOM reports a stylesheet import it cannot resolve with the URL it was given. */
+    const importOf = (marker: string): string => `<style>@import "${marker}";</style>`;
+    const EVIDENCE_MARKER = 'zz-evidence-marker-2146';
+    const STORED_MARKER = 'zz-stored-marker-2146';
+    const LIVE_MARKER = 'zz-live-marker-2146';
+    const MARKERS = [EVIDENCE_MARKER, STORED_MARKER, LIVE_MARKER];
+
+    /** Everything written to the process console and its two streams from here on. */
+    function captureProcessOutput(): string[] {
+      const written: string[] = [];
+      for (const method of ['error', 'warn', 'log', 'info', 'debug'] as const) {
+        vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+          written.push(args.map((arg) => (typeof arg === 'string' ? arg : inspect(arg, { depth: 4 }))).join(' '));
+        });
+      }
+      for (const stream of [process.stdout, process.stderr]) {
+        const write = stream.write.bind(stream);
+        vi.spyOn(stream, 'write').mockImplementation(((chunk: unknown, ...rest: unknown[]) => {
+          written.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk as Uint8Array).toString('utf8'));
+          return (write as (...args: unknown[]) => boolean)(chunk, ...rest);
+        }) as typeof stream.write);
+      }
+      return written;
+    }
+
+    it('control: a default JSDOM parse of the same inputs does print the marker', () => {
+      const written = captureProcessOutput();
+      new JSDOM(`<body>${importOf(EVIDENCE_MARKER)}</body>`, { contentType: 'text/html' });
+      expect(written.join('\n')).toContain(EVIDENCE_MARKER);
+    });
+
+    it('a restore with evidence, and its replay from the pin: evidence, saved version and pinned storage hold a marker', async () => {
+      // The version as Confluence stores it, as it was saved, and the live storage the restore pins.
+      const evidence = importOf(EVIDENCE_MARKER) + codeStorage('Version one');
+      const saved = importOf(STORED_MARKER) + LEGACY_CODE_HTML;
+      const pageId = await seedLegacyHistory('console-restore', {
+        v3: evidence, html: saved, v4: importOf(LIVE_MARKER) + codeStorage('Version two'),
+      });
+      expect(await snapshot(pageId, 3)).toMatchObject({ body_html: saved, source_storage_sha256: sha256(evidence) });
+      const written = captureProcessOutput();
+
+      const intentId = await restoreThatDiesOnReadback(pageId, 3, 4);
+      // The evidence was read and every stage of the restore parsed its input.
+      expect(evidenceReads()).toHaveLength(1);
+      expect(confluence.sent('PUT')).toHaveLength(1);
+      await expect(recover(intentId)).resolves.toEqual({ intentId, status: 'reconciled_applied' });
+
+      for (const marker of MARKERS) expect(written.join('\n')).not.toContain(marker);
+    });
+
+    it('the lazy fill of a body-less target and the restore that follows it', async () => {
+      const storage = importOf(EVIDENCE_MARKER) + codeStorage('Version zero');
+      const pageId = await seedSyncedPage({
+        confluenceId: 'console-fill', version: 4, storage: importOf(LIVE_MARKER) + codeStorage('Version two'), html: LEGACY_CODE_HTML,
+      });
+      confluence.setVersion('console-fill', 2, { title: 'Runbook', storage });
+      await query(`INSERT INTO page_versions (page_id, source, version_number, title) VALUES ($1, 'confluence', 2, 'v2')`, [pageId]);
+      const written = captureProcessOutput();
+
+      const response = await restore(pageId, 2, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(await snapshot(pageId, 2)).toMatchObject({ source_storage_sha256: sha256(storage) });
+      for (const marker of MARKERS) expect(written.join('\n')).not.toContain(marker);
+    });
+
+    it('a version that holds a draw.io diagram, whose publication resolves its preview', async () => {
+      const saved = `${importOf(STORED_MARKER)}<div class="confluence-drawio" data-diagram-name="flow"><span>Draw.io preview unavailable: flow</span></div>`;
+      const pageId = await seedSyncedPage({ confluenceId: 'console-drawio', version: 4, storage: '<p>Live</p>', html: '<p>Live</p>' });
+      await seedSnapshot(pageId, 3, saved, { digestOf: codeStorage('Version one') });
+      const written = captureProcessOutput();
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      // What was published still holds the diagram, so its preview was resolved from a parse of that body.
+      expect((await page(pageId)).body_html).toContain('confluence-drawio');
+      for (const marker of MARKERS) expect(written.join('\n')).not.toContain(marker);
+    });
+
+    it('a restore that stays local', async () => {
+      const saved = importOf(STORED_MARKER) + LEGACY_CODE_HTML;
+      const pageId = await seedLegacyHistory('console-local', { html: saved });
+      // The saved version without its text, so the restore derives it.
+      await query(`UPDATE page_versions SET body_text = NULL WHERE page_id = $1 AND version_number = 3`, [pageId]);
+      await connect(confluence.url, PAT, false);
+      const written = captureProcessOutput();
+
+      const response = await restore(pageId, 3, 'confluence', 4);
+
+      expect(response.statusCode, response.body).toBe(200);
+      for (const marker of MARKERS) expect(written.join('\n')).not.toContain(marker);
+    });
+  });
+
+  describe('what Confluence answers during a restore is not reported (review B2)', () => {
+    /** A code title that only Confluence's storage of the restored version holds: the restore recovers and sends it. */
+    const MARKER = SENTINEL;
+    const REFUSED = 'Confluence refused the request; what it answered is not shown for this operation.';
+    const FAILED = 'Confluence could not process the request; what it answered is not shown for this operation.';
+    const quoting = (status: number): HistoryFixtureReply =>
+      ({ status, body: { statusCode: status, message: `Unsupported value in macro parameter title: ${MARKER}` } });
+    const loginPage: HistoryFixtureReply = { status: 200, body: `<html><body>Sign in to continue: ${MARKER}</body></html>` };
+
+    /** The legacy page whose v3 storage alone holds the marker. */
+    const seedMarkedEvidence = (confluenceId: string): Promise<number> => seedLegacyHistory(confluenceId, { v3: codeStorage(MARKER) });
+
+    /** Answer the first request `matches` with `reply`, every later one as the provider would. */
+    function answerOnce(matches: (request: HistoryFixtureRequest) => boolean, reply: HistoryFixtureReply): void {
+      let answered = false;
+      confluence.intercept = (request) => {
+        if (answered || !matches(request)) return undefined;
+        answered = true;
+        return reply;
+      };
+    }
+
+    /** Every durable field of the page's restore intents. */
+    async function intentRecords(pageId: number): Promise<string> {
+      const rows = await query(
+        `SELECT status, effect, remote_terminal_result, settlement_proof, recovery_history
+           FROM page_write_intents WHERE kind = 'page.version_restore' AND page_ids = ARRAY[$1]::integer[]`,
+        [pageId],
+      );
+      return JSON.stringify(rows.rows);
+    }
+
+    /** The marker is in nothing the application reported or recorded about the request. */
+    async function expectAnswerUnreported(pageId: number, logged: unknown[][], responseBody: string): Promise<void> {
+      const errorRecords = await query('SELECT error_type, message, stack, context FROM error_log');
+      const reported = [
+        productionLogText(logged), JSON.stringify(errorRecords.rows), responseBody, await intentRecords(pageId),
+        JSON.stringify(await restoreAudit(pageId) ?? null),
+      ].join('\n');
+      for (const hidden of [MARKER, 'Unsupported value', 'Sign in to continue']) expect(reported).not.toContain(hidden);
+    }
+
+    const isPut = (request: HistoryFixtureRequest): boolean => request.method === 'PUT';
+    const isReadAfterPut = (request: HistoryFixtureRequest): boolean => request.method === 'GET' && confluence.sent('PUT').length > 0;
+
+    describe('at dispatch', () => {
+      it.each([
+        ['refused with 400', 400, REFUSED],
+        ['refused with 409', 409, REFUSED],
+        ['failed with 502', 502, FAILED],
+      ] as const)('a PUT %s answers its status with a fixed sentence', async (_name, status, sentence) => {
+        const pageId = await seedMarkedEvidence('put-refused');
+        const production = await productionApp();
+        const logged = captureLogs();
+        answerOnce(isPut, quoting(status));
+
+        const response = await production.restore(pageId, 3, 4);
+
+        // The PUT carried the recovered title, and Confluence quoted it back.
+        expect(titleOf(confluence.updates()[0]!)).toBe(MARKER);
+        expect(response.statusCode, response.body).toBe(status);
+        expect(response.json()).toMatchObject({ statusCode: status, message: `Confluence API error: HTTP ${status}. ${sentence}` });
+        // The log line names the request, its status and the class the evidence read uses.
+        expect(logged.filter((line) => line[1] === 'Confluence API error')).toEqual([[
+          { statusCode: status, url: `${confluence.url}/rest/api/content/put-refused`, responseClass: 'http_error' },
+          'Confluence API error',
+        ]]);
+        await expectAnswerUnreported(pageId, logged, response.body);
+        expect(confluence.sent('PUT')).toHaveLength(1);
+        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+        expect(await page(pageId)).toMatchObject({ version: 4, remote_version: 4 });
+      });
+
+      it('a PUT failed with 500 is masked, and its error record holds the fixed sentence', async () => {
+        const pageId = await seedMarkedEvidence('put-failed');
+        const production = await productionApp();
+        const logged = captureLogs();
+        answerOnce(isPut, quoting(500));
+
+        const response = await production.restore(pageId, 3, 4);
+
+        expect(response.statusCode, response.body).toBe(500);
+        expect(response.json()).toMatchObject({ message: 'Internal Server Error', statusCode: 500 });
+        const reported = await productionReport(logged, response.body);
+        expect(reported.record).toMatchObject({ error_type: 'ConfluenceError', message: `Confluence API error: HTTP 500. ${FAILED}` });
+        await expectAnswerUnreported(pageId, logged, response.body);
+        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+      });
+
+      it('a PUT answered with a 2xx that is not JSON', async () => {
+        const pageId = await seedMarkedEvidence('put-malformed');
+        const production = await productionApp();
+        const logged = captureLogs();
+        answerOnce(isPut, loginPage);
+
+        const response = await production.restore(pageId, 3, 4);
+
+        expect(response.json()).toMatchObject({
+          message: 'Confluence API returned non-JSON response (HTTP 200); what it answered is not shown for this operation.',
+        });
+        expect(logged.filter((line) => line[1] === 'Confluence API returned non-JSON response')).toEqual([[
+          { statusCode: 200, url: `${confluence.url}/rest/api/content/put-malformed`, responseClass: 'malformed' },
+          'Confluence API returned non-JSON response',
+        ]]);
+        await expectAnswerUnreported(pageId, logged, response.body);
+        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+      });
+
+      it('a PUT that is rate limited is retried, and the retry line holds the fixed sentence', async () => {
+        const pageId = await seedMarkedEvidence('put-retried');
+        const production = await productionApp();
+        const logged = captureLogs();
+        answerOnce(isPut, { ...(quoting(429) as { status: number; body: unknown }), headers: { 'retry-after': '0' } });
+
+        const response = await production.restore(pageId, 3, 4);
+
+        expect(response.statusCode, response.body).toBe(200);
+        expect(confluence.sent('PUT')).toHaveLength(2);
+        expect(logged.filter((line) => line[1] === 'Confluence API transient error, retrying')).toEqual([[
+          expect.objectContaining({ attempt: 1, maxAttempts: 3, error: `Confluence API error: HTTP 429. ${REFUSED}` }),
+          'Confluence API transient error, retrying',
+        ]]);
+        await expectAnswerUnreported(pageId, logged, response.body);
+        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['completed']);
+      });
+
+      it('the readback of a compact acknowledgment, refused', async () => {
+        const pageId = await seedMarkedEvidence('readback-refused');
+        const production = await productionApp();
+        const logged = captureLogs();
+        confluence.compactUpdateReply = true;
+        answerOnce(isReadAfterPut, quoting(400));
+
+        const response = await production.restore(pageId, 3, 4);
+
+        expect(response.statusCode, response.body).toBe(400);
+        expect(response.json()).toMatchObject({ message: `Confluence API error: HTTP 400. ${REFUSED}` });
+        await expectAnswerUnreported(pageId, logged, response.body);
+        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+      });
+
+      it('the lazy fill of a body-less target, refused', async () => {
+        const pageId = await seedSyncedPage({ confluenceId: 'fill-answered', version: 4, storage: codeStorage('Version two'), html: LEGACY_CODE_HTML });
+        confluence.setVersion('fill-answered', 2, { title: 'Runbook', storage: codeStorage(MARKER) });
+        await query(`INSERT INTO page_versions (page_id, source, version_number, title) VALUES ($1, 'confluence', 2, 'v2')`, [pageId]);
+        const production = await productionApp();
+        const logged = captureLogs();
+        answerOnce((request) => request.method === 'GET' && request.query.get('expand') === 'body.storage', quoting(400));
+
+        const response = await production.restore(pageId, 2, 4);
+
+        expect(response.statusCode, response.body).toBe(400);
+        expect(response.json()).toMatchObject({ message: `Confluence API error: HTTP 400. ${REFUSED}` });
+        await expectAnswerUnreported(pageId, logged, response.body);
+        expect(await intents(pageId)).toEqual([]);
+      });
+    });
+
+    describe('in recovery', () => {
+      /** A restore that recovered the marker and died after Confluence accepted it; its writer is proven stopped. */
+      async function seedDispatchedRestore(confluenceId: string): Promise<{ pageId: number; intentId: string }> {
+        const pageId = await seedMarkedEvidence(confluenceId);
+        const intentId = await restoreThatDiesOnReadback(pageId, 3, 4);
+        expect(titleOf(confluence.updates()[0]!)).toBe(MARKER);
+        await retireWriterOf(intentId);
+        return { pageId, intentId };
+      }
+
+      it.each([
+        ['refused with 400', quoting(400), 400, `Confluence API error: HTTP 400. ${REFUSED}`],
+        ['answered with a 2xx that is not JSON', loginPage, 200,
+          'Confluence API returned non-JSON response (HTTP 200); what it answered is not shown for this operation.'],
+      ] as const)('an observation %s leaves the intent pending and answers a fixed sentence', async (_name, reply, status, message) => {
+        const { pageId, intentId } = await seedDispatchedRestore('observe-refused');
+        const production = await productionApp('admin');
+        const logged = captureLogs();
+        answerOnce((request) => request.method === 'GET', reply);
+
+        const response = await production.reconcile(intentId);
+
+        expect(response.statusCode, response.body).toBe(status);
+        expect(response.json()).toMatchObject({ message });
+        await expectAnswerUnreported(pageId, logged, response.body);
+        expect((await intents(pageId)).map((intent) => intent.status)).toEqual(['pending']);
+        expect(await pins(intentId)).toHaveLength(1);
+      });
+
+      it('an observation that is rate limited is retried, and the retry line holds the fixed sentence', async () => {
+        const { pageId, intentId } = await seedDispatchedRestore('observe-retried');
+        const production = await productionApp('admin');
+        const logged = captureLogs();
+        answerOnce((request) => request.method === 'GET', { ...(quoting(429) as { status: number; body: unknown }), headers: { 'retry-after': '0' } });
+
+        const response = await production.reconcile(intentId);
+
+        expect(response.statusCode, response.body).toBe(200);
+        expect(response.json()).toEqual({ intentId, status: 'reconciled_applied' });
+        expect(logged.filter((line) => line[1] === 'Confluence API transient error, retrying')).toEqual([[
+          expect.objectContaining({ error: `Confluence API error: HTTP 429. ${REFUSED}` }),
+          'Confluence API transient error, retrying',
+        ]]);
+        await expectAnswerUnreported(pageId, logged, response.body);
+      });
+    });
+
+    it('control: an ordinary page save keeps the diagnostics it has', async () => {
+      const pageId = await seedSyncedPage({ confluenceId: 'ordinary-save', version: 3, storage: codeStorage('Version one'), html: LEGACY_CODE_HTML });
+      const production = await productionApp();
+      const logged = captureLogs();
+      answerOnce(isPut, { status: 400, body: { statusCode: 400, message: 'Title is too long: CONTROL-ANSWER' } });
+
+      const response = await production.request('PUT', `/api/pages/${pageId}`, { title: 'Runbook', bodyHtml: LEGACY_CODE_HTML, version: 3 });
+
+      expect(response.statusCode, response.body).toBe(400);
+      expect(response.json()).toMatchObject({ message: 'Confluence API error: HTTP 400: Title is too long: CONTROL-ANSWER' });
+      expect(logged.filter((line) => line[1] === 'Confluence API error')).toEqual([[
+        {
+          statusCode: 400, url: `${confluence.url}/rest/api/content/ordinary-save`,
+          body: JSON.stringify({ statusCode: 400, message: 'Title is too long: CONTROL-ANSWER' }),
+        },
+        'Confluence API error',
+      ]]);
     });
   });
 
