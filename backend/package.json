@@ -100,7 +100,7 @@
     "pino-pretty": "^13.0.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
-    "typescript-eslint": "^8.56.1",
+    "typescript-eslint": "^8.74.0",
     "vitest": "^5.0.3",
     "y-websocket": "3.1.0"
   }

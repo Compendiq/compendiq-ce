@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Running the workspace development tools now requires Node.js 22.19.0 or later. `npm run lighthouse` writes reports to `.lighthouseci/reports/` instead of uploading them to public storage (#2059).
+- Updated React Router and the TypeScript lint toolchain to pick up their routing and glob-matching security fixes (#2058, #2165, #2166).
+- CE maintainers review newly selected npm releases for a minimum age of 24 hours and verify their registry integrity. Ordinary installs from the lockfile have no automatic cooldown (#2060).
+- Server HTTP spans redact credential-bearing Enterprise query parameters in the application; this does not require a collector rule (#2060).
+- Collaborative editing closes unresponsive connections after two unanswered heartbeat probes so a dead tab cannot keep a room active indefinitely (#2168).
+
 - The page-write transactions that start through the two page-write admission helpers now always run at the READ COMMITTED isolation level, also on a database whose default is stricter: the general helper since #2127, and the bounded helper that records a collaborative Save's failure marker, renews its lease and decides its loss since #2132. The bounded helper also lets the server end a transaction that sat idle for its deadline. Transactions that other code opens on its own connection keep the database default. On a default PostgreSQL installation nothing changes.
 
 - The backend container's default memory limit is 2048m instead of 1024m (`BACKEND_MEM_LIMIT`). 1024m is documented as the minimum. An existing `BACKEND_MEM_LIMIT` in `.env` keeps its value. The documented minimum host RAM is 6 GB instead of 4 GB.

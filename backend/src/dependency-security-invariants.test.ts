@@ -170,10 +170,15 @@ describe('npm advisory floors', () => {
     expect(belowFloor('postcss-selector-parser', '7.1.6')).toEqual([]);
   });
 
-  it('installs no glob or minimatch inside the walk-abort / pattern-amplification ranges (GHSA-3g3m-2fjr-6pw4, GHSA-g3hv-75wg-m249)', () => {
-    // glob 7 (rimraf 3 ← @lhci/cli) and minimatch 3 (eslint) predate both ranges and stay installed.
+  it('keeps all glob and minimatch copies outside their affected ranges', () => {
+    // Older glob 7 / minimatch 3 consumers predate these advisories.
     expect(inAffectedRange('glob', '9.0.0', '14.0.2')).toEqual([]);
-    expect(inAffectedRange('minimatch', '7.0.0', '11.0.1')).toEqual([]);
+    // Union of GHSA-g3hv-75wg-m249, GHSA-cf2h-pxjq-68xw and GHSA-c859-jr93-m5j4.
+    expect(inAffectedRange('minimatch', '7.0.0', '11.0.8')).toEqual([]);
+  });
+
+  it('resolves react-router past the 7.18.3–7.18.5 security fixes on every path', () => {
+    expect(belowFloor('react-router', '7.18.5')).toEqual([]);
   });
 
   it('resolves katex past the inherited-trust prototype gadget (GHSA-238p-pmpm-9mq7)', () => {
@@ -193,7 +198,7 @@ describe('npm advisory floors', () => {
   });
 
   it('installs no ws inside the unbounded automatic-pong ranges (GHSA-37g9-w4hg-h9qr)', () => {
-    // The Lighthouse CI chain keeps a ws 7 copy; the 7 and 8 lines each have their own patched release.
+    // The 7 and 8 lines each have their own patched release.
     expect(inAffectedRange('ws', '8.0.0', '8.23.0')).toEqual([]);
     expect(inAffectedRange('ws', '7.0.0', '7.5.14')).toEqual([]);
   });
@@ -215,9 +220,7 @@ describe('npm advisory floors', () => {
 const parentBlockedOverrides = [
   { dep: 'katex', parent: 'mermaid', patched: '0.18.2' },
   { dep: 'rimraf', parent: 'gaxios', patched: '6.1.4', scoped: true },
-  { dep: 'minimatch', parent: '@typescript-eslint/typescript-estree', patched: '11.0.1', scoped: true },
   { dep: 'postcss-selector-parser', parent: '@tailwindcss/typography', patched: '7.1.6' },
-  { dep: 'basic-ftp', parent: 'get-uri', patched: '6.2.4', scoped: true },
 ];
 
 describe('root overrides waiting on a parent range', () => {
