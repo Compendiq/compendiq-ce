@@ -16,7 +16,7 @@
  */
 import { createHash } from 'node:crypto';
 import { getHeapStatistics } from 'node:v8';
-import { Worker } from 'node:worker_threads';
+import { MessageChannel, Worker } from 'node:worker_threads';
 import he from 'he';
 import { VirtualConsole } from 'jsdom';
 import { collapseBodyText, htmlTextContent } from './content-converter.js';
@@ -26,10 +26,34 @@ export const PARSER_PROCESS_MARKER = 'compendiq-body-text-backfill-parser';
 export const PARSER_PROTOCOL = 2;
 /** Most UTF-16 code units one `part` message carries, in either direction. */
 export const PARSER_CHUNK_UNITS = 1_048_576;
-/** How often the parser checks that its parent is still the process that started it. */
+/** How often each watchdog thread checks that the parser's parent is still the process that started it. */
 const PARENT_WATCHDOG_MS = 500;
-/** Exit code of a parser that has no working parent watchdog (it could not be started, or it was lost). */
+/**
+ * Exit code of a parser whose main thread found the parent watchdog missing
+ * (a thread could not be started, or the main thread saw one end). A thread
+ * that sees the other one end kills the process instead (`SIGKILL`).
+ */
 export const PARSER_WATCHDOG_EXIT_CODE = 3;
+
+/**
+ * One watchdog thread. It polls the parent process id, and it holds one end
+ * of a message channel whose other end the second thread holds: the runtime
+ * closes a thread's end when that thread ends, whatever ended it, and the
+ * `close` arrives on this thread's own event loop. `ending` is set by the
+ * main thread when the process exits by itself, so that the teardown of the
+ * other thread is not taken for its loss. The thread reports `armed` once
+ * the other one has answered over the channel, that is, once both polls run
+ * and each thread hears from the other.
+ */
+const WATCHDOG_THREAD = `
+  const { parentPort, workerData } = require('node:worker_threads');
+  const { ppid, intervalMs, peer, ending } = workerData;
+  const end = () => { process.kill(process.pid, 'SIGKILL'); };
+  peer.on('close', () => { if (Atomics.load(ending, 0) === 0) end(); });
+  peer.on('message', () => { parentPort.postMessage('armed'); });
+  setInterval(() => { if (process.ppid !== ppid) end(); }, intervalMs);
+  peer.postMessage('armed');
+`;
 
 export type PairOutcome = 'current' | 'diverged' | 'affected';
 
@@ -156,37 +180,49 @@ function isUnits(value: unknown): value is number {
 
 /**
  * A synchronous parse cannot see the IPC `disconnect` event, so a parser
- * whose backend was killed would run on as an orphan. One thread polls the
- * parent process id and ends the process when it changed. The thread gets
- * that id and nothing else: no request data ever reaches it.
+ * whose backend was killed would run on as an orphan. A watchdog thread
+ * polls the parent process id and kills the process when it changed.
  *
- * The parser does not work without it. `armed` is called once the thread
- * has acknowledged that its poll runs; a thread that cannot be created, or
- * that fails or ends at any time afterwards, ends the process with
- * `PARSER_WATCHDOG_EXIT_CODE` (before `ready` that fails the handshake,
- * later the request in work).
+ * The main thread cannot stand in for a watchdog thread that is lost: its
+ * `error` and `exit` events wait for the same event loop the parse occupies.
+ * So the watchdog is two threads, each with the poll, and each kills the
+ * process when the other one ends (`WATCHDOG_THREAD`); neither needs the
+ * main thread for it. The threads get the parent's id, their channel and the
+ * `ending` flag, and nothing else: no request data ever reaches them.
+ *
+ * The parser does not work without both. `armed` is called once both have
+ * reported; a thread that cannot be created, or one the main thread sees
+ * fail or end, ends the process with `PARSER_WATCHDOG_EXIT_CODE` (before
+ * `ready` that fails the handshake, later the request in work). What is not
+ * covered: both threads ending within the same parse, which only the main
+ * thread can see, once that parse returns.
  */
 function startParentWatchdog(armed: () => void): void {
   function lost(): never {
     process.exit(PARSER_WATCHDOG_EXIT_CODE);
   }
-  let watchdog: Worker;
-  try {
-    watchdog = new Worker(
-      `const { parentPort, workerData } = require('node:worker_threads');
-       setInterval(() => {
-         if (process.ppid !== workerData.ppid) process.kill(process.pid, 'SIGKILL');
-       }, workerData.intervalMs);
-       parentPort.postMessage('armed');`,
-      { eval: true, execArgv: [], workerData: { ppid: process.ppid, intervalMs: PARENT_WATCHDOG_MS } },
-    );
-  } catch {
-    lost();
+  const ending = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  process.on('exit', () => { Atomics.store(ending, 0, 1); });
+  const { port1, port2 } = new MessageChannel();
+  let unarmed = 2;
+  for (const peer of [port1, port2]) {
+    let thread: Worker;
+    try {
+      thread = new Worker(WATCHDOG_THREAD, {
+        eval: true, execArgv: [], transferList: [peer],
+        workerData: { ppid: process.ppid, intervalMs: PARENT_WATCHDOG_MS, peer, ending },
+      });
+    } catch {
+      lost();
+    }
+    thread.once('message', () => {
+      unarmed -= 1;
+      if (unarmed === 0) armed();
+    });
+    thread.on('error', lost);
+    thread.on('exit', lost);
+    thread.unref();
   }
-  watchdog.once('message', armed);
-  watchdog.on('error', lost);
-  watchdog.on('exit', lost);
-  watchdog.unref();
 }
 
 function runParserProcess(): void {

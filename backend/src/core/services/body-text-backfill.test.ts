@@ -791,8 +791,8 @@ describe('parser process (#2117, design B §4.1)', () => {
     }
 
     /**
-     * The real parser module in a process where the watchdog's thread (and
-     * only it: the logger starts a thread of its own) is created by
+     * The real parser module in a process where the watchdog's threads (and
+     * only they: the logger starts a thread of its own) are created by
      * `replacement`, the body of a function of `(source, options)` that
      * throws or returns the thread.
      */
@@ -843,10 +843,24 @@ describe('parser process (#2117, design B §4.1)', () => {
       expect(seen).toEqual([{ code: null, signal: 'SIGKILL' }]);
     });
 
-    it('a watchdog lost after the handshake ends the parser at once: the request in work fails by that exit (not by its deadline), and the next request is served by a new process with a watchdog of its own', async () => {
+    it('one thread alone is no watchdog: when the second cannot be created the parser never announces ready and exits with its watchdog code', async () => {
       const seen = exits();
-      // The thread is the real one; a marked part ends it, and the classify
-      // of that request is withheld, so only the loss can end the request.
+      const client = parser({}, withWatchdogThread(`
+        const created = (globalThis as any).watchdogThreads = ((globalThis as any).watchdogThreads ?? 0) + 1;
+        if (created === 1) return new RealWorker(source, options);
+        throw new Error('thread refused');
+      `));
+      await expect(client.classify(ROW)).rejects.toMatchObject({ name: 'RunInterrupted', code: 'parser_unavailable' });
+      expect(client.heapLimitMib).toBeNull();
+      expect(seen).toEqual([{ code: PARSER_WATCHDOG_EXIT_CODE, signal: null }]);
+    });
+
+    it('a watchdog thread lost after the handshake ends the parser at once: the request in work fails by that exit (not by its deadline), and the next request is served by a new process with a watchdog of its own', async () => {
+      const seen = exits();
+      // The threads are the real ones; a marked part ends one, and the
+      // classify of that request is withheld, so only the loss can end the
+      // request. The main thread is free here, so it and the other thread
+      // both see the loss; whichever is first ends the process.
       const { url, dir } = wrappingEntry((entryDir) => `
         import { writeFileSync } from 'node:fs';
         import { syncBuiltinESMExports } from 'node:module';
@@ -882,10 +896,86 @@ describe('parser process (#2117, design B §4.1)', () => {
       expect(performance.now() - started).toBeLessThan(10_000);
       expect(readFileSync(join(dir, 'lost'), 'utf8')).toBe('true');
       expect(alive(first)).toBe(false);
-      expect(seen).toEqual([{ code: PARSER_WATCHDOG_EXIT_CODE, signal: null }]);
+      expect(seen).toHaveLength(1);
+      expect([{ code: PARSER_WATCHDOG_EXIT_CODE, signal: null }, { code: null, signal: 'SIGKILL' }]).toContainEqual(seen[0]);
       expect(await client.classify([{ key: 'again', html: '<p>plain</p>', text: 'plain' }])).not.toBeNull();
       expect(client.starts).toBe(2);
     }, 90_000);
+
+    describe('loss while the main thread is inside a synchronous parse (PR review R2-A2)', () => {
+      /**
+       * The real parser module, with its real watchdog threads, in a process
+       * whose main thread a part marked `zz-spin` occupies for good: it writes
+       * the barrier file `spinning` (the number of watchdog threads) and never
+       * returns to its event loop, so no listener of the main thread runs
+       * again. The watchdog thread number `victim` then ends by `how`:
+       *   error      it throws, once the test has written the file `lose`
+       *   exit       it calls `process.exit()` (a thread's own end), likewise
+       *   terminate  the runtime stops it without running any of its code:
+       *              requested by the main thread in the step that never returns
+       */
+      const spinningParser = (how: 'error' | 'exit' | 'terminate', victim: number) => wrappingEntry((entryDir) => `
+        import { writeFileSync } from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        import workerThreads from 'node:worker_threads';
+        const RealWorker = workerThreads.Worker;
+        const watchdogs: any[] = [];
+        const lose = ${JSON.stringify(how === 'terminate' ? '' : `
+          ;setInterval(() => {
+            if (require('node:fs').existsSync(${JSON.stringify(join(entryDir, 'lose'))})) {
+              ${how === 'error' ? `throw new Error('watchdog thread failed');` : 'process.exit(0);'}
+            }
+          }, 20);`)};
+        (workerThreads as any).Worker = function (source: any, options: any) {
+          if (options?.eval !== true || options?.workerData?.ppid === undefined) return new RealWorker(source, options);
+          const thread = new RealWorker(watchdogs.length === ${victim} ? source + lose : source, options);
+          watchdogs.push(thread);
+          return thread;
+        };
+        syncBuiltinESMExports();
+        const on = process.on.bind(process);
+        (process as any).on = (event: string, listener: (...args: any[]) => void) => on(event, event !== 'message'
+          ? listener
+          : (message: any) => {
+            if (message.type === 'part' && message.data.includes('zz-spin')) {
+              writeFileSync(${JSON.stringify(join(entryDir, 'spinning'))}, String(watchdogs.length));
+              ${how === 'terminate' ? `void watchdogs[${victim}].terminate();` : ''}
+              for (;;) { /* a parse that never yields */ }
+            }
+            listener(message);
+          });
+        await import(${JSON.stringify(realParserUrl)});
+      `);
+
+      it.each([
+        ['error', 0], ['error', 1], ['exit', 0], ['exit', 1], ['terminate', 0], ['terminate', 1],
+      ] as const)('watchdog thread lost by %s (thread %i): the parser is killed although its main thread never yields, the request fails by that exit, and the next request gets a new process', async (how, victim) => {
+        const seen = exits();
+        const { url, dir } = spinningParser(how, victim);
+        // Far above the bound below: only the loss can end the request in time.
+        const client = parser({ requestTimeoutMs: 120_000 }, url);
+        expect(await client.classify([{ key: 'warm', html: '<p>plain</p>', text: 'plain' }])).not.toBeNull();
+        const pid = client.pid!;
+        const request = client.classify([{ key: 'spin', html: '<p>zz-spin &amp;</p>', text: 'x' }]);
+        // The barrier: from here on the main thread is inside the loop.
+        await expect.poll(() => existsSync(join(dir, 'spinning')), { timeout: 30_000, interval: 20 }).toBe(true);
+        if (how !== 'terminate') {
+          expect(alive(pid)).toBe(true);
+          expect(seen).toEqual([]);
+          writeFileSync(join(dir, 'lose'), '');
+        }
+        // Seen from outside the parser: its process is gone within 5 s of the loss.
+        await expect.poll(() => alive(pid), { timeout: 5_000, interval: 20 }).toBe(false);
+        expect(await request).toBeNull();
+        // The main thread could not have exited by itself: the surviving thread ended the process.
+        expect(seen).toEqual([{ code: null, signal: 'SIGKILL' }]);
+        expect(readFileSync(join(dir, 'spinning'), 'utf8')).toBe('2');
+        // The next process starts from the same entry: its threads must find nothing to end them.
+        rmSync(join(dir, 'lose'), { force: true });
+        expect(await client.classify([{ key: 'again', html: '<p>plain</p>', text: 'plain' }])).not.toBeNull();
+        expect(client.starts).toBe(2);
+      }, 120_000);
+    });
   });
 
   it('T1.10: a window of 16 dense pairs of about 300 KiB is answered in one request by the same process (the parser yields between pairs)', async () => {
