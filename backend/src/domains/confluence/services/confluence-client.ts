@@ -7,7 +7,7 @@ import { validateUrl, addAllowedBaseUrl, resolveConfluenceUrl, SsrfError } from 
 import { logger } from '../../../core/utils/logger.js';
 import { confluenceDispatcher } from '../../../core/utils/tls-config.js';
 import { acquireToken, tryAcquireToken } from './confluence-rate-limiter.js';
-import { withoutDriverText } from './confluence-withheld-error.js';
+import { ConfluenceRedirectError, withoutDriverText } from './confluence-withheld-error.js';
 
 interface ConfluenceSpace {
   key: string;
@@ -128,17 +128,31 @@ function withheldResponseReason(statusCode: number): string {
 
 /**
  * The rejection handler of one attempt on a connection whose response text is
- * withheld (#2146). Two errors leave as they are: a `ConfluenceError`, which
- * that path builds from a status and a fixed sentence only, and an
- * `SsrfError`, which is raised before a request exists and names the
- * connection URL at most. Everything else is what the driver or the runtime
- * raised for the request or for reading its body, and leaves rebuilt
- * ({@link withoutDriverText}): a parser error keeps the bytes it could not
- * parse, and they would reach the log as a property of `err`.
+ * withheld (#2146). Three errors leave as they are: a `ConfluenceError` and a
+ * `ConfluenceRedirectError`, which that path builds from a status and a fixed
+ * sentence only, and an `SsrfError`, which is raised before a request exists
+ * and names the connection URL at most. Everything else is what the driver or
+ * the runtime raised for the request or for reading its body, and leaves
+ * rebuilt ({@link withoutDriverText}): a parser error keeps the bytes it could
+ * not parse, and they would reach the log as a property of `err`.
  */
 function rethrowWithoutDriverText(error: unknown): never {
-  throw error instanceof ConfluenceError || error instanceof SsrfError ? error : withoutDriverText(error);
+  throw error instanceof ConfluenceError || error instanceof ConfluenceRedirectError || error instanceof SsrfError
+    ? error
+    : withoutDriverText(error);
 }
+
+/**
+ * The request option that keeps `confluenceDispatcher` from following a
+ * redirect (#2146, review C20). The dispatcher is an Agent composed with
+ * undici's redirect interceptor, which reads `maxRedirections` from each
+ * dispatch and passes the request through untouched for `0`
+ * (`undici/lib/interceptor/redirect.js`); the core request accepts that value
+ * and no other (`undici/lib/core/request.js`). A 3xx then arrives as the
+ * answer. The tests that count the requests a redirect target receives fail
+ * if a later undici follows the redirect anyway.
+ */
+const NO_REDIRECTS = { maxRedirections: 0 } as const;
 
 /**
  * Attachment transfers have their own requests and report response excerpts
@@ -261,8 +275,11 @@ export class ConfluenceClient {
    * A request the driver ended (a reply that is not HTTP, a body that is cut
    * off, a dropped connection, a timeout) rejects with a rebuilt error that
    * keeps its name, code and nesting and nothing else, so the retry decision
-   * and every other reader classify it as before. Attachment transfers are
-   * refused on this connection.
+   * and every other reader classify it as before. No redirect is followed:
+   * the destination was checked for this connection's own URL, and a 3xx
+   * names another receiver. It rejects with the status only, once, and
+   * neither `Location` nor the body is read. Attachment transfers are refused
+   * on this connection.
    */
   withResponseTextWithheld(): ConfluenceClient {
     if (this.responseTextWithheld) return this;
@@ -301,9 +318,18 @@ export class ConfluenceClient {
       body: body ? JSON.stringify(body) : undefined,
       signal: signal ?? AbortSignal.timeout(30_000),
       dispatcher: confluenceDispatcher,
+      ...(this.responseTextWithheld ? NO_REDIRECTS : {}),
     };
 
     const { statusCode, headers: responseHeaders, body: responseBody } = await request(url, opts as Parameters<typeof request>[1]);
+
+    if (this.responseTextWithheld && statusCode >= 300 && statusCode < 400) {
+      // Not an answer of the destination: nothing of it is read. An abandoned body reports an error of its own.
+      responseBody.on('error', () => undefined);
+      responseBody.destroy();
+      logger.error({ statusCode, url, responseClass: 'redirect' }, 'Confluence API error');
+      throw new ConfluenceRedirectError(statusCode);
+    }
 
     const text = await responseBody.text();
 
@@ -1215,6 +1241,8 @@ export class ConfluenceClient {
         headers: { 'Authorization': `Bearer ${this.pat}`, 'Accept': 'application/json' },
         signal: deadline.signal,
         dispatcher: confluenceDispatcher,
+        // The evidence is what the checked destination stores: a redirect is answered `http_error`, not followed.
+        ...NO_REDIRECTS,
       } as Parameters<typeof request>[1]);
       responseBody = body;
       // A body destroyed before its end emits an error; unheard, it would be an

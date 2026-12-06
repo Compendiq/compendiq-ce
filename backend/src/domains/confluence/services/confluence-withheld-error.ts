@@ -76,3 +76,24 @@ function rebuild(raw: unknown, inProgress: Set<object>): RebuiltError {
 export function withoutDriverText(error: unknown): Error {
   return rebuild(error, new Set());
 }
+
+/**
+ * A 3xx answer to a request that follows no redirect (#2146, review C20). A
+ * redirect names another receiver, and what a restore sends and reads is bound
+ * to the destination it checked. The error holds the status and nothing else:
+ * `Location` and the body are received data and are never read into it. It has
+ * no `statusCode`, so the application answers its ordinary 500 and not a 3xx
+ * of its own; nothing retries it.
+ */
+export class ConfluenceRedirectError extends Error {
+  readonly redirectStatus: number;
+
+  constructor(redirectStatus: number) {
+    super(
+      `Confluence API error: HTTP ${redirectStatus}. Confluence answered with a redirect, `
+      + 'which is not followed for this operation; where it points is not shown.',
+    );
+    this.name = 'ConfluenceRedirectError';
+    this.redirectStatus = redirectStatus;
+  }
+}

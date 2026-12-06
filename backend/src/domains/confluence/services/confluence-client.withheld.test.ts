@@ -1,6 +1,9 @@
+import { execFile } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { inspect } from 'node:util';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { inspect, promisify } from 'node:util';
 import pino from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -14,14 +17,16 @@ import { logger } from '../../../core/utils/logger.js';
 import { SsrfError } from '../../../core/utils/ssrf-guard.js';
 import { ConfluenceClient, isTransientError } from './confluence-client.js';
 import { resetRateLimiter, setRateLimit } from './confluence-rate-limiter.js';
-import { withoutDriverText } from './confluence-withheld-error.js';
+import { ConfluenceRedirectError, withoutDriverText } from './confluence-withheld-error.js';
 
 /** Stands in every reply below for a value a restore recovered from the evidence and sent. */
 const MARKER = 'MARKER-2146-recovered-value';
 const METHODS = ['GET', 'HEAD', 'PUT', 'POST', 'DELETE'] as const;
 
 /** The own properties an error that left a withheld connection may have, at any depth. */
-const ALLOWED_PROPERTIES = ['stack', 'message', 'name', 'code', 'statusCode', 'cause', 'errors', 'retryAfterMs'];
+const ALLOWED_PROPERTIES = [
+  'stack', 'message', 'name', 'code', 'statusCode', 'cause', 'errors', 'retryAfterMs', 'redirectStatus',
+];
 
 /** `error` as the production logger writes it under `err`: pino's own serializer, causes and aggregate members included. */
 const logged = (error: unknown): string => JSON.stringify(pino.stdSerializers.err(error as Error));
@@ -203,9 +208,10 @@ describe('ConfluenceClient.withResponseTextWithheld: a request the driver ends (
 
   beforeEach(() => {
     requests = [];
-    vi.clearAllMocks();
+    // The rate change logs a line of its own; the captured lines start after it.
     setRateLimit(600);
     resetRateLimiter();
+    vi.clearAllMocks();
   });
 
   const loggedLines = (): string => JSON.stringify(
@@ -323,25 +329,6 @@ describe('ConfluenceClient.withResponseTextWithheld: a request the driver ends (
     }
   });
 
-  it.each(['GET', 'PUT'] as const)('a redirect the driver gives up on leaves a %s rebuilt, after the same requests', async (method) => {
-    // The connection's dispatcher follows redirects; a redirect that leads back is the driver's error to raise.
-    scenario = {
-      raw: `HTTP/1.1 302 Found\r\nLocation: /login?next=${MARKER}\r\nContent-Type: text/html\r\nContent-Length: ${MARKER.length}\r\n\r\n${MARKER}`,
-    };
-
-    const { ordinary, withheld } = await onBoth(method);
-
-    expect(ordinary.error).toMatchObject({ name: 'InvalidArgumentError', code: 'UND_ERR_INVALID_ARG' });
-    expect({ name: withheld.error.name, code: withheld.error.code }).toEqual({ name: ordinary.error.name, code: ordinary.error.code });
-    expect(withheld.error.message).toBe(
-      'Confluence request failed without a readable answer (InvalidArgumentError UND_ERR_INVALID_ARG); '
-      + 'what the connection reported is not shown for this operation.',
-    );
-    expect(withheld.requests).toEqual(ordinary.requests);
-    expectContentFree(withheld.error);
-    expect(withheld.lines).not.toContain(MARKER);
-  });
-
   it('the methods that catch and rethrow build their error from the request, not from the reply', async () => {
     scenario = SCENARIOS['bytes that are not HTTP'];
     const withheld = new ConfluenceClient(baseUrl, 'pat').withResponseTextWithheld();
@@ -379,4 +366,235 @@ describe('ConfluenceClient.withResponseTextWithheld: a request the driver ends (
     expect(requests).toEqual([]);
     expect(loggedLines()).toBe('[]');
   });
+});
+
+const REDIRECT_STATUSES = [301, 302, 303, 307, 308] as const;
+const REDIRECT_TARGETS = ['another origin', 'another path of the same origin'] as const;
+type RedirectTarget = typeof REDIRECT_TARGETS[number];
+
+/**
+ * The page id that makes server A answer `status` with a `Location` to `target`: the reply is decided by the
+ * request alone, so the same servers serve this process and the child process below.
+ */
+const redirecting = (status: number, target: RedirectTarget): string => `r${status}${target === 'another origin' ? 'x' : 's'}`;
+
+/**
+ * #2146 (review C20) — the requests of a version restore are bound to the
+ * destination that was checked, so none of them follows a redirect. Two real
+ * loopback servers: A answers 3xx with a `Location` to B or to another path
+ * of its own, and both count what they receive. The marker is in `Location`
+ * and in the body of the redirect.
+ */
+describe('ConfluenceClient: the requests of a restore follow no redirect (#2146)', () => {
+  const backendDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+  let a: Server;
+  let b: Server;
+  let aUrl = '';
+  let bUrl = '';
+  let received: Array<{ server: 'A' | 'B'; method: string; path: string; body: string }> = [];
+
+  const landed = JSON.stringify({ id: 'landed', title: 'Landed', version: { number: 5 }, body: { storage: { value: '<p>landed</p>' } } });
+
+  beforeAll(async () => {
+    const serve = (server: 'A' | 'B'): Server => createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+      request.on('end', () => {
+        const path = request.url ?? '';
+        received.push({ server, method: request.method ?? '', path, body: Buffer.concat(chunks).toString('utf8') });
+        const redirect = server === 'A' ? /^\/rest\/api\/content\/r(\d{3})([xs])(?:\?|$)/.exec(path) : null;
+        if (!redirect) {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(landed);
+          return;
+        }
+        const location = `${redirect[2] === 'x' ? bUrl : ''}/rest/api/content/landed?from=${MARKER}`;
+        response.writeHead(Number(redirect[1]), { location, 'content-type': 'text/html' });
+        response.end(`<html><a href="${location}">${MARKER}</a></html>`);
+      });
+    });
+    a = serve('A');
+    b = serve('B');
+    await new Promise<void>((resolve) => { a.listen(0, '127.0.0.1', resolve); });
+    await new Promise<void>((resolve) => { b.listen(0, '127.0.0.1', resolve); });
+    aUrl = `http://127.0.0.1:${(a.address() as AddressInfo).port}`;
+    bUrl = `http://127.0.0.1:${(b.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    for (const server of [a, b]) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => { server.close(() => resolve()); });
+    }
+  });
+
+  beforeEach(() => {
+    received = [];
+    setRateLimit(600);
+    resetRateLimiter();
+    vi.clearAllMocks();
+  });
+
+  const loggedLines = (): unknown[][] =>
+    (['info', 'warn', 'error', 'debug', 'trace', 'fatal'] as const).flatMap((level) => vi.mocked(logger[level]).mock.calls);
+  const failure = (run: Promise<unknown>): Promise<Error> =>
+    run.then(() => { throw new Error('The request did not fail'); }, (error: Error) => error);
+
+  const OPERATIONS = {
+    'the PUT': { method: 'PUT', run: (client: ConfluenceClient, id: string) => client.updatePage(id, 'Runbook', `<p>${MARKER}</p>`, 4) },
+    'the readback': { method: 'GET', run: (client: ConfluenceClient, id: string) => client.getPage(id) },
+    'the observation of one version': { method: 'GET', run: (client: ConfluenceClient, id: string) => client.getHistoricalPage(id, 5) },
+    'the lazy fill': { method: 'GET', run: (client: ConfluenceClient, id: string) => client.getHistoricalPageBody(id, 2) },
+  } as const;
+
+  describe.each(REDIRECT_STATUSES)('a %i', (status) => {
+    describe.each(REDIRECT_TARGETS)('to %s', (target) => {
+      it.each(Object.entries(OPERATIONS))('%s is refused once with the status only, and the target receives nothing', async (_name, operation) => {
+        const id = redirecting(status, target);
+
+        const error = await failure(operation.run(new ConfluenceClient(aUrl, 'pat').withResponseTextWithheld(), id));
+
+        // One request, to A, for the resource that was asked for: not retried, and nothing was sent anywhere else.
+        expect(received.map((request) => [request.server, request.method, request.path.split('?')[0]]))
+          .toEqual([['A', operation.method, `/rest/api/content/${id}`]]);
+        expect(error).toBeInstanceOf(ConfluenceRedirectError);
+        expect(error).toMatchObject({ name: 'ConfluenceRedirectError', redirectStatus: status });
+        expect(error).not.toHaveProperty('statusCode');
+        expect(error.message).toBe(
+          `Confluence API error: HTTP ${status}. Confluence answered with a redirect, `
+          + 'which is not followed for this operation; where it points is not shown.',
+        );
+        for (const method of METHODS) expect(isTransientError(error, method), method).toBe(false);
+        expectContentFree(error);
+        // The one line names the request that was sent and the status: nothing of `Location` or the body.
+        expect(loggedLines()).toEqual([[
+          { statusCode: status, url: expect.stringMatching(new RegExp(`^${aUrl}/rest/api/content/${id}(\\?|$)`)), responseClass: 'redirect' },
+          'Confluence API error',
+        ]]);
+        for (const hidden of [MARKER, bUrl, 'landed']) expect(JSON.stringify(loggedLines())).not.toContain(hidden);
+      });
+
+      it.each([
+        ['the withheld connection', true],
+        ['the ordinary connection', false],
+      ] as const)('the evidence read on %s answers http_error, and the target receives nothing', async (_name, withheld) => {
+        const id = redirecting(status, target);
+        const client = new ConfluenceClient(aUrl, 'pat');
+
+        const evidence = await (withheld ? client.withResponseTextWithheld() : client)
+          .readStorageEvidence(id, 3, { current: false, maxStorageUnits: 1_000 });
+
+        expect(evidence).toEqual({ class: 'http_error' });
+        expect(received.map((request) => [request.server, request.method, request.path.split('?')[0]]))
+          .toEqual([['A', 'GET', `/rest/api/content/${id}`]]);
+        expect(loggedLines()).toEqual([]);
+      });
+    });
+  });
+
+  it('control: the ordinary connection follows the redirect as before, and a PUT takes its body along', async () => {
+    const client = new ConfluenceClient(aUrl, 'pat');
+
+    // A 302 on a GET: B answers, and its answer is what the caller gets.
+    await expect(client.getPage(redirecting(302, 'another origin'))).resolves.toMatchObject({ id: 'landed' });
+    expect(received.map((request) => [request.server, request.method])).toEqual([['A', 'GET'], ['B', 'GET']]);
+
+    received = [];
+    // A 307 on a PUT: the request body is sent again, to B.
+    await expect(client.updatePage(redirecting(307, 'another origin'), 'Runbook', `<p>${MARKER}</p>`, 4)).resolves.toMatchObject({ id: 'landed' });
+    expect(received.map((request) => [request.server, request.method])).toEqual([['A', 'PUT'], ['B', 'PUT']]);
+    expect(received[1]!.body).toBe(received[0]!.body);
+    expect(received[1]!.body).toContain(MARKER);
+  });
+
+  /**
+   * The outbound request span records `url.full`, so a followed redirect would export its `Location` as a URL.
+   * A child process runs the production instrumentation with an in-memory exporter and the real client against
+   * the two servers of this process.
+   */
+  const SPAN_PROBE = `
+import { NodeSDK, tracing } from '@opentelemetry/sdk-node';
+import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node';
+import { buildAutoInstrumentationConfig } from './src/telemetry.ts';
+
+const exporter = new tracing.InMemorySpanExporter();
+const processor = new tracing.SimpleSpanProcessor(exporter);
+const sdk = new NodeSDK({
+  serviceName: 'redirect-span-probe',
+  spanProcessors: [processor],
+  instrumentations: [getNodeAutoInstrumentations(buildAutoInstrumentationConfig())],
+});
+sdk.start();
+
+const { ConfluenceClient } = await import('./src/domains/confluence/services/confluence-client.ts');
+const { setRateLimit } = await import('./src/domains/confluence/services/confluence-rate-limiter.ts');
+setRateLimit(600);
+const input = JSON.parse(process.env.PROBE_INPUT);
+const ordinary = new ConfluenceClient(input.aUrl, 'pat');
+const client = input.withheld ? ordinary.withResponseTextWithheld() : ordinary;
+const outcomes = [];
+for (const id of input.ids) {
+  for (const run of [
+    () => client.updatePage(id, 'Runbook', input.body, 4),
+    () => client.getPage(id),
+    () => client.getHistoricalPage(id, 5),
+    () => client.readStorageEvidence(id, 3, { current: false, maxStorageUnits: 1000 }),
+  ]) {
+    outcomes.push(await run().then((value) => value?.class ?? 'resolved', (error) => error.name));
+  }
+}
+await processor.forceFlush();
+const spans = exporter.getFinishedSpans().map((span) => ({ name: span.name, kind: span.kind, attributes: span.attributes, events: span.events, status: span.status }));
+await sdk.shutdown();
+process.stdout.write('\\nPROBE-RESULT ' + JSON.stringify({ outcomes, spans }) + '\\n');
+`;
+
+  async function spanProbe(withheld: boolean, ids: string[]) {
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      ['--import', 'tsx', '--input-type=module', '--eval', SPAN_PROBE],
+      {
+        cwd: backendDir,
+        env: {
+          PATH: process.env.PATH, NODE_ENV: 'production',
+          PROBE_INPUT: JSON.stringify({ aUrl, withheld, ids, body: `<p>${MARKER}</p>` }),
+        },
+        maxBuffer: 32 * 1024 * 1024,
+      },
+    );
+    const line = stdout.split('\n').find((candidate) => candidate.startsWith('PROBE-RESULT '));
+    if (!line) throw new Error(`The probe printed no result: ${stdout.slice(-2000)}`);
+    const result = JSON.parse(line.slice('PROBE-RESULT '.length)) as {
+      outcomes: string[];
+      spans: Array<{ name: string; attributes: Record<string, unknown> }>;
+    };
+    // The outbound request spans: the ones that carry a URL.
+    const urls = result.spans.map((span) => span.attributes['url.full']).filter((url): url is string => typeof url === 'string');
+    return { stdout, outcomes: result.outcomes, urls };
+  }
+
+  it('exports one request span per request, to the checked destination, and nothing of the redirect', async () => {
+    const ids = REDIRECT_STATUSES.flatMap((status) => REDIRECT_TARGETS.map((target) => redirecting(status, target)));
+
+    const { stdout, outcomes, urls } = await spanProbe(true, ids);
+
+    expect(outcomes).toEqual(ids.flatMap(() => [
+      'ConfluenceRedirectError', 'ConfluenceRedirectError', 'ConfluenceRedirectError', 'http_error',
+    ]));
+    // Four requests per id, each to A for that id; no span names B or the redirect's path.
+    expect(urls).toHaveLength(ids.length * 4);
+    for (const url of urls) expect(url.startsWith(`${aUrl}/rest/api/content/r`), url).toBe(true);
+    for (const hidden of [MARKER, bUrl, 'landed']) expect(stdout).not.toContain(hidden);
+    expect(received.filter((request) => request.server === 'B' || request.path.includes('landed'))).toEqual([]);
+    expect(received).toHaveLength(ids.length * 4);
+  }, 120_000);
+
+  it('control: on the ordinary connection the followed redirect is exported as a request span of its own', async () => {
+    const { urls, outcomes } = await spanProbe(false, [redirecting(302, 'another origin')]);
+
+    // The PUT, the readback and the observation land on B; the evidence read does not follow on any connection.
+    expect(outcomes).toEqual(['resolved', 'resolved', 'resolved', 'http_error']);
+    expect(urls.filter((url) => url.startsWith(bUrl))).toHaveLength(3);
+    expect(urls.filter((url) => url.includes(MARKER))).toHaveLength(3);
+  }, 120_000);
 });
