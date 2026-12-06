@@ -151,10 +151,34 @@ the pre-#1940 `he.decode(textContent)` derivation frozen in
 affected rows stop matching. A page's stored texts (published, draft, history)
 are only ever rewritten together in one transaction under the page-writer
 admission and row locks, or not at all; never repair one copy alone. Every
-parse runs in the job's worker thread (256 MiB isolate, 240 s per request,
-canary handshake); columns above 32 MiB are never loaded. Do not start the
-backend with `--max-old-space-size`: it overrides the worker isolate
-process-wide and the job refuses to parse (`parser_heap_limit`).
+parse runs in the job's parser child process (#2117): its own command line
+sets its heap (256 MiB old space) and its environment is `NODE_ENV` only, so
+no V8 flag, `NODE_OPTIONS` or secret of the backend reaches it; 240 s per
+request, canary handshake. Keep it a `spawn` with an explicit environment,
+never `fork` or an inherited one. Columns above 32 MiB are never loaded; a
+column above 4 MiB is streamed to the parser in slices inside one
+`REPEATABLE READ READ ONLY` transaction, never held in the backend and never
+read by separate transactions. Corrected texts are taken from the parser
+only after the D12 limits admitted their announced sizes, and a parser
+request is published as a whole or not at all. History texts are bound as
+plain parameters, never as an array. The backend may run with
+`--max-old-space-size`; a pass is claimed only with 224 MiB of free V8 heap
+(`parent_heap_limit`, nothing claimed). What a pass leaves unrepaired is
+stored for administrators (#2115, migration 164): outcome rows and the list
+coverage row are written only inside the job's fenced transactions, and every
+state write of the job updates the coverage row (a state write by anything
+else reads as `unknown`, and its rows as not current). A failed attempt
+records itself in a transaction of its own after it has ended, under its own
+advisory lock; only the status read reads the record, which never decides or
+describes the state or the lease. Records are kept per attempt (the ten
+latest), ordered by the failure time the failing process reported, stored as
+given; nothing orders a record against the state. No way out for an
+unrepaired page writes text (#2116): each is an ordinary write or the
+retention sweep, after which the next pass decides again, and the two D12
+limits stay constants. A requested pass (`POST
+/api/admin/body-text-backfill/pass`) is claimed by the backend that receives
+the request and nothing is enqueued; its answer says what became of that
+request's own claim and never who holds the lease.
 
 Backup archive members are connected with callback `pipeline`, never `.pipe()`
 (#1709): a source error must reach the archive, not crash the process. Compose

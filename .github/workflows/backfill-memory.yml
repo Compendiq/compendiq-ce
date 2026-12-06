@@ -1,0 +1,60 @@
+name: Backfill Memory Evidence
+
+# Memory evidence of the body_text backfill (#2117): the production backend
+# image, native amd64, under the documented minimum memory limit of 1,024 MiB,
+# against seeded worst-case pages, with the backend started with and without
+# --max-old-space-size. A failed record fails the job. The records are kept
+# as an artifact.
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - "backend/src/core/services/body-text-backfill*.ts"
+      - "backend/scripts/backfill-memory/**"
+      - "backend/Dockerfile"
+      - "scripts/backfill-memory-evidence.sh"
+      - ".github/workflows/backfill-memory.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: backfill-memory-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Same reason as in pr-check.yml: skip the onnxruntime-node CUDA download (#1418).
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+
+jobs:
+  memory:
+    name: Backfill under 1,024 MiB (native amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: package.json
+          cache: npm
+
+      # The seeding tool runs on the runner with the repository's own
+      # migration runner; the backend under measurement runs from the image.
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build contracts
+        run: npm run build -w @compendiq/contracts
+
+      - name: Build the image and run every input under every parent configuration
+        run: scripts/backfill-memory-evidence.sh --phase M3 --out "$RUNNER_TEMP/backfill-memory"
+
+      - name: Upload the records
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: backfill-memory-records
+          path: ${{ runner.temp }}/backfill-memory
+          if-no-files-found: warn

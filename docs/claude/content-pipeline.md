@@ -192,7 +192,26 @@ stored text as a copy it would correct, or the repair would move the page's snap
 identity onto an occupied key, the whole page is left as it is and counted. Notion, folder,
 diverged and already-current rows, oversized (> 32 MiB) or unparseable columns,
 `page_baselines`, `page_relocation_preparations` and `pending_sync_versions` are never
-written. Design and limits: `docs/architecture/11-content-pipeline.md`.
+written. Parsing runs in a child process whose own command line sets its 256 MiB heap and
+whose environment is `NODE_ENV` only (#2117), so the backend's V8 flags never reach it; a
+column above 4 MiB is streamed to it inside one `REPEATABLE READ READ ONLY` transaction,
+corrected texts are taken only after the D12 limits admitted their announced sizes, a parser
+request is published whole or not at all, and history texts are bound as plain parameters
+(never an array). A pass is claimed only with 224 MiB of free V8 heap in the backend
+(`parent_heap_limit`). Administrators can read what the job is and what it left
+unrepaired (#2115, migration 164): a whole-page outcome row is written or removed only in
+the fenced transaction that records the decision; every state write of the job also
+updates the one list-coverage row, so a state write by a backend that does not maintain
+the list shows as `unknown`; and a failed attempt records itself afterwards in its own
+transaction (the ten latest by the failing process's own clock), which only the status
+read reads and which never decides anything. Neither admin read returns page text.
+A page left unrepaired has no remedy that writes text (#2116): an ordinary write or
+retention changes the page and the next pass decides again; the two D12 limits are
+constants. `POST /api/admin/body-text-backfill/pass` starts one invocation with the
+explicit-restart option in the receiving backend (nothing is enqueued) and answers what
+became of that request's own claim (`started`, `pass_not_started` with a reason,
+`pass_unknown`), never who holds the lease.
+Design and limits: `docs/architecture/11-content-pipeline.md`.
 
 PDF tables split tall rows at wrapped-line boundaries across pages, retaining
 column positions and borders. A fitting first header row repeats on continuation
