@@ -2337,23 +2337,29 @@ instrumentation.
 
 #### Query-string credentials in spans (GHSA-3v2p-hm54-8qcq)
 
-HTTP server spans carry the request's query string in `url.query`
-(outgoing client spans carry `url.full`). Before `@opentelemetry/instrumentation-http` 0.222.0 the value
-was exported verbatim, so `GET /api/internal/health?token=<secret>` sent the
-persistent health token to the collector. The backend now configures the
-instrumentation's `redactedQueryParamsServer` option (experimental upstream;
-it replaces the built-in list, so the defaults are re-listed) to replace the
-values of `token` and the seven built-in names (`sig`, `Signature`,
-`AWSAccessKeyId`, `X-Goog-Signature`, `X-Amz-Signature`, `X-Amz-Credential`,
-`X-Amz-Security-Token`) with `REDACTED`; parameter names and every other
-parameter stay visible. The list lives in `backend/src/telemetry.ts` and
-covers the Community Edition routes only. Routes added by an Enterprise
-overlay, and any other credential passed in a query string (for example
-through a reverse proxy), are not covered — keep a collector-side redaction
-rule for `url.query` (and `url.full` on client spans) (for example the OpenTelemetry Collector
-`redaction` or `attributes` processor). A health token exported by an earlier
-release with tracing enabled should be rotated
-(`POST /api/admin/health-api/rotate`).
+Before exporting backend HTTP server spans, Compendiq replaces the values
+of these `url.query` parameters with `REDACTED` in both editions:
+
+- `token`: the CE internal health credential.
+- `code`, `state`: Enterprise OIDC, Slack and Teams callback parameters.
+- `login_code`: the one-time code in the OIDC redirect to the browser. The
+  subsequent API exchange sends it in the POST body, not in the query.
+- `sig`, `Signature`, `AWSAccessKeyId`, `X-Goog-Signature`, `X-Amz-Signature`,
+  `X-Amz-Credential`, `X-Amz-Security-Token`: the seven instrumentation defaults.
+
+Matching is by name on any backend request, not just on successful callbacks.
+Other query fields, including `error`, remain visible. The CE telemetry
+maintainer owns the list in `backend/src/telemetry.ts`; the upstream
+`redactedQueryParamsServer` option is experimental and replaces its defaults.
+To verify it after an instrumentation upgrade, run
+`npm test -w backend -- src/telemetry.integration.test.ts -t 'HTTP server instrumentation'`:
+the test inspects an exported loopback span using fake values.
+
+This setting does not sanitize a frontend or proxy access log, a response
+`Location` header, a download ticket in a URL path, or a client's `url.full`.
+Redact those at their source or collector, and filter `url.query` for any
+additional credentials introduced by your deployment. Rotate a health token
+exposed by a previously unredacted trace (`POST /api/admin/health-api/rotate`).
 
 #### Database error text in spans (#2146)
 

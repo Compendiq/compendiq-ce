@@ -8,6 +8,7 @@
  * handshake (`onRequest authenticate` throw → close 1006).
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi, onTestFinished } from 'vitest';
+import { on, once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -55,7 +56,7 @@ import {
   type CollabCommit,
 } from '@compendiq/contracts';
 import { isCollabEditingEnabled, refreshCollabFlag } from '../../core/services/collab-flag.js';
-import { assertNoLiveCollabRoom } from '../../core/services/collab-guard.js';
+import { assertNoLiveCollabRoom, isLiveCollabRoom } from '../../core/services/collab-guard.js';
 import { tombstoneCollabRoomAfterCommit } from '../../core/services/collab-tombstone.js';
 import {
   _resetCollabRoomsForTest,
@@ -965,6 +966,119 @@ describe.skipIf(!canRun)('collab:active TTL / idle 409 (#1444)', () => {
     expect(ttl).toBeGreaterThan(Math.floor(COLLAB_ACTIVE_TTL_SEC / 2));
     ws.close();
   }, Math.max(15_000, COLLAB_ACTIVE_TTL_SEC * 1000 + 5_000));
+});
+
+describe.skipIf(!canRun)('live transport heartbeat (#2168)', () => {
+  async function fixture() {
+    const { token, userId } = await createUser('collab_heartbeat');
+    const pageId = await insertStandalone({ ownerId: userId });
+    await enableCollabFlag();
+    const url = `${baseWs}/api/collab/${pageId}?expectedLifecycleRevision=${await pageLifecycleRevision(pageId)}`;
+    // Drive only intervals. Network I/O, write callbacks and test deadlines are real.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const peers: NodeWs[] = [];
+    onTestFinished(async () => {
+      try {
+        await Promise.all(peers.map(async peer => {
+          if (peer.readyState === NodeWs.CLOSED) return;
+          const closed = once(peer, 'close', { signal: AbortSignal.timeout(5_000) });
+          peer.terminate();
+          await closed;
+        }));
+        await expect.poll(() => isLiveCollabRoom(pageId)).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    return {
+      pageId,
+      async open(autoPong: boolean) {
+        const peer = new NodeWs(url, [COLLAB_WS_PROTOCOL, token], { autoPong });
+        peers.push(peer);
+        await once(peer, 'open', { signal: AbortSignal.timeout(5_000) });
+        return peer;
+      },
+    };
+  }
+
+  // SyncStep2 proves the frame gate is open. On the same ordered transport,
+  // it also acknowledges that the server has read any preceding manual pong.
+  async function syncPeer(peer: NodeWs) {
+    const frames = on(peer, 'message', { signal: AbortSignal.timeout(5_000) });
+    const doc = new Y.Doc();
+    peer.send(encodeSyncStep1(doc));
+    doc.destroy();
+    for await (const [frame] of frames) {
+      if (frame[0] === MESSAGE_SYNC && frame[1] === SYNC_STEP2) return;
+    }
+  }
+
+  async function nextProbes(...peers: NodeWs[]) {
+    const signal = AbortSignal.timeout(5_000);
+    const received = peers.map(peer => once(peer, 'ping', { signal }));
+    vi.advanceTimersByTime(COLLAB_PING_INTERVAL_MS);
+    await Promise.all(received);
+  }
+
+  it('evicts only the silent peer; the responding writer still syncs, renews membership and excludes writes', async () => {
+    const { pageId, open } = await fixture();
+    const healthy = await open(true);
+    await syncPeer(healthy);
+    const redis = getRedisClient()!;
+    const key = `collab:active:${pageId}`;
+    const healthyMembers = new Set(await redis.sMembers(key)); // Includes the room's own member.
+    const silent = await open(false);
+    await syncPeer(silent);
+    expect(await redis.sCard(key)).toBe(healthyMembers.size + 1);
+    await nextProbes(healthy, silent);
+    await nextProbes(healthy, silent);
+    await syncPeer(healthy);
+    const closed = once(silent, 'close', { signal: AbortSignal.timeout(5_000) });
+    await nextProbes(healthy);
+    expect(await closed).toEqual([1006, Buffer.alloc(0)]);
+
+    await expect.poll(async () => new Set(await redis.sMembers(key)), { timeout: 5_000 }).toEqual(healthyMembers);
+    await redis.expire(key, 1);
+    await nextProbes(healthy);
+    await expect.poll(() => redis.ttl(key)).toBeGreaterThan(1);
+    await syncPeer(healthy);
+    await expect(assertNoLiveCollabRoom(pageId)).rejects.toMatchObject({ code: 'collab_session_active' });
+  });
+
+  it('excludes gated probes, resets on pong, and detaches the last writer after two full unanswered intervals', async () => {
+    const { pageId, open } = await fixture();
+    const runtime = getDefaultCollabRuntime()!;
+    const attach = runtime.attachSocket.bind(runtime);
+    const gated = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const spy = vi.spyOn(runtime, 'attachSocket').mockImplementationOnce(async (...args) => {
+      const joined = await attach(...args);
+      gated.resolve();
+      await release.promise;
+      return joined;
+    });
+    onTestFinished(() => { release.resolve(); spy.mockRestore(); });
+    const peer = await open(false);
+    await gated.promise;
+    for (let i = 0; i < 3; i++) await nextProbes(peer);
+    release.resolve();
+    await syncPeer(peer);
+
+    await nextProbes(peer);
+    await nextProbes(peer);
+    peer.pong();
+    await syncPeer(peer);
+    await nextProbes(peer);
+    await nextProbes(peer);
+    vi.advanceTimersByTime(COLLAB_PING_INTERVAL_MS - 1);
+    await syncPeer(peer); // Data frames aren't pongs and don't reset the count.
+    const closed = once(peer, 'close', { signal: AbortSignal.timeout(5_000) });
+    vi.advanceTimersByTime(1);
+    expect(await closed).toEqual([1006, Buffer.alloc(0)]);
+    await expect.poll(() => getRedisClient()!.sCard(`collab:active:${pageId}`)).toBe(0);
+    // Detach removes the Redis member before finishing the PostgreSQL release.
+    await expect.poll(() => isLiveCollabRoom(pageId)).toBe(false);
+  });
 });
 
 describe('GET /api/collab/:pageId route options (#1444)', () => {

@@ -1262,8 +1262,14 @@ sequenceDiagram
 
 Subscribe (and queue) **before** the BYTEA load. Pub/sub does not replay.
 `collab:active:{pageId}` is a SET of `{podId}:{connId}`, TTL **45 s**,
-refreshed on every ping (15 s) and every inbound frame. Yjs state is not
-stored in Redis.
+refreshed on pings (15 s), pongs and inbound frames. Yjs state is not
+stored in Redis. Pings sent before `attachSocket` returns do not count
+against a slow join, including while `goLive` has gated the frame chain.
+After handoff, each successfully written ping gets a full interval for a
+reply. Any pong resets that socket's count. After two unanswered probes the
+gateway terminates only that transport instead of sending a third ping.
+This is a transport disconnect, not a permission refusal: normal reconnect
+and detach apply, and a responding sibling keeps its membership.
 
 Last disconnect: flush BYTEA + HTML **immediately**, then release the room's
 durable admission and `SREM` its members, so `assertNoLiveCollabRoom` passes as
