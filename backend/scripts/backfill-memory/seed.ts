@@ -99,11 +99,14 @@ function ordinaryPair(tag: string, correctedBytes: number): Pair {
 function largeEvaluablePair(htmlMib: number, word: string): Pair {
   const unit = `Use &amp;lt;${word}&amp;gt; here “ `;
   const repeats = Math.floor((htmlMib * MIB) / bytes(unit));
-  return {
+  const pair = {
     html: `<p>${unit.repeat(repeats)}</p>`,
     text: `Use <${word}> here “ `.repeat(repeats).trim(),
     fixed: `Use &lt;${word}&gt; here “ `.repeat(repeats).trim(),
   };
+  // Counted as one large transfer: the job streams a pair only for a column above the large bound.
+  if (bytes(pair.html) <= LARGE_COLUMN_BYTES) throw new Error(`a large pair of ${htmlMib} MiB html is not streamed`);
+  return pair;
 }
 
 /** Both columns just under the 32 MiB ceiling: transferred to the parser, which cannot evaluate it. */
@@ -150,13 +153,18 @@ class Seeder {
     this.copies.push({ ref, md5: expected, ...(otherwise === expected ? {} : { md5IfLargeUnevaluable: otherwise }) });
   }
 
-  /** `count` ordinary copies whose corrected texts total exactly `totalBytes`, ids from `firstId` on. */
-  async ordinaryCopies(pageId: number, firstId: number, count: number, totalBytes: number): Promise<void> {
+  /**
+   * `count` ordinary copies whose corrected texts total exactly `totalBytes`, ids from `firstId` on.
+   * Returns the bytes of the largest of those texts.
+   */
+  async ordinaryCopies(pageId: number, firstId: number, count: number, totalBytes: number): Promise<number> {
     const each = Math.floor(totalBytes / count);
+    const last = totalBytes - each * (count - 1);
     for (let index = 0; index < count; index += 1) {
-      const size = index === count - 1 ? totalBytes - each * (count - 1) : each;
+      const size = index === count - 1 ? last : each;
       await this.version(pageId, historyId(firstId + index), ordinaryPair(`c${firstId + index}`, size));
     }
+    return last;
   }
 }
 
@@ -174,7 +182,7 @@ const repairedIfEvaluable = (pair: Pair): Pair => ({ ...pair, ifLargeUnevaluable
  */
 async function composed(
   seeder: Seeder, ordinaryTotal: number, last: Pair, repairs: boolean,
-): Promise<{ copies: number; heldAtLargeTransferBytes: number }> {
+): Promise<{ copies: number; heldAtLargeTransferBytes: number; largestOrdinaryTextBytes: number }> {
   const pageId = await seeder.page(null);
   const standard = 190;
   const keep = (pair: Pair): Pair => (repairs ? pair : { ...unchanged(pair), ifLargeUnevaluable: pair.fixed });
@@ -196,7 +204,10 @@ async function composed(
   await seeder.version(pageId, historyId(standard + 1), keep(filler));
   await seeder.version(pageId, historyId(standard + 2), keep(small));
   await seeder.version(pageId, LAST_KEY, last);
-  return { copies: standard + 2, heldAtLargeTransferBytes: ordinaryTotal - bytes(small.fixed) };
+  return {
+    copies: standard + 2, heldAtLargeTransferBytes: ordinaryTotal - bytes(small.fixed),
+    largestOrdinaryTextBytes: Math.max(each, bytes(filler.fixed), bytes(small.fixed)),
+  };
 }
 
 async function seed(input: Input, manifestPath: string, largeHtmlMib: number): Promise<void> {
@@ -210,7 +221,8 @@ async function seed(input: Input, manifestPath: string, largeHtmlMib: number): P
     const done = (passTotals: Record<string, number>) => ({ status: 'done', pass: 1, tooLarge: 0, passTotals });
     const expect: Manifest['expect'] = {
       terminal: { outcome: 'done' }, state: done({}), parserStarted: true,
-      heldAtLargeTransferBytes: null, largeTextBytes: null, largeTextTaken: null, largeUnevaluable: null,
+      heldAtLargeTransferBytes: null, largeTransfers: 0, largeTextBytes: null, largeTextTaken: null,
+      largestOtherTextBytes: null, largeUnevaluable: null,
     };
     let usedLarge: number | null = null;
     if (input === 'W0') {
@@ -218,6 +230,7 @@ async function seed(input: Input, manifestPath: string, largeHtmlMib: number): P
     } else if (input === 'W1') {
       await seeder.page(unevaluablePair());
       expect.state = done({ no_text: 1, unevaluable: 1, owners: 1 });
+      expect.largeTransfers = 1;
     } else if (input === 'W2') {
       const pageId = await seeder.page(null);
       await seeder.ordinaryCopies(pageId, 1, COPY_LIMIT, BYTE_LIMIT - 4096);
@@ -234,13 +247,18 @@ async function seed(input: Input, manifestPath: string, largeHtmlMib: number): P
       const { copies, heldAtLargeTransferBytes } = await composed(seeder, BYTE_LIMIT - 4096, unevaluablePair(), true);
       expect.state = done({ no_text: 1, no_ampersand: 1, repaired: copies, unevaluable: 1, owners: 1 });
       expect.heldAtLargeTransferBytes = heldAtLargeTransferBytes;
+      expect.largeTransfers = 1;
     } else if (input === 'W4b') {
       const large = largeEvaluablePair(largeHtmlMib, 'br');
       usedLarge = largeHtmlMib;
-      const { copies, heldAtLargeTransferBytes } = await composed(seeder, BYTE_LIMIT - 3 * MIB, unchanged(large), false);
+      const { copies, heldAtLargeTransferBytes, largestOrdinaryTextBytes } = await composed(
+        seeder, BYTE_LIMIT - 3 * MIB, unchanged(large), false,
+      );
       expect.terminal = { outcome: 'waiting' };
       expect.state = { status: 'waiting', pass: 1, tooLarge: 1, passTotals: { page_too_large: 1 } };
       expect.heldAtLargeTransferBytes = heldAtLargeTransferBytes;
+      expect.largeTransfers = 1;
+      expect.largestOtherTextBytes = largestOrdinaryTextBytes;
       expect.largeTextBytes = bytes(large.fixed);
       expect.largeTextTaken = 'below';
       expect.largeUnevaluable = {
@@ -250,9 +268,13 @@ async function seed(input: Input, manifestPath: string, largeHtmlMib: number): P
     } else if (input === 'W4c') {
       const large = largeEvaluablePair(largeHtmlMib, 'br');
       usedLarge = largeHtmlMib;
-      const { copies, heldAtLargeTransferBytes } = await composed(seeder, BYTE_LIMIT - 8 * MIB, repairedIfEvaluable(large), true);
+      const { copies, heldAtLargeTransferBytes, largestOrdinaryTextBytes } = await composed(
+        seeder, BYTE_LIMIT - 8 * MIB, repairedIfEvaluable(large), true,
+      );
       expect.state = done({ no_text: 1, no_ampersand: 1, repaired: copies + 1, owners: 1 });
       expect.heldAtLargeTransferBytes = heldAtLargeTransferBytes;
+      expect.largeTransfers = 1;
+      expect.largestOtherTextBytes = largestOrdinaryTextBytes;
       expect.largeTextBytes = bytes(large.fixed);
       expect.largeTextTaken = 'equal';
       expect.largeUnevaluable = {
@@ -265,7 +287,11 @@ async function seed(input: Input, manifestPath: string, largeHtmlMib: number): P
       usedLarge = largeHtmlMib;
       const pageId = await seeder.page(published, draft);
       const history = COPY_LIMIT - 10;
-      await seeder.ordinaryCopies(pageId, 1, history, BYTE_LIMIT - 4096 - bytes(published.fixed) - bytes(draft.fixed));
+      // Both large pairs are handed to the parser, whatever it answers; the history copies are ordinary.
+      expect.largeTransfers = 2;
+      expect.largestOtherTextBytes = await seeder.ordinaryCopies(
+        pageId, 1, history, BYTE_LIMIT - 4096 - bytes(published.fixed) - bytes(draft.fixed),
+      );
       expect.state = done({ repaired: history + 2, owners: 1 });
       expect.largeTextBytes = bytes(published.fixed);
       expect.largeTextTaken = 'equal';
@@ -281,6 +307,9 @@ async function seed(input: Input, manifestPath: string, largeHtmlMib: number): P
       expect.state = { status: 'new', pass: 0, tooLarge: 0, passTotals: {} };
       expect.stateDocument = initialBodyTextBackfillState();
       expect.parserStarted = false;
+    }
+    if (expect.largestOtherTextBytes !== null && expect.largestOtherTextBytes >= (expect.largeTextBytes ?? 0)) {
+      throw new Error('the large text is not the largest corrected text of its page');
     }
     await client.query('DELETE FROM admin_settings WHERE setting_key = $1', [BODY_TEXT_BACKFILL_STATE_KEY]);
     const manifest: Manifest = { input, largeHtmlMib: usedLarge, copies: seeder.copies, expect };
