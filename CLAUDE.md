@@ -154,11 +154,15 @@ admission and row locks, or not at all; never repair one copy alone. Every
 parse runs in the job's parser child process (#2117): its own command line
 sets its heap (256 MiB old space) and its environment is `NODE_ENV` only, so
 no V8 flag, `NODE_OPTIONS` or secret of the backend reaches it; 240 s per
-request, canary handshake. Keep it a `spawn` with an explicit environment,
+request, canary handshake. It announces `ready` only once its parent-watchdog
+thread runs, and ends itself (exit code 3) when that thread cannot start or is
+lost. Keep it a `spawn` with an explicit environment,
 never `fork` or an inherited one. Columns above 32 MiB are never loaded; a
 column above 4 MiB is streamed to the parser in slices inside one
 `REPEATABLE READ READ ONLY` transaction, never held in the backend and never
-read by separate transactions. Corrected texts are taken from the parser
+read by separate transactions. That transfer belongs to its 30 s deadline and
+to the parser's life: when either ends it is abandoned and its connection
+closed at once, never awaited. Corrected texts are taken from the parser
 only after the D12 limits admitted their announced sizes, and a parser
 request is published as a whole or not at all. History texts are bound as
 plain parameters, never as an array. The backend may run with
@@ -175,10 +179,13 @@ latest), ordered by the failure time the failing process reported, stored as
 given; nothing orders a record against the state. No way out for an
 unrepaired page writes text (#2116): each is an ordinary write or the
 retention sweep, after which the next pass decides again, and the two D12
-limits stay constants. A requested pass (`POST
+limits stay constants. A copy named in an outcome's basis is any PostgreSQL
+`uuid` as `id::text` prints it, not only an RFC 4122 pattern. A requested pass (`POST
 /api/admin/body-text-backfill/pass`) is claimed by the backend that receives
 the request and nothing is enqueued; its answer says what became of that
-request's own claim and never who holds the lease.
+request's own claim and never who holds the lease. The panel sends that POST
+once, after a session check and outside `apiFetch`, whose 401 handler would
+send it again.
 
 Backup archive members are connected with callback `pipeline`, never `.pipe()`
 (#1709): a source error must reach the archive, not crash the process. Compose

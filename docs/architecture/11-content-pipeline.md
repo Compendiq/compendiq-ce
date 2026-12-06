@@ -1570,7 +1570,17 @@ page as it was. Before #2117 the second of these shapes peaked at 946–974 MiB.
 A single text node of 10 MiB of html and a 4 MiB body of 2 KiB paragraphs are
 evaluated; a 32 MiB column is transferred but not evaluated (`unevaluable`).
 `scripts/backfill-memory-evidence.sh` repeats the runs;
-`.github/workflows/backfill-memory.yml` runs them on native amd64.
+`.github/workflows/backfill-memory.yml` runs them on native amd64. A record
+passes only on what it observed: every measurement its input needs must be
+present and a non-negative integer (parser starts, the hold and take numbers,
+`memory.peak`), an input that must not start a parser must report zero starts,
+and the input whose large text must be refused needs the job's
+`page_too_large` decision above the byte limit. One outcome is repeated, once,
+with a smaller pair: the job itself reports the seeded large pair
+`unevaluable` and the record has no failure of its own. The repeat is stored
+under its own name (`…-large8`) beside the first record; a failed record is
+never repeated or replaced. The run is decided from the stored records, so a
+missing record fails it.
 
 **Schedule.** BullMQ: queue `body-text-backfill`, concurrency 1, repeat every
 60 min, plus one non-throwing startup kick (an existing scheduler keeps its next
