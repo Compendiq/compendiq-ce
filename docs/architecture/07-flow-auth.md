@@ -81,7 +81,7 @@ purpose in the signed `typ` header (RFC 8725 §3.11 explicit typing):
 | Token | `typ` | Accepted by |
 |-------|-------|-------------|
 | Access | `at+jwt` (RFC 9068) | `verifyToken()` only |
-| Refresh | `rt+jwt` | `decodeRefreshToken()` only (rotation, logout; exported for the bound logout and the recommended Enterprise OIDC logout check) |
+| Refresh | `rt+jwt` | `decodeRefreshToken()` only (rotation, logout; exported for the bound logout and the Enterprise OIDC logout check, compendiq-ee#377) |
 
 - `verifyToken()` is the one bearer verifier: `fastify.authenticate`, the
   collaboration socket's `authenticateSocket` (subprotocol or `Authorization`)

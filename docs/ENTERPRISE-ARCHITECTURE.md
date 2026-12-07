@@ -1242,10 +1242,9 @@ Even if the license check were somehow bypassed:
 - Database-level RBAC still applies.
 - The license is a commercial gate, not a security gate.
 
-### 10.6 OIDC Logout and Account-Bound Sign-Out (#2179) — Recommended Follow-Up
+### 10.6 OIDC Logout and Account-Bound Sign-Out (#2179, compendiq-ee#377)
 
-**Status: recommended Enterprise follow-up. Not implemented, and not claimed
-as secured by #2179.**
+**Status: implemented in the Enterprise overlay (compendiq-ee#377).**
 
 - Since #2179, `POST /api/auth/logout` accepts an optional
   `{ "expectedUserId": "<uuid>" }` body and refuses with `409`
@@ -1258,16 +1257,19 @@ as secured by #2179.**
   request, with no Enterprise change.
 - The Enterprise route `POST /api/auth/oidc/logout`
   (`Compendiq/compendiq-ee`, `overlay/backend/src/routes/foundation/oidc.ts`)
-  requires a valid bearer, revokes nothing and clears whichever refresh
-  cookie is presented: with a bearer of account A and the cookie of account B
-  it drops B's cookie.
-- **Decision:** that route should refuse with `409`
-  `logout_account_mismatch`, before provider discovery and before clearing
-  the cookie, when the presented cookie's signed subject differs from the
-  bearer's. It should reuse the exported database-free decoder
-  `decodeRefreshToken` (`backend/src/core/plugins/auth.ts`): a cookie that
-  fails verification names nobody and does not refuse; any other decoder
-  fault is a masked `500` with no cookie effect.
+  requires a valid bearer, revokes nothing and clears the presented refresh
+  cookie. Before compendiq-ee#377 it cleared whichever cookie was presented:
+  with a bearer of account A and the cookie of account B it dropped B's
+  cookie.
+- **Rule:** the route refuses with `409` `logout_account_mismatch`, before
+  provider discovery and without clearing the cookie, when the presented
+  cookie's signed subject differs from the bearer's. It reads the cookie with
+  the exported database-free decoder `decodeRefreshToken`
+  (`backend/src/core/plugins/auth.ts`), so there is no JTI lookup and no
+  reuse-driven family revocation. A cookie that fails verification names
+  nobody and is cleared as before; so is a request without a cookie or with
+  a cookie of the same account. Any other decoder fault is a `500` with no
+  cookie effect.
 
 ---
 
