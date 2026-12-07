@@ -142,6 +142,7 @@ import {
   ClientInferenceOrgPolicySchema,
   CollabCommitConflictSaveOutcomeSchema,
   INACTIVE_CLIENT_INFERENCE_ORG_POLICY,
+  LOGOUT_ACCOUNT_MISMATCH_CODE,
   LOGOUT_BUSY_CODE,
   REFRESH_BUSY_CODE,
   type OidcConfig,
@@ -585,6 +586,7 @@ export async function buildApp() {
       'confluence_modified',
       REFRESH_BUSY_CODE,
       LOGOUT_BUSY_CODE,
+      LOGOUT_ACCOUNT_MISMATCH_CODE,
     ]);
     const remoteVersion = (error as { remoteVersion?: unknown }).remoteVersion;
     const localVersion = (error as { localVersion?: unknown }).localVersion;

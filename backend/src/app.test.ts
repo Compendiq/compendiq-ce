@@ -529,6 +529,10 @@ describe.skipIf(!canRun)('buildApp — error handler information leakage', () =>
     app.get('/test/logout-busy', async () => {
       throw Object.assign(new Error('busy'), { statusCode: 503, code: 'logout_busy' });
     });
+    // The SPA reads a logout 409 as "nothing changed on the server" only with this code (#2179).
+    app.get('/test/logout-account-mismatch', async () => {
+      throw Object.assign(new Error('refused'), { statusCode: 409, code: 'logout_account_mismatch' });
+    });
 
     const leaky = await app.inject({ method: 'GET', url: '/test/leaky-code' });
     expect(leaky.statusCode).toBe(400);
@@ -556,6 +560,10 @@ describe.skipIf(!canRun)('buildApp — error handler information leakage', () =>
     expect((await app.inject({ method: 'GET', url: '/test/logout-busy' })).json()).toMatchObject({
       statusCode: 503,
       code: 'logout_busy',
+    });
+    expect((await app.inject({ method: 'GET', url: '/test/logout-account-mismatch' })).json()).toMatchObject({
+      statusCode: 409,
+      code: 'logout_account_mismatch',
     });
 
     await closeTestApp(app);

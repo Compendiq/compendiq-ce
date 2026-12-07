@@ -1,5 +1,5 @@
 import { useAuthStore } from '../../stores/auth-store';
-import { ApiError, refreshAccessTokenOnce } from './api';
+import { ApiError, assertRefreshGeneration, captureRefreshGeneration, refreshAccessTokenOnce } from './api';
 
 /**
  * Stream SSE events from a POST endpoint.
@@ -25,6 +25,8 @@ export async function* streamSSE<T = { content: string; done: boolean }>(
     });
 
   const { accessToken } = useAuthStore.getState();
+  // Checked before a 401 admits a refresh and again before the resend or clear (#2179).
+  const generation = captureRefreshGeneration();
   let res = await doFetch(accessToken);
 
   // Reactive token refresh on 401 — mirrors apiFetch. The access token may have
@@ -32,7 +34,9 @@ export async function* streamSSE<T = { content: string; done: boolean }>(
   // refresh via the httpOnly cookie and re-issue the POST once. Safe to retry
   // because nothing has been yielded from the stream yet.
   if (res.status === 401) {
+    assertRefreshGeneration(generation);
     const newToken = await refreshAccessTokenOnce();
+    assertRefreshGeneration(generation);
     if (newToken) {
       res = await doFetch(newToken);
     } else {

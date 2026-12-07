@@ -1304,7 +1304,9 @@ describe('unknown collaborative save (#2035)', () => {
     const editor = document.querySelector('.ProseMirror');
     if (!(editor instanceof HTMLElement)) throw new Error('Editor did not mount');
     expect(editor).toHaveTextContent('Draft typed before the save failed');
-    expect(editor).toHaveAttribute('contenteditable', 'false');
+    // The banner commits with the render; the editor applies `editable` in a
+    // passive effect of that render, so the attribute can follow the banner.
+    await waitFor(() => expect(editor).toHaveAttribute('contenteditable', 'false'));
     // Save is blocked on the button and on the keyboard: no second commit is issued.
     await waitFor(() => expect(screen.getByTestId('save-page-btn')).toBeDisabled());
     expect(screen.getByTestId('save-page-btn')).not.toHaveTextContent('Saving…');

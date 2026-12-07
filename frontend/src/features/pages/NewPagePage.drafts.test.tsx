@@ -5,9 +5,11 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { LazyMotion, domAnimation } from 'framer-motion';
 import { NewPagePage } from './NewPagePage';
 import { UserMenu } from '../../shared/components/layout/UserMenu';
-import { useAuthStore } from '../../stores/auth-store';
+import { AUTH_STORAGE_KEY, useAuthStore } from '../../stores/auth-store';
 import { useArticleViewStore } from '../../stores/article-view-store';
 import { beginDraftEdit, persistDraft, readDraft } from '../../shared/lib/editor-drafts';
+import { rememberRecentSearch } from '../../shared/lib/recent-searches';
+import { useClearCacheOnLogout } from '../../shared/hooks/useClearCacheOnLogout';
 
 // #1747 (GHSA-r652-53hc-h6jh rules): an interrupted new page is offered back
 // to the account that wrote it, and only to that account. Real NewPagePage,
@@ -283,5 +285,86 @@ describe('New page drafts are recoverable and private to their account (#1747)',
     const bodyIsNew = (readDraft('new-page') ?? '').includes('NB44');
     const oldTitleStored = storedValuesContaining('OT44').length > 0;
     expect({ bodyIsNew, oldTitleStored }).toEqual({ bodyIsNew: true, oldTitleStored: false });
+  });
+});
+
+// #2179 F1 with the mounted app: a sign-out the server refuses because the
+// browser's session belongs to another account ends A's session in this tab
+// only. The app reacts as to any session loss (cache wipe, navigation
+// cleanup, editor flush under A's own key); nothing of B changes.
+describe('a sign-out refused for another account (#2179)', { timeout: 15_000 }, () => {
+  function SessionCleanup() {
+    useClearCacheOnLogout();
+    return null;
+  }
+
+  function snapshotOf(include: (key: string) => boolean): Record<string, string | null> {
+    const entries: Record<string, string | null> = {};
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i)!;
+      if (include(key)) entries[key] = localStorage.getItem(key);
+    }
+    return entries;
+  }
+
+  it("writes A's changed pending draft under A, wipes this tab's session state and leaves every B key untouched", async () => {
+    writeDraftAs(ACCOUNT_B, 'new-page', '<p>B DRAFT BD91</p>');
+    rememberRecentSearch('b terms BS92');
+    useAuthStore.getState().setAuth('jwt-a', ACCOUNT_A);
+    localStorage.setItem('compendiq:last-confluence-space', 'DEV');
+    localStorage.setItem('compendiq:library-recent-spaces', '["DEV"]');
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    client.setQueryData(['pages', { page: 1 }], { items: [{ title: 'A SECRET' }] });
+    render(
+      <QueryClientProvider client={client}>
+        <SessionCleanup />
+        <MemoryRouter initialEntries={['/pages/new']}>
+          <LazyMotion features={domAnimation}>
+            <SignedInShell />
+          </LazyMotion>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await typeBody('First AF93');
+    await advancePastAutosave();
+    expect(readDraft('new-page') ?? '').toContain('AF93');
+    // A different value, still pending when the session ends.
+    await typeBody('Second AS94');
+    expect(readDraft('new-page') ?? '').not.toContain('AS94');
+
+    // B signed in elsewhere in this browser; this tab never adopted it.
+    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ state: { user: ACCOUNT_B, isAuthenticated: true }, version: 1 }));
+    const isBKey = (key: string) => key === AUTH_STORAGE_KEY || key.includes(ACCOUNT_B.id);
+    const bBefore = snapshotOf(isBKey);
+    const fetchMock = vi.mocked(globalThis.fetch);
+    const answer = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => (String(input) === '/api/auth/logout'
+      ? json({ statusCode: 409, error: 'ConflictError', message: 'refused', code: 'logout_account_mismatch' }, 409)
+      : answer(input, init)));
+
+    await signOutFromMenu(ACCOUNT_A.username);
+    await screen.findByRole('heading', { name: 'Sign in' });
+    await advancePastAutosave();
+
+    // A's pending edit flushed under A's own key, replacing the older value.
+    const aDraft = localStorage.getItem(`draft:u:${ACCOUNT_A.id}:new-page`) ?? '';
+    expect(aDraft).toContain('AS94');
+    // Nothing of B changed: blob, draft, recent searches.
+    expect(snapshotOf(isBKey)).toEqual(bBefore);
+    expect(Object.keys(bBefore)).toEqual(expect.arrayContaining([
+      AUTH_STORAGE_KEY,
+      `draft:u:${ACCOUNT_B.id}:new-page`,
+      `compendiq-recent-searches:u:${ACCOUNT_B.id}`,
+    ]));
+    // No sign-out epoch: other tabs' pending autosaves are not dropped.
+    expect(localStorage.getItem('compendiq-draft-signout-epoch')).toBeNull();
+    // This tab's session state is wiped as on any session loss.
+    expect(client.getQueryData(['pages', { page: 1 }])).toBeUndefined();
+    expect(localStorage.getItem('compendiq:last-confluence-space')).toBeNull();
+    expect(localStorage.getItem('compendiq:library-recent-spaces')).toBeNull();
+    // Auth requests: the one sign-out, and no refresh after it.
+    const authCalls = fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith('/api/auth/'));
+    expect(authCalls).toEqual(['/api/auth/logout']);
   });
 });

@@ -1242,6 +1242,33 @@ Even if the license check were somehow bypassed:
 - Database-level RBAC still applies.
 - The license is a commercial gate, not a security gate.
 
+### 10.6 OIDC Logout and Account-Bound Sign-Out (#2179) — Recommended Follow-Up
+
+**Status: recommended Enterprise follow-up. Not implemented, and not claimed
+as secured by #2179.**
+
+- Since #2179, `POST /api/auth/logout` accepts an optional
+  `{ "expectedUserId": "<uuid>" }` body and refuses with `409`
+  `logout_account_mismatch`, before any database access and with no session,
+  audit or cookie effect, when a presented, verified bearer token or refresh
+  cookie names another account (see `docs/API.md`, *Logout request body*).
+  The CE web app signs every session out through that route, OIDC sessions
+  included; it never calls `POST /api/auth/oidc/logout`. OIDC sessions
+  therefore get the binding, once the web app names the account in that
+  request, with no Enterprise change.
+- The Enterprise route `POST /api/auth/oidc/logout`
+  (`Compendiq/compendiq-ee`, `overlay/backend/src/routes/foundation/oidc.ts`)
+  requires a valid bearer, revokes nothing and clears whichever refresh
+  cookie is presented: with a bearer of account A and the cookie of account B
+  it drops B's cookie.
+- **Decision:** that route should refuse with `409`
+  `logout_account_mismatch`, before provider discovery and before clearing
+  the cookie, when the presented cookie's signed subject differs from the
+  bearer's. It should reuse the exported database-free decoder
+  `decodeRefreshToken` (`backend/src/core/plugins/auth.ts`): a cookie that
+  fails verification names nobody and does not refuse; any other decoder
+  fault is a masked `500` with no cookie effect.
+
 ---
 
 ## 11. Testing Strategy

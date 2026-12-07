@@ -1,5 +1,16 @@
-import { AuthResponseSchema, LOGOUT_BUSY_CODE, REFRESH_BUSY_CODE } from '@compendiq/contracts';
-import { useAuthStore } from '../../stores/auth-store';
+import {
+  AuthResponseSchema,
+  LOGOUT_ACCOUNT_MISMATCH_CODE,
+  LOGOUT_BUSY_CODE,
+  REFRESH_BUSY_CODE,
+  type LogoutRequest,
+} from '@compendiq/contracts';
+import {
+  endSessionLocally,
+  isSessionBarrierUp,
+  readPersistedSignedInUserId,
+  useAuthStore,
+} from '../../stores/auth-store';
 import { withAuthCookieLock } from './auth-cookie-lock';
 import {
   CLIENT_RELOAD_REQUIRED_MESSAGE,
@@ -55,8 +66,79 @@ export class RefreshUnavailableError extends ApiError {
   }
 }
 
+/**
+ * Automatic refresh work this document gave up (#2179 F2): admitted before a
+ * foreign-session end, or asked for while its barrier stands. It sends no
+ * further request, publishes nothing and returns no token. Unlike `null` it
+ * is no session-loss command: callers clear nothing, and it installs no
+ * indeterminate fence.
+ */
+export class RefreshInvalidatedError extends RefreshUnavailableError {
+  constructor() {
+    super(false, 'This tab was signed out. Sign in again to continue.');
+    this.name = 'RefreshInvalidatedError';
+  }
+}
+
+/**
+ * This document's refresh generation (#2179 F2). A flight captures it at
+ * admission and compares it on every lock acquisition (before the sibling
+ * shortcut and before dispatch), before publication and before it returns.
+ * A foreign-session end replaces it, so nothing admitted earlier can
+ * dispatch, publish, return a token or clear the account shown since.
+ */
+let refreshAdmission: object = {};
+
+/** A snapshot of this document's refresh generation; see `captureRefreshGeneration`. */
+export type RefreshGeneration = object;
+
+/**
+ * Set by a foreign-session end until a capture sees the barrier lowered, so
+ * the barrier is read only in a document where one was raised.
+ */
+let endedForeignSession = false;
+
+/**
+ * Captured once by every consumer of `refreshAccessTokenOnce` at the entry of
+ * its operation, before its first await or send (#2179 F2). The consumer
+ * checks it before each deferred authenticated send, before a 401 admits a
+ * refresh, and again as the first step of the continuation that receives the
+ * refresh result, before it uses the token, resends or clears auth: work in
+ * flight across a foreign-session end (and a later sign-in) then neither
+ * replays under the new account's token nor clears it.
+ *
+ * A snapshot taken while the foreign-session barrier stands is a fresh object
+ * that never matches: that work predates the reopening of admission, so it
+ * stays inadmissible after a deliberate sign-in lowers the barrier. The
+ * request itself (a sign-in or a public probe) is not affected.
+ */
+export function captureRefreshGeneration(): RefreshGeneration {
+  if (endedForeignSession) {
+    if (isSessionBarrierUp()) return {};
+    endedForeignSession = false;
+  }
+  return refreshAdmission;
+}
+
+export function isCurrentRefreshGeneration(generation: RefreshGeneration): boolean {
+  return generation === refreshAdmission;
+}
+
+/** Rejects work of an earlier generation with `RefreshInvalidatedError`. */
+export function assertRefreshGeneration(generation: RefreshGeneration): void {
+  if (generation !== refreshAdmission) throw new RefreshInvalidatedError();
+}
+
 /** Pauses before the second and third attempt after a retry-safe busy 503. */
 const REFRESH_RETRY_DELAYS_MS = [1_000, 3_000];
+
+/** The `code` of a JSON error body, read once; null when there is none. */
+async function errorCodeOf(res: Response): Promise<string | null> {
+  const body: unknown = await res.json().catch(() => null);
+  return typeof body === 'object' && body !== null && 'code' in body && typeof body.code === 'string'
+    ? body.code
+    : null;
+}
 
 /**
  * A 503 whose body carries the backend's own `code`, as opposed to a proxy's
@@ -64,9 +146,7 @@ const REFRESH_RETRY_DELAYS_MS = [1_000, 3_000];
  * `logout_busy` only says sign-out is not confirmed and the cookie was kept.
  */
 async function isMarkedBusy(res: Response, code: string): Promise<boolean> {
-  if (res.status !== 503) return false;
-  const body: unknown = await res.json().catch(() => null);
-  return typeof body === 'object' && body !== null && 'code' in body && body.code === code;
+  return res.status === 503 && (await errorCodeOf(res)) === code;
 }
 
 const REFRESH_BUSY = Symbol('refresh busy');
@@ -88,7 +168,7 @@ const REFRESH_BUSY = Symbol('refresh busy');
  * auth state or an explicit reload — with the distinct reload message rather
  * than clearing the session into a generic login failure.
  */
-async function refreshAttempt(): Promise<string | null | typeof REFRESH_BUSY> {
+async function refreshAttempt(admission: object): Promise<string | null | typeof REFRESH_BUSY> {
   let res: Response;
   try {
     res = await fetch(`${API_BASE}/auth/refresh`, {
@@ -109,6 +189,8 @@ async function refreshAttempt(): Promise<string | null | typeof REFRESH_BUSY> {
     }
     // Validate everything before setAuth persists or broadcasts the session.
     const { accessToken, user } = parsed.data;
+    // Work admitted before a foreign-session end publishes nothing (#2179).
+    assertRefreshGeneration(admission);
     useAuthStore.getState().setAuth(accessToken, user);
     return accessToken;
   }
@@ -137,7 +219,8 @@ async function refreshAttempt(): Promise<string | null | typeof REFRESH_BUSY> {
  *
  * Resolves `null` only when the session is gone (callers then clear auth);
  * rejects with RefreshUnavailableError when the refresh did not complete, in
- * which case callers must keep the session.
+ * which case callers must keep the session. Work a foreign-session end
+ * invalidated rejects with RefreshInvalidatedError instead (#2179 F2).
  */
 let pendingRefresh: Promise<string | null> | null = null;
 let unavailableRefresh: {
@@ -145,13 +228,16 @@ let unavailableRefresh: {
   error: RefreshUnavailableError;
 } | null = null;
 
-async function refreshWithBackoff(observedToken: string | null): Promise<string | null> {
+async function refreshWithBackoff(observedToken: string | null, admission: object): Promise<string | null> {
   for (let attempt = 0; ; attempt += 1) {
     const outcome = await withAuthCookieLock(async () => {
+      assertRefreshGeneration(admission);
       const current = useAuthStore.getState().accessToken;
       if (current && current !== observedToken && !isTokenExpired(current)) return current;
-      return refreshAttempt();
+      return refreshAttempt(admission);
     });
+    // Obsolete work returns neither a token nor `null` (session gone).
+    assertRefreshGeneration(admission);
     if (outcome !== REFRESH_BUSY) return outcome;
     const delay = REFRESH_RETRY_DELAYS_MS[attempt];
     if (delay === undefined) throw new RefreshUnavailableError(true);
@@ -162,6 +248,9 @@ async function refreshWithBackoff(observedToken: string | null): Promise<string 
 }
 
 export function refreshAccessTokenOnce(): Promise<string | null> {
+  // A foreign-session end admits no automatic refresh until a deliberate
+  // sign-in in this document (#2179 F2).
+  if (isSessionBarrierUp()) return Promise.reject(new RefreshInvalidatedError());
   const state = useAuthStore.getState();
   // Retries, polling, focus refetches and reconnects all share this fence.
   // A new auth state (login, logout or sibling token adoption) releases it;
@@ -169,7 +258,10 @@ export function refreshAccessTokenOnce(): Promise<string | null> {
   if (unavailableRefresh?.state === state) return Promise.reject(unavailableRefresh.error);
   unavailableRefresh = null;
   if (!pendingRefresh) {
-    pendingRefresh = refreshWithBackoff(state.accessToken).catch((error: unknown) => {
+    const admission = refreshAdmission;
+    const flight: Promise<string | null> = refreshWithBackoff(state.accessToken, admission).catch((error: unknown) => {
+      // Invalidated work rejects as such and never installs its fence.
+      if (admission !== refreshAdmission) throw new RefreshInvalidatedError();
       // An old flight must not fence a newer session/token adopted meanwhile.
       if (error instanceof RefreshUnavailableError && !error.retrySafe &&
           useAuthStore.getState() === state) {
@@ -177,10 +269,24 @@ export function refreshAccessTokenOnce(): Promise<string | null> {
       }
       throw error;
     }).finally(() => {
-      pendingRefresh = null;
+      // Only this flight's own slot: never release a newer flight.
+      if (pendingRefresh === flight) pendingRefresh = null;
     });
+    pendingRefresh = flight;
   }
   return pendingRefresh;
+}
+
+/**
+ * Foreign-session end (#2179 F1), in one synchronous block: invalidate this
+ * document's outstanding refresh work and enter the barrier, then clear the
+ * in-memory session. It publishes no auth or logout effect.
+ */
+function endForeignSession(): void {
+  refreshAdmission = {};
+  endedForeignSession = true;
+  pendingRefresh = null;
+  endSessionLocally();
 }
 
 /**
@@ -209,6 +315,9 @@ export async function apiFetch<T = unknown>(
   options: RequestInit = {},
 ): Promise<T> {
   let { accessToken } = useAuthStore.getState();
+  // Taken before the first send: a 401 that arrives after a foreign-session
+  // end (and perhaps a new sign-in) admits no refresh, resend or clear.
+  const generation = captureRefreshGeneration();
 
   // Proactive refresh: if the in-memory token is already expired, refresh once
   // (deduped via refreshAccessTokenOnce) BEFORE firing so a burst of concurrent
@@ -217,6 +326,8 @@ export async function apiFetch<T = unknown>(
   // server-side revocation / clock skew.
   if (accessToken && isTokenExpired(accessToken)) {
     accessToken = await refreshAccessTokenOnce();
+    // Same continuation as the clear below and the send that uses the token.
+    assertRefreshGeneration(generation);
     if (!accessToken) {
       useAuthStore.getState().clearAuth();
       throw new ApiError(401, 'Session expired');
@@ -255,7 +366,10 @@ export async function apiFetch<T = unknown>(
   // the httpOnly refresh cookie is still present). Never refresh on
   // credential-submitting auth routes where 401 means invalid credentials.
   if (res.status === 401 && !isCredentialAuthRoute) {
+    assertRefreshGeneration(generation);
     const newToken = await refreshAccessTokenOnce();
+    // Same continuation as the resend or the clear.
+    assertRefreshGeneration(generation);
     if (newToken) {
       headers.set('Authorization', `Bearer ${newToken}`);
       res = await send();
@@ -359,7 +473,14 @@ export type LogoutOutcome =
   /** Signed out of the account that asked (or the backend call failed); local state cleared. */
   | 'signed_out'
   /** The tab shows another account now; nothing was sent or cleared for it. */
-  | 'account_changed';
+  | 'account_changed'
+  /**
+   * Another account holds the browser's session (the server refused with
+   * `logout_account_mismatch`, or the persisted session names another
+   * account): this tab ended its own session without publishing anything
+   * (#2179). The account's drafts and recent searches stay in its own scope.
+   */
+  | 'signed_out_locally';
 
 const ACCOUNT_CHANGED = Symbol('account changed');
 
@@ -370,7 +491,8 @@ const ACCOUNT_CHANGED = Symbol('account changed');
  * backend's marked `logout_busy` 503: sign-out is not confirmed (a deadline
  * revoked nothing; a connection lost at COMMIT may have revoked the session)
  * and the server kept the cookie, so the session stays and this rejects with
- * an ApiError the caller shows, leaving a retry possible.
+ * an ApiError the caller shows, leaving a retry possible. That is the only
+ * rejection.
  *
  * The attempt acts only while this tab still shows `expectedUserId`, the
  * account that asked for it (#2154; defaults to the account shown when
@@ -378,10 +500,18 @@ const ACCOUNT_CHANGED = Symbol('account changed');
  * token it sends is the one read then, and again after the response body is
  * parsed, with no `await` between that comparison and the cleanup or the
  * rejection. If the account changed, it sends or clears nothing for the
- * account now shown and resolves `account_changed`. This does not make the
- * refresh cookie and the tab's account one identity: a cookie another account
- * already replaced is still presented, and a `Set-Cookie` that was already
- * applied cannot be undone.
+ * account now shown and resolves `account_changed`.
+ *
+ * The request names that account (#2179): a JSON body
+ * `{ expectedUserId }`, so the server refuses with 409
+ * `logout_account_mismatch`, and changes nothing, when the bearer or the
+ * refresh cookie presented belongs to another account. Without an account
+ * the request is the unbound one of old. One request, never a second unbound
+ * one, no refresh and no replay. On that refusal, or when the persisted
+ * session positively names another account, the tab ends only its own
+ * session (`signed_out_locally`): no blob write, no logout broadcast, no
+ * draft epoch, nothing discarded, and no automatic refresh until a deliberate
+ * sign-in in this tab. A reload boots from the persisted session as before.
  *
  * A completed sign-out also discards the user's local editor drafts and
  * command-palette recent searches, so the next account in this browser cannot
@@ -400,20 +530,31 @@ export async function logoutApi(
       if ((user?.id ?? null) !== expectedUserId) return ACCOUNT_CHANGED;
       return fetch(`${API_BASE}/auth/logout`, {
         method: 'POST',
-        headers: withClientProtocol(accessToken ? { Authorization: `Bearer ${accessToken}` } : undefined),
+        headers: withClientProtocol({
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          ...(expectedUserId === null ? {} : { 'Content-Type': 'application/json' }),
+        }),
         credentials: 'include',
+        ...(expectedUserId === null ? {} : { body: JSON.stringify({ expectedUserId } satisfies LogoutRequest) }),
       });
     });
   } catch {
     // Best effort — always clear frontend state below
   }
   if (res === ACCOUNT_CHANGED) return 'account_changed';
-  const notConfirmed = res !== null && await isMarkedBusy(res, LOGOUT_BUSY_CODE);
+  // The body is read once, and only for the two marked refusals.
+  const code = res !== null && (res.status === 503 || res.status === 409) ? await errorCodeOf(res) : null;
   // Synchronous from here on: no other account can arrive between this
   // comparison and the cleanup or the rejection.
   if ((useAuthStore.getState().user?.id ?? null) !== expectedUserId) return 'account_changed';
-  if (notConfirmed) {
+  if (res?.status === 503 && code === LOGOUT_BUSY_CODE) {
     throw new ApiError(503, 'Sign-out did not complete. Please try again.', LOGOUT_BUSY_CODE);
+  }
+  const persistedUserId = readPersistedSignedInUserId();
+  if ((res?.status === 409 && code === LOGOUT_ACCOUNT_MISMATCH_CODE)
+    || (persistedUserId !== null && persistedUserId !== expectedUserId)) {
+    endForeignSession();
+    return 'signed_out_locally';
   }
   discardDraftsOnSignOut(expectedUserId);
   discardRecentSearchesOnSignOut(expectedUserId);

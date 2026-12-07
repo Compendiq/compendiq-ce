@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef } from 'react';
 import { useAuthStore } from '../../stores/auth-store';
-import { refreshAccessTokenOnce } from '../lib/api';
+import { assertRefreshGeneration, captureRefreshGeneration, refreshAccessTokenOnce } from '../lib/api';
 import type { ExtractDocumentResponse } from '@compendiq/contracts';
 
 export type ExtractDocumentResult = ExtractDocumentResponse;
@@ -61,12 +61,16 @@ export function useExtractDocument() {
       };
 
       const { accessToken } = useAuthStore.getState();
+      // Checked before a 401 admits a refresh and again before the resend or clear (#2179).
+      const generation = captureRefreshGeneration();
       let res = await doFetch(accessToken);
 
       // Reactive token refresh on 401 — mirrors apiFetch. Re-issue the POST once
       // with a refreshed token before surfacing the failure.
       if (res.status === 401) {
+        assertRefreshGeneration(generation);
         const newToken = await refreshAccessTokenOnce();
+        assertRefreshGeneration(generation);
         if (newToken) {
           res = await doFetch(newToken);
         } else {

@@ -6,6 +6,8 @@ import {
   persistDraft,
   purgeLegacyDrafts,
   readDraft,
+  SIGN_OUT_EPOCH_KEY,
+  signOutEpochAccount,
 } from './editor-drafts';
 
 const ALICE = { id: 'alice-id', username: 'alice', role: 'user' as const };
@@ -149,5 +151,43 @@ describe('editor drafts', () => {
     expect(localStorage.getItem('draft:new-page')).toBeNull();
     expect(localStorage.getItem('editor-header-numbering')).toBe('true');
     expect(readDraft('page-5')).toBe('<p>scoped</p>');
+  });
+});
+
+// #2179 F3: the existing epoch key, with a value that names the account.
+describe('sign-out epoch value', () => {
+  it('names the signing-out account for an updated sender and stays a bare nonce without one', () => {
+    discardDraftsOnSignOut(ALICE.id);
+    const named = localStorage.getItem(SIGN_OUT_EPOCH_KEY)!;
+    expect(named).toMatch(/^v2:alice-id:\d+\.\d/);
+    expect(signOutEpochAccount(named)).toBe(ALICE.id);
+
+    discardDraftsOnSignOut(null);
+    const unnamed = localStorage.getItem(SIGN_OUT_EPOCH_KEY)!;
+    expect(unnamed).toMatch(/^\d+\.\d/);
+    expect(signOutEpochAccount(unnamed)).toBeNull();
+  });
+
+  it.each([
+    ['a legacy value', '1733500000000.0.5'],
+    ['an empty account', 'v2::nonce'],
+    ['a missing nonce', 'v2:alice-id:'],
+    ['an undecodable account', 'v2:%E0%A4%A:nonce'],
+  ])('names nobody for %s', (_label, value) => {
+    expect(signOutEpochAccount(value)).toBeNull();
+  });
+
+  it.each([
+    ['an epoch naming another account', `v2:${BOB.id}:1.2`],
+    ['an epoch naming the same account', `v2:${ALICE.id}:1.2`],
+    ['a legacy epoch', '1.2'],
+  ])('still drops a pending autosave on %s, comparing the whole value', (_label, value) => {
+    signIn(ALICE);
+    const pending = beginDraftEdit('page-9');
+    if (!pending) throw new Error('expected a signed-in draft scope');
+    // Another tab's sign-out, as it reaches this tab's storage.
+    localStorage.setItem(SIGN_OUT_EPOCH_KEY, value);
+    persistDraft(pending, () => '<p>dropped once</p>');
+    expect(readDraft('page-9')).toBeNull();
   });
 });

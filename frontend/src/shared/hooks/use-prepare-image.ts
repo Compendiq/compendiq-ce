@@ -1,7 +1,7 @@
 import { useState, useCallback, useRef } from 'react';
 import type { PrepareImageResponse } from '@compendiq/contracts';
 import { useAuthStore } from '../../stores/auth-store';
-import { refreshAccessTokenOnce } from '../lib/api';
+import { assertRefreshGeneration, captureRefreshGeneration, refreshAccessTokenOnce } from '../lib/api';
 import { downscaleImage } from '../lib/downscale-image';
 
 export type PreparedImage = PrepareImageResponse & {
@@ -44,6 +44,10 @@ export function usePrepareImage() {
 
   const prepareImage = useCallback(async (file: File): Promise<PreparedImage> => {
     const requestId = ++requestIdRef.current;
+    // One operation, one generation (#2179): captured before the downscale
+    // await, checked again before the send, so a file picked before a
+    // foreign-session end is never submitted for whoever signs in next.
+    const generation = captureRefreshGeneration();
     setPendingCount((count) => count + 1);
     setError(null);
     try {
@@ -68,10 +72,13 @@ export function usePrepareImage() {
         });
       };
 
+      assertRefreshGeneration(generation);
       const { accessToken } = useAuthStore.getState();
       let res = await doFetch(accessToken);
       if (res.status === 401) {
+        assertRefreshGeneration(generation);
         const newToken = await refreshAccessTokenOnce();
+        assertRefreshGeneration(generation);
         if (newToken) res = await doFetch(newToken);
         else useAuthStore.getState().clearAuth();
       }

@@ -1,6 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import type { TrashListResponse, RestorePageBody, Template, TemplateSummary, CreateTemplateInput, UpdateTemplateInput } from '@compendiq/contracts';
-import { apiFetch, ApiError, refreshAccessTokenOnce } from '../lib/api';
+import { apiFetch, ApiError, assertRefreshGeneration, captureRefreshGeneration, refreshAccessTokenOnce } from '../lib/api';
 import { useAuthStore } from '../../stores/auth-store';
 import { parseArticlePdfFilename, type ArticlePdfDownload } from '../lib/article-pdf-download';
 
@@ -220,13 +220,17 @@ export function useTrending() {
  */
 async function fetchPdfBlob(url: string, init?: RequestInit): Promise<ArticlePdfDownload> {
   const { accessToken } = useAuthStore.getState();
+  // Checked before a 401 admits a refresh and again before the resend or clear (#2179).
+  const generation = captureRefreshGeneration();
   const headers = new Headers(init?.headers);
   if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
 
   let res = await fetch(url, { ...init, headers, credentials: 'include' });
 
   if (res.status === 401) {
+    assertRefreshGeneration(generation);
     const newToken = await refreshAccessTokenOnce();
+    assertRefreshGeneration(generation);
     if (newToken) {
       headers.set('Authorization', `Bearer ${newToken}`);
       res = await fetch(url, { ...init, headers, credentials: 'include' });

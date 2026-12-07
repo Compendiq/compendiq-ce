@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mockSetAuth = vi.fn();
 const mockClearAuth = vi.fn();
+const mockEndSessionLocally = vi.fn();
 let storeState: Record<string, unknown> = {};
 
 vi.mock('../../stores/auth-store', () => ({
@@ -11,6 +12,11 @@ vi.mock('../../stores/auth-store', () => ({
       getState: () => storeState,
     },
   ),
+  // The foreign-session rules (#2179) run against the real store in
+  // logout-account-binding.test.ts; here no other account is persisted.
+  readPersistedSignedInUserId: () => null,
+  isSessionBarrierUp: () => false,
+  endSessionLocally: () => mockEndSessionLocally(),
 }));
 
 /** Runs while the auth-cookie lock is being awaited, before `logoutApi`'s locked work. */
@@ -564,6 +570,7 @@ describe('logoutApi', () => {
     };
     mockSetAuth.mockClear();
     mockClearAuth.mockClear();
+    mockEndSessionLocally.mockClear();
   });
 
   afterEach(() => {
@@ -745,14 +752,31 @@ describe('logoutApi', () => {
       expectOtherAccountUntouched();
     });
 
-    it('signs out when the tab still shows the account that asked', async () => {
+    it('signs out when the tab still shows the account that asked, naming it in the request (#2179)', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
 
       await expect(logoutApi(ASKING.id)).resolves.toBe('signed_out');
 
       expect(fetchSpy).toHaveBeenCalledTimes(1);
-      expect((fetchSpy.mock.calls[0]?.[1]?.headers as Headers).get('Authorization')).toBe('Bearer my-token');
+      const init = fetchSpy.mock.calls[0]?.[1];
+      expect((init?.headers as Headers).get('Authorization')).toBe('Bearer my-token');
+      expect((init?.headers as Headers).get('Content-Type')).toBe('application/json');
+      expect(init?.body).toBe(JSON.stringify({ expectedUserId: ASKING.id }));
       expect(mockClearAuth).toHaveBeenCalledTimes(1);
+      expect(mockEndSessionLocally).not.toHaveBeenCalled();
+    });
+
+    it('ends only this tab\'s session on the marked account-mismatch refusal (#2179)', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+        JSON.stringify({ statusCode: 409, error: 'Conflict', message: 'refused', code: 'logout_account_mismatch' }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } },
+      ));
+
+      await expect(logoutApi(ASKING.id)).resolves.toBe('signed_out_locally');
+
+      expect(mockEndSessionLocally).toHaveBeenCalledTimes(1);
+      expect(mockClearAuth).not.toHaveBeenCalled();
+      expect(localStorage.getItem('compendiq-draft-signout-epoch')).toBeNull();
     });
   });
 });

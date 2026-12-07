@@ -71,7 +71,7 @@ interface JwtPayload {
   role: 'user' | 'admin';
 }
 
-interface RefreshTokenPayload extends JwtPayload {
+export interface RefreshTokenPayload extends JwtPayload {
   jti: string;
   family: string;
 }
@@ -288,9 +288,10 @@ export async function verifyToken(token: string): Promise<JwtPayload> {
  * verifier runs, and only the verification call is translated into
  * RefreshTokenRejectedError: a `jose` rejection is about the token, while a
  * failure to obtain the secret or any other verifier error is a server fault
- * and propagates as it is.
+ * and propagates as it is. A bound logout (#2179) uses the result to refuse a
+ * mismatch before any database access.
  */
-async function decodeRefreshToken(token: string): Promise<RefreshTokenPayload> {
+export async function decodeRefreshToken(token: string): Promise<RefreshTokenPayload> {
   if (!COMPACT_JWS_PATTERN.test(token)) {
     throw new RefreshTokenRejectedError('Refresh token is not a compact JWS');
   }
@@ -399,8 +400,16 @@ async function withUserSessionLock<T>(
  * attributable to the token; database and configuration errors propagate.
  */
 export async function verifyRefreshToken(token: string): Promise<RefreshTokenPayload> {
-  const payload = await decodeRefreshToken(token);
+  return checkRefreshTokenJti(await decodeRefreshToken(token));
+}
 
+/**
+ * The database half of verifyRefreshToken(), on a payload decodeRefreshToken()
+ * already accepted, so a caller that decoded the token first (a bound logout,
+ * #2179) does not verify it a second time. An unknown JTI rejects; a revoked
+ * one is reuse: the whole family is revoked and reported, then it rejects.
+ */
+export async function checkRefreshTokenJti(payload: RefreshTokenPayload): Promise<RefreshTokenPayload> {
   // Check if JTI exists and is not revoked
   const result = await query<{ revoked: boolean }>(
     'SELECT revoked FROM refresh_tokens WHERE jti = $1',

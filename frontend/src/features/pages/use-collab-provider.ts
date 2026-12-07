@@ -17,7 +17,13 @@ import {
   PageLifecycleEventSchema,
   type CollabRefusalReason,
 } from '@compendiq/contracts';
-import { refreshAccessTokenOnce, RefreshUnavailableError } from '../../shared/lib/api';
+import {
+  captureRefreshGeneration,
+  isCurrentRefreshGeneration,
+  refreshAccessTokenOnce,
+  RefreshInvalidatedError,
+  RefreshUnavailableError,
+} from '../../shared/lib/api';
 import { useAuthStore } from '../../stores/auth-store';
 import { caretColorForUserId } from '../../shared/lib/collab-colors';
 import type { CollabAwarenessUser } from './merge-presence';
@@ -341,6 +347,10 @@ export function useCollabProvider({
     }
 
     let cancelled = false;
+    // The provider belongs to the refresh generation it started in (#2179):
+    // after a foreign-session end no refresh is admitted for it and no result
+    // reopens it; it parks or ends as on an indeterminate refresh.
+    const refreshGeneration = captureRefreshGeneration();
     let blocked = false;
     let rejoinBackoffMs = REJOIN_BACKOFF_START_MS;
     // Same timer-handle type use-presence uses for its reconnect timer.
@@ -426,6 +436,8 @@ export function useCollabProvider({
     };
     /** Every explicit connect: this session, or a clean one when its document holds bytes before its first sync. */
     const connectSession = (connectToken: string | null) => {
+      // A provider of an earlier refresh generation (#2179) connects no more.
+      if (!isCurrentRefreshGeneration(refreshGeneration)) return;
       if (!hasSynced && !holdsNoDocument(doc)) {
         restartClean({ token: connectToken, delayMs: 0, unsuccessful: ws.wsUnsuccessfulReconnects, reconnecting: false });
         return;
@@ -556,8 +568,23 @@ export function useCollabProvider({
         refreshWaitTimer = setTimeout(() => {
           if (continueAttempt()) rejoin.fail();
         }, REJOIN_REFRESH_WAIT_MS);
+        const refreshFailed = () => {
+          // Whether the rotation happened is unknown: no session is proven
+          // lost, and no reconnect is made with the stale token.
+          if (!continueAttempt()) return;
+          clearTimeout(refreshWaitTimer);
+          rejoin.fail();
+        };
+        if (!isCurrentRefreshGeneration(refreshGeneration)) {
+          refreshFailed();
+          return;
+        }
         refreshAccessTokenOnce().then(
           (fresh) => {
+            if (!isCurrentRefreshGeneration(refreshGeneration)) {
+              refreshFailed();
+              return;
+            }
             if (!continueAttempt()) return;
             clearTimeout(refreshWaitTimer);
             // Only the verified session of this document's account may reopen
@@ -570,13 +597,7 @@ export function useCollabProvider({
             ws.protocols = [COLLAB_WS_PROTOCOL, state.accessToken];
             rejoin.resume();
           },
-          () => {
-            // Whether the rotation happened is unknown: no session is proven
-            // lost, and no reconnect is made with the stale token.
-            if (!continueAttempt()) return;
-            clearTimeout(refreshWaitTimer);
-            rejoin.fail();
-          },
+          refreshFailed,
         );
         return;
       }
@@ -685,9 +706,34 @@ export function useCollabProvider({
       if (event.code === 4401) {
         const refreshToken = useAuthStore.getState().accessToken;
         const queued = generation;
+        const refreshFailed = (error: unknown) => {
+          if (cancelled || blocked || queued !== generation) return;
+          if (error instanceof RefreshUnavailableError && !error.retrySafe) {
+            // Keep this draft/provider, but never reconnect with the stale
+            // token to repeat a rotation whose outcome is unknown.
+            pausedToken = refreshToken;
+            resumeWithNewToken();
+            return;
+          }
+          // Marked busy responses prove rollback, so rejoining is safe.
+          const delay = rejoinBackoffMs;
+          rejoinBackoffMs = Math.min(rejoinBackoffMs * 2, REJOIN_BACKOFF_CAP_MS);
+          rejoinTimer = setTimeout(() => {
+            if (cancelled || blocked || queued !== generation) return;
+            connectSession(useAuthStore.getState().accessToken);
+          }, delay);
+        };
+        if (!isCurrentRefreshGeneration(refreshGeneration)) {
+          refreshFailed(new RefreshInvalidatedError());
+          return;
+        }
         refreshAccessTokenOnce().then(
           (fresh) => {
             if (cancelled || blocked || queued !== generation) return;
+            if (!isCurrentRefreshGeneration(refreshGeneration)) {
+              refreshFailed(new RefreshInvalidatedError());
+              return;
+            }
             if (!fresh) {
               setError('unauthorized');
               preserveReadOnly('unauthorized');
@@ -695,23 +741,7 @@ export function useCollabProvider({
             }
             connectSession(fresh);
           },
-          (error: unknown) => {
-            if (cancelled || blocked || queued !== generation) return;
-            if (error instanceof RefreshUnavailableError && !error.retrySafe) {
-              // Keep this draft/provider, but never reconnect with the stale
-              // token to repeat a rotation whose outcome is unknown.
-              pausedToken = refreshToken;
-              resumeWithNewToken();
-              return;
-            }
-            // Marked busy responses prove rollback, so rejoining is safe.
-            const delay = rejoinBackoffMs;
-            rejoinBackoffMs = Math.min(rejoinBackoffMs * 2, REJOIN_BACKOFF_CAP_MS);
-            rejoinTimer = setTimeout(() => {
-              if (cancelled || blocked || queued !== generation) return;
-              connectSession(useAuthStore.getState().accessToken);
-            }, delay);
-          },
+          refreshFailed,
         );
         return;
       }

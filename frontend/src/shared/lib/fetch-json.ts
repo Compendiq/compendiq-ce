@@ -1,5 +1,5 @@
 import { useAuthStore } from '../../stores/auth-store';
-import { refreshAccessTokenOnce } from './api';
+import { assertRefreshGeneration, captureRefreshGeneration, refreshAccessTokenOnce } from './api';
 
 /**
  * Structured error body returned by the backend. Callers that need field-level
@@ -47,6 +47,8 @@ export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T>
   };
 
   const { accessToken } = useAuthStore.getState();
+  // Checked before a 401 admits a refresh and again before the resend or clear (#2179).
+  const generation = captureRefreshGeneration();
   let res = await fetch(`/api${path}`, {
     ...init,
     headers: buildHeaders(accessToken),
@@ -54,7 +56,9 @@ export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T>
   });
 
   if (res.status === 401) {
+    assertRefreshGeneration(generation);
     const newToken = await refreshAccessTokenOnce();
+    assertRefreshGeneration(generation);
     if (newToken) {
       res = await fetch(`/api${path}`, {
         ...init,

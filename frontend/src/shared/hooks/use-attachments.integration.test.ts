@@ -24,7 +24,12 @@ vi.mock('../lib/downscale-image', async (orig) => ({
     blob: new Blob(['webp'], { type: 'image/webp' }), width: 8, height: 8,
   })),
 }));
-vi.mock('../lib/api', () => ({ refreshAccessTokenOnce: vi.fn() }));
+vi.mock('../lib/api', () => ({
+  refreshAccessTokenOnce: vi.fn(),
+  // The #2179 generation guard; no foreign-session end happens here.
+  captureRefreshGeneration: () => ({}),
+  assertRefreshGeneration: () => undefined,
+}));
 vi.mock('../../stores/auth-store', () => ({
   useAuthStore: { getState: () => ({ accessToken: 'tok', clearAuth: vi.fn() }) },
 }));
