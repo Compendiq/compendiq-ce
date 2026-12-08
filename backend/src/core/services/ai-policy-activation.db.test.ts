@@ -411,6 +411,9 @@ describe.skipIf(!available)('article AI policy activation switch (#1881)', () =>
         await demoter.query('BEGIN');
         await demoter.query(`UPDATE users SET role = 'user' WHERE id = $1`, [adminId]);
         const attempt = setAiPolicyEnforcementEnabled(adminId, { enabled: true });
+        // Asserted after the COMMIT below; the refusal can settle before that
+        // assertion attaches, which must not count as an unhandled rejection.
+        void attempt.catch(() => undefined);
         // The activation is parked on the users-row lock the demotion holds:
         // observe the server-side wait rather than guessing a duration.
         await vi.waitFor(async () => {
