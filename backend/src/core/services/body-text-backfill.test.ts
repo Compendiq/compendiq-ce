@@ -575,7 +575,11 @@ describe('parser process (#2117, design B §4.1)', () => {
     expect(await client.classify([{ key: 'next', html: '<p>Use &amp;lt;br&amp;gt;</p>', text: 'Use <br>' }]))
       .toMatchObject([{ key: 'next', outcome: 'affected', corrected: 'Use &lt;br&gt;' }]);
     expect(client.starts).toBe(2);
-  });
+    // No assertion here is about time. The parser's own deadlines bound the
+    // test (30 s for a handshake, 240 s for a request); the 30 s default was
+    // shorter than the test takes on shared CI runners. This budget only
+    // stops a parser that never fails.
+  }, 120_000);
 
   describe('T1.6 stop latch', () => {
     // Stop of the run-owned parser (terminated by the stop itself, its end

@@ -53,19 +53,30 @@ export async function heldLocks(pid: number): Promise<string[]> {
   return held.rows.map((row) => row.lock);
 }
 
-/** The one backend whose `page_embeddings` relation lock is ungranted and blocked by `blockerPid`. */
+/**
+ * The one backend whose `page_embeddings` relation lock is ungranted and blocked by `blockerPid`.
+ *
+ * Its statement is read in a second query, after its lock was seen waiting.
+ * One statement reads `pg_stat_activity` and `pg_locks` at two moments, so a
+ * join of the two could pair the queued lock with the statement the backend
+ * ran just before (its `BEGIN`). The backend stays blocked until the caller
+ * lets go of `blockerPid`'s lock, so the later read is the waiting statement.
+ */
 export async function vectorWaiterBlockedBy(blockerPid: number): Promise<VectorWaiter | null> {
-  const waiting = await query<{ pid: number; mode: string; statement: string }>(
-    `SELECT l.pid, l.mode, a.query AS statement
-       FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+  const waiting = await query<{ pid: number; mode: string }>(
+    `SELECT l.pid, l.mode
+       FROM pg_locks l
       WHERE l.locktype = 'relation' AND l.relation = 'page_embeddings'::regclass
         AND NOT l.granted AND $1 = ANY(pg_blocking_pids(l.pid))`,
     [blockerPid],
   );
   if (waiting.rows.length === 0) return null;
   if (waiting.rows.length > 1) throw new Error(`expected one writer behind the DDL, found ${waiting.rows.length}`);
-  const { pid, mode, statement } = waiting.rows[0]!;
-  return { pid, mode, statement, held: await heldLocks(pid) };
+  const { pid, mode } = waiting.rows[0]!;
+  const activity = await query<{ statement: string }>('SELECT query AS statement FROM pg_stat_activity WHERE pid = $1', [pid]);
+  // Gone between the two reads (it gave up waiting): not a waiter.
+  if (activity.rows.length === 0) return null;
+  return { pid, mode, statement: activity.rows[0]!.statement, held: await heldLocks(pid) };
 }
 
 export type FirstLock = { mode: 'AccessShareLock' | 'RowExclusiveLock'; statement: string };

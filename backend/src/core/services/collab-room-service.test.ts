@@ -2664,11 +2664,13 @@ describe.skipIf(!canRun)('own collaborative Save window (#1763)', () => {
       // Cancellation settles the intent without a `pages_version` cue.
       await cancelPageWriteIntentBeforeEffect(commit);
       settled = true;
+      // The retry releases the admission, then drops the room after a further
+      // await: the row can read released while the room is still in the map.
       await vi.waitFor(async () => {
         expect(await activePurposes(pageId)).toEqual([]);
+        expect(runtimeA!.getRoom(pageId)).toBeUndefined();
       }, { timeout: 5_000 });
       await expect(assertNoLiveCollabRoom(pageId)).resolves.toBeUndefined();
-      expect(runtimeA!.getRoom(pageId)).toBeUndefined();
     } finally {
       if (!settled) await cancelPageWriteIntentBeforeEffect(commit);
     }
@@ -2691,10 +2693,12 @@ describe.skipIf(!canRun)('own collaborative Save window (#1763)', () => {
         settled = true;
         // Pod A has no room for this page: the cue reaches pod B over Redis only.
         runtimeA!.broadcastControl(pageId, { type: 'pages_version', version: 2 });
+        // Inside the wait as well (see the test above): the 3 s bound still
+        // tells the cue from the 60 s backoff.
         await vi.waitFor(async () => {
           expect(await activePurposes(pageId)).toEqual([]);
+          expect(runtimeB!.getRoom(pageId)).toBeUndefined();
         }, { timeout: 3_000 });
-        expect(runtimeB!.getRoom(pageId)).toBeUndefined();
       } finally {
         if (!settled) await cancelPageWriteIntentBeforeEffect(commit);
       }
