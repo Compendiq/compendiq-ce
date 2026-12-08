@@ -1392,35 +1392,37 @@ describe('odt namespace resolution (#2113)', () => {
    * Linear time without racing a wall clock: the same shape at `units` and at
    * an eighth of it must give the text `x`, and the full size must take less
    * than 24 times the eighth's time (linear is 8, quadratic 64). A size's time
-   * is its fastest run, the one a busy machine raised least. A burst of load
-   * can still cover both full-size runs of one round, so up to
+   * is its fastest run, the one a busy machine raised least. Within a round
+   * the two sizes alternate (three small runs, two full-size), so a burst of
+   * load falls on both and cannot slow only one of them. Up to
    * `LINEAR_MAX_ROUNDS` rounds are measured and the fastest run of each size
    * over all of them is compared: a further round can only lower either time,
-   * toward its undisturbed value. The generous timeout only stops a walk that
-   * never ends.
+   * toward its undisturbed value. No round starts once half the test's timeout
+   * is used, so a walk that is not linear does not run all of them first.
    */
   const LINEAR_TEST_TIMEOUT_MS = 120_000;
   const LINEAR_MAX_ROUNDS = 4;
   const expectLinear = async (build: (units: number) => string, units: number): Promise<void> => {
-    const fastest = async (archive: Buffer, runs: number): Promise<number> => {
-      let time = Infinity;
-      for (let run = 0; run < runs; run += 1) {
-        const started = performance.now();
-        const { text } = await extractDocumentText(archive, 'test.odt');
-        time = Math.min(time, performance.now() - started);
-        expect(text).toBe('x');
-      }
-      return time;
-    };
     const smallArchive = odtOf(build(units / 8), true);
     const largeArchive = odtOf(build(units), true);
     // Floor the small time: below 5 ms a timer tick is a large share of it.
     const bound = (eighth: number): number => 24 * Math.max(eighth, 5);
     let small = Infinity;
     let large = Infinity;
-    for (let round = 0; round < LINEAR_MAX_ROUNDS && !(large < bound(small)); round += 1) {
-      small = Math.min(small, await fastest(smallArchive, 3));
-      large = Math.min(large, await fastest(largeArchive, 2));
+    const begun = performance.now();
+    for (
+      let round = 0;
+      round < LINEAR_MAX_ROUNDS && !(large < bound(small)) && performance.now() - begun < LINEAR_TEST_TIMEOUT_MS / 2;
+      round += 1
+    ) {
+      for (const archive of [smallArchive, largeArchive, smallArchive, largeArchive, smallArchive]) {
+        const started = performance.now();
+        const { text } = await extractDocumentText(archive, 'test.odt');
+        const elapsed = performance.now() - started;
+        expect(text).toBe('x');
+        if (archive === smallArchive) small = Math.min(small, elapsed);
+        else large = Math.min(large, elapsed);
+      }
     }
     expect(large).toBeLessThan(bound(small));
   };
