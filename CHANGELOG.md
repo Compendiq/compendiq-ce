@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Routes registered by the Enterprise plugin answer errors through the application's error handler, like every other route (Compendiq/compendiq-ee#379).** The handler is now installed before the Enterprise plugin registers its routes. On those routes, invalid input is answered `400` with `error: "ValidationError"` naming the field, the `error` field uses the application's names (`ConflictError`, `ForbiddenError`), an error's `code` is sent only if it is one of the public codes, and server errors are recorded in the error log. Community routes are unchanged.
+
 - **Sign-out that the server could not confirm now stays on screen as a notice with Retry and Dismiss, also after a reload, instead of a 4-second toast (#2182).**
 
 - **Keyword search snippets show tag-shaped text (#2111).** A page whose text reads `Use <br> for a line break` was shown as `Use   for a line break` in keyword results. The snippet now shows such text as written wherever it can be placed with certainty in the passage PostgreSQL selected; the passage and its highlights are unchanged. This is done after the search itself, for at most 400 ms, and never fails or changes a search: a page longer than 65,536 bytes of text, a passage that occurs twice, a page changed, trashed or hidden in that moment, or a busy database keep the previous snippet. A word inside such text is highlighted only for queries made of plain terms. Words inside tag-shaped text are still not searchable: `br` alone does not find that page, and `-br` does not exclude it. See `docs/API.md`.

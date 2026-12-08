@@ -20,6 +20,7 @@ sequenceDiagram
     participant ENV as env: COMPENDIQ_LICENSE_KEY
 
     I->>A: buildApp()
+    A->>F: setErrorHandler (before any enterprise route)
     A->>L: loadEnterprisePlugin()
     L->>L: dynamic import('@compendiq/enterprise')
     alt EE installed
