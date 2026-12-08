@@ -386,6 +386,12 @@ export async function buildApp() {
 
   // ... existing plugin registration ...
 
+  // ── Error handler ────────────────────────────────────────────
+  // Before the enterprise bootstrap: a route takes the error handler that
+  // exists when Fastify processes its registration, so the plugin's routes
+  // must be registered after it (Compendiq/compendiq-ee#379).
+  app.setErrorHandler(...);
+
   // ── Enterprise Plugin Bootstrap ──────────────────────────────
   const enterprise = await loadEnterprisePlugin();
   const licenseKey = process.env.COMPENDIQ_LICENSE_KEY;
