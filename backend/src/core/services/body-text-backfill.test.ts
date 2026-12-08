@@ -575,7 +575,10 @@ describe('parser process (#2117, design B §4.1)', () => {
     expect(await client.classify([{ key: 'next', html: '<p>Use &amp;lt;br&amp;gt;</p>', text: 'Use <br>' }]))
       .toMatchObject([{ key: 'next', outcome: 'affected', corrected: 'Use &lt;br&gt;' }]);
     expect(client.starts).toBe(2);
-  });
+    // A parser driven out of its heap and a second parser start: nothing here
+    // is timed, and on shared CI runners it took 20 s to 28 s of the 30 s
+    // default. The budget only stops a parser that never fails.
+  }, 120_000);
 
   describe('T1.6 stop latch', () => {
     // Stop of the run-owned parser (terminated by the stop itself, its end

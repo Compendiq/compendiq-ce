@@ -1391,27 +1391,38 @@ describe('odt namespace resolution (#2113)', () => {
   /**
    * Linear time without racing a wall clock: the same shape at `units` and at
    * an eighth of it must give the text `x`, and the full size must take less
-   * than 24 times the eighth's best time (linear is 8, quadratic 64). A slower
-   * or busier machine slows both runs alike. The generous timeout only stops a
-   * walk that never ends.
+   * than 24 times the eighth's time (linear is 8, quadratic 64). A size's time
+   * is its fastest run, the one a busy machine raised least. A burst of load
+   * can still cover both full-size runs of one round, so up to
+   * `LINEAR_MAX_ROUNDS` rounds are measured and the fastest run of each size
+   * over all of them is compared: a further round can only lower either time,
+   * toward its undisturbed value. The generous timeout only stops a walk that
+   * never ends.
    */
   const LINEAR_TEST_TIMEOUT_MS = 120_000;
+  const LINEAR_MAX_ROUNDS = 4;
   const expectLinear = async (build: (units: number) => string, units: number): Promise<void> => {
-    const best = async (size: number, runs: number): Promise<number> => {
-      const archive = odtOf(build(size), true);
-      let fastest = Infinity;
+    const fastest = async (archive: Buffer, runs: number): Promise<number> => {
+      let time = Infinity;
       for (let run = 0; run < runs; run += 1) {
         const started = performance.now();
         const { text } = await extractDocumentText(archive, 'test.odt');
-        fastest = Math.min(fastest, performance.now() - started);
+        time = Math.min(time, performance.now() - started);
         expect(text).toBe('x');
       }
-      return fastest;
+      return time;
     };
-    const small = await best(units / 8, 3);
-    const large = await best(units, 2);
+    const smallArchive = odtOf(build(units / 8), true);
+    const largeArchive = odtOf(build(units), true);
     // Floor the small time: below 5 ms a timer tick is a large share of it.
-    expect(large).toBeLessThan(24 * Math.max(small, 5));
+    const bound = (eighth: number): number => 24 * Math.max(eighth, 5);
+    let small = Infinity;
+    let large = Infinity;
+    for (let round = 0; round < LINEAR_MAX_ROUNDS && !(large < bound(small)); round += 1) {
+      small = Math.min(small, await fastest(smallArchive, 3));
+      large = Math.min(large, await fastest(largeArchive, 2));
+    }
+    expect(large).toBeLessThan(bound(small));
   };
 
   /** A conventionally declared document around `bodyXml`, written as `buildOdt` writes it. */
