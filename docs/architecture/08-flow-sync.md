@@ -1495,6 +1495,11 @@ runs on the INSERT transaction of every fresh Confluence row:
   principal cannot advance it either; the run does not emit `sync.completed`.
   The next walk re-attempts the row; once the operator settles or recovery
   binds the intent, the import proceeds with the bound statement.
+- If closed rollout refuses a restriction on the same live binding, the
+  walker commits an ordinary deferred observation before reporting deferral,
+  even when preflight passed before an administrator relaxed the policy.
+  No refused content is published. A consumed observation at the same
+  revision and policy stays consumed; it cannot undo that relaxation.
 - If the exact binding disappears after a successful provider read, this
   walk also holds its cursor and emits no completion webhook. A fresh
   restrictive label is committed as a pending source observation even if

@@ -47,7 +47,7 @@ export class ConfluenceObservationUnconfirmedError extends Error {
   constructor() { super('Could not confirm the deferred Confluence observation'); }
 }
 
-async function pendingIngestionPolicy(client: PoolClient, observation: IngestionObservation): Promise<AiPolicy> {
+export async function pendingIngestionPolicy(client: PoolClient, observation: IngestionObservation): Promise<AiPolicy> {
   const pending = await client.query<{ policy: AiPolicy }>(
     `SELECT policy FROM ai_policy_deferred_ingestion
      WHERE source=$1 AND source_scope=$2 AND source_id=$3 AND applied_at IS NULL`,

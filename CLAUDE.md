@@ -160,6 +160,9 @@ discovering the child; take the parent and child's lifecycle locks in numeric
 order before locking creation journals, AI policy or the child row. The pin
 does not establish a receipt, grant authority, or replace a parent check.
 Local publication must not repeat a remote create.
+A scheduled walk that finally refuses a restrictive label on the same live
+binding during closed rollout commits ordinary deferred evidence, not the
+refused content. Only binding loss may reopen a consumed observation.
 
 Embedding progress streams do not own the global dirty scan (#2020): once
 started, or once Retry has reset failed rows, finish it even if the observer

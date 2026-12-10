@@ -1,5 +1,5 @@
 import type { PoolClient } from 'pg';
-import { ConfluenceObservationUnconfirmedError, observeIngestionAdmission, publishIngestionPolicyOnClient, recordDeferredIngestionOnClient } from '../../../core/services/ai-policy-deferred-ingestion.js';
+import { ConfluenceObservationUnconfirmedError, observeIngestionAdmission, pendingIngestionPolicy, publishIngestionPolicyOnClient, recordDeferredIngestionOnClient } from '../../../core/services/ai-policy-deferred-ingestion.js';
 import { randomUUID } from 'node:crypto';
 import { materializeDrawioPreviews } from '../../../core/services/drawio-previews.js';
 import { query, getPool } from '../../../core/db/postgres.js';
@@ -764,33 +764,49 @@ async function softDeleteVanishedPage(
  * tombstone overwrite can be fully undone while retaining the binding locks. */
 const lostBinding = Symbol('lost Confluence binding');
 
+function isClosedRolloutRefusal(err: unknown): boolean {
+  return (err instanceof FreshPublicationDeferredError && err.reason === 'ai_policy_enforcement_unavailable')
+    || (err instanceof AiPolicyRefusalError && err.body.error === 'ai_policy_enforcement_unavailable');
+}
+
 function isRevivalPolicyRefusal(err: unknown): boolean {
   return isAiPolicyRuntimeGuardError(err)
-    || (err instanceof FreshPublicationDeferredError && err.reason === 'ai_policy_enforcement_unavailable')
-    || (err instanceof AiPolicyRefusalError && (err.body.error === 'ai_policy_denied'
-      || err.body.error === 'ai_policy_enforcement_unavailable'))
+    || isClosedRolloutRefusal(err)
+    || (err instanceof AiPolicyRefusalError && err.body.error === 'ai_policy_denied')
     || (err instanceof PageWriteError && err.reason === 'page_not_found');
 }
 
-async function deferLostBinding(
+type ObservationReason = 'rollout' | 'binding_lost';
+
+/** The scheduled owner already holds the provider pin and the tuple lock.
+ * Keep both across rollback of any queue, history, content or policy writes. */
+async function protectLiveObservation(
+  client: PoolClient, observed: ConflictPolicyInput['observed'],
+  row: Pick<ConflictPolicyRow, 'deleted_at' | 'confluence_binding_generation' | 'ai_policy'>, labels: readonly string[],
+): Promise<ObservationReason | undefined> {
+  if (!observed || row.deleted_at !== null || row.ai_policy === 'none' || policyFromLabels(labels) === 'all') return;
+  await client.query('SAVEPOINT observed_write');
+  return row.confluence_binding_generation === observed.confluence_binding_generation ? 'rollout' : 'binding_lost';
+}
+
+async function deferObservedBinding(
   client: PoolClient, confluenceId: string, version: number, labels: readonly string[], userId: string,
-  undoTombstoneWrite = false,
+  reason: ObservationReason, undoWrite = false,
 ): Promise<never> {
   try {
-    if (undoTombstoneWrite) await client.query('ROLLBACK TO SAVEPOINT tombstone_write');
-    const policy = policyFromLabels(labels);
-    if (policy !== 'all') {
-      await recordDeferredIngestionOnClient(client, {
-        source: 'confluence', sourceScope: 'shared', sourceId: confluenceId,
-        observedRevision: String(version), userId, policy,
-      }, 'binding_lost');
-    }
+    if (undoWrite) await client.query('ROLLBACK TO SAVEPOINT observed_write');
+    const observation = { source: 'confluence' as const, sourceScope: 'shared', sourceId: confluenceId,
+      observedRevision: String(version), userId, policy: policyFromLabels(labels) };
+    // Rollout preserves the pending fold, but a lost binding carries only
+    // what this GET actually witnessed. Only the latter can reopen a twin.
+    if (reason === 'rollout') observation.policy = await pendingIngestionPolicy(client, observation);
+    if (observation.policy !== 'all') await recordDeferredIngestionOnClient(client, observation, reason);
     await client.query('COMMIT');
   } catch {
     await client.query('ROLLBACK').catch(() => undefined);
     throw new ConfluenceObservationUnconfirmedError();
   }
-  throw new FreshPublicationDeferredError(confluenceId, 'binding_lost');
+  throw new FreshPublicationDeferredError(confluenceId, reason === 'rollout' ? 'ai_policy_enforcement_unavailable' : reason);
 }
 
 async function planWalkerPublication(client: PoolClient, confluenceId: string, initiallyFresh: boolean) {
@@ -1064,6 +1080,7 @@ async function syncPage(
   // The existing row this transaction publishes the incoming body onto (#2034).
   let publishedExistingPageId: number | null = null;
   let tombstoneWrite = false;
+  let liveRefusal: ObservationReason | undefined;
   const txClient = await getPool().connect();
   type UpsertRow = { id: number; ai_policy: string };
   let upsert: { rowCount: number | null; rows: UpsertRow[] };
@@ -1098,6 +1115,7 @@ async function syncPage(
         || (observed && observed.id !== locked?.id)) throw lostBinding;
       if (locked && locked.deleted_at !== null && observed
         && locked.confluence_binding_generation !== observed.confluence_binding_generation) throw lostBinding;
+      if (locked) liveRefusal = await protectLiveObservation(txClient, observed, locked, labels);
       const pending = locked && await pendingConfluencePublication(txClient, locked.id);
       if (locked && (locked.baseline_id || pending || !observed || (decided && (
         locked.version !== decided.version || locked.remote_version !== decided.remote_version
@@ -1119,7 +1137,7 @@ async function syncPage(
         publishedExistingPageId = locked.id;
         if (locked.deleted_at !== null) {
           tombstoneWrite = true;
-          await txClient.query('SAVEPOINT tombstone_write');
+          await txClient.query('SAVEPOINT observed_write');
         }
         if (overwritesLocalEdit) {
           try {
@@ -1236,7 +1254,10 @@ async function syncPage(
     }
   } catch (err) {
     if (err === lostBinding || (tombstoneWrite && isRevivalPolicyRefusal(err))) {
-      return await deferLostBinding(txClient, page.id, page.version.number, labels, userId, tombstoneWrite);
+      return await deferObservedBinding(txClient, page.id, page.version.number, labels, userId, 'binding_lost', tombstoneWrite);
+    }
+    if (liveRefusal && isClosedRolloutRefusal(err)) {
+      return await deferObservedBinding(txClient, page.id, page.version.number, labels, userId, liveRefusal, true);
     }
     await txClient.query('ROLLBACK').catch(() => undefined);
     if (tombstoneWrite) throw new ConfluenceObservationUnconfirmedError();
@@ -1464,6 +1485,7 @@ async function queueIncomingVersionOnClient(
 export async function decideConflictPolicyOnClient(
   client: PoolClient,
   input: ConflictPolicyInput,
+  onLocked?: (row: ConflictPolicyRow) => Promise<void>,
 ): Promise<ConflictPolicyDecision> {
   const policy = getSyncConflictPolicy();
 
@@ -1495,6 +1517,7 @@ export async function decideConflictPolicyOnClient(
   // (e.g. a concurrent DELETE or hard purge), or another row took the
   // Confluence id meanwhile. Only a later walk may use the new binding.
   if (!row) return { kind: 'missing' };
+  if (onLocked) await onLocked(row);
 
   let admittedPolicy: AiPolicy;
   try {
@@ -1633,6 +1656,7 @@ async function applyConflictPolicyForExistingPage(
   const pool = getPool();
   const conn = await pool.connect();
   let tombstoneWrite = false;
+  let liveRefusal: ObservationReason | undefined;
   try {
     await conn.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     // Every outcome but 'missing' publishes the AI policy, which can purge;
@@ -1640,7 +1664,9 @@ async function applyConflictPolicyForExistingPage(
     await lockDerivedAiPurgeGuard(conn);
     await pinConfluenceBinding(conn, args.confluenceId);
 
-    const decision = await decideConflictPolicyOnClient(conn, args);
+    const decision = await decideConflictPolicyOnClient(conn, args, async row => {
+      liveRefusal = await protectLiveObservation(conn, args.observed, row, args.labels);
+    });
     if (decision.kind === 'missing') throw lostBinding;
 
     const { row, admittedPolicy, admittedLabels } = decision;
@@ -1669,7 +1695,7 @@ async function applyConflictPolicyForExistingPage(
 
     if (row.deleted_at !== null) {
       tombstoneWrite = true;
-      await conn.query('SAVEPOINT tombstone_write');
+      await conn.query('SAVEPOINT observed_write');
     }
     const overwritesLocalEdit = decision.hasLocalEdits;
     if (overwritesLocalEdit) {
@@ -1790,7 +1816,10 @@ async function applyConflictPolicyForExistingPage(
     return undefined;
   } catch (err) {
     if (err === lostBinding || (tombstoneWrite && isRevivalPolicyRefusal(err))) {
-      return await deferLostBinding(conn, args.confluenceId, args.confluenceVersion, args.labels, args.userId ?? '', tombstoneWrite);
+      return await deferObservedBinding(conn, args.confluenceId, args.confluenceVersion, args.labels, args.userId ?? '', 'binding_lost', tombstoneWrite);
+    }
+    if (liveRefusal && isClosedRolloutRefusal(err)) {
+      return await deferObservedBinding(conn, args.confluenceId, args.confluenceVersion, args.labels, args.userId ?? '', liveRefusal, true);
     }
     try { await conn.query('ROLLBACK'); } catch { /* ignore */ }
     if (tombstoneWrite) throw new ConfluenceObservationUnconfirmedError();
@@ -1852,12 +1881,15 @@ async function gateVersionJumpByConflictPolicy(
   const conn = await getPool().connect();
   let decision: ConflictPolicyDecision;
   let gate: VersionJumpGate;
+  let liveRefusal: ObservationReason | undefined;
   try {
     await conn.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     // A held outcome publishes the AI policy, which can purge (#2153).
     await lockDerivedAiPurgeGuard(conn);
     if (policyFromLabels(input.labels) !== 'all') await pinConfluenceBinding(conn, input.confluenceId);
-    decision = await decideConflictPolicyOnClient(conn, input);
+    decision = await decideConflictPolicyOnClient(conn, input, async row => {
+      liveRefusal = await protectLiveObservation(conn, input.observed, row, input.labels);
+    });
     const behind = decision.kind !== 'missing'
       && (decision.row.remote_version ?? decision.row.version) < input.confluenceVersion;
     if (behind && decision.kind === 'unchanged' && decision.hasLocalEdits && decision.row.title !== input.title) {
@@ -1883,7 +1915,10 @@ async function gateVersionJumpByConflictPolicy(
     }
     await conn.query('COMMIT');
   } catch (err) {
-    if (err === lostBinding) return await deferLostBinding(conn, input.confluenceId, input.confluenceVersion, input.labels, input.userId);
+    if (err === lostBinding) return await deferObservedBinding(conn, input.confluenceId, input.confluenceVersion, input.labels, input.userId, 'binding_lost');
+    if (liveRefusal && isClosedRolloutRefusal(err)) {
+      return await deferObservedBinding(conn, input.confluenceId, input.confluenceVersion, input.labels, input.userId, liveRefusal, true);
+    }
     try { await conn.query('ROLLBACK'); } catch { /* ignore */ }
     // #1881 N24: a guard-refused tightening is deferred, not failed — the same
     // mapping as applyConflictPolicyForExistingPage.
