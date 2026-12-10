@@ -93,6 +93,7 @@ import {
   withPageHierarchyWriteTransaction,
   reservePageWriteIntentInTransaction,
   runPageWriteIntentEffect,
+  type ConfluenceBinding,
   type PageWriteIntent,
   type PageWriteIntentReconciler,
 } from '../../../core/services/page-write-admission.js';
@@ -1350,6 +1351,11 @@ async function lockAndReload(txClient: PoolClient, pageId: number): Promise<Relo
   return row;
 }
 
+function requireRelocationPin(binding: ConfluenceBinding | undefined, confluenceId: string): void {
+  if (binding?.kind !== 'relocate' || binding.confluenceId !== confluenceId) {
+    throw new PageWriteError(409, 'intent_local_evidence_mismatch', 'The relocation no longer matches the pinned binding');
+  }
+}
 
 async function publishToConfluenceOnClient(
   client: PoolClient,
@@ -1359,7 +1365,9 @@ async function publishToConfluenceOnClient(
   observed: { title: string; bodyStorage: string; version: number },
   userId: string,
   warnings: string[],
+  binding: ConfluenceBinding | undefined,
 ): Promise<RelocatePageResponse> {
+  requireRelocationPin(binding, confluenceId);
   await client.query('SELECT pg_advisory_xact_lock($1)', [PAGE_MOVE_ADVISORY_LOCK_ID]);
   await client.query('SELECT pg_advisory_xact_lock_shared($1)', [ATTACHMENT_SNAPSHOT_LOCK_ID]);
   const fresh = await lockAndReload(client, prep.id);
@@ -1704,7 +1712,7 @@ async function relocateToConfluence(opts: {
   const result = await runPageWriteIntentEffect(
     intent,
     { kind: 'local' },
-    () => advancePageWriteIntent(intent, (txClient) =>
+    () => advancePageWriteIntent(intent, (txClient, binding) =>
       publishToConfluenceOnClient(
         txClient,
         intent.id,
@@ -1713,8 +1721,9 @@ async function relocateToConfluence(opts: {
         observed,
         userId,
         warnings,
+        binding,
       ),
-    ),
+    { assignConfluenceId: remote.createdConfluenceId }),
   );
   await completePageWriteIntent(intent, (txClient) =>
     deleteRelocationPreparation(txClient, intent.id),
@@ -1825,6 +1834,7 @@ async function publishToLocalOnClient(
 async function restorePreMoveStateOnClient(
   client: PoolClient,
   prep: RelocationPreparation,
+  binding: ConfluenceBinding | undefined,
 ): Promise<void> {
   await client.query('SELECT pg_advisory_xact_lock($1)', [PAGE_MOVE_ADVISORY_LOCK_ID]);
   await client.query('SELECT pg_advisory_xact_lock_shared($1)', [ATTACHMENT_SNAPSHOT_LOCK_ID]);
@@ -1847,6 +1857,7 @@ async function restorePreMoveStateOnClient(
     throw new PageWriteError(409, 'intent_local_evidence_mismatch', 'The local relocation state cannot be restored exactly');
   }
   if (!isOriginal) {
+    if (prep.confluence_id !== null) requireRelocationPin(binding, prep.confluence_id);
     // Only the still-empty ACL produced by cutover may be restored. A later
     // grant is intervening authority, not relocation state to overwrite.
     const currentAces = await client.query<PageAce>(
@@ -2073,9 +2084,8 @@ async function relocateToLocal(opts: {
     await runPageWriteIntentEffect(
       intent,
       { kind: 'local' },
-      () => advancePageWriteIntent(intent, (txClient) =>
-        restorePreMoveStateOnClient(txClient, prep),
-      ),
+      () => advancePageWriteIntent(intent, (txClient, binding) =>
+        restorePreMoveStateOnClient(txClient, prep, binding), { assignConfluenceId: prep.confluence_id }),
     );
     await completePageWriteIntent(intent, (txClient) =>
       deleteRelocationPreparation(txClient, intent.id),
@@ -2393,7 +2403,7 @@ async function assertUnchangedToConfluenceSource(
 }
 
 
-const reconcileRelocate: PageWriteIntentReconciler = async (client, intent) => {
+const reconcileRelocate: PageWriteIntentReconciler = async (client, intent, binding) => {
   const effect = intent.effect;
   const pageId = typeof effect.pageId === 'number' ? effect.pageId : null;
   if (
@@ -2507,7 +2517,7 @@ const reconcileRelocate: PageWriteIntentReconciler = async (client, intent) => {
         throw new PageWriteError(409, 'intent_actor_credentials_unavailable', 'The original writer credentials are unavailable for relocation recovery');
       }
       await verifyOriginalProviderState(confluence, prep);
-      await restorePreMoveStateOnClient(client, prep);
+      await restorePreMoveStateOnClient(client, prep, binding);
     } else {
       if (
         prep.createdConfluenceId !== null ||
@@ -2636,6 +2646,7 @@ const reconcileRelocate: PageWriteIntentReconciler = async (client, intent) => {
         verified.observed,
         prep.actorId,
         [],
+        binding,
       );
     } else {
       await verifyLocalToConfluencePublication(
@@ -2685,7 +2696,7 @@ const reconcileRelocate: PageWriteIntentReconciler = async (client, intent) => {
   }
   if (terminal.outcome === 'live') {
     await verifyOriginalProviderState(confluence, prep);
-    await restorePreMoveStateOnClient(client, prep);
+    await restorePreMoveStateOnClient(client, prep, binding);
     await deleteRelocationPreparation(client, intent.id);
     return {
       outcome: 'not_applied',

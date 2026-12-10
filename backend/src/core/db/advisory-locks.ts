@@ -89,6 +89,9 @@ export const PAGE_WRITE_INVALIDATION_LOCK_ID = 279_003;
  */
 export const PAGE_HIERARCHY_LOCK_ID = 279_004;
 
+/** Two-key xact lock for assigning one exact pages.confluence_id (hashtext). */
+export const CONFLUENCE_BINDING_LOCK_KEY = 2_180_001;
+
 /**
  * Transaction mutex of the `body_text` backfill's failed-attempt recorders
  * (#2115): each takes it first, so an insert and its prune see every

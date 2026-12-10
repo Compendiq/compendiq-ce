@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type { RedisClientType } from 'redis';
-import { PAGE_HIERARCHY_LOCK_ID, PAGE_LIFECYCLE_LOCK_KEY } from '../db/advisory-locks.js';
+import { CONFLUENCE_BINDING_LOCK_KEY, PAGE_HIERARCHY_LOCK_ID, PAGE_LIFECYCLE_LOCK_KEY } from '../db/advisory-locks.js';
 import { getPool, query } from '../db/postgres.js';
 import { withoutRowContent } from '../db/sanitized-database-error.js';
 import { logger } from '../utils/logger.js';
@@ -382,6 +382,7 @@ export type PageWriteRecoveryIntent = PageWriteIntent & {
 export type PageWriteIntentReconciler = (
   client: PoolClient,
   intent: PageWriteRecoveryIntent,
+  binding?: ConfluenceBinding,
 ) => Promise<
   | {
       outcome: 'applied' | 'not_applied';
@@ -1244,6 +1245,47 @@ export async function lockPageLifecycle(
   }
 }
 
+export type ConfluenceChildPlan = { kind: 'create'; confluenceId: string; childId: number; existing: boolean };
+export type ConfluenceBinding = ConfluenceChildPlan | { kind: 'relocate'; confluenceId: string };
+type BindingRequest = Pick<ConfluenceBinding, 'kind' | 'confluenceId'>;
+
+/** Pin before discovery: an uncommitted installer must not look like a free key.
+ * The later statement's READ COMMITTED snapshot sees the winner of this wait. */
+async function pinConfluenceBinding(client: PoolClient, confluenceId: string): Promise<void> {
+  await lockPageLifecycle(client, []);
+  await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2::text))', [CONFLUENCE_BINDING_LOCK_KEY, confluenceId]);
+}
+
+export async function planConfluencePublication(
+  client: PoolClient, confluenceId: string, parentIds: readonly number[],
+): Promise<ConfluenceChildPlan> {
+  await pinConfluenceBinding(client, confluenceId);
+  const { rows: [row] } = await client.query<{ id: number }>(
+    'SELECT id FROM pages WHERE confluence_id = $1', [confluenceId],
+  );
+  const childId = row?.id ?? (await client.query<{ id: number }>(
+    "SELECT nextval(pg_get_serial_sequence('pages', 'id'))::integer AS id",
+  )).rows[0]!.id;
+  await lockPageLifecycle(client, [...parentIds, childId]);
+  return { kind: 'create', confluenceId, childId, existing: row !== undefined };
+}
+
+async function lockPublicationLifecycle(
+  client: PoolClient, pageIds: readonly number[], request?: BindingRequest,
+): Promise<ConfluenceBinding | undefined> {
+  if (request?.kind === 'create') return planConfluencePublication(client, request.confluenceId, pageIds);
+  if (request) await pinConfluenceBinding(client, request.confluenceId);
+  await lockPageLifecycle(client, pageIds);
+  if (request) return { kind: 'relocate', confluenceId: request.confluenceId };
+}
+
+type WriteLockOptions = {
+  intent?: PageWriteIntent;
+  admission?: PageRuntimeAdmission;
+  hierarchyExclusive?: boolean;
+  ownCollabCommit?: OwnCollabCommit;
+};
+
 /**
  * Lock and validate a protected write on the same client that will execute it.
  * The caller must already have opened a transaction and must not acquire any
@@ -1254,13 +1296,14 @@ export async function lockPageLifecycle(
 export async function lockPageWrites(
   client: PoolClient,
   pageIds: readonly number[],
-  options: {
-    intent?: PageWriteIntent;
-    admission?: PageRuntimeAdmission;
-    hierarchyExclusive?: boolean;
-    ownCollabCommit?: OwnCollabCommit;
-  } = {},
+  options: WriteLockOptions = {},
 ): Promise<void> {
+  await lockPageWritesAndBinding(client, pageIds, options);
+}
+
+async function lockPageWritesAndBinding(
+  client: PoolClient, pageIds: readonly number[], options: WriteLockOptions, request?: BindingRequest,
+): Promise<ConfluenceBinding | undefined> {
   if (options.intent && options.admission) {
     throw new PageWriteError(400, 'invalid_write_admission', 'A write cannot use two admission tokens');
   }
@@ -1291,7 +1334,7 @@ export async function lockPageWrites(
   if (options.hierarchyExclusive) {
     await client.query('SELECT pg_advisory_xact_lock($1)', [PAGE_HIERARCHY_LOCK_ID]);
   }
-  await lockPageLifecycle(client, ids);
+  const binding = await lockPublicationLifecycle(client, ids, request);
   if (ids.length === 0) {
     if (!options.intent) return;
     // The only token with no page rows is the root create intent (#280,
@@ -1301,7 +1344,7 @@ export async function lockPageWrites(
     if (durable.kind !== 'pages.create.confluence' || !isRootCreateEffect(durable.effect)) {
       throw new PageWriteError(400, 'invalid_page_ids', 'An admission token cannot cover an empty page set');
     }
-    return;
+    return binding;
   }
   if (options.intent) {
     const durable = await loadPendingIntentForUpdate(client, options.intent);
@@ -1323,7 +1366,7 @@ export async function lockPageWrites(
     // Runtime epoch was locked before the page lifecycle lock.
     assertExpectedRevisions(rows, intentFromRow(durable).revisions);
     await assertNoCompetingIntent(client, ids, durable.id);
-    return;
+    return binding;
   }
 
   const rows = await loadPageStates(client, ids);
@@ -1398,7 +1441,7 @@ export async function withAiPolicyWriteTransaction<T>(
     await lockPageLifecycle(client, pageIds);
     assertEditable(await loadPageStates(client, pageIds));
     const pending = await client.query<IntentRow>(
-      `SELECT * FROM page_write_intents WHERE status = 'pending' AND page_ids && $1::int[] FOR UPDATE`,
+      `SELECT * FROM page_write_intents WHERE status = 'pending' AND page_ids && $1::int[] ORDER BY id FOR UPDATE`,
       [normalizePageIds(pageIds)],
     );
     const supersedableLabels = (row: IntentRow) => replacesPolicyLabelDebt && row.kind === 'pages.create.labels'
@@ -1858,14 +1901,15 @@ export async function acknowledgedGeneratedLabelPrefix(
 
 export async function completePageWriteIntent<T>(
   intent: PageWriteIntent,
-  operation: (client: PoolClient) => Promise<T>,
-  options?: { hierarchyExclusive?: boolean; mayPurgeDerivedAiState?: boolean },
+  operation: (client: PoolClient, binding?: ConfluenceChildPlan) => Promise<T>,
+  options?: { hierarchyExclusive?: boolean; mayPurgeDerivedAiState?: boolean; createConfluenceId?: string },
 ): Promise<T> {
   beginLocalOperation(true);
   try {
     const result = await inTransaction(async (client) => {
       if (options?.mayPurgeDerivedAiState) await lockDerivedAiPurgeGuard(client);
-      await lockPageWrites(client, intent.pageIds, { intent, hierarchyExclusive: options?.hierarchyExclusive });
+      const binding = await lockPageWritesAndBinding(client, intent.pageIds, { intent, hierarchyExclusive: options?.hierarchyExclusive },
+        options?.createConfluenceId === undefined ? undefined : { kind: 'create', confluenceId: options.createConfluenceId });
       const durable = await loadPendingIntentForUpdate(client, intent);
       const effectClass = durable.effect.effectClass;
       const effectState = localIntentEffects.get(intent.id);
@@ -1882,7 +1926,11 @@ export async function completePageWriteIntent<T>(
           'The owning runtime has not observed durable completion of every required effect',
         );
       }
-      const value = await operation(client);
+      if (binding && (durable.kind !== 'pages.create.confluence' || durable.remote_terminal_result?.accepted !== true
+        || durable.remote_terminal_result.confluenceId !== binding.confluenceId)) {
+        throw new PageWriteError(409, 'intent_terminal_evidence_mismatch', 'The creation receipt does not match the binding');
+      }
+      const value = await operation(client, binding?.kind === 'create' ? binding : undefined);
       const finalRows = await client.query<PageStateRow>(
         `SELECT id, content_revision::text, lifecycle_revision::text, baseline_id
            FROM pages WHERE id = ANY($1::integer[]) ORDER BY id`,
@@ -2022,12 +2070,14 @@ export function _localIntentEntriesForTest(): { effects: Record<string, string>;
 export async function advancePageWriteIntentInTransaction<T>(
   client: PoolClient,
   intent: PageWriteIntent,
-  operation: (client: PoolClient) => Promise<T>,
+  operation: (client: PoolClient, binding?: ConfluenceBinding) => Promise<T>,
+  options?: { assignConfluenceId: string | null },
 ): Promise<{ result: T; revisions: Record<number, PageRevision> }> {
-  await lockPageWrites(client, intent.pageIds, { intent });
+  const binding = await lockPageWritesAndBinding(client, intent.pageIds, { intent },
+    options?.assignConfluenceId == null ? undefined : { kind: 'relocate', confluenceId: options.assignConfluenceId });
   await assertRecoveryAdminForIntent(client, intent);
   const durable = await loadPendingIntentForUpdate(client, intent);
-  const result = await operation(client);
+  const result = await operation(client, binding);
   const rows = await loadPageStates(client, intent.pageIds, true);
   assertHierarchyReferenceUnchanged(rows, durable);
   const liveIds = new Set(rows.map((row) => row.id));
@@ -2052,12 +2102,13 @@ export async function advancePageWriteIntentInTransaction<T>(
 /** SQL progress starts owned work; only the enclosing effect gate can certify I/O completion. */
 export async function advancePageWriteIntent<T>(
   intent: PageWriteIntent,
-  operation: (client: PoolClient) => Promise<T>,
+  operation: (client: PoolClient, binding?: ConfluenceBinding) => Promise<T>,
+  options?: { assignConfluenceId: string | null },
 ): Promise<T> {
   beginLocalOperation(true);
   try {
     const committed = await inTransaction((client) =>
-      advancePageWriteIntentInTransaction(client, intent, operation));
+      advancePageWriteIntentInTransaction(client, intent, operation, options));
     intent.revisions = committed.revisions;
     return committed.result;
   } finally {
@@ -3736,7 +3787,23 @@ export async function reconcilePageWriteIntent(
         // must stay fixed before any member's lifecycle lock is acquired.
         await client.query('SELECT pg_advisory_xact_lock($1)', [PAGE_HIERARCHY_LOCK_ID]);
       }
-      await lockPageLifecycle(client, attemptToken.pageIds);
+      let request: BindingRequest | undefined;
+      if (recoveryToken.kind === 'pages.create.confluence' && recoveryToken.remoteEffectsCompletedAt !== null
+        && typeof recoveryToken.remoteTerminalResult?.confluenceId === 'string') {
+        request = { kind: 'create', confluenceId: recoveryToken.remoteTerminalResult.confluenceId };
+      } else if (recoveryToken.kind === 'page.relocate') {
+        // Unlocked hints only. The verifier checks the preparation, receipt and
+        // exact pinned key again before either assignment.
+        const { rows: [prep] } = await client.query<{ raw: string | null }>(
+          `SELECT CASE WHEN direction = 'to_local' THEN original_confluence_id ELSE created_confluence_id END AS raw
+             FROM page_relocation_preparations WHERE intent_id = $1
+              AND ((direction = 'to_local' AND $2) OR (direction = 'to_confluence' AND $3))`,
+          [recoveryToken.id, recoveryToken.remoteEffectStartedAt === null || recoveryToken.remoteTerminalResult?.outcome === 'live',
+            recoveryToken.remoteTerminalResult?.outcome === 'committed'],
+        );
+        if (prep?.raw != null) request = { kind: 'relocate', confluenceId: prep.raw };
+      }
+      const binding = await lockPublicationLifecycle(client, attemptToken.pageIds, request);
       const durable = await loadPendingIntentForUpdate(client, attemptToken);
       const rows = await loadPageStates(client, durable.page_ids, true, isRootCreateIntent(durable));
       const liveIds = new Set(rows.map((row) => row.id));
@@ -3759,7 +3826,7 @@ export async function reconcilePageWriteIntent(
       await assertNoCompetingIntent(client, durable.page_ids, durable.id);
       await assertActiveRecoveryAdmin(client, authorization.actorId);
   
-      const reconciled = await verifier(client, recoveryIntentFromRow(durable));
+      const reconciled = await verifier(client, recoveryIntentFromRow(durable), binding);
       if (policyForIntent(durable.kind, durable.effect).targetMode === 'hierarchy_reference') {
         assertHierarchyReferenceUnchanged(
           await loadPageStates(client, durable.page_ids, true, isRootCreateIntent(durable)),

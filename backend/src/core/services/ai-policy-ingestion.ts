@@ -295,6 +295,8 @@ export class FreshPublicationDeferredError extends Error {
   }
 }
 
+type CreatorJournal = { id: string; actor_id: string; effect: Record<string, unknown> };
+
 /**
  * Decide, on the transaction that will INSERT a FRESH Confluence row, whether
  * that row may be published and at which policy. Call it AFTER the upstream
@@ -327,7 +329,7 @@ export async function admitFreshConfluencePublication(
     /** Server-fetched snapshot, never request metadata. Required to borrow a journal policy. */
     snapshot?: { spaceKey: string; parentId: string | null; title: string; storage: string; version: number };
   },
-): Promise<{ policy: AiPolicy; labels: string[] }> {
+): Promise<{ policy: AiPolicy; labels: string[]; creators: CreatorJournal[] }> {
   // A supplied candidate is not authority to weaken the upstream snapshot.
   // Refuse malformed candidates before reading journals or producing a plan.
   if (!isAiPolicy(input.resolvedPolicy)) {
@@ -352,15 +354,13 @@ export async function admitFreshConfluencePublication(
     }
   }
 
-  const creates = await client.query<{
-    effect: Record<string, unknown>;
+  const creates = await client.query<CreatorJournal & {
     remote_terminal_result: Record<string, unknown> | null;
     remote_effects_completed_at: Date | null;
     authority_valid: boolean;
-    actor_id: string;
     page_ids: number[];
   }>(
-    `SELECT i.effect, i.remote_terminal_result, i.remote_effects_completed_at, i.actor_id, i.page_ids,
+    `SELECT i.id, i.effect, i.remote_terminal_result, i.remote_effects_completed_at, i.actor_id, i.page_ids,
             (EXISTS (SELECT 1 FROM users u WHERE u.id = i.actor_id AND u.deactivated_at IS NULL)
              AND i.effect->>'effectClass' = 'remote'
              AND NOT EXISTS (
@@ -374,8 +374,9 @@ export async function admitFreshConfluencePublication(
       WHERE i.status = 'pending'
         AND i.kind = 'pages.create.confluence'
         AND i.remote_effect_started_at IS NOT NULL
-      FOR SHARE OF i`,
+      ORDER BY i.id FOR SHARE OF i`,
   );
+  const creators: CreatorJournal[] = [];
   let policy = upstreamPolicy;
   let recoveredPolicy: AiPolicy = 'all';
   const labels = [...input.labels];
@@ -383,7 +384,8 @@ export async function admitFreshConfluencePublication(
     const bound = boundConfluenceId(row.remote_terminal_result, row.remote_effects_completed_at);
     const stated = fencePolicyOfEffect(row.effect);
     if (bound === null) {
-      if (isStricterPolicy(stated.policy, input.resolvedPolicy)) {
+      if (row.remote_terminal_result?.confluenceId === input.confluenceId
+        || isStricterPolicy(stated.policy, input.resolvedPolicy)) {
         throw new FreshPublicationDeferredError(input.confluenceId, 'unbound_create');
       }
       continue;
@@ -411,6 +413,10 @@ export async function admitFreshConfluencePublication(
       || row.effect.storageSha256 !== digest(snapshot.storage)) {
       throw new FreshPublicationDeferredError(input.confluenceId, 'unbound_create');
     }
+    if ((row.remote_terminal_result?.titleSha256 !== undefined && row.remote_terminal_result.titleSha256 !== row.effect.titleSha256)
+      || (row.remote_terminal_result?.storageSha256 !== undefined && row.remote_terminal_result.storageSha256 !== row.effect.storageSha256)) {
+      throw new FreshPublicationDeferredError(input.confluenceId, 'unbound_create');
+    }
     // Content/lifecycle revisions do not change when an ACE or role changes.
     // A still-live actor and matching revisions are not policy authority.
     for (const pageId of row.page_ids) {
@@ -418,6 +424,7 @@ export async function admitFreshConfluencePublication(
         throw new FreshPublicationDeferredError(input.confluenceId, 'unbound_create');
       }
     }
+    creators.push(row);
     recoveredPolicy = stricterPolicy(recoveredPolicy, stated.policy);
     policy = stricterPolicy(policy, stated.policy);
     for (const label of stated.labels) if (!labels.includes(label)) labels.push(label);
@@ -428,5 +435,5 @@ export async function admitFreshConfluencePublication(
   // A validated journal may finish its already dispatched restriction, but
   // cannot authorize a stricter upstream/default policy than it recorded.
   admitAutomaticIngestionPolicy({ identity: input.confluenceId, currentPolicy: recoveredPolicy, candidate: policy });
-  return { policy, labels: applyCanonicalAiPolicyLabel(labels, policy) };
+  return { policy, labels: applyCanonicalAiPolicyLabel(labels, policy), creators };
 }

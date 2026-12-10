@@ -45,6 +45,7 @@ import {
   registerCanonicalLabelRepairer,
   registerCommittedPolicyLabelDispatcher,
   runPageWriteIntentEffect,
+  type ConfluenceBinding,
   type PageWriteIntentReconciler,
   type PageWriteRecoveryIntent,
   type PageWriteIntentRepairer,
@@ -203,7 +204,11 @@ export { initialPolicyFromEffect };
 export async function publishCreatedConfluencePage(
   client: PoolClient,
   publication: CreatedConfluencePagePublication,
+  binding: ConfluenceBinding | undefined,
 ): Promise<PublishedConfluencePage> {
+  if (binding?.kind !== 'create' || binding.confluenceId !== publication.confluenceId) {
+    throw new PageWriteError(409, 'intent_terminal_evidence_mismatch', 'The acknowledged child does not match the pinned binding');
+  }
   const bodyHtml = (await materializeDrawioPreviews(
     confluenceToHtml(publication.storage, publication.confluenceId, publication.spaceKey),
     publication.confluenceId,
@@ -211,8 +216,7 @@ export async function publishCreatedConfluencePage(
   const bodyText = htmlToText(bodyHtml);
   const initialLabels = [...(publication.initialLabels ?? [])];
   const initialPolicy = stricterPolicy(publication.initialPolicy ?? 'all', policyFromLabels(initialLabels));
-  const alreadyPublished = await client.query('SELECT 1 FROM pages WHERE confluence_id = $1', [publication.confluenceId]);
-  if (initialPolicy !== 'all' && alreadyPublished.rowCount === 0) {
+  if (initialPolicy !== 'all' && !binding.existing) {
     const actor = publication.actorId && await client.query(
       'SELECT 1 FROM users WHERE id = $1 AND deactivated_at IS NULL', [publication.actorId],
     );
@@ -263,30 +267,22 @@ export async function publishCreatedConfluencePage(
       throw aiPolicyRefusalFromResult({ reason: 'enforcement_unavailable', pageIds: [] });
     }
   }
-  const inserted = await client.query<PublishedConfluencePage>(
-    `INSERT INTO pages
-       (confluence_id, space_key, title, body_storage, body_html, body_text,
-        version, remote_version, parent_id, source, embedding_dirty, image_analysis_dirty, embedding_status,
-        labels, ai_policy)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, 'confluence', TRUE, TRUE, 'not_embedded', $9, $10)
-     ON CONFLICT (confluence_id) WHERE confluence_id IS NOT NULL DO NOTHING
-     RETURNING id, labels, ai_policy AS "aiPolicy", content_revision::text AS "contentRevision",
-               lifecycle_revision::text AS "lifecycleRevision"`,
-    [
-      publication.confluenceId,
-      publication.spaceKey,
-      publication.title,
-      publication.storage,
-      bodyHtml,
-      bodyText,
-      publication.version,
-      publication.parentConfluenceId,
-      applyCanonicalAiPolicyLabel(initialLabels, 'all'),
-      'all',
-    ],
-  );
-  if (inserted.rows[0]) {
-    const fresh = inserted.rows[0];
+  await lockAiPolicyForPages(client, [binding.childId]);
+  if (!binding.existing) {
+    const { rows: [fresh] } = await client.query<PublishedConfluencePage>(
+      `INSERT INTO pages
+         (id, confluence_id, space_key, title, body_storage, body_html, body_text,
+          version, remote_version, parent_id, source, embedding_dirty, image_analysis_dirty, embedding_status,
+          labels, ai_policy)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, 'confluence', TRUE, TRUE, 'not_embedded', $10, 'all')
+       ON CONFLICT (confluence_id) WHERE confluence_id IS NOT NULL DO NOTHING
+       RETURNING id, labels, ai_policy AS "aiPolicy", content_revision::text AS "contentRevision",
+                 lifecycle_revision::text AS "lifecycleRevision"`,
+      [binding.childId, publication.confluenceId, publication.spaceKey, publication.title,
+        publication.storage, bodyHtml, bodyText, publication.version, publication.parentConfluenceId,
+        applyCanonicalAiPolicyLabel(initialLabels, 'all')],
+    );
+    if (!fresh) throw new PageWriteError(409, 'intent_local_identity_changed', 'The reserved Confluence binding is no longer free');
     if (initialPolicy === 'all') return fresh;
     const applied = await applyAiPolicyOnClient(client, {
       userId: publication.actorId!,
@@ -304,13 +300,6 @@ export async function publishCreatedConfluencePage(
   // policy strictness are different checks: identity is compared on the
   // locked row below; a matching row that is LOOSER than the trusted initial
   // policy is ours and is tightened, never refused and never left at `all`.
-  // Lock order: AI-policy advisory lock BEFORE the row lock.
-  const located = await client.query<{ id: number }>(
-    `SELECT id FROM pages WHERE confluence_id = $1`,
-    [publication.confluenceId],
-  );
-  const locatedId = located.rows[0]?.id;
-  if (locatedId !== undefined) await lockAiPolicyForPages(client, [locatedId]);
   const existing = await client.query<PublishedConfluencePage & {
     spaceKey: string | null;
     parentId: string | null;
@@ -329,14 +318,13 @@ export async function publishCreatedConfluencePage(
             body_storage AS storage, body_html AS "bodyHtml",
             body_text AS "bodyText", version, source, deleted_at AS "deletedAt"
        FROM pages
-      WHERE confluence_id = $1
+      WHERE confluence_id = $1 AND id = $2
       FOR UPDATE`,
-    [publication.confluenceId],
+    [publication.confluenceId, binding.childId],
   );
   const row = existing.rows[0];
   if (
     !row ||
-    row.id !== locatedId ||
     row.deletedAt !== null ||
     row.source !== 'confluence' ||
     row.spaceKey !== publication.spaceKey ||
@@ -365,10 +353,8 @@ export async function publishCreatedConfluencePage(
   }
   // Exact matching row published looser than the durable creation authority
   // (sync-first import before the creator's labels reached Confluence).
-  // Tighten it to the initial policy through the policy primitive: policy,
-  // revision, canonical labels and the purge of anything derived under the
-  // former policy commit with this publication. A tighten needs no
-  // mutation authority (the same rule ingestion applies).
+  // Canonical labels, revision, evidence and purge commit with the tighten.
+  // The primitive checks current child visibility and policy authority.
   if (!publication.actorId) {
     throw new PageWriteError(
       409,
@@ -519,7 +505,7 @@ function remoteNotStarted(reference: string, result: unknown) {
 }
 
 
-const reconcilePageCreate: PageWriteIntentReconciler = async (client, intent) => {
+const reconcilePageCreate: PageWriteIntentReconciler = async (client, intent, binding) => {
   const spaceKey = stringValue(intent.effect.spaceKey, 'spaceKey');
   const expectedTitleDigest = sha256Value(intent.effect.titleSha256, 'titleSha256');
   const expectedStorageDigest = sha256Value(intent.effect.storageSha256, 'storageSha256');
@@ -626,7 +612,7 @@ const reconcilePageCreate: PageWriteIntentReconciler = async (client, intent) =>
     ...initialPolicyFromEffect(intent.effect),
     actorId,
     recoveryIntentId: intent.id,
-  });
+  }, binding);
   await reservePolicyLabelSynchronization(client, actorId, published.id);
   await enqueuePageWriteInvalidation(client, intent.id);
   return {

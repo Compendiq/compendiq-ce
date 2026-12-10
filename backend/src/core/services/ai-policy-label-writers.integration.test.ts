@@ -22,16 +22,21 @@ import { PAGE_WRITER_ENFORCEMENT_VERSION } from './page-baseline-governance.js';
 import {
   PageWriteError,
   fencePageWriterRuntime,
+  planConfluencePublication,
   reconcilePageWriteIntent,
 } from './page-write-admission.js';
 import { applyLabelChanges } from '../../domains/knowledge/services/auto-tagger.js';
 import {
   initialPolicyFromEffect,
-  publishCreatedConfluencePage,
+  publishCreatedConfluencePage as publishPlannedPage,
+  type CreatedConfluencePagePublication,
   registerOrdinaryPageWriteReconcilers,
   sameLabelSet,
 } from '../../domains/confluence/services/ordinary-page-write-reconciler.js';
 
+async function publishCreatedConfluencePage(client: PoolClient, publication: CreatedConfluencePagePublication) {
+  return publishPlannedPage(client, publication, await planConfluencePublication(client, publication.confluenceId, []));
+}
 // External seams only: the Confluence HTTP client the recovery reconcilers
 // read from, and the enterprise event sink. PostgreSQL is real.
 const seams = vi.hoisted(() => ({

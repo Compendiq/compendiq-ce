@@ -2520,7 +2520,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
     const labelWrites: PolicyLabelWrite[] = [];
     await completePageWriteIntent(
       admittedCreateIntent,
-      async (writeClient) => {
+      async (writeClient, binding) => {
         const actor = await writeClient.query<{ active: boolean }>(
           'SELECT deactivated_at IS NULL AS active FROM users WHERE id = $1',
           [userId],
@@ -2542,14 +2542,14 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
             throw new PageWriteError(403, 'space_access_changed', 'Access to the space changed before local publication');
           }
         }
-        const published = await publishCreatedConfluencePage(writeClient, publication);
+        const published = await publishCreatedConfluencePage(writeClient, publication, binding);
         const labelWrite = await reservePolicyLabelSynchronization(writeClient, userId, published.id);
         if (labelWrite) labelWrites.push(labelWrite);
         await enqueuePageWriteInvalidation(writeClient, admittedCreateIntent.id);
         return published;
       },
       // `publishCreatedConfluencePage` applies the admitted initial policy (#2153).
-      { mayPurgeDerivedAiState: true },
+      { mayPurgeDerivedAiState: true, createConfluenceId: page.id },
     );
     // The publication has COMMITTED (a thrown publication never reaches
     // here), so a sync-first tighten is now a durable transition.

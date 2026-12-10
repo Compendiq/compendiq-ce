@@ -5,6 +5,11 @@ sequenceDiagram
   participant API as Policy/create API
   participant DB as PostgreSQL authority
   participant CF as Confluence
+  opt Confluence create publication (including recovery)
+    API->>DB: purge guard, runtime, hierarchy SHARE, pin acknowledged Confluence ID
+    API->>DB: discover or reserve child PK, lock child and referenced parent in PK order
+    Note over DB: The parent alone is the durable target (empty for root)
+  end
   API->>DB: lifecycle fence, visibility/edit authority, expected revision
   API->>DB: commit policy + canonical labels + durable label intent
   Note over DB: Bulk validation is all-or-nothing, creation uses default/explicit choice before canonicalization
@@ -23,6 +28,16 @@ Dedicated single/bulk policy writes reserve debt in the policy transaction;
 interactive Confluence creation reserves it in the publication transaction.
 Recovered creation also reserves the obligation. The CE core helper depends on
 no domain service; the route and Confluence reconciler own remote I/O.
+
+Local publication does not repeat the provider create. The walker and both
+relocation binding assignments use the same per-Confluence-ID lock before
+numeric lifecycle locks. The lock orders contenders; it proves neither
+identity nor permission. Create completion and recovery check the receipt
+and exact row before accepting a sync-first child. An authorized tighten of
+a revision-zero child publishes its policy and evidence atomically; a later
+policy revision is never replaced by the creator's initial choice.
+The walker validates and uses one ordered, locked set of creator journals
+without settling them or reserving their label debt.
 
 Only a revision-guarded authorized new policy command may replace provably
 undispatched policy-label debt. A stale or unauthorized command rolls back both
