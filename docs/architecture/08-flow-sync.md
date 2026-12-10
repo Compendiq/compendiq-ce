@@ -622,10 +622,13 @@ surface within a normal sync cycle rather than lingering until a rare full run.
   A restrictive preflight pins the same key before reading journals or
   recording an observation. A closed refusal on the same live binding does
   not reopen a consumed observation; loss of the original binding records
-  only the labels in this successful GET. A refused content revival undoes
-  its content, history and collaborative changes before retaining that
-  observation. The affected walk neither advances its cursor nor emits
-  `sync.completed`, even if reconciliation later restores the row safely.
+  only the labels in this successful GET. If either policy-setter check denies
+  a tightening during content revival, the transaction undoes content, history
+  and collaborative changes before retaining that observation. A denial during
+  listing leaves that candidate hidden without blocking the others. Neither
+  path borrows the observer's credentials. The walk that deferred the content
+  neither advances its cursor nor emits `sync.completed`, even if reconciliation
+  later restores the row safely.
   **Grace window**: the delete routes record their delete *intent* as a soft-delete
   *before* calling Confluence — until that upstream DELETE lands, the page is still
   in the live listing, and a concurrent reconciliation would otherwise resurrect a
@@ -1501,9 +1504,12 @@ runs on the INSERT transaction of every fresh Confluence row:
   No refused content is published. A consumed observation at the same
   revision and policy stays consumed; it cannot undo that relaxation.
   If restrictive preflight cannot pin the provider ID, reread pending policy
-  under that pin, or lock and read the binding to classify a closed refusal,
-  the walk stops before listing reconciliation or cursor publication. It
-  records nothing from an unconfirmed decision.
+  under that pin, or verify the binding on a closed refusal, the walk stops.
+  The same applies after admission: an indeterminate provider pin at either
+  conflict decision, final child/parent binding plan, or observation savepoint
+  stops the walk before listing, cursor advance or `sync.completed`. No
+  evidence is inferred and the GET is not repeated. A known busy creator parent
+  still defers; ordinary page and attachment failures retain per-page isolation.
 - If the exact binding disappears after a successful provider read, this
   walk also holds its cursor and emits no completion webhook. A fresh
   restrictive label is committed as a pending source observation even if

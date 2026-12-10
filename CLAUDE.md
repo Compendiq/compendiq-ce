@@ -163,9 +163,13 @@ Local publication must not repeat a remote create.
 A scheduled walk that finally refuses a restrictive label on the same live
 binding during closed rollout commits ordinary deferred evidence, not the
 refused content. Only binding loss may reopen a consumed observation.
-If restrictive preflight cannot complete the provider-pin or closed-refusal
-binding recheck, stop the walk before listing reconciliation; a failed read
-is not evidence of binding loss.
+If restrictive preflight cannot confirm the binding, or a publication pin,
+child/parent plan or observation savepoint fails for a known restriction,
+stop the walk before listing reconciliation. Do not infer binding loss or
+retry the GET. Parent `NOWAIT` contention is a deferral, not an unknown.
+If either policy-setter check denies a revival, roll back the attempted
+revival; preserve the fetched evidence on content visits, or keep the
+listing candidate hidden and continue with the others.
 
 Embedding progress streams do not own the global dirty scan (#2020): once
 started, or once Retry has reset failed rows, finish it even if the observer

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createClient } from 'redis';
@@ -12,7 +12,7 @@ import { cancelPageWriteIntentBeforeEffect, reservePageWriteIntent } from '../..
 import { setRedisClient } from '../../../core/services/redis-cache.js';
 import { userCanAccessPage } from '../../../core/services/rbac-service.js';
 import { _resetWebhookEmitHookForTests, setWebhookEmitHook } from '../../../core/services/webhook-emit-hook.js';
-import { fenceTestRuntime, insertPreexistingLegacyRuntime, isDbAvailable, setupTestDb, teardownTestDb,
+import { fenceTestRuntime, insertPreexistingLegacyRuntime, insertTestRuntime, isDbAvailable, setupTestDb, teardownTestDb,
   truncateAllTables, waitWhilePending } from '../../../test-db-helper.js';
 import { isRedisAvailable } from '../../../test-redis-helper.js';
 import { ConfluenceClient, type ConfluencePage } from './confluence-client.js';
@@ -33,6 +33,7 @@ let client: ConfluenceClient, gone: ConfluenceClient, admin: string, reader: str
 let page: ConfluencePage;
 let listed: string[], modified: boolean, atGet: (() => Promise<void>) | undefined;
 let atAttachments: (() => Promise<void>) | undefined;
+let atListing: (() => Promise<void>) | undefined;
 const server = createServer((req, res) => {
   const path = new URL(req.url!, 'http://fixture.test').pathname;
   paths.push(path);
@@ -41,12 +42,12 @@ const server = createServer((req, res) => {
     res.end(JSON.stringify(value));
   };
   if (req.method !== 'GET') return respond(405, {});
-  if (path === content) return respond(200, { results: listed.map(id => ({ id })) });
   if (path === search) return respond(200, { results: modified ? [{ id: RAW }] : [] });
-  if (path === article || path === attachments) {
+  if (path === article || path === attachments || path === content) {
     void (async () => {
       if (path === article) { await atGet?.(); respond(200, page); }
-      else { await atAttachments?.(); respond(200, { results: [] }); }
+      else if (path === attachments) { await atAttachments?.(); respond(200, { results: [] }); }
+      else { await atListing?.(); respond(200, { results: listed.map(id => ({ id })) }); }
     })().catch(() => respond(500, {}));
     return;
   }
@@ -117,7 +118,7 @@ describe.skipIf(!available)('Confluence observation and restoration on real spac
   beforeEach(async () => {
     await truncateAllTables(); await setAiPolicyEnforcementForTest(true);
     listed = [RAW]; modified = true; atGet = undefined; completed.mockClear(); setWebhookEmitHook(completed);
-    atAttachments = undefined;
+    atAttachments = atListing = undefined;
     page = { id: RAW, title: 'Original', type: 'page', status: 'current', version: { number: 1, when: '2026-11-10T10:00:00Z' },
       body: { storage: { value: '<p>old</p>' } }, ancestors: [] };
     const users = (await query<{ id: string; role: string }>(`INSERT INTO users (username, password_hash, role)
@@ -163,6 +164,144 @@ describe.skipIf(!available)('Confluence observation and restoration on real spac
       expect(await cursor()).toEqual(start); expect(await current()).toEqual(before);
       expect(await observations()).toEqual([]);
     });
+
+  it.each(['unchanged', 'jump decision', 'final jump'] as const)(
+    'a timeout at the %s publication pin stops the walk before listing can revive at all', async phase => {
+      await hide(); label('no-ai');
+      if (phase !== 'unchanged') page.version.number++;
+      const before = await current(), start = await cursor();
+      await withPoolSetting('PG_STATEMENT_TIMEOUT', '750', async () => {
+        const holder = await getPool().connect();
+        const key = [CONFLUENCE_BINDING_LOCK_KEY, RAW];
+        const pin = async () => { await holder.query('SELECT pg_advisory_lock($1,hashtext($2))', key); };
+        // If the decision incorrectly continues, the weaker listing really can restore.
+        atListing = async () => { await holder.query('SELECT pg_advisory_unlock($1,hashtext($2))', key); };
+        let work: Promise<void> | undefined;
+        try {
+          expect((await holder.query('SHOW statement_timeout')).rows).toEqual([{ statement_timeout: '750ms' }]);
+          if (phase === 'final jump') atAttachments = pin;
+          else {
+            await holder.query('BEGIN');
+            await holder.query('LOCK TABLE page_embeddings IN ACCESS EXCLUSIVE MODE');
+          }
+          work = walk(admin);
+          if (phase !== 'final jump') {
+            // Neither the GET nor its restrictive preflight needs this lock.
+            // Transfer the blocker to the exact key only once the decision starts.
+            await waitWhilePending(work, 'decision waiting after preflight', async () => (await holder.query(
+              `SELECT 1 FROM pg_locks WHERE NOT granted AND relation='page_embeddings'::regclass
+               AND mode='AccessShareLock' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`)).rowCount === 1);
+            await pin(); await holder.query('COMMIT');
+          }
+          await waitWhilePending(work, `${phase} waiting for its publication pin`, async () => (await holder.query(
+            `SELECT 1 FROM pg_locks w WHERE NOT w.granted AND w.locktype='advisory'
+             AND w.classid=$1 AND w.objid=hashtext($2)::oid AND w.objsubid=2 AND pg_backend_pid()=ANY(pg_blocking_pids(w.pid))
+             AND EXISTS (SELECT 1 FROM pg_locks g WHERE g.pid=w.pid AND g.granted
+               AND g.relation='page_embeddings'::regclass AND g.mode='AccessShareLock')`, key)).rowCount === 1);
+          await expect(work).rejects.toBeInstanceOf(ConfluenceObservationUnconfirmedError);
+        } finally {
+          await holder.query('ROLLBACK'); await holder.query('SELECT pg_advisory_unlock_all()');
+          await work?.catch(() => undefined); holder.release();
+        }
+      });
+      expect(paths).toEqual(phase === 'final jump' ? [search, article, attachments] : [search, article]);
+      expect(await current()).toEqual(before); expect(await history()).toEqual([]); expect(await observations()).toEqual([]);
+      expect(await cursor()).toEqual(start); expect(completed).not.toHaveBeenCalled();
+    });
+
+  it.each(['no-ai', undefined])('child discovery fails after the final pin (source label: %s)', async name => {
+    await hide(); label(name); page.version.number++;
+    const start = await cursor(), before = await current();
+    await withPoolSetting('PG_POOL_MAX', '1', async () => {
+      // Arm only after attachment preparation, and fail only while this backend
+      // holds the article's actual key. nextval survives the 22012 rollback.
+      atAttachments = async () => {
+        await query(`CREATE TEMP SEQUENCE discovery_fault;
+          CREATE TEMP VIEW pages AS SELECT p.* FROM public.pages p
+          WHERE CASE WHEN EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND granted
+            AND locktype='advisory' AND classid=${CONFLUENCE_BINDING_LOCK_KEY} AND objsubid=2
+            AND objid=hashtext(p.confluence_id)::oid)
+          THEN 1 / (nextval('pg_temp.discovery_fault') - 1) >= 0 ELSE TRUE END`);
+      };
+      atListing = async () => { await query('DROP VIEW pg_temp.pages'); };
+      if (name) await expect(walk(admin)).rejects.toBeInstanceOf(ConfluenceObservationUnconfirmedError);
+      else await walk(admin);
+      expect((await query('SELECT last_value,is_called FROM pg_temp.discovery_fault')).rows)
+        .toEqual([{ last_value: '1', is_called: true }]);
+    });
+    expect(await observations()).toEqual([]); expect(await history()).toEqual([]);
+    if (name) {
+      expect(paths).toEqual([search, article, attachments]); expect(await current()).toEqual(before);
+      expect(await cursor()).toEqual(start); expect(completed).not.toHaveBeenCalled();
+    } else {
+      expect(paths).toEqual([search, article, attachments, content]);
+      expect(await current()).toMatchObject({ id, deleted_at: null, ai_policy: 'all', version: before.version });
+      expect(await cursor()).not.toEqual(start); expect(completed).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('a restrictive live observation without a usable savepoint does not fall through to listing', async () => {
+    label('local-ai-only');
+    const before = await current(), start = await cursor();
+    await withPoolSetting('PG_POOL_MAX', '1', async () => {
+      const conn = await getPool().connect();
+      const send = conn.query.bind(conn) as (...args: unknown[]) => unknown;
+      // PostgreSQL has no trigger on SAVEPOINT. Send a malformed savepoint
+      // only at this boundary on the walker's connection; the server aborts the transaction.
+      const fault = vi.spyOn(conn, 'query').mockImplementation(((...args: unknown[]) =>
+        send(...(args[0] === 'SAVEPOINT observed_write' ? ['SAVEPOINT'] : args))) as typeof conn.query);
+      conn.release();
+      try {
+        await expect(walk(admin)).rejects.toBeInstanceOf(ConfluenceObservationUnconfirmedError);
+        expect(fault).toHaveBeenCalledWith('SAVEPOINT observed_write');
+      } finally { fault.mockRestore(); }
+    });
+    expect(paths).toEqual([search, article]); expect(await current()).toEqual(before); expect(await observations()).toEqual([]);
+    expect(await cursor()).toEqual(start); expect(completed).not.toHaveBeenCalled();
+  });
+
+  it('an ordinary live content write failure after a restrictive GET remains a per-page failure', async () => {
+    label('no-ai'); page.version.number++; page.body!.storage!.value = '<p>not published</p>';
+    const before = await current(), start = await cursor();
+    await query(`CREATE SEQUENCE content_fault;
+      CREATE FUNCTION fail_content_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM 1 / (nextval('content_fault') - 1); RETURN NEW; END $$;
+      CREATE TRIGGER fail_content_write BEFORE UPDATE OF body_storage ON pages FOR EACH ROW EXECUTE FUNCTION fail_content_write()`);
+    try {
+      await walk(admin);
+      expect((await query('SELECT is_called FROM content_fault')).rows).toEqual([{ is_called: true }]);
+      expect(await current()).toEqual(before); expect(await history()).toEqual([]); expect(await observations()).toEqual([]);
+      expect(paths).toEqual([search, article, attachments, content]);
+      expect(await cursor()).not.toEqual(start); expect(completed).toHaveBeenCalledOnce();
+    } finally { await query('DROP TRIGGER fail_content_write ON pages; DROP FUNCTION fail_content_write(); DROP SEQUENCE content_fault'); }
+  });
+
+  it('a restrictive fresh publication with a busy creator parent still defers and permits listing', async () => {
+    const parent = 'creator-parent';
+    await query('UPDATE pages SET confluence_id=$1 WHERE id=$2', [parent, id]);
+    page.ancestors = [{ id: parent, title: 'Parent' }]; listed.push(parent); label('no-ai');
+    const digest = (s: string) => createHash('sha256').update(s).digest('hex');
+    const effect = { effectClass: 'remote', parentPageId: id, parentConfluenceId: parent, spaceKey: SPACE,
+      titleSha256: digest(page.title), storageSha256: digest(page.body!.storage!.value), initialPolicy: 'none', initialLabels: ['no-ai'] };
+    await query(`INSERT INTO page_write_intents (id, runtime_id, actor_id, kind, page_ids, revisions, recovery_mode,
+        effect, effect_started_at, remote_effect_started_at, remote_effects_completed_at, remote_terminal_result)
+      SELECT gen_random_uuid(),$2,$3,'pages.create.confluence',ARRAY[id],jsonb_build_object(id::text,jsonb_build_object(
+        'contentRevision',content_revision::text,'lifecycleRevision',lifecycle_revision::text)),'remote_terminal_only',
+        $4,NOW(),NOW(),NOW(),jsonb_build_object('accepted',true,'confluenceId',$5::text,'expectedVersion',1)
+      FROM pages WHERE id=$1`, [id, await insertTestRuntime(), admin, effect, RAW]);
+    const start = await cursor(), before = await current();
+    const holder = await getPool().connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT id FROM pages WHERE id=$1 FOR NO KEY UPDATE', [id]);
+      await walk(admin);
+      expect(paths).toEqual([search, article, attachments, content]);
+      expect(await cursor()).toEqual(start); expect(completed).not.toHaveBeenCalled();
+      expect(await current()).toEqual(before);
+      expect((await query('SELECT id FROM pages WHERE confluence_id=$1', [RAW])).rows).toEqual([]);
+      expect(await observations()).toEqual([]);
+    } finally { await holder.query('ROLLBACK'); holder.release(); }
+  });
 
   it('does not use the first restrictive fold when the read under the provider pin fails', async () => {
     label('no-ai'); await setAiPolicyEnforcementForTest(false);

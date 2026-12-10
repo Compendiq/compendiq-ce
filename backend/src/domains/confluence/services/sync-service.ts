@@ -619,9 +619,8 @@ async function syncSpace(
     // needs no special handling here — `detectDeletedPages` below fetches an
     // authoritative id list and soft-deletes confirmed-gone pages.
     //
-    // Only a genuinely connection-fatal error aborts: a 401 means the PAT is
-    // revoked/expired, so every subsequent page would fail identically and
-    // grinding through them is pointless — rethrow to fail the run fast.
+    // A revoked PAT (401) or an unconfirmed restrictive observation stops
+    // this walk: the live-ID listing cannot recover the missing policy.
     try {
       await syncPage(client, userId, spaceKey, page, syncRunStartedAt, ancestorCache, counts, syncRunId, changeSet);
     } catch (err) {
@@ -779,6 +778,17 @@ function isRevivalPolicyRefusal(err: unknown): boolean {
 
 type ObservationReason = 'rollout' | 'binding_lost';
 
+/** Only guard binding planning and the savepoint that can preserve an
+ * observation. A known deferral (e.g. a busy creator parent) stays deferred;
+ * an indeterminate plan must not fall through to listing-based revival. */
+function confirmPublicationStep<T>(step: Promise<T>, restrictive = true): Promise<T> {
+  if (!restrictive) return step;
+  return step.catch((err: unknown) => {
+    if (err instanceof FreshPublicationDeferredError) throw err;
+    throw new ConfluenceObservationUnconfirmedError();
+  });
+}
+
 /** The scheduled owner already holds the provider pin and the tuple lock.
  * Keep both across rollback of any queue, history, content or policy writes. */
 async function protectLiveObservation(
@@ -786,7 +796,7 @@ async function protectLiveObservation(
   row: Pick<ConflictPolicyRow, 'deleted_at' | 'confluence_binding_generation' | 'ai_policy'>, labels: readonly string[],
 ): Promise<ObservationReason | undefined> {
   if (!observed || row.deleted_at !== null || row.ai_policy === 'none' || policyFromLabels(labels) === 'all') return;
-  await client.query('SAVEPOINT observed_write');
+  await confirmPublicationStep(client.query('SAVEPOINT observed_write'));
   return row.confluence_binding_generation === observed.confluence_binding_generation ? 'rollout' : 'binding_lost';
 }
 
@@ -920,7 +930,7 @@ async function syncPage(
     : await resolveIngestionAiPolicy({ userId, spaceKey, labels });
   // A deferred restriction survives later upstream removal. This transaction
   // commits only the observation, never the refused article snapshot.
-  await observeIngestionAdmission({
+  const restrictiveObservation = await observeIngestionAdmission({
     source: 'confluence', sourceScope: 'shared', sourceId: page.id,
     observedRevision: String(page.version.number), userId, policy: observedPolicy,
   }, async (preflight, pendingPolicy) => {
@@ -953,6 +963,7 @@ async function syncPage(
         snapshot: { spaceKey, parentId, title: page.title, storage: bodyStorage, version: page.version.number },
       });
     }
+    return pendingPolicy !== 'all';
   });
 
   if (observed && (observed.remote_version ?? observed.version) >= page.version.number) {
@@ -1013,7 +1024,7 @@ async function syncPage(
       userId, confluenceId: page.id, confluenceVersion: page.version.number,
       title: page.title, bodyStorage, bodyHtml, bodyText, parentId,
       labels, author, lastModified, syncRunId, counts, observed,
-    });
+    }, restrictiveObservation);
 
     // Version-unchanged branch: still re-evaluate restrictions. They can
     // change independently of page content (an admin adds/removes a user
@@ -1097,7 +1108,9 @@ async function syncPage(
     await txClient.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     // First lock, before even the binding lookup: publication can purge (#2153).
     await lockDerivedAiPurgeGuard(txClient);
-    const { binding, lockedParentIds } = await planWalkerPublication(txClient, page.id, !observed);
+    const { binding, lockedParentIds } = await confirmPublicationStep(
+      planWalkerPublication(txClient, page.id, !observed), restrictiveObservation,
+    );
     await lockAiPolicyForPages(txClient, [binding.childId]);
     {
       const current = await txClient.query<{
@@ -1661,6 +1674,7 @@ export async function recordConflictPolicyAudit(
  */
 async function applyConflictPolicyForExistingPage(
   args: ApplyConflictPolicyArgs,
+  restrictiveObservation = policyFromLabels(args.labels) !== 'all',
 ): Promise<{ refused: PageWriteError } | undefined> {
   const pool = getPool();
   const conn = await pool.connect();
@@ -1671,7 +1685,7 @@ async function applyConflictPolicyForExistingPage(
     // Every outcome but 'missing' publishes the AI policy, which can purge;
     // the `page_embeddings` guard is this transaction's first lock (#2153).
     await lockDerivedAiPurgeGuard(conn);
-    await pinConfluenceBinding(conn, args.confluenceId);
+    await confirmPublicationStep(pinConfluenceBinding(conn, args.confluenceId), restrictiveObservation);
 
     const decision = await decideConflictPolicyOnClient(conn, args, async row => {
       liveRefusal = await protectLiveObservation(conn, args.observed, row, args.labels);
@@ -1895,7 +1909,9 @@ async function gateVersionJumpByConflictPolicy(
     await conn.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     // A held outcome publishes the AI policy, which can purge (#2153).
     await lockDerivedAiPurgeGuard(conn);
-    if (policyFromLabels(input.labels) !== 'all') await pinConfluenceBinding(conn, input.confluenceId);
+    if (policyFromLabels(input.labels) !== 'all') {
+      await confirmPublicationStep(pinConfluenceBinding(conn, input.confluenceId));
+    }
     decision = await decideConflictPolicyOnClient(conn, input, async row => {
       liveRefusal = await protectLiveObservation(conn, input.observed, row, input.labels);
     });
