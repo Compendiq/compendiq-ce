@@ -1262,7 +1262,7 @@ async function persistStandalonePage(opts: {
       userId: opts.userId, spaceKey: opts.spaceKey, labels: opts.labels,
     }),
   });
-  const inserted = await client.query<RevisionRow>(
+  await client.query(
     `INSERT INTO pages
        (id, title, body_html, body_text, body_storage, source, created_by_user_id,
         visibility, version, space_key, confluence_id, parent_id,
@@ -1270,8 +1270,7 @@ async function persistStandalonePage(opts: {
         last_synced, labels, author, verified_at, notion_page_id, path, depth, ai_policy)
      VALUES ($1, $2, $3, $4, NULL, 'standalone', $5, $6, 1, $7, NULL, $8,
              'page', TRUE, TRUE, 'not_embedded',
-             NOW(), $9, $10, $11, $12, $13, $14, $15)
-     RETURNING content_revision::text, lifecycle_revision::text`,
+             NOW(), $9, $10, $11, $12, $13, $14, $15)`,
     [
       opts.id, opts.title, opts.bodyHtml, opts.bodyText, opts.userId,
       opts.visibility, opts.spaceKey, opts.parentId,
@@ -1283,7 +1282,13 @@ async function persistStandalonePage(opts: {
     source: 'notion', sourceScope: opts.userId, sourceId: opts.notionPageId,
     pageId: opts.id, userId: opts.userId, candidate: aiPolicy, consumeObservations: false,
   });
-  return pageRevisionFromRow(inserted.rows[0]);
+  // Policy publication can advance the placeholder's revision. Fence later
+  // writes on the state this transaction actually leaves behind.
+  const published = await client.query<RevisionRow>(
+    'SELECT content_revision::text, lifecycle_revision::text FROM pages WHERE id = $1',
+    [opts.id],
+  );
+  return pageRevisionFromRow(published.rows[0]);
 }
 
 async function findImportedPage(
