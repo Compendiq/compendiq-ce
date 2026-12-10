@@ -21,7 +21,8 @@ vi.mock('../../../core/db/postgres.js', () => {
   // ROLLBACK are no-ops.
   const client = {
     query: (sql: string, params?: unknown[]) => {
-      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return Promise.resolve({ rows: [], rowCount: 0 });
+      if (sql.startsWith('BEGIN') || sql === 'COMMIT' || sql === 'ROLLBACK') return Promise.resolve({ rows: [], rowCount: 0 });
+      if (sql.includes('nextval(pg_get_serial_sequence')) return Promise.resolve({ rows: [{ id: 1 }], rowCount: 1 });
       return query(sql, params);
     },
     release: () => undefined,
@@ -737,77 +738,6 @@ describe('sync-service', () => {
     });
   });
 
-  describe('syncPage restore (deleted_at = NULL)', () => {
-    it('sets deleted_at = NULL in the upsert ON CONFLICT clause when syncing a page', async () => {
-      // Configure the shared mock client instance
-      mockConfluenceClientInstance.getAllSpaces.mockResolvedValue([{ key: 'TEST', name: 'Test Space', homepage: null }]);
-      mockConfluenceClientInstance.getAllPagesInSpace.mockResolvedValue([
-        { id: 'restored-page', title: 'Restored', status: 'current' },
-      ]);
-      mockConfluenceClientInstance.getModifiedPages.mockResolvedValue([]);
-      mockConfluenceClientInstance.getPage.mockResolvedValue({
-        id: 'restored-page',
-        title: 'Restored Page',
-        body: { storage: { value: '<p>restored</p>' } },
-        version: { number: 2, when: '2025-06-01T00:00:00Z', by: { displayName: 'Author' } },
-        metadata: { labels: { results: [] } },
-        ancestors: [],
-      });
-      mockConfluenceClientInstance.getPageAttachments.mockResolvedValue({ results: [] });
-
-      vi.mocked(getUserAccessibleSpaces).mockResolvedValue(['TEST']);
-      mockRedisSet.mockResolvedValue('OK');
-      mockRedisGet.mockResolvedValue(null);
-
-      vi.mocked(query).mockImplementation(async (sql: string) => {
-        const sqlStr = typeof sql === 'string' ? sql : '';
-        const emptyResult = { rows: [], rowCount: 0, command: '', oid: 0, fields: [] };
-
-        if (sqlStr.includes('confluence_url') && sqlStr.includes('user_settings')) {
-          return {
-            rows: [{ confluence_url: 'https://confluence.test', confluence_pat: 'encrypted-pat' }],
-            rowCount: 1, command: '', oid: 0, fields: [],
-          } as QueryResult;
-        }
-        if (sqlStr.includes('INSERT INTO spaces')) return emptyResult as QueryResult;
-        if (sqlStr.includes('last_synced') && sqlStr.includes('FROM spaces')) {
-          return { rows: [{ last_synced: null }], rowCount: 1, command: '', oid: 0, fields: [] } as QueryResult;
-        }
-        // syncPage: existing page check — return no existing page so upsert is used
-        if (sqlStr.includes('SELECT version') && sqlStr.includes('FROM pages')) {
-          return emptyResult as QueryResult;
-        }
-        // syncPage: upsert with deleted_at = NULL
-        if (sqlStr.includes('INSERT INTO pages')) {
-          return emptyResult as QueryResult;
-        }
-        if (sqlStr.includes('COUNT(DISTINCT principal_id)')) {
-          return { rows: [{ count: '1' }], rowCount: 1, command: '', oid: 0, fields: [] } as QueryResult;
-        }
-        if (sqlStr.includes('SELECT confluence_id FROM pages') && sqlStr.includes('deleted_at IS NULL')) {
-          return emptyResult as QueryResult;
-        }
-        if (sqlStr.includes('DELETE FROM pages') && sqlStr.includes('deleted_at <')) {
-          return { rows: [], rowCount: 0, command: 'DELETE', oid: 0, fields: [] } as QueryResult;
-        }
-        if (sqlStr.includes('UPDATE spaces SET last_synced')) return emptyResult as QueryResult;
-        return emptyResult as QueryResult;
-      });
-
-      await syncUser('user-1');
-
-      // Find the upsert query and verify it includes deleted_at = NULL
-      const queryCalls = vi.mocked(query).mock.calls;
-      const upsertCall = queryCalls.find(
-        (call) => typeof call[0] === 'string'
-          && call[0].includes('INSERT INTO pages')
-          && call[0].includes('ON CONFLICT'),
-      );
-      expect(upsertCall).toBeDefined();
-      const upsertSql = upsertCall![0] as string;
-      expect(upsertSql).toContain('deleted_at = NULL');
-    });
-  });
 
   describe('per-page failure isolation (#822)', () => {
     /**

@@ -3805,6 +3805,11 @@ export async function reconcilePageWriteIntent(
       }
       const binding = await lockPublicationLifecycle(client, attemptToken.pageIds, request);
       const durable = await loadPendingIntentForUpdate(client, attemptToken);
+      if (binding && (binding.kind === 'create'
+        ? durable.kind !== 'pages.create.confluence' || durable.remote_terminal_result?.confluenceId !== binding.confluenceId
+        : durable.kind !== 'page.relocate')) {
+        throw new PageWriteError(409, 'intent_terminal_evidence_mismatch', 'The recovery intent does not match the pinned binding');
+      }
       const rows = await loadPageStates(client, durable.page_ids, true, isRootCreateIntent(durable));
       const liveIds = new Set(rows.map((row) => row.id));
       const missingIds = durable.page_ids

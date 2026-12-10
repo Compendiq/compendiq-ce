@@ -358,9 +358,11 @@ export async function admitFreshConfluencePublication(
     remote_terminal_result: Record<string, unknown> | null;
     remote_effects_completed_at: Date | null;
     authority_valid: boolean;
+    claims_id: boolean | null;
     page_ids: number[];
   }>(
     `SELECT i.id, i.effect, i.remote_terminal_result, i.remote_effects_completed_at, i.actor_id, i.page_ids,
+            i.remote_terminal_result->>'confluenceId' = $1 AS claims_id,
             (EXISTS (SELECT 1 FROM users u WHERE u.id = i.actor_id AND u.deactivated_at IS NULL)
              AND i.effect->>'effectClass' = 'remote'
              AND NOT EXISTS (
@@ -375,6 +377,7 @@ export async function admitFreshConfluencePublication(
         AND i.kind = 'pages.create.confluence'
         AND i.remote_effect_started_at IS NOT NULL
       ORDER BY i.id FOR SHARE OF i`,
+    [input.confluenceId],
   );
   const creators: CreatorJournal[] = [];
   let policy = upstreamPolicy;
@@ -384,8 +387,9 @@ export async function admitFreshConfluencePublication(
     const bound = boundConfluenceId(row.remote_terminal_result, row.remote_effects_completed_at);
     const stated = fencePolicyOfEffect(row.effect);
     if (bound === null) {
-      if (row.remote_terminal_result?.confluenceId === input.confluenceId
-        || isStricterPolicy(stated.policy, input.resolvedPolicy)) {
+      // The old exact-ID scan used PostgreSQL's ->> spelling (e.g. JSON
+      // number 123 claims text ID "123"). A claim is not a validated binding.
+      if (row.claims_id || isStricterPolicy(stated.policy, input.resolvedPolicy)) {
         throw new FreshPublicationDeferredError(input.confluenceId, 'unbound_create');
       }
       continue;

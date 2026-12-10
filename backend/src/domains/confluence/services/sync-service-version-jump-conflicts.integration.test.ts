@@ -1085,8 +1085,8 @@ describe.skipIf(!canRun)('#1772 version-jump sync honours the local-edit conflic
         );
         return waiting.rows[0]!.n;
       }, { timeout: 10_000 }).toBe(1);
-      // The decided row has the id again before the upsert reads it FOR UPDATE:
-      // same row, same counters, but its lifecycle lock is not held.
+      // Out-of-protocol SQL (an online installer waits on the binding pin)
+      // gives the decided row the key again. It is not the planned PK.
       await query(`UPDATE pages SET confluence_id = 'vj-flip-other' WHERE id = $1`, [otherId]);
       await query(`UPDATE pages SET confluence_id = 'vj-flip' WHERE id = $1`, [id]);
       await holder.query('ROLLBACK');
@@ -1098,13 +1098,15 @@ describe.skipIf(!canRun)('#1772 version-jump sync honours the local-edit conflic
       expect(await snapshots(id)).toEqual([]);
       expect(await syncAudits(id)).toEqual([]);
       expect(counts).toEqual({ pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 });
-      // As on every other skip exit, the AI policy this walk observed is published.
+      // Not even a policy tighten may target a replacement without its
+      // lifecycle. The exact-row lookup never locks this row.
       expect((await query<{ ai_policy: string }>('SELECT ai_policy FROM pages WHERE id = $1', [id])).rows[0]!.ai_policy)
-        .toBe('none');
+        .toBe('all');
 
       // The next walk holds the row's lock and publishes.
       const next = await runSync(page, RUN_2);
       expect(await row(id)).toMatchObject({ version: 7, remote_version: 7 });
+      expect((await query('SELECT ai_policy FROM pages WHERE id=$1', [id])).rows[0]!.ai_policy).toBe('none');
       expect(await collabDocStored(id)).toBe(false);
       expect(next.pagesUpdated).toBe(1);
     } finally {

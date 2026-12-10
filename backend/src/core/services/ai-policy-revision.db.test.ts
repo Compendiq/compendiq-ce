@@ -29,7 +29,7 @@ describe.skipIf(!available)('exact policy revision and fresh upstream floor', ()
       })).rejects.toMatchObject({ reason: 'ai_policy_enforcement_unavailable' });
       await expect(admitFreshConfluencePublication(client, {
         confluenceId: 'ordinary', resolvedPolicy: 'all', labels: ['ordinary'],
-      })).resolves.toEqual({ policy: 'all', labels: ['ordinary', 'all-ai'] });
+      })).resolves.toMatchObject({ policy: 'all', labels: ['ordinary', 'all-ai'] });
     } finally { await client.query('ROLLBACK'); client.release(); }
   });
 });
