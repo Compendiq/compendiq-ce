@@ -1251,7 +1251,7 @@ type BindingRequest = Pick<ConfluenceBinding, 'kind' | 'confluenceId'>;
 
 /** Pin before discovery: an uncommitted installer must not look like a free key.
  * The later statement's READ COMMITTED snapshot sees the winner of this wait. */
-async function pinConfluenceBinding(client: PoolClient, confluenceId: string): Promise<void> {
+export async function pinConfluenceBinding(client: PoolClient, confluenceId: string): Promise<void> {
   await lockPageLifecycle(client, []);
   await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2::text))', [CONFLUENCE_BINDING_LOCK_KEY, confluenceId]);
 }

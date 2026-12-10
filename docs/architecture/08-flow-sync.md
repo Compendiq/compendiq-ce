@@ -98,8 +98,11 @@ sequenceDiagram
         CL->>CF: GET /rest/api/content?spaceKey=… (ids only, no expand)
         CF-->>CL: authoritative live id set
         CL-->>S: liveIds
-        S->>DB: UPDATE pages SET deleted_at = NULL<br/>WHERE source='confluence' AND deleted_at older than grace window AND id ∈ liveIds
-        Note over S,DB: revival cross-check (#35;766) — a trash-restored page is live again<br/>but never re-upserted by incremental sync (no new version)#59;<br/>grace window protects in-flight delete intents
+        S->>DB: Select expired Confluence tombstones in this space that are in liveIds
+        loop per listed tombstone
+            S->>DB: Pin raw ID, admit exact page, recheck binding and grace under lock
+            S->>DB: Restore with pending AI policy as sync user, or leave hidden
+        end
         S->>DB: SELECT confluence_id FROM pages<br/>WHERE space_key=… AND source='confluence' AND deleted_at IS NULL
         loop per candidate (local row absent from liveIds)
             S->>CL: getPage(confluenceId) — confirm gone
@@ -604,12 +607,25 @@ surface within a normal sync cycle rather than lingering until a rare full run.
   trash is revived locally by the reconciliation revival cross-check (below).
 - **Revival cross-check (#766 review).** Restoring a page from the Confluence trash
   creates **no new version** (`lastmodified` is unchanged), so the incremental
-  sync's `lastmodified >=` CQL window never re-upserts it — the upsert path
-  (`deleted_at = NULL` on `ON CONFLICT … DO UPDATE`) revives a row only when the
-  page is *also modified upstream* or a full sync (≥24h-stale `last_synced`) runs.
-  `detectDeletedPages` therefore cross-checks the already-fetched live id listing
-  against locally soft-deleted rows for the space and clears `deleted_at` for
-  matches, so a trash-restore converges within one reconciliation cycle.
+  sync's `lastmodified >=` CQL window can miss it. After a successful live-ID
+  listing, `detectDeletedPages` selects only expired Confluence tombstones for
+  that space. Each restoration pins the opaque ID and locks and revalidates
+  the original page and binding generation in a separate READ COMMITTED
+  page-write transaction. With no active policy observations it only clears
+  `deleted_at`. Otherwise the sync user must be able to publish the required
+  policy: restoration, policy, derived-state purge and evidence commit
+  together. A refused candidate stays hidden; other candidates still run.
+  A later eligible listing can restore it without a modified page or a GET.
+  If already strict enough, the row can be restored while activation is
+  closed, but its observation is not consumed.
+  Scheduled unchanged and version-jump decisions also use READ COMMITTED.
+  A restrictive preflight pins the same key before reading journals or
+  recording an observation. A closed refusal on the same live binding does
+  not reopen a consumed observation; loss of the original binding records
+  only the labels in this successful GET. A refused content revival undoes
+  its content, history and collaborative changes before retaining that
+  observation. The affected walk neither advances its cursor nor emits
+  `sync.completed`, even if reconciliation later restores the row safely.
   **Grace window**: the delete routes record their delete *intent* as a soft-delete
   *before* calling Confluence — until that upstream DELETE lands, the page is still
   in the live listing, and a concurrent reconciliation would otherwise resurrect a

@@ -810,7 +810,7 @@ describe.skipIf(!canRun)('committed trash tombstone (#1444)', () => {
       const address = upstream.address();
       if (!address || typeof address === 'string') throw new Error('Confluence HTTP fixture did not bind TCP');
       const client = new ConfluenceClient(`http://127.0.0.1:${address.port}`, 'disposable-pat');
-      await __internal.detectDeletedPages(client, spaceKey, {
+      await __internal.detectDeletedPages(client, userId, spaceKey, {
         pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0,
       });
       const closed = await closedP;

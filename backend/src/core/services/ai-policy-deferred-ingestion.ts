@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { getPool } from '../db/postgres.js';
-import { PageWriteError, withPageWriteTransaction } from './page-write-admission.js';
+import { PageWriteError, pinConfluenceBinding, withPageWriteTransaction } from './page-write-admission.js';
 import { applyAiPolicyOnClient, aiPolicyRefusalFromResult, isAiPolicyEnforcementAvailable,
   lockAiPolicyForPages, stricterPolicy, type AiPolicy } from './ai-policy-service.js';
 import { admitAutomaticIngestionPolicy, FreshPublicationDeferredError } from './ai-policy-ingestion.js';
@@ -41,6 +41,21 @@ export async function recordDeferredIngestionOnClient(
   );
 }
 
+/** A walk must stop before reconciliation or cursor publication if it cannot
+ * confirm the observation that was to protect a withheld article. */
+export class ConfluenceObservationUnconfirmedError extends Error {
+  constructor() { super('Could not confirm the deferred Confluence observation'); }
+}
+
+async function pendingIngestionPolicy(client: PoolClient, observation: IngestionObservation): Promise<AiPolicy> {
+  const pending = await client.query<{ policy: AiPolicy }>(
+    `SELECT policy FROM ai_policy_deferred_ingestion
+     WHERE source=$1 AND source_scope=$2 AND source_id=$3 AND applied_at IS NULL`,
+    [observation.source, observation.sourceScope, ingestionSourceId(observation.source, observation.sourceId)],
+  );
+  return pending.rows.reduce((p, row) => stricterPolicy(p, row.policy), observation.policy);
+}
+
 /** Run the admission decision and its deferred observation in ONE transaction.
  * A refusal is thrown only AFTER the observation commits. Never wrap this in a
  * transaction that rolls the observation back along with the refused snapshot.
@@ -54,27 +69,36 @@ export async function observeIngestionAdmission<T>(
   const client = await getPool().connect();
   let deferred: FreshPublicationDeferredError | undefined;
   let result: T;
+  let discard = false;
   try {
-    await client.query('BEGIN');
-    const pending = await client.query<{ policy: AiPolicy }>(
-      `SELECT policy FROM ai_policy_deferred_ingestion
-       WHERE source=$1 AND source_scope=$2 AND source_id=$3 AND applied_at IS NULL`,
-      [observation.source, observation.sourceScope, ingestionSourceId(observation.source, observation.sourceId)],
-    );
-    const policy = pending.rows.reduce((p, row) => stricterPolicy(p, row.policy), observation.policy);
+    await client.query(observation.source === 'confluence' ? 'BEGIN ISOLATION LEVEL READ COMMITTED' : 'BEGIN');
+    let policy = await pendingIngestionPolicy(client, observation);
+    if (observation.source === 'confluence' && policy !== 'all') {
+      // The first fold is only a lock hint. Reconciliation may have consumed
+      // its inputs while we waited. Never take this pin after a journal lock.
+      await pinConfluenceBinding(client, observation.sourceId);
+      policy = await pendingIngestionPolicy(client, observation);
+    }
     try {
       result = await decide(client, policy);
     } catch (err) {
-      if (!(err instanceof FreshPublicationDeferredError)
-        || err.reason !== 'ai_policy_enforcement_unavailable' || policy === 'all') throw err;
-      await recordDeferredIngestionOnClient(client, { ...observation, policy }, 'rollout');
-      deferred = err;
+      if (!(err instanceof FreshPublicationDeferredError) || policy === 'all') throw err;
+      if (observation.source === 'confluence' && err.reason === 'binding_lost') {
+        deferred = err;
+        // Existing scheduled observations carry only this GET's label policy.
+        // An older pending aggregate is not evidence from the lost binding.
+        if (observation.policy !== 'all') await recordDeferredIngestionOnClient(client, observation, 'binding_lost');
+      } else if (err.reason === 'ai_policy_enforcement_unavailable') {
+        deferred = err;
+        await recordDeferredIngestionOnClient(client, { ...observation, policy }, 'rollout');
+      } else throw err;
     }
     await client.query('COMMIT');
   } catch (err) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => { discard = true; });
+    if (deferred && observation.source === 'confluence') throw new ConfluenceObservationUnconfirmedError();
     throw err;
-  } finally { client.release(); }
+  } finally { client.release(discard); }
   if (deferred) throw deferred;
   return result!;
 }
