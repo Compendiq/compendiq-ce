@@ -930,11 +930,19 @@ async function syncPage(
         if (!(err instanceof FreshPublicationDeferredError) || err.reason !== 'ai_policy_enforcement_unavailable') throw err;
         // Only a closed refusal needs proof of the pre-GET binding. The
         // restrictive fold pinned this key before any journal or lifecycle.
-        await lockPageLifecycle(preflight, [observed.id]);
-        const { rows: [binding] } = await preflight.query<{ ai_policy: AiPolicy; deleted_at: Date | null }>(
-          `SELECT ai_policy, deleted_at FROM pages WHERE id=$1 AND source='confluence' AND confluence_id=$2
-             AND confluence_binding_generation=$3::bigint FOR SHARE`,
-          [observed.id, page.id, observed.confluence_binding_generation]);
+        type Binding = { ai_policy: AiPolicy; deleted_at: Date | null };
+        let binding: Binding | undefined;
+        try {
+          await lockPageLifecycle(preflight, [observed.id]);
+          const locked = await preflight.query<Binding>(
+            `SELECT ai_policy, deleted_at FROM pages WHERE id=$1 AND source='confluence' AND confluence_id=$2
+               AND confluence_binding_generation=$3::bigint FOR SHARE`,
+            [observed.id, page.id, observed.confluence_binding_generation]);
+          binding = locked.rows[0];
+        } catch {
+          // A failed read is not a missing tuple. Neither recorder is justified.
+          throw new ConfluenceObservationUnconfirmedError();
+        }
         if (!binding || binding.deleted_at !== null) throw new FreshPublicationDeferredError(page.id, 'binding_lost');
         admitAutomaticIngestionPolicy({ identity: page.id, currentPolicy: binding.ai_policy, candidate: pendingPolicy });
       }

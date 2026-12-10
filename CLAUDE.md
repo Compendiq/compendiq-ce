@@ -163,6 +163,9 @@ Local publication must not repeat a remote create.
 A scheduled walk that finally refuses a restrictive label on the same live
 binding during closed rollout commits ordinary deferred evidence, not the
 refused content. Only binding loss may reopen a consumed observation.
+If restrictive preflight cannot complete the provider-pin or closed-refusal
+binding recheck, stop the walk before listing reconciliation; a failed read
+is not evidence of binding loss.
 
 Embedding progress streams do not own the global dirty scan (#2020): once
 started, or once Retry has reset failed rows, finish it even if the observer

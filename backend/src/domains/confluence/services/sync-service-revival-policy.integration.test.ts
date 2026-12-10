@@ -3,10 +3,10 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createClient } from 'redis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getPool, query } from '../../../core/db/postgres.js';
-import { CONFLUENCE_BINDING_LOCK_KEY } from '../../../core/db/advisory-locks.js';
+import { closePool, getPool, query } from '../../../core/db/postgres.js';
+import { CONFLUENCE_BINDING_LOCK_KEY, PAGE_LIFECYCLE_LOCK_KEY } from '../../../core/db/advisory-locks.js';
 import { setAiPolicyEnforcementForTest } from '../../../core/services/ai-policy-activation.js';
-import { reconcileDeferredIngestionPolicy } from '../../../core/services/ai-policy-deferred-ingestion.js';
+import { ConfluenceObservationUnconfirmedError, reconcileDeferredIngestionPolicy } from '../../../core/services/ai-policy-deferred-ingestion.js';
 import { updatePageAiPolicies } from '../../../core/services/ai-policy-service.js';
 import { cancelPageWriteIntentBeforeEffect, reservePageWriteIntent } from '../../../core/services/page-write-admission.js';
 import { setRedisClient } from '../../../core/services/redis-cache.js';
@@ -89,6 +89,14 @@ async function whileBlocked(keySql: string, params: unknown[], check: (release: 
   } finally { gate.release(); }
 }
 
+/** Recreate just this worker's pool; never change a role or database default. */
+async function withPoolSetting(name: 'PG_STATEMENT_TIMEOUT' | 'PG_POOL_MAX', value: string, run: () => Promise<void>) {
+  await closePool();
+  vi.stubEnv(name, value);
+  try { await run(); }
+  finally { await closePool(); vi.unstubAllEnvs(); }
+}
+
 describe.skipIf(!available)('Confluence observation and restoration on real space walks', () => {
   beforeAll(async () => {
     await setupTestDb();
@@ -124,6 +132,61 @@ describe.skipIf(!available)('Confluence observation and restoration on real spac
     expect(await userCanAccessPage(reader, id)).toBe(true);
   });
   afterEach(async () => { _resetWebhookEmitHookForTests(); await setAiPolicyEnforcementForTest(false); });
+
+  it.each(['provider pin', 'page lifecycle', 'exact tuple'] as const)(
+    'a statement timeout at the restrictive preflight %s stops the walk without choosing a recorder', async lock => {
+      label('no-ai'); await setAiPolicyEnforcementForTest(false);
+      const before = await current(), start = await cursor();
+      await withPoolSetting('PG_STATEMENT_TIMEOUT', '750', async () => {
+        const holder = await getPool().connect();
+        let work: Promise<void> | undefined;
+        try {
+          expect((await holder.query('SHOW statement_timeout')).rows).toEqual([{ statement_timeout: '750ms' }]);
+          await holder.query('BEGIN');
+          if (lock === 'provider pin') {
+            await holder.query('SELECT pg_advisory_xact_lock($1,hashtext($2))', [CONFLUENCE_BINDING_LOCK_KEY, RAW]);
+          } else if (lock === 'page lifecycle') {
+            await holder.query('SELECT pg_advisory_xact_lock($1,$2)', [PAGE_LIFECYCLE_LOCK_KEY, id]);
+          } else {
+            await holder.query('SELECT id FROM pages WHERE id=$1 FOR UPDATE', [id]);
+          }
+          work = walk(reader);
+          await waitWhilePending(work, `preflight blocked on ${lock}`, async () =>
+            (await holder.query(`SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`)).rowCount !== 0);
+          await expect(work).rejects.toBeInstanceOf(ConfluenceObservationUnconfirmedError);
+        } finally {
+          await holder.query('ROLLBACK'); holder.release();
+          await work?.catch(() => undefined);
+        }
+      });
+      expect(paths).toEqual([search, article]); expect(completed).not.toHaveBeenCalled();
+      expect(await cursor()).toEqual(start); expect(await current()).toEqual(before);
+      expect(await observations()).toEqual([]);
+    });
+
+  it('does not use the first restrictive fold when the read under the provider pin fails', async () => {
+    label('no-ai'); await setAiPolicyEnforcementForTest(false);
+    await expect(visit(reader)).rejects.toMatchObject({ reason: 'ai_policy_enforcement_unavailable' });
+    const debt = await observations(), start = await cursor(), before = await current();
+    label(); page.version.number++; // only the committed pending row makes the first fold restrictive
+    await withPoolSetting('PG_POOL_MAX', '1', async () => {
+      // Shadow the read only on the walker's session. The first SELECT sees
+      // the real pending policy. Under the pin, the next one divides by zero;
+      // its sequence increment survives rollback and witnesses that branch.
+      await query(`CREATE TEMP SEQUENCE refold_fault;
+        CREATE TEMP VIEW ai_policy_deferred_ingestion AS
+          SELECT source, source_scope, source_id, applied_at,
+            CASE WHEN EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND granted
+              AND locktype='advisory' AND classid=${CONFLUENCE_BINDING_LOCK_KEY} AND objsubid=2)
+            THEN (1 / (nextval('pg_temp.refold_fault') - 1))::text ELSE policy END AS policy
+          FROM public.ai_policy_deferred_ingestion`);
+      await expect(walk(reader)).rejects.toBeInstanceOf(ConfluenceObservationUnconfirmedError);
+      expect((await query('SELECT is_called FROM pg_temp.refold_fault')).rows).toEqual([{ is_called: true }]);
+    });
+    expect(paths).toEqual([search, article]); expect(completed).not.toHaveBeenCalled();
+    expect(await cursor()).toEqual(start); expect(await current()).toEqual(before);
+    expect(await observations()).toEqual(debt);
+  });
 
   it.each(['unchanged', 'unchanged overwrite', 'jump overwrite', 'runtime refusal'] as const)(
     '%s: keeps the tombstone and converges at none on an authorized listing without fetching the article', async branch => {

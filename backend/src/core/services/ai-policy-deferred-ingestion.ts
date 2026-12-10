@@ -76,8 +76,14 @@ export async function observeIngestionAdmission<T>(
     if (observation.source === 'confluence' && policy !== 'all') {
       // The first fold is only a lock hint. Reconciliation may have consumed
       // its inputs while we waited. Never take this pin after a journal lock.
-      await pinConfluenceBinding(client, observation.sourceId);
-      policy = await pendingIngestionPolicy(client, observation);
+      try {
+        await pinConfluenceBinding(client, observation.sourceId);
+        policy = await pendingIngestionPolicy(client, observation);
+      } catch {
+        // A restrictive hint is neither a confirmed observation nor proof
+        // that the key is now clear. Do not record from the pre-lock fold.
+        throw new ConfluenceObservationUnconfirmedError();
+      }
     }
     try {
       result = await decide(client, policy);

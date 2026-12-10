@@ -1500,6 +1500,10 @@ runs on the INSERT transaction of every fresh Confluence row:
   even when preflight passed before an administrator relaxed the policy.
   No refused content is published. A consumed observation at the same
   revision and policy stays consumed; it cannot undo that relaxation.
+  If restrictive preflight cannot pin the provider ID, reread pending policy
+  under that pin, or lock and read the binding to classify a closed refusal,
+  the walk stops before listing reconciliation or cursor publication. It
+  records nothing from an unconfirmed decision.
 - If the exact binding disappears after a successful provider read, this
   walk also holds its cursor and emits no completion webhook. A fresh
   restrictive label is committed as a pending source observation even if
