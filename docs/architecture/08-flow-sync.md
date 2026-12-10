@@ -98,8 +98,11 @@ sequenceDiagram
         CL->>CF: GET /rest/api/content?spaceKey=… (ids only, no expand)
         CF-->>CL: authoritative live id set
         CL-->>S: liveIds
-        S->>DB: UPDATE pages SET deleted_at = NULL<br/>WHERE source='confluence' AND deleted_at older than grace window AND id ∈ liveIds
-        Note over S,DB: revival cross-check (#35;766) — a trash-restored page is live again<br/>but never re-upserted by incremental sync (no new version)#59;<br/>grace window protects in-flight delete intents
+        S->>DB: Select expired Confluence tombstones in this space that are in liveIds
+        loop per listed tombstone
+            S->>DB: Pin raw ID, admit exact page, recheck binding and grace under lock
+            S->>DB: Restore with pending AI policy as sync user, or leave hidden
+        end
         S->>DB: SELECT confluence_id FROM pages<br/>WHERE space_key=… AND source='confluence' AND deleted_at IS NULL
         loop per candidate (local row absent from liveIds)
             S->>CL: getPage(confluenceId) — confirm gone
@@ -604,12 +607,28 @@ surface within a normal sync cycle rather than lingering until a rare full run.
   trash is revived locally by the reconciliation revival cross-check (below).
 - **Revival cross-check (#766 review).** Restoring a page from the Confluence trash
   creates **no new version** (`lastmodified` is unchanged), so the incremental
-  sync's `lastmodified >=` CQL window never re-upserts it — the upsert path
-  (`deleted_at = NULL` on `ON CONFLICT … DO UPDATE`) revives a row only when the
-  page is *also modified upstream* or a full sync (≥24h-stale `last_synced`) runs.
-  `detectDeletedPages` therefore cross-checks the already-fetched live id listing
-  against locally soft-deleted rows for the space and clears `deleted_at` for
-  matches, so a trash-restore converges within one reconciliation cycle.
+  sync's `lastmodified >=` CQL window can miss it. After a successful live-ID
+  listing, `detectDeletedPages` selects only expired Confluence tombstones for
+  that space. Each restoration pins the opaque ID and locks and revalidates
+  the original page and binding generation in a separate READ COMMITTED
+  page-write transaction. With no active policy observations it only clears
+  `deleted_at`. Otherwise the sync user must be able to publish the required
+  policy: restoration, policy, derived-state purge and evidence commit
+  together. A refused candidate stays hidden; other candidates still run.
+  A later eligible listing can restore it without a modified page or a GET.
+  If already strict enough, the row can be restored while activation is
+  closed, but its observation is not consumed.
+  Scheduled unchanged and version-jump decisions also use READ COMMITTED.
+  A restrictive preflight pins the same key before reading journals or
+  recording an observation. A closed refusal on the same live binding does
+  not reopen a consumed observation; loss of the original binding records
+  only the labels in this successful GET. If either policy-setter check denies
+  a tightening during content revival, the transaction undoes content, history
+  and collaborative changes before retaining that observation. A denial during
+  listing leaves that candidate hidden without blocking the others. Neither
+  path borrows the observer's credentials. The walk that deferred the content
+  neither advances its cursor nor emits `sync.completed`, even if reconciliation
+  later restores the row safely.
   **Grace window**: the delete routes record their delete *intent* as a soft-delete
   *before* calling Confluence — until that upstream DELETE lands, the page is still
   in the live listing, and a concurrent reconciliation would otherwise resurrect a
@@ -1440,6 +1459,16 @@ runs on the INSERT transaction of every fresh Confluence row:
   `observedConfluenceId` that is a JSON number `880001` or JSON `null` does
   not match the string command id `'880001'` (strict TS inequality), and
   `version` must be a JSON number numerically equal to `expectedVersion`.
+  Foreground completion also compares the locked receipt with the actual
+  returned ID/version and the title and storage it will publish. A compact
+  success need not echo storage; a contradictory supplied fingerprint keeps
+  the intent pending without a local publication, label debt or second POST.
+  For a fresh journal-backed walk, the provider-key pin precedes discovery
+  of parent lock hints. The walker takes the child's and all hinted parents'
+  lifecycle locks in numeric order, then locks those parent tuples FOR SHARE
+  without waiting. Only then does it read the ordered journal cohort and
+  validate revisions and creator authority. A blocked tuple or an uncovered
+  parent defers the walk; neither a hint nor a lock grants permission.
 - **Unbound intents** (dispatched, no terminal result, a NULL
   `remote_terminal_result`, or a receipt that fails the validation above)
   are a GLOBAL fence: a fresh import whose resolved policy is WEAKER than
@@ -1469,6 +1498,26 @@ runs on the INSERT transaction of every fresh Confluence row:
   principal cannot advance it either; the run does not emit `sync.completed`.
   The next walk re-attempts the row; once the operator settles or recovery
   binds the intent, the import proceeds with the bound statement.
+- If closed rollout refuses a restriction on the same live binding, the
+  walker commits an ordinary deferred observation before reporting deferral,
+  even when preflight passed before an administrator relaxed the policy.
+  No refused content is published. A consumed observation at the same
+  revision and policy stays consumed; it cannot undo that relaxation.
+  If restrictive preflight cannot pin the provider ID, reread pending policy
+  under that pin, or verify the binding on a closed refusal, the walk stops.
+  The same applies after admission: an indeterminate provider pin at either
+  conflict decision, final child/parent binding plan, or observation savepoint
+  stops the walk before listing, cursor advance or `sync.completed`. No
+  evidence is inferred and the GET is not repeated. A known busy creator parent
+  still defers; ordinary page and attachment failures retain per-page isolation.
+- If the exact binding disappears after a successful provider read, this
+  walk also holds its cursor and emits no completion webhook. A fresh
+  restrictive label is committed as a pending source observation even if
+  the same tuple was previously consumed. Content-only loss records no
+  policy. A later authorized visit enforces the pending restriction even if
+  the label is gone. This is not a global space hold: without an unbound
+  publication a different principal's empty walk can advance the shared
+  cursor. Rediscovery of an unchanged page on the next walk is not guaranteed.
 
 **Availability cost, by design:** a lost OR invalid acknowledgment holds
 every weaker fresh import across all spaces until the pending intent is

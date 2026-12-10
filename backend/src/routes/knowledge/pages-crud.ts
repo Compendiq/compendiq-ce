@@ -2489,12 +2489,13 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       ),
     );
     const publishedStorage = page.body?.storage?.value ?? storageBody;
-    if (
-      (createHash('sha256').update(page.title).digest('hex') !==
-        createHash('sha256').update(body.title).digest('hex') ||
-        createHash('sha256').update(publishedStorage).digest('hex') !==
-          createHash('sha256').update(storageBody).digest('hex'))
-    ) {
+    const createPublication = {
+      confluenceId: page.id, version: page.version.number,
+      titleSha256: createHash('sha256').update(page.title).digest('hex'),
+      storageSha256: createHash('sha256').update(publishedStorage).digest('hex'),
+    };
+    if (createPublication.titleSha256 !== createHash('sha256').update(body.title).digest('hex')
+      || createPublication.storageSha256 !== createHash('sha256').update(storageBody).digest('hex')) {
       throw new PageWriteError(
         409,
         'intent_terminal_evidence_mismatch',
@@ -2520,7 +2521,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
     const labelWrites: PolicyLabelWrite[] = [];
     await completePageWriteIntent(
       admittedCreateIntent,
-      async (writeClient) => {
+      async (writeClient, binding) => {
         const actor = await writeClient.query<{ active: boolean }>(
           'SELECT deactivated_at IS NULL AS active FROM users WHERE id = $1',
           [userId],
@@ -2542,14 +2543,14 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
             throw new PageWriteError(403, 'space_access_changed', 'Access to the space changed before local publication');
           }
         }
-        const published = await publishCreatedConfluencePage(writeClient, publication);
+        const published = await publishCreatedConfluencePage(writeClient, publication, binding);
         const labelWrite = await reservePolicyLabelSynchronization(writeClient, userId, published.id);
         if (labelWrite) labelWrites.push(labelWrite);
         await enqueuePageWriteInvalidation(writeClient, admittedCreateIntent.id);
         return published;
       },
       // `publishCreatedConfluencePage` applies the admitted initial policy (#2153).
-      { mayPurgeDerivedAiState: true },
+      { mayPurgeDerivedAiState: true, createPublication },
     );
     // The publication has COMMITTED (a thrown publication never reaches
     // here), so a sync-first tighten is now a durable transition.

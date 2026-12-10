@@ -780,6 +780,22 @@ describe.skipIf(!canRun)('#1772 version-jump sync honours the local-edit conflic
     expect(await row(id)).toMatchObject({ version: 6, remote_version: 6 });
   });
 
+  it('listing restoration cannot unhide a frozen tombstone even without policy debt', async () => {
+    const raw = 'frozen-tombstone';
+    const id = await seedSyncedV5(raw);
+    await query("UPDATE pages SET deleted_at=NOW()-interval '1 day' WHERE id=$1", [id]);
+    await linkBaseline(id, await seedHistory(id, 5, 'Runbook', '<p>A v5</p>', 'A v5'));
+    await query(
+      `UPDATE pages p SET baseline_id=b.id, frozen_version=p.version, frozen_at=NOW(), frozen_by_name='Test',
+         freeze_reason='Fixture', freeze_provenance='authenticated_approval', freeze_reported_signatories='[]'
+       FROM page_baselines b WHERE p.id=$1 AND b.page_id=p.id`, [id]);
+    const before = await pageBytes(id);
+    upstreamPages.set(raw, upstreamPage(raw));
+    await __internal.detectDeletedPages(client, actorId, SPACE, { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 });
+    expect(requestedPaths).toEqual(['/rest/api/content']);
+    expect(await pageBytes(id)).toBe(before);
+  });
+
   it('defers a frozen advance, heals an observation at or below local, and retries the advance after thaw', async () => {
     const id = await seedSyncedV5('vj-frozen');
     const snapshotId = await seedHistory(id, 5, 'Runbook', '<p>A v5</p>', 'A v5');
@@ -1085,26 +1101,30 @@ describe.skipIf(!canRun)('#1772 version-jump sync honours the local-edit conflic
         );
         return waiting.rows[0]!.n;
       }, { timeout: 10_000 }).toBe(1);
-      // The decided row has the id again before the upsert reads it FOR UPDATE:
-      // same row, same counters, but its lifecycle lock is not held.
+      // Out-of-protocol SQL (an online installer waits on the binding pin)
+      // gives the decided row the key again. It is not the planned PK.
       await query(`UPDATE pages SET confluence_id = 'vj-flip-other' WHERE id = $1`, [otherId]);
       await query(`UPDATE pages SET confluence_id = 'vj-flip' WHERE id = $1`, [id]);
       await holder.query('ROLLBACK');
-      const counts = await syncing;
+      await expect(syncing).rejects.toMatchObject({ reason: 'binding_lost' });
 
       expect(await row(id)).toMatchObject({ body_html: '<p>A v5</p>', version: 5, remote_version: 5 });
       expect(await row(otherId)).toMatchObject({ body_html: '<p>A v5</p>', version: 5, remote_version: 5 });
       expect(await collabDocStored(id)).toBe(true);
       expect(await snapshots(id)).toEqual([]);
       expect(await syncAudits(id)).toEqual([]);
-      expect(counts).toEqual({ pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 });
-      // As on every other skip exit, the AI policy this walk observed is published.
+      expect((await query('SELECT policy, applied_at FROM ai_policy_deferred_ingestion WHERE source_id=$1', [page.id])).rows)
+        .toEqual([{ policy: 'none', applied_at: null }]);
+      // Not even a policy tighten may target a replacement without its
+      // lifecycle. The exact-row lookup never locks this row.
       expect((await query<{ ai_policy: string }>('SELECT ai_policy FROM pages WHERE id = $1', [id])).rows[0]!.ai_policy)
-        .toBe('none');
+        .toBe('all');
 
       // The next walk holds the row's lock and publishes.
+      page.metadata!.labels!.results = [];
       const next = await runSync(page, RUN_2);
       expect(await row(id)).toMatchObject({ version: 7, remote_version: 7 });
+      expect((await query('SELECT ai_policy FROM pages WHERE id=$1', [id])).rows[0]!.ai_policy).toBe('none');
       expect(await collabDocStored(id)).toBe(false);
       expect(next.pagesUpdated).toBe(1);
     } finally {

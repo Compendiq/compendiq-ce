@@ -826,6 +826,12 @@ selected-ID locks protect dynamic overlaps. Re-import preserves bodies unless
 overwrite is requested; never automatically delete older row articles or local
 edits to remove duplicates.
 
+A new Notion page can import under either restrictive creation default (#2181).
+`none` blocks derived AI work; `local_only` leaves the page eligible for local
+providers. Use the placeholder's revisions **after** publishing its policy in
+the creation transaction. Keep those revisions through media download and body
+publication so an intervening edit is never overwritten or cleaned up.
+
 **Notion import is not request-scoped.** `POST /api/notion/import` returns 202
 and runs `runNotionImport` off the request. `GET /api/notion/import/status` is
 the result. A Knowledge Base with nested pages outruns nginx

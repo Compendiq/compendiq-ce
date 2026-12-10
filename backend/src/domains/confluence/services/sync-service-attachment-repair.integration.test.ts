@@ -123,7 +123,7 @@ describe.skipIf(!dbAvailable)('sync-service missing-attachment repair (#1799)', 
 
     // Revival cross-check: trashed-1 is live upstream again → soft-delete cleared.
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
-    await detectDeletedPages(client as never, spaceKey, counts);
+    await detectDeletedPages(client as never, 'user-1', spaceKey, counts);
     const restored = await query<{ deleted_at: Date | null }>(
       `SELECT deleted_at FROM pages WHERE confluence_id = 'trashed-1'`,
     );

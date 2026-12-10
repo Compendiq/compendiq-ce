@@ -1,5 +1,5 @@
 import type { PoolClient } from 'pg';
-import { observeIngestionAdmission, publishIngestionPolicyOnClient } from '../../../core/services/ai-policy-deferred-ingestion.js';
+import { ConfluenceObservationUnconfirmedError, observeIngestionAdmission, pendingIngestionPolicy, publishIngestionPolicyOnClient, recordDeferredIngestionOnClient } from '../../../core/services/ai-policy-deferred-ingestion.js';
 import { randomUUID } from 'node:crypto';
 import { materializeDrawioPreviews } from '../../../core/services/drawio-previews.js';
 import { query, getPool } from '../../../core/db/postgres.js';
@@ -48,6 +48,9 @@ import {
   PageWriteError,
   lockPageWriterRuntime,
   lockPageLifecycle,
+  discoverPinnedConfluenceChild,
+  pinConfluenceBinding,
+  withPageWriteTransaction,
   lockPageWrites,
 } from '../../../core/services/page-write-admission.js';
 import { PAGE_HIERARCHY_LOCK_ID } from '../../../core/db/advisory-locks.js';
@@ -59,7 +62,7 @@ import {
   resolveIngestionAiPolicy,
   admitAutomaticIngestionPolicy,
 } from '../../../core/services/ai-policy-ingestion.js';
-import { lockAiPolicyForPages, applyCanonicalAiPolicyLabel, policyFromLabels, purgeDerivedAiState, type AiPolicy } from '../../../core/services/ai-policy-service.js';
+import { AiPolicyDeniedError, AiPolicyRefusalError, lockAiPolicyForPages, applyCanonicalAiPolicyLabel, policyFromLabels, purgeDerivedAiState, type AiPolicy } from '../../../core/services/ai-policy-service.js';
 import { lockDerivedAiPurgeGuard } from '../../../core/services/ai-policy-purge-guard.js';
 import { isAiPolicyRuntimeGuardError } from '../../../core/services/ai-policy-runtime-guard.js';
 
@@ -542,12 +545,7 @@ interface SyncSpaceCounts {
   pagesCreated: number;
   pagesUpdated: number;
   pagesDeleted: number;
-  /**
-   * #281 first-publication fence: fresh imports withheld because a
-   * dispatched outbound creation has no durably bound identity yet. A
-   * deferral is not a success: the space cursor does not advance and no
-   * `sync.completed` is emitted for the run.
-   */
+  /** Any withheld publication holds this walk's cursor and completion webhook. */
   pagesDeferred?: number;
 }
 
@@ -621,22 +619,19 @@ async function syncSpace(
     // needs no special handling here — `detectDeletedPages` below fetches an
     // authoritative id list and soft-deletes confirmed-gone pages.
     //
-    // Only a genuinely connection-fatal error aborts: a 401 means the PAT is
-    // revoked/expired, so every subsequent page would fail identically and
-    // grinding through them is pointless — rethrow to fail the run fast.
+    // A revoked PAT (401) or an unconfirmed restrictive observation stops
+    // this walk: the live-ID listing cannot recover the missing policy.
     try {
       await syncPage(client, userId, spaceKey, page, syncRunStartedAt, ancestorCache, counts, syncRunId, changeSet);
     } catch (err) {
-      if (err instanceof ConfluenceError && err.statusCode === 401) {
+      if (err instanceof ConfluenceObservationUnconfirmedError || (err instanceof ConfluenceError && err.statusCode === 401)) {
         throw err;
       }
       if (err instanceof FreshPublicationDeferredError) {
-        // #281: not a failure and not a success — the page is re-walked on
-        // the next cycle once the outbound creation binds its identity.
         counts.pagesDeferred = (counts.pagesDeferred ?? 0) + 1;
         logger.info(
           { userId, spaceKey, pageId: page.id, reason: err.reason },
-          'Fresh Confluence import deferred behind an unbound outbound publication (#281)',
+          'Confluence page publication deferred',
         );
         continue;
       }
@@ -673,7 +668,7 @@ async function syncSpace(
   // genuinely gone before soft-deleting, which makes it safe in shared spaces.
   // It also revives soft-deleted rows that are live upstream again (e.g. restored
   // from the Confluence trash — see the revival cross-check, #766 review).
-  await detectDeletedPages(client, spaceKey, counts);
+  await detectDeletedPages(client, userId, spaceKey, counts);
 
   // Purge pages that have been soft-deleted for more than 30 days, re-confirming
   // each is still gone upstream first (purge is irreversible — #766 review).
@@ -700,7 +695,7 @@ async function syncSpace(
   if ((cursor.rowCount ?? 0) === 0) {
     logger.warn(
       { userId, spaceKey, pagesDeferred: deferred, pagesCreated: counts.pagesCreated },
-      'Space sync did not complete: an outbound Confluence publication is awaiting its identity, cursor held (#281)',
+      'Space sync did not complete: Confluence publication deferred, cursor held',
     );
     return;
   }
@@ -762,6 +757,100 @@ async function softDeleteVanishedPage(
       'Sync skipped upsert of a non-current Confluence page; no live local row to soft-delete (#853)',
     );
   }
+}
+
+/** Withhold content: the transaction is still read-only, or its attempted
+ * tombstone overwrite can be fully undone while retaining the binding locks. */
+const lostBinding = Symbol('lost Confluence binding');
+
+function isClosedRolloutRefusal(err: unknown): boolean {
+  return (err instanceof FreshPublicationDeferredError && err.reason === 'ai_policy_enforcement_unavailable')
+    || (err instanceof AiPolicyRefusalError && err.body.error === 'ai_policy_enforcement_unavailable');
+}
+
+function isRevivalPolicyRefusal(err: unknown): boolean {
+  return isAiPolicyRuntimeGuardError(err)
+    || isClosedRolloutRefusal(err)
+    || err instanceof AiPolicyDeniedError
+    || (err instanceof AiPolicyRefusalError && err.body.error === 'ai_policy_denied')
+    || (err instanceof PageWriteError && err.reason === 'page_not_found');
+}
+
+type ObservationReason = 'rollout' | 'binding_lost';
+
+/** Only guard binding planning and the savepoint that can preserve an
+ * observation. A known deferral (e.g. a busy creator parent) stays deferred;
+ * an indeterminate plan must not fall through to listing-based revival. */
+function confirmPublicationStep<T>(step: Promise<T>, restrictive = true): Promise<T> {
+  if (!restrictive) return step;
+  return step.catch((err: unknown) => {
+    if (err instanceof FreshPublicationDeferredError) throw err;
+    throw new ConfluenceObservationUnconfirmedError();
+  });
+}
+
+/** The scheduled owner already holds the provider pin and the tuple lock.
+ * Keep both across rollback of any queue, history, content or policy writes. */
+async function protectLiveObservation(
+  client: PoolClient, observed: ConflictPolicyInput['observed'],
+  row: Pick<ConflictPolicyRow, 'deleted_at' | 'confluence_binding_generation' | 'ai_policy'>, labels: readonly string[],
+): Promise<ObservationReason | undefined> {
+  if (!observed || row.deleted_at !== null || row.ai_policy === 'none' || policyFromLabels(labels) === 'all') return;
+  await confirmPublicationStep(client.query('SAVEPOINT observed_write'));
+  return row.confluence_binding_generation === observed.confluence_binding_generation ? 'rollout' : 'binding_lost';
+}
+
+async function deferObservedBinding(
+  client: PoolClient, confluenceId: string, version: number, labels: readonly string[], userId: string,
+  reason: ObservationReason, undoWrite = false,
+): Promise<never> {
+  try {
+    if (undoWrite) await client.query('ROLLBACK TO SAVEPOINT observed_write');
+    const observation = { source: 'confluence' as const, sourceScope: 'shared', sourceId: confluenceId,
+      observedRevision: String(version), userId, policy: policyFromLabels(labels) };
+    // Rollout preserves the pending fold, but a lost binding carries only
+    // what this GET actually witnessed. Only the latter can reopen a twin.
+    if (reason === 'rollout') observation.policy = await pendingIngestionPolicy(client, observation);
+    if (observation.policy !== 'all') await recordDeferredIngestionOnClient(client, observation, reason);
+    await client.query('COMMIT');
+  } catch {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw new ConfluenceObservationUnconfirmedError();
+  }
+  throw new FreshPublicationDeferredError(confluenceId, reason === 'rollout' ? 'ai_policy_enforcement_unavailable' : reason);
+}
+
+async function planWalkerPublication(client: PoolClient, confluenceId: string, initiallyFresh: boolean) {
+  const binding = await discoverPinnedConfluenceChild(client, confluenceId);
+  // Unlocked hints, not a grant. Re-read the ordered journal cohort only
+  // after its referenced tuples are stable, in a separate RC statement.
+  const hints = initiallyFresh && !binding.existing
+    ? (await client.query<{ id: number }>(
+      `SELECT DISTINCT unnest(page_ids) AS id FROM page_write_intents
+       WHERE status='pending' AND kind='pages.create.confluence' AND remote_effect_started_at IS NOT NULL
+         AND remote_terminal_result->>'confluenceId'=$1`, [confluenceId],
+    )).rows.map((r) => r.id) : [];
+  await lockPageLifecycle(client, [...hints, binding.childId]);
+  let lockedParentIds: Set<number> | undefined;
+  if (initiallyFresh && !binding.existing) {
+    // Even an empty plan must reject a late journal naming a parent.
+    lockedParentIds = new Set();
+    if (hints.length) {
+      try {
+        const parents = await client.query<{ id: number }>(
+          'SELECT id FROM pages WHERE id=ANY($1::int[]) ORDER BY id FOR SHARE NOWAIT', [hints]);
+        for (const parent of parents.rows) lockedParentIds.add(parent.id);
+      } catch (err) {
+        // Bulk revival/soft-delete can visit tuples without lifecycle locks
+        // or numeric order. Never wait on one while holding another.
+        if (err && typeof err === 'object' && 'code' in err && err.code === '55P03') {
+          throw new FreshPublicationDeferredError(confluenceId, 'creator_parent_changed');
+        }
+        throw err;
+      }
+    }
+  }
+  return { binding, lockedParentIds };
 }
 
 async function syncPage(
@@ -835,27 +924,48 @@ async function syncPage(
 
   // An old Confluence identifier does not transfer ownership of a local article.
   // Refuse before attachment cleanup/download, snapshots, or any inbound write.
-  if (existing.rows[0] && existing.rows[0].source !== 'confluence') return;
-  const observedPolicy = existing.rows[0] ? policyFromLabels(labels)
+  const observed = existing.rows[0];
+  if (observed && observed.source !== 'confluence') return;
+  const observedPolicy = observed ? policyFromLabels(labels)
     : await resolveIngestionAiPolicy({ userId, spaceKey, labels });
   // A deferred restriction survives later upstream removal. This transaction
   // commits only the observation, never the refused article snapshot.
-  await observeIngestionAdmission({
+  const restrictiveObservation = await observeIngestionAdmission({
     source: 'confluence', sourceScope: 'shared', sourceId: page.id,
     observedRevision: String(page.version.number), userId, policy: observedPolicy,
   }, async (preflight, pendingPolicy) => {
-    if (existing.rows[0]) {
-      admitAutomaticIngestionPolicy({ identity: page.id,
-        currentPolicy: existing.rows[0].ai_policy, candidate: pendingPolicy });
+    if (observed) {
+      try {
+        admitAutomaticIngestionPolicy({ identity: page.id, currentPolicy: observed.ai_policy, candidate: pendingPolicy });
+      } catch (err) {
+        if (!(err instanceof FreshPublicationDeferredError) || err.reason !== 'ai_policy_enforcement_unavailable') throw err;
+        // Only a closed refusal needs proof of the pre-GET binding. The
+        // restrictive fold pinned this key before any journal or lifecycle.
+        type Binding = { ai_policy: AiPolicy; deleted_at: Date | null };
+        let binding: Binding | undefined;
+        try {
+          await lockPageLifecycle(preflight, [observed.id]);
+          const locked = await preflight.query<Binding>(
+            `SELECT ai_policy, deleted_at FROM pages WHERE id=$1 AND source='confluence' AND confluence_id=$2
+               AND confluence_binding_generation=$3::bigint FOR SHARE`,
+            [observed.id, page.id, observed.confluence_binding_generation]);
+          binding = locked.rows[0];
+        } catch {
+          // A failed read is not a missing tuple. Neither recorder is justified.
+          throw new ConfluenceObservationUnconfirmedError();
+        }
+        if (!binding || binding.deleted_at !== null) throw new FreshPublicationDeferredError(page.id, 'binding_lost');
+        admitAutomaticIngestionPolicy({ identity: page.id, currentPolicy: binding.ai_policy, candidate: pendingPolicy });
+      }
     } else {
       await admitFreshConfluencePublication(preflight, {
         confluenceId: page.id, resolvedPolicy: pendingPolicy, labels,
         snapshot: { spaceKey, parentId, title: page.title, storage: bodyStorage, version: page.version.number },
       });
     }
+    return pendingPolicy !== 'all';
   });
 
-  const observed = existing.rows[0];
   if (observed && (observed.remote_version ?? observed.version) >= page.version.number) {
     // Page content hasn't changed, but check if all expected attachments are cached.
     // Previous syncs may have failed to download some/all attachments (transient errors).
@@ -914,7 +1024,7 @@ async function syncPage(
       userId, confluenceId: page.id, confluenceVersion: page.version.number,
       title: page.title, bodyStorage, bodyHtml, bodyText, parentId,
       labels, author, lastModified, syncRunId, counts, observed,
-    });
+    }, restrictiveObservation);
 
     // Version-unchanged branch: still re-evaluate restrictions. They can
     // change independently of page content (an admin adds/removes a user
@@ -936,7 +1046,6 @@ async function syncPage(
       userId, title: page.title, confluenceId: page.id, confluenceVersion: page.version.number,
       bodyStorage, bodyHtml, bodyText, labels, syncRunId, observed,
     });
-    if (gate.kind === 'missing') return;
     if (gate.kind === 'held') {
       await syncPageRestrictions(client, page, syncRunStartedAt, ancestorCache, changeSet);
       return;
@@ -969,13 +1078,11 @@ async function syncPage(
   bodyHtml = preview.html;
   bodyText = htmlToText(bodyHtml);
 
-  // Upsert page (shared table, no user_id)
-  // deleted_at = NULL restores pages that were previously soft-deleted
-  // (e.g. page was restored from Confluence trash)
+  // A successful content update restores pages previously soft-deleted upstream.
   const wasFreshCreate = existing.rows.length === 0;
   // SPEC-WORK-002: a fresh row takes the stricter of the creation-default
   // hook and the incoming labels; an existing row only ever tightens (the
-  // ON CONFLICT branch below consults labels and never relaxes).
+  // existing-row branch consults labels and never relaxes).
   const ingestionPolicy = await resolveIngestionAiPolicy({ userId, spaceKey, labels });
   // #281 first-publication fence. Decided on the SAME transaction as the
   // publication statement and AFTER the upstream snapshot: an outbound
@@ -983,38 +1090,40 @@ async function syncPage(
   // so any page this snapshot can contain is already visible as dispatched.
   // Unbound → defer (global, every space); bound to this exact id → seed no
   // looser than the creator's durable statement with its canonical labels.
-  // An existing row never reaches this: it is tighten-only via ON CONFLICT.
+  // An existing row never borrows a journal's creation authority.
   let creationPolicy = ingestionPolicy;
   let seededLabels = labels;
   let admittedCurrentPolicy: AiPolicy | null = null;
   let automaticFreshPublication = false;
   let snapshotPreserved = false;
-  let movedSinceDecision: { lockedVersion: number | null } | null = null;
+  let movedSinceDecision: { lockedVersion: number } | null = null;
   // The existing row this transaction publishes the incoming body onto (#2034).
   let publishedExistingPageId: number | null = null;
+  let tombstoneWrite = false;
+  let liveRefusal: ObservationReason | undefined;
   const txClient = await getPool().connect();
-  type UpsertRow = { id: number; ai_policy: string; was_update: boolean };
+  type UpsertRow = { id: number; ai_policy: string };
   let upsert: { rowCount: number | null; rows: UpsertRow[] };
   try {
-    if (txClient) {
-      await txClient.query('BEGIN');
-      // The upsert publishes the AI policy and purges a `none` row: the
-      // `page_embeddings` guard is this transaction's first lock (#2153).
-      await lockDerivedAiPurgeGuard(txClient);
-      const target = await txClient.query<{ id: number }>(
-        'SELECT id FROM pages WHERE confluence_id = $1', [page.id],
-      );
-      await lockPageLifecycle(txClient, target.rows.map((row) => row.id));
-      await lockAiPolicyForPages(txClient, target.rows.map((row) => row.id));
+    await txClient.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+    // First lock, before even the binding lookup: publication can purge (#2153).
+    await lockDerivedAiPurgeGuard(txClient);
+    const { binding, lockedParentIds } = await confirmPublicationStep(
+      planWalkerPublication(txClient, page.id, !observed), restrictiveObservation,
+    );
+    await lockAiPolicyForPages(txClient, [binding.childId]);
+    {
       const current = await txClient.query<{
         id: number; source: string; deleted_at: Date | null;
         ai_policy: AiPolicy; version: number; remote_version: number | null; baseline_id: string | null;
         local_modified_at: Date | null;
+        confluence_binding_generation: string;
         title: string; body_html: string | null; body_text: string | null;
       }>(
-        `SELECT id, source, deleted_at, ai_policy, version, remote_version, baseline_id, local_modified_at, title, body_html, body_text
-           FROM pages WHERE confluence_id = $1 FOR UPDATE`,
-        [page.id],
+        `SELECT id, source, deleted_at, ai_policy, version, remote_version, baseline_id, local_modified_at, title, body_html, body_text,
+                confluence_binding_generation::text
+           FROM pages WHERE confluence_id = $1 AND id = $2 FOR UPDATE`,
+        [page.id, binding.childId],
       );
       // #1772: a writer that committed after the policy decision (e.g. a local
       // save while attachments downloaded) moved a version counter or the local edit marker,
@@ -1024,37 +1133,40 @@ async function syncPage(
       // a restrictive label removed upstream before that walk is not lost.
       const locked = current.rows[0];
       const decided = versionJumpDecision?.row;
+      if ((binding.existing && !locked) || (locked && locked.source !== 'confluence')
+        || (observed && observed.id !== locked?.id)) throw lostBinding;
+      if (locked && locked.deleted_at !== null && observed
+        && locked.confluence_binding_generation !== observed.confluence_binding_generation) throw lostBinding;
+      if (locked) liveRefusal = await protectLiveObservation(txClient, observed, locked, labels);
       const pending = locked && await pendingConfluencePublication(txClient, locked.id);
-      // A row whose lifecycle lock this transaction does not hold (it took the
-      // Confluence id between the two reads above) was never decided on either.
-      const lifecycleUnlocked = locked !== undefined && !target.rows.some((row) => row.id === locked.id);
-      if (lifecycleUnlocked || (locked && (locked.baseline_id || pending)) || (!observed && locked) || (decided && (
-        !locked
-        || locked.id !== decided.id
-        || locked.version !== decided.version
-        || locked.remote_version !== decided.remote_version
+      if (locked && (locked.baseline_id || pending || !observed || (decided && (
+        locked.version !== decided.version || locked.remote_version !== decided.remote_version
         || (locked.local_modified_at?.getTime() ?? null) !== (decided.local_modified_at?.getTime() ?? null)
-      ))) {
-        movedSinceDecision = { lockedVersion: locked?.version ?? null };
-        if (locked && locked.source === 'confluence' && locked.deleted_at === null) {
-          if (locked.baseline_id && !pending && locked.id === decided?.id
-            && locked.remote_version === decided.remote_version) {
-            await recordConfluenceVersionObservation(txClient, locked.id, page.version.number);
-          }
-          await publishIngestionPolicyOnClient(txClient, {
-            source: 'confluence', sourceScope: 'shared', sourceId: page.id, pageId: locked.id, userId,
-            candidate: admitAutomaticIngestionPolicy({
-              identity: page.id, currentPolicy: locked.ai_policy, candidate: policyFromLabels(labels),
-            }),
-          });
+      )))) {
+        if (locked.deleted_at !== null) throw lostBinding;
+        movedSinceDecision = { lockedVersion: locked.version };
+        if (locked.baseline_id && !pending && locked.id === decided?.id
+          && locked.remote_version === decided.remote_version) {
+          await recordConfluenceVersionObservation(txClient, locked.id, page.version.number);
         }
+        await publishIngestionPolicyOnClient(txClient, {
+          source: 'confluence', sourceScope: 'shared', sourceId: page.id, pageId: locked.id, userId,
+          candidate: admitAutomaticIngestionPolicy({
+            identity: page.id, currentPolicy: locked.ai_policy, candidate: policyFromLabels(labels),
+          }),
+        });
       } else if (locked) {
         publishedExistingPageId = locked.id;
+        if (locked.deleted_at !== null) {
+          tombstoneWrite = true;
+          await txClient.query('SAVEPOINT observed_write');
+        }
         if (overwritesLocalEdit) {
           try {
             await snapshotLocalVersionBeforeOverwrite(txClient, locked, 'local');
             snapshotPreserved = true;
           } catch (err) {
+            if (tombstoneWrite && err instanceof PageWriteError && err.reason === 'local_edit_snapshot_conflict') throw lostBinding;
             logger.warn(
               { err, pageId: page.id, localVersion: locked.version,
                 reason: err instanceof PageWriteError ? err.reason : 'local_edit_snapshot_failed' },
@@ -1075,7 +1187,7 @@ async function syncPage(
         seededLabels = applyCanonicalAiPolicyLabel(labels, creationPolicy);
       } else {
         const admitted = await admitFreshConfluencePublication(txClient, {
-          confluenceId: page.id, resolvedPolicy: ingestionPolicy, labels,
+          confluenceId: page.id, resolvedPolicy: ingestionPolicy, labels, lockedParentIds,
           snapshot: { spaceKey, parentId, title: page.title, storage: bodyStorage, version: page.version.number },
         });
         creationPolicy = admitted.policy;
@@ -1083,39 +1195,24 @@ async function syncPage(
         // A validated creator journal has its own recovery authority. Ordinary
         // ingestion must instead start neutral and use the shared publisher,
         // including any durable observations left by an earlier closed rollout.
-        const recovery = await txClient.query<{
-          id: string; actor_id: string; effect: Record<string, unknown>;
-        }>(
-          `SELECT id, actor_id, effect FROM page_write_intents
-            WHERE status = 'pending' AND kind = 'pages.create.confluence'
-              AND remote_effect_started_at IS NOT NULL
-              AND remote_terminal_result->>'confluenceId' = $1
-            ORDER BY id FOR SHARE`, [page.id],
-        );
         // Admission above validated the exact remote snapshot, actor and
         // referenced parent revisions/authority. Finish each acknowledged
         // command through the same publisher as journal recovery: it inserts
         // neutral, then atomically applies policy, revision, purge and evidence.
         // Never attribute the creator's command to the unrelated sync walker.
-        for (const intent of recovery.rows) {
+        for (const intent of admitted.creators) {
           const { publishCreatedConfluencePage } = await import('./ordinary-page-write-reconciler.js');
-          await publishCreatedConfluencePage(txClient, {
+          const published = await publishCreatedConfluencePage(txClient, {
             confluenceId: page.id, spaceKey, parentConfluenceId: parentId,
             title: page.title, storage: bodyStorage, version: page.version.number,
             actorId: intent.actor_id, recoveryIntentId: intent.id,
             ...initialPolicyFromEffect(intent.effect),
-          });
+          }, binding);
+          // Later members see the first member's exact row, not a fresh slot.
+          binding.existing = true;
+          admittedCurrentPolicy = published.aiPolicy;
         }
-        automaticFreshPublication = recovery.rows.length === 0;
-        if (!automaticFreshPublication) {
-          const recovered = await txClient.query<{ ai_policy: AiPolicy }>(
-            'SELECT ai_policy FROM pages WHERE confluence_id = $1 FOR UPDATE', [page.id],
-          );
-          admittedCurrentPolicy = recovered.rows[0]!.ai_policy;
-          // The subsequent content upsert preserves the published restriction;
-          // independently stricter upstream/default inputs still use ordinary
-          // ingestion admission, never the journal's recovery exception.
-        }
+        automaticFreshPublication = admitted.creators.length === 0;
       }
     }
     if (movedSinceDecision) {
@@ -1123,51 +1220,30 @@ async function syncPage(
       await txClient.query('COMMIT').catch(rethrowWithoutRowContent);
       upsert = { rowCount: 0, rows: [] };
     } else {
-      const run = (sql: string, params: unknown[]) =>
-        txClient ? txClient.query<UpsertRow>(sql, params) : query<UpsertRow>(sql, params);
-      upsert = await run(
-        // ADR-027 D4 — `image_analysis_dirty` rides along with `embedding_dirty`
-        // here and ONLY here in this statement: a new page version can move,
-        // remove or add an `<img>`, and the reconcile pass is what makes the
-        // analyses agree with the body again. The two flags stay separate columns
-        // because the reverse is not true — an attachment changing under an
-        // unchanged version must re-analyse the images and not the text, which is
-        // what the `syncImageAttachments` / `syncDrawioAttachments` writers handle.
-        `INSERT INTO pages
-           (confluence_id, space_key, title, body_storage, body_html, body_text,
-            version, remote_version, parent_id, labels, author, last_modified_at, embedding_dirty,
-            image_analysis_dirty, summary_status, ai_policy)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10, $11, TRUE, TRUE, 'pending', $12)
-         ON CONFLICT (confluence_id) WHERE confluence_id IS NOT NULL DO UPDATE SET
-           title = EXCLUDED.title,
-           body_storage = EXCLUDED.body_storage,
-           body_html = EXCLUDED.body_html,
-           body_text = EXCLUDED.body_text,
-           version = GREATEST(pages.version + $14::integer, EXCLUDED.remote_version),
-           remote_version = EXCLUDED.remote_version,
-           parent_id = EXCLUDED.parent_id,
-           labels = ai_policy_apply_label(EXCLUDED.labels, pages.ai_policy),
-           author = EXCLUDED.author,
-           last_modified_at = EXCLUDED.last_modified_at,
-           last_synced = NOW(),
-           embedding_dirty = TRUE,
-           image_analysis_dirty = TRUE,
-           -- SPEC-WORK-001: a page parked by a 'none' policy stays parked; the
-           -- policy write is the only thing that lifts a policy_none block.
-           summary_status = CASE WHEN pages.ai_policy = 'none' THEN pages.summary_status ELSE 'pending' END,
-           -- Clear local-edit markers (#305) — see the matching note on the
-           -- conflict-policy UPDATE in applyConflictPolicyForExistingPage.
-           local_modified_at = NULL,
-           local_modified_by = NULL,
-           deleted_at = NULL
-         WHERE pages.source = 'confluence' AND pages.ai_policy = $13
-         RETURNING id, ai_policy, (xmax <> 0) AS was_update`,
-        [page.id, spaceKey, page.title, bodyStorage, bodyHtml, bodyText,
-         page.version.number, parentId,
-         automaticFreshPublication ? applyCanonicalAiPolicyLabel(seededLabels, 'all') : seededLabels,
-         author, lastModified, automaticFreshPublication ? 'all' : creationPolicy,
-         admittedCurrentPolicy, Number(snapshotPreserved)],
-      );
+      const values = [binding.childId, page.id, page.title, bodyStorage, bodyHtml, bodyText,
+        page.version.number, parentId, automaticFreshPublication ? applyCanonicalAiPolicyLabel(seededLabels, 'all') : seededLabels,
+        author, lastModified];
+      // Both dirty flags follow the body; `none` stays parked. Only the exact
+      // locked row may be restored or overwritten. A fresh insert never
+      // adopts a conflict as an existing row.
+      upsert = automaticFreshPublication
+        ? await txClient.query<UpsertRow>(
+          `INSERT INTO pages
+             (id, confluence_id, title, body_storage, body_html, body_text, version, remote_version,
+              parent_id, labels, author, last_modified_at, space_key, embedding_dirty, image_analysis_dirty, summary_status, ai_policy)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11,$12,TRUE,TRUE,'pending','all')
+           ON CONFLICT (confluence_id) WHERE confluence_id IS NOT NULL DO NOTHING
+           RETURNING id, ai_policy`, [...values, spaceKey])
+        : await txClient.query<UpsertRow>(
+          `UPDATE pages SET title = $3, body_storage = $4, body_html = $5, body_text = $6,
+             version = GREATEST(version + $13::integer, $7), remote_version = $7,
+             parent_id = $8, labels = ai_policy_apply_label($9, ai_policy),
+             author = $10, last_modified_at = $11, last_synced = NOW(),
+             embedding_dirty = TRUE, image_analysis_dirty = TRUE,
+             summary_status = CASE WHEN ai_policy = 'none' THEN summary_status ELSE 'pending' END,
+             local_modified_at = NULL, local_modified_by = NULL, deleted_at = NULL
+           WHERE id = $1 AND confluence_id = $2 AND source = 'confluence' AND ai_policy = $12
+           RETURNING id, ai_policy`, [...values, admittedCurrentPolicy, Number(snapshotPreserved)]);
       if ((upsert.rowCount ?? 0) === 0) {
         throw new FreshPublicationDeferredError(page.id, 'unbound_create');
       }
@@ -1199,7 +1275,14 @@ async function syncPage(
       await txClient.query('COMMIT').catch(rethrowWithoutRowContent);
     }
   } catch (err) {
-    if (txClient) await txClient.query('ROLLBACK').catch(() => undefined);
+    if (err === lostBinding || (tombstoneWrite && isRevivalPolicyRefusal(err))) {
+      return await deferObservedBinding(txClient, page.id, page.version.number, labels, userId, 'binding_lost', tombstoneWrite);
+    }
+    if (liveRefusal && isClosedRolloutRefusal(err)) {
+      return await deferObservedBinding(txClient, page.id, page.version.number, labels, userId, liveRefusal, true);
+    }
+    await txClient.query('ROLLBACK').catch(() => undefined);
+    if (tombstoneWrite) throw new ConfluenceObservationUnconfirmedError();
     // #1881 N24: the migration-151 guard refused the restriction because a
     // pre-#1881 writer is still active. That is a refused tightening, not a
     // page failure: the snapshot is withheld and re-walked once that runtime
@@ -1209,7 +1292,7 @@ async function syncPage(
     }
     throw err;
   } finally {
-    txClient?.release();
+    txClient.release();
   }
   if (movedSinceDecision) {
     logger.info(
@@ -1271,6 +1354,7 @@ export interface ConflictPolicyRow {
   version: number;
   remote_version: number | null;
   baseline_id: string | null;
+  deleted_at: Date | null;
   title: string;
   body_html: string;
   body_text: string;
@@ -1423,12 +1507,15 @@ async function queueIncomingVersionOnClient(
 export async function decideConflictPolicyOnClient(
   client: PoolClient,
   input: ConflictPolicyInput,
+  onLocked?: (row: ConflictPolicyRow) => Promise<void>,
 ): Promise<ConflictPolicyDecision> {
   const policy = getSyncConflictPolicy();
 
   const target = await client.query<{ id: number }>(
     `SELECT id FROM pages WHERE confluence_id = $1 AND source = 'confluence'`, [input.confluenceId],
   );
+  if (!target.rows[0]) return { kind: 'missing' };
+  if (input.observed && input.observed.id !== target.rows[0].id) return { kind: 'missing' };
   await lockPageLifecycle(client, target.rows.map((page) => page.id));
   await lockAiPolicyForPages(client, target.rows.map((page) => page.id));
 
@@ -1439,24 +1526,35 @@ export async function decideConflictPolicyOnClient(
   // Locking only when we've established htmlChanged keeps the lock
   // window tight: we hold it for one SELECT + one UPDATE / INSERT.
   const locked = await client.query<ConflictPolicyRow>(
-    `SELECT id, version, remote_version, baseline_id, title, body_html, body_text, local_modified_at, last_synced, ai_policy,
+    `SELECT id, version, remote_version, baseline_id, deleted_at, title, body_html, body_text, local_modified_at, last_synced, ai_policy,
             confluence_binding_generation::text AS confluence_binding_generation
        FROM pages
-      WHERE confluence_id = $1 AND source = 'confluence'
+      WHERE confluence_id = $1 AND id = $2 AND source = 'confluence'
       FOR UPDATE`,
-    [input.confluenceId],
+    [input.confluenceId, target.rows[0].id],
   );
 
   const row = locked.rows[0];
   // Page disappeared between the outer SELECT and the lock acquisition
   // (e.g. a concurrent DELETE or hard purge), or another row took the
-  // Confluence id meanwhile, whose lifecycle lock this transaction does not
-  // hold. Nothing to do; the next walk decides on that state.
-  if (!row || !target.rows.some((page) => page.id === row.id)) return { kind: 'missing' };
+  // Confluence id meanwhile. Only a later walk may use the new binding.
+  if (!row) return { kind: 'missing' };
+  if (onLocked) await onLocked(row);
 
-  const admittedPolicy = admitAutomaticIngestionPolicy({
-    identity: input.confluenceId, currentPolicy: row.ai_policy, candidate: policyFromLabels(input.labels),
-  });
+  let admittedPolicy: AiPolicy;
+  try {
+    admittedPolicy = admitAutomaticIngestionPolicy({
+      identity: input.confluenceId, currentPolicy: row.ai_policy, candidate: policyFromLabels(input.labels),
+    });
+  } catch (err) {
+    // The cached preflight could admit a stricter old policy. A later
+    // refusal cannot treat a hidden or rebound row as a stable live target.
+    if (err instanceof FreshPublicationDeferredError && input.observed
+      && (row.deleted_at !== null || row.confluence_binding_generation !== input.observed.confluence_binding_generation)) {
+      return { kind: 'missing' };
+    }
+    throw err;
+  }
   const admittedLabels = applyCanonicalAiPolicyLabel(input.labels, admittedPolicy);
   const hasLocalEdits =
     row.local_modified_at !== null
@@ -1470,8 +1568,7 @@ export async function decideConflictPolicyOnClient(
   // version-jump title-only branch, which acts only on this function's
   // 'unchanged'). Generations compare as canonical BIGINT text.
   if (input.observed && (
-    row.id !== input.observed.id
-    || row.remote_version !== input.observed.remote_version
+    row.remote_version !== input.observed.remote_version
     || row.confluence_binding_generation !== input.observed.confluence_binding_generation
   )) return decided('stale_observation');
   if (await pendingConfluencePublication(client, row.id)) return decided('stale_observation');
@@ -1493,6 +1590,7 @@ export async function decideConflictPolicyOnClient(
 
   // Three-way branch on policy.
   if (policy === 'manual-review' && hasLocalEdits) {
+    if (row.deleted_at !== null) return { kind: 'missing' };
     await queueIncomingVersionOnClient(client, row, input);
     return decided('queued_for_review');
   }
@@ -1576,25 +1674,31 @@ export async function recordConflictPolicyAudit(
  */
 async function applyConflictPolicyForExistingPage(
   args: ApplyConflictPolicyArgs,
+  restrictiveObservation = policyFromLabels(args.labels) !== 'all',
 ): Promise<{ refused: PageWriteError } | undefined> {
   const pool = getPool();
   const conn = await pool.connect();
+  let tombstoneWrite = false;
+  let liveRefusal: ObservationReason | undefined;
   try {
-    await conn.query('BEGIN');
+    await conn.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     // Every outcome but 'missing' publishes the AI policy, which can purge;
     // the `page_embeddings` guard is this transaction's first lock (#2153).
     await lockDerivedAiPurgeGuard(conn);
+    await confirmPublicationStep(pinConfluenceBinding(conn, args.confluenceId), restrictiveObservation);
 
-    const decision = await decideConflictPolicyOnClient(conn, args);
-    if (decision.kind === 'missing') {
-      await conn.query('COMMIT');
-      return undefined;
-    }
+    const decision = await decideConflictPolicyOnClient(conn, args, async row => {
+      liveRefusal = await protectLiveObservation(conn, args.observed, row, args.labels);
+    });
+    if (decision.kind === 'missing') throw lostBinding;
 
     const { row, admittedPolicy, admittedLabels } = decision;
     const auditContext = { confluenceId: args.confluenceId, syncRunId: args.syncRunId, actorUserId: null };
 
     if (decision.kind !== 'apply_incoming') {
+      // A content overwrite may revive this exact row; a policy-only visit
+      // cannot. Keep this observation without changing the tombstone.
+      if (row.deleted_at !== null) throw lostBinding;
       if (decision.kind !== 'stale_observation') {
         await recordConfluenceVersionObservation(conn, row.id, args.confluenceVersion);
       }
@@ -1612,6 +1716,10 @@ async function applyConflictPolicyForExistingPage(
       return undefined;
     }
 
+    if (row.deleted_at !== null) {
+      tombstoneWrite = true;
+      await conn.query('SAVEPOINT observed_write');
+    }
     const overwritesLocalEdit = decision.hasLocalEdits;
     if (overwritesLocalEdit) {
       // Taken after the decision's lifecycle, AI-policy and row locks, so a
@@ -1621,6 +1729,7 @@ async function applyConflictPolicyForExistingPage(
         await snapshotLocalVersionBeforeOverwrite(conn, row, 'local');
       } catch (err) {
         await conn.query('ROLLBACK TO SAVEPOINT local_edit_snapshot');
+        if (tombstoneWrite) throw lostBinding;
         // Held like kept_local: content stays, observation and policy still land.
         await recordConfluenceVersionObservation(conn, row.id, args.confluenceVersion);
         await publishIngestionPolicyOnClient(conn, {
@@ -1721,6 +1830,7 @@ async function applyConflictPolicyForExistingPage(
     // the decision took, whether or not a room is live.
     await invalidateCollabDocAfterBodyWrite(row.id, conn);
     await conn.query('COMMIT');
+    tombstoneWrite = false;
     args.counts.pagesUpdated++;
     // Only a prompt: rooms of the previous generation are already fenced.
     await hintCollabDocRetired(row.id);
@@ -1728,7 +1838,14 @@ async function applyConflictPolicyForExistingPage(
     await recordConflictPolicyAudit(decision, auditContext);
     return undefined;
   } catch (err) {
+    if (err === lostBinding || (tombstoneWrite && isRevivalPolicyRefusal(err))) {
+      return await deferObservedBinding(conn, args.confluenceId, args.confluenceVersion, args.labels, args.userId ?? '', 'binding_lost', tombstoneWrite);
+    }
+    if (liveRefusal && isClosedRolloutRefusal(err)) {
+      return await deferObservedBinding(conn, args.confluenceId, args.confluenceVersion, args.labels, args.userId ?? '', liveRefusal, true);
+    }
     try { await conn.query('ROLLBACK'); } catch { /* ignore */ }
+    if (tombstoneWrite) throw new ConfluenceObservationUnconfirmedError();
     // #1881 N24: see the fresh-publication path above — a guard-refused
     // tightening of an existing row is deferred, not failed, so the cursor
     // holds and the snapshot is re-walked once the old runtime is fenced.
@@ -1753,7 +1870,7 @@ const LOCAL_EDIT_OUTCOME: Record<SyncConflictPolicy, ConflictPolicyOutcome> = {
 
 /**
  * What `syncPage`'s version-jump branch may do after the policy decision (#1772):
- *   - 'missing': no `source = 'confluence'` row under the lock — nothing to do.
+ * A missing binding defers the page after committing the source observation.
  *   - 'held': the local row stays as it is on this walk (kept_local,
  *     queued_for_review, live_collab_hold, or the locked row is no longer
  *     behind upstream) — restriction sync only.
@@ -1761,7 +1878,6 @@ const LOCAL_EDIT_OUTCOME: Record<SyncConflictPolicy, ConflictPolicyOutcome> = {
  *     upstream — clean + download, snapshot `decision.row`, upsert, audit.
  */
 type VersionJumpGate =
-  | { kind: 'missing' }
   | { kind: 'held' }
   | { kind: 'proceed'; decision: AppliedConflictDecision };
 
@@ -1788,24 +1904,31 @@ async function gateVersionJumpByConflictPolicy(
   const conn = await getPool().connect();
   let decision: ConflictPolicyDecision;
   let gate: VersionJumpGate;
+  let liveRefusal: ObservationReason | undefined;
   try {
-    await conn.query('BEGIN');
+    await conn.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     // A held outcome publishes the AI policy, which can purge (#2153).
     await lockDerivedAiPurgeGuard(conn);
-    decision = await decideConflictPolicyOnClient(conn, input);
+    if (policyFromLabels(input.labels) !== 'all') {
+      await confirmPublicationStep(pinConfluenceBinding(conn, input.confluenceId));
+    }
+    decision = await decideConflictPolicyOnClient(conn, input, async row => {
+      liveRefusal = await protectLiveObservation(conn, input.observed, row, input.labels);
+    });
     const behind = decision.kind !== 'missing'
       && (decision.row.remote_version ?? decision.row.version) < input.confluenceVersion;
     if (behind && decision.kind === 'unchanged' && decision.hasLocalEdits && decision.row.title !== input.title) {
       decision = { ...decision, kind: LOCAL_EDIT_OUTCOME[decision.policy] };
       if (decision.kind === 'queued_for_review') {
+        if (decision.row.deleted_at !== null) throw lostBinding;
         await queueIncomingVersionOnClient(conn, decision.row, input);
       }
     }
-    if (decision.kind === 'missing') {
-      gate = { kind: 'missing' };
-    } else if (behind && (decision.kind === 'apply_incoming' || decision.kind === 'unchanged')) {
+    if (decision.kind === 'missing') throw lostBinding;
+    if (behind && (decision.kind === 'apply_incoming' || decision.kind === 'unchanged')) {
       gate = { kind: 'proceed', decision };
     } else {
+      if (decision.row.deleted_at !== null) throw lostBinding;
       if (decision.kind !== 'stale_observation') {
         await recordConfluenceVersionObservation(conn, decision.row.id, input.confluenceVersion);
       }
@@ -1817,6 +1940,10 @@ async function gateVersionJumpByConflictPolicy(
     }
     await conn.query('COMMIT');
   } catch (err) {
+    if (err === lostBinding) return await deferObservedBinding(conn, input.confluenceId, input.confluenceVersion, input.labels, input.userId, 'binding_lost');
+    if (liveRefusal && isClosedRolloutRefusal(err)) {
+      return await deferObservedBinding(conn, input.confluenceId, input.confluenceVersion, input.labels, input.userId, liveRefusal, true);
+    }
     try { await conn.query('ROLLBACK'); } catch { /* ignore */ }
     // #1881 N24: a guard-refused tightening is deferred, not failed — the same
     // mapping as applyConflictPolicyForExistingPage.
@@ -2286,6 +2413,11 @@ async function syncMissingAttachments(
             await syncPage(client, userId, spaceKey, { id: row.confluence_id },
               syncRunStartedAt, ancestorCache, counts, syncRunId, changeSet);
           } catch (err) {
+            if (err instanceof ConfluenceObservationUnconfirmedError) throw err;
+            if (err instanceof FreshPublicationDeferredError) {
+              counts.pagesDeferred = (counts.pagesDeferred ?? 0) + 1;
+              continue;
+            }
             logger.error({ err, pageId: row.confluence_id }, 'Failed to retry draw.io attachments');
           }
         }
@@ -2365,6 +2497,42 @@ async function syncMissingAttachments(
   }
 }
 
+type RevivalCandidate = { id: number; confluence_id: string; confluence_binding_generation: string };
+
+/** One listed binding per transaction. An observation arriving first is
+ * visible in a later RC statement; an observer arriving second sees the
+ * committed restoration, not its provisional live row. */
+async function reviveListedPage(candidate: RevivalCandidate, spaceKey: string, userId: string): Promise<boolean> {
+  const { id, confluence_id: raw, confluence_binding_generation: generation } = candidate;
+  try {
+    return await withPageWriteTransaction([], async client => {
+      await pinConfluenceBinding(client, raw);
+      await lockPageWrites(client, [id]);
+      await lockAiPolicyForPages(client, [id]);
+      const target = await client.query(
+        `SELECT id FROM pages WHERE id=$1 AND source='confluence' AND confluence_id=$2
+           AND confluence_binding_generation=$3::bigint AND space_key=$4
+           AND deleted_at < NOW() - make_interval(secs => $5) FOR UPDATE`,
+        [id, raw, generation, spaceKey, REVIVAL_GRACE_SECONDS]);
+      if (!target.rowCount) return false;
+      const pending = await client.query(
+        `SELECT 1 FROM ai_policy_deferred_ingestion WHERE source='confluence' AND source_scope='shared'
+           AND source_id=$1 AND applied_at IS NULL LIMIT 1`, [raw]);
+      await client.query('UPDATE pages SET deleted_at=NULL WHERE id=$1', [id]);
+      if (pending.rowCount) {
+        await publishIngestionPolicyOnClient(client, {
+          source: 'confluence', sourceScope: 'shared', sourceId: raw, pageId: id, userId,
+        });
+      }
+      return true;
+    }, { mayPurgeDerivedAiState: true });
+  } catch (err) {
+    if (isRevivalPolicyRefusal(err) || (err instanceof PageWriteError
+      && (err.reason === 'page_is_frozen' || err.reason === 'page_write_busy'))) return false;
+    throw err;
+  }
+}
+
 /**
  * Reconcile pages that were deleted in Confluence by soft-deleting their local
  * rows (#706), and REVIVE soft-deleted rows whose page is live upstream again
@@ -2398,6 +2566,7 @@ async function syncMissingAttachments(
  */
 async function detectDeletedPages(
   client: ConfluenceClient,
+  userId: string,
   spaceKey: string,
   counts: SyncSpaceCounts,
 ): Promise<void> {
@@ -2431,20 +2600,20 @@ async function detectDeletedPages(
   // grace window keeps an in-flight delete-route INTENT (soft-deleted seconds
   // ago, upstream DELETE not landed yet, page therefore still listed) from
   // being resurrected mid-delete — see `REVIVAL_GRACE_SECONDS`.
-  const revived = await query<{ confluence_id: string }>(
-    `UPDATE pages
-        SET deleted_at = NULL
-      WHERE space_key = $1
-        AND source = 'confluence'
-        AND deleted_at IS NOT NULL
+  const listed = await query<RevivalCandidate>(
+    `SELECT id, confluence_id, confluence_binding_generation::text FROM pages
+      WHERE space_key = $1 AND source = 'confluence'
         AND deleted_at < NOW() - make_interval(secs => $2)
-        AND confluence_id = ANY($3::text[])
-      RETURNING confluence_id`,
+        AND confluence_id = ANY($3::text[])`,
     [spaceKey, REVIVAL_GRACE_SECONDS, [...liveIds]],
   );
-  if (revived.rows.length > 0) {
+  const revived = [];
+  for (const candidate of listed.rows) {
+    if (await reviveListedPage(candidate, spaceKey, userId)) revived.push(candidate.confluence_id);
+  }
+  if (revived.length > 0) {
     logger.info(
-      { spaceKey, revived: revived.rows.map((r) => r.confluence_id) },
+      { spaceKey, revived },
       'Revived soft-deleted pages that are live in Confluence again (e.g. restored from trash)',
     );
   }
