@@ -62,7 +62,7 @@ import {
   resolveIngestionAiPolicy,
   admitAutomaticIngestionPolicy,
 } from '../../../core/services/ai-policy-ingestion.js';
-import { AiPolicyRefusalError, lockAiPolicyForPages, applyCanonicalAiPolicyLabel, policyFromLabels, purgeDerivedAiState, type AiPolicy } from '../../../core/services/ai-policy-service.js';
+import { AiPolicyDeniedError, AiPolicyRefusalError, lockAiPolicyForPages, applyCanonicalAiPolicyLabel, policyFromLabels, purgeDerivedAiState, type AiPolicy } from '../../../core/services/ai-policy-service.js';
 import { lockDerivedAiPurgeGuard } from '../../../core/services/ai-policy-purge-guard.js';
 import { isAiPolicyRuntimeGuardError } from '../../../core/services/ai-policy-runtime-guard.js';
 
@@ -772,6 +772,7 @@ function isClosedRolloutRefusal(err: unknown): boolean {
 function isRevivalPolicyRefusal(err: unknown): boolean {
   return isAiPolicyRuntimeGuardError(err)
     || isClosedRolloutRefusal(err)
+    || err instanceof AiPolicyDeniedError
     || (err instanceof AiPolicyRefusalError && err.body.error === 'ai_policy_denied')
     || (err instanceof PageWriteError && err.reason === 'page_not_found');
 }
