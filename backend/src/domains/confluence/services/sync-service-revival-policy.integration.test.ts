@@ -1,0 +1,315 @@
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { createClient } from 'redis';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getPool, query } from '../../../core/db/postgres.js';
+import { CONFLUENCE_BINDING_LOCK_KEY } from '../../../core/db/advisory-locks.js';
+import { setAiPolicyEnforcementForTest } from '../../../core/services/ai-policy-activation.js';
+import { updatePageAiPolicies } from '../../../core/services/ai-policy-service.js';
+import { cancelPageWriteIntentBeforeEffect, reservePageWriteIntent } from '../../../core/services/page-write-admission.js';
+import { setRedisClient } from '../../../core/services/redis-cache.js';
+import { userCanAccessPage } from '../../../core/services/rbac-service.js';
+import { _resetWebhookEmitHookForTests, setWebhookEmitHook } from '../../../core/services/webhook-emit-hook.js';
+import { fenceTestRuntime, insertPreexistingLegacyRuntime, isDbAvailable, setupTestDb, teardownTestDb,
+  truncateAllTables, waitWhilePending } from '../../../test-db-helper.js';
+import { isRedisAvailable } from '../../../test-redis-helper.js';
+import { ConfluenceClient, type ConfluencePage } from './confluence-client.js';
+import { resetRateLimiter, setRateLimit } from './confluence-rate-limiter.js';
+import { __internal } from './sync-service.js';
+
+const available = await isDbAvailable() && await isRedisAvailable();
+const redis = createClient({ url: process.env.REDIS_URL, socket: { reconnectStrategy: false } });
+const SPACE = 'REVIVAL-POLICY';
+const RAW = '0002180';
+const content = '/rest/api/content';
+const article = `${content}/${RAW}`;
+const search = `${content}/search`;
+const attachments = `${article}/child/attachment`;
+const paths: string[] = [];
+const completed = vi.fn(async () => {});
+let client: ConfluenceClient, gone: ConfluenceClient, admin: string, reader: string, id: number;
+let page: ConfluencePage;
+let listed: string[], modified: boolean, atGet: (() => Promise<void>) | undefined;
+const server = createServer((req, res) => {
+  const path = new URL(req.url!, 'http://fixture.test').pathname;
+  paths.push(path);
+  const respond = (status: number, value: unknown) => {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(value));
+  };
+  if (req.method !== 'GET') return respond(405, {});
+  if (path === content) return respond(200, { results: listed.map(id => ({ id })) });
+  if (path === search) return respond(200, { results: modified ? [{ id: RAW }] : [] });
+  if (path === attachments) return respond(200, { results: [] });
+  if (path === article) {
+    void (async () => { await atGet?.(); respond(200, page); })().catch(() => respond(500, {}));
+    return;
+  }
+  respond(404, {}); // includes the separate purge principal's confirmed-gone GET
+});
+
+const current = () => query(`SELECT p.*, (SELECT encode(d.doc_state,'hex') FROM page_collaborative_docs d WHERE d.page_id=p.id) AS lineage
+  FROM pages p WHERE p.id=$1`, [id]).then(r => r.rows[0]);
+const observations = () => query(`SELECT id, policy, observed_revision, observed_by, observed_at, applied_at, applied_page_id
+  FROM ai_policy_deferred_ingestion WHERE source='confluence' AND source_scope='shared' AND source_id=$1
+  ORDER BY observed_revision, policy`, [RAW]).then(r => r.rows);
+const cursor = () => query('SELECT last_synced FROM spaces WHERE space_key=$1', [SPACE]).then(r => r.rows[0]!.last_synced);
+const history = () => query('SELECT * FROM page_versions WHERE page_id=$1', [id]).then(r => r.rows);
+const walk = async (who: string) => {
+  await redis.del(`sync:reconcile:${SPACE}`); // start the next eligible reconciliation cycle
+  paths.length = 0;
+  return __internal.syncSpace(client, who, SPACE, undefined, new Date(), new Map(), randomUUID());
+};
+const visit = (who: string) => __internal.syncPage(client, who, SPACE, page, new Date(), new Map(),
+  { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 }, randomUUID());
+const hide = () => query("UPDATE pages SET deleted_at=NOW()-interval '1 day' WHERE id=$1", [id]);
+const label = (name?: string) => { page.metadata = { labels: { results: name ? [{ name }] : [] } }; };
+
+/** Stop a real transaction at a PG lock. Verify that an independent reader
+ * sees no provisional restoration, even when a statement subsequently fails. */
+async function whileBlocked(keySql: string, params: unknown[], check: (release: () => Promise<unknown>) => Promise<void>) {
+  const gate = await getPool().connect();
+  try {
+    await gate.query('BEGIN');
+    const { rows: [holder] } = await gate.query('SELECT pg_backend_pid() AS pid');
+    await gate.query(keySql, params);
+    const work = walk(admin);
+    void work.catch(() => undefined);
+    try {
+      await waitWhilePending(work, 'listing blocked at the fixture lock', async () =>
+        (await query('SELECT 1 FROM pg_locks WHERE NOT granted AND locktype=\'advisory\' AND $1=ANY(pg_blocking_pids(pid))',
+          [holder.pid])).rowCount !== 0);
+      await check(async () => { await gate.query('ROLLBACK'); return work; });
+    } finally { await gate.query('ROLLBACK'); await work.catch(() => undefined); }
+  } finally { gate.release(); }
+}
+
+describe.skipIf(!available)('Confluence observation and restoration on real space walks', () => {
+  beforeAll(async () => {
+    await setupTestDb();
+    await redis.connect(); setRedisClient(redis);
+    await once(server.listen(0, '127.0.0.1'), 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a TCP provider');
+    const base = `http://127.0.0.1:${address.port}`;
+    client = new ConfluenceClient(base, 'test'); gone = new ConfluenceClient(`${base}/gone`, 'test');
+    setRateLimit(600);
+  });
+  afterAll(async () => {
+    server.closeAllConnections();
+    const closed = once(server, 'close');
+    server.close(); await closed;
+    setRedisClient(null); await redis.quit(); setRateLimit(60); resetRateLimiter(); await teardownTestDb();
+  });
+  beforeEach(async () => {
+    await truncateAllTables(); await setAiPolicyEnforcementForTest(true);
+    listed = [RAW]; modified = true; atGet = undefined; completed.mockClear(); setWebhookEmitHook(completed);
+    page = { id: RAW, title: 'Original', type: 'page', status: 'current', version: { number: 1, when: '2026-11-10T10:00:00Z' },
+      body: { storage: { value: '<p>old</p>' } }, ancestors: [] };
+    const users = (await query<{ id: string; role: string }>(`INSERT INTO users (username, password_hash, role)
+      VALUES ('restore-admin','unused','admin'),('restore-reader','unused','user') RETURNING id,role`)).rows;
+    admin = users.find(u => u.role === 'admin')!.id; reader = users.find(u => u.role === 'user')!.id;
+    await query(`INSERT INTO spaces (space_key, space_name, last_synced) VALUES ($1,'Restore',NOW()-interval '1 hour')`, [SPACE]);
+    await query(`WITH r AS (INSERT INTO roles (name,display_name,is_system,permissions)
+      VALUES ('restore-reader','Restore reader',FALSE,ARRAY['read']) RETURNING id)
+      INSERT INTO space_role_assignments (space_key,principal_type,principal_id,role_id) SELECT $1,'user',$2,id FROM r`, [SPACE, reader]);
+    await visit(admin);
+    id = (await query('SELECT id FROM pages WHERE confluence_id=$1', [RAW])).rows[0]!.id;
+    expect(await userCanAccessPage(reader, id)).toBe(true);
+  });
+  afterEach(async () => { _resetWebhookEmitHookForTests(); await setAiPolicyEnforcementForTest(false); });
+
+  it.each(['unchanged', 'unchanged overwrite', 'jump overwrite', 'runtime refusal'] as const)(
+    '%s: keeps the tombstone and converges at none on an authorized listing without fetching the article', async branch => {
+      const runtime = branch === 'runtime refusal' ? await insertPreexistingLegacyRuntime() : undefined;
+      if (branch !== 'unchanged') {
+        page.body!.storage!.value = '<p>changed upstream</p>';
+        if (branch !== 'unchanged overwrite') page.version.number++;
+        // Both content paths have real local history and lineage to protect.
+        await query(`UPDATE pages SET last_synced=NOW()-interval '2 hours',local_modified_at=NOW(),local_modified_by=$2
+          WHERE id=$1`, [id, admin]);
+      }
+      await query("UPDATE pages SET summary_text='original summary' WHERE id=$1", [id]);
+      await query(`INSERT INTO page_collaborative_docs (page_id,doc_state) VALUES ($1,'\\x1234')`, [id]);
+      await hide(); label('no-ai');
+      await query(`INSERT INTO pages (confluence_id,space_key,title,deleted_at) VALUES ('clean',$1,'Clean',NOW()-interval '1 day')`, [SPACE]);
+      listed.push('clean');
+      const before = await current(); const start = await cursor();
+      await walk(runtime ? admin : reader);
+      expect(await current()).toEqual(before);
+      expect(await history()).toEqual([]);
+      expect(await observations()).toMatchObject([{ observed_by: runtime ? admin : reader, observed_revision: String(page.version.number),
+        policy: 'none', applied_at: null, applied_page_id: null }]);
+      const [debt] = await observations();
+      expect((await query("SELECT deleted_at,ai_policy FROM pages WHERE confluence_id='clean'")).rows)
+        .toEqual([{ deleted_at: null, ai_policy: 'all' }]);
+      expect(await cursor()).toEqual(start); expect(completed).not.toHaveBeenCalled();
+      expect(paths).toEqual(branch === 'jump overwrite' || runtime ? [search, article, attachments, content] : [search, article, content]);
+
+      modified = false; label(); if (runtime) await fenceTestRuntime(runtime);
+      await walk(admin);
+      expect(paths).toEqual([search, content]);
+      expect(await current()).toMatchObject({ id, deleted_at: null, ai_policy: 'none', labels: ['no-ai'],
+        ai_policy_revision: String(Number(before.ai_policy_revision) + 1), embedding_status: 'policy_blocked',
+        summary_text: null, body_html: before.body_html, version: before.version, lineage: '1234' });
+      expect(await history()).toEqual([]);
+      expect(await observations()).toEqual([{ ...debt, applied_at: expect.any(Date), applied_page_id: id }]);
+      expect(completed).toHaveBeenCalledOnce();
+    });
+
+  it('a purge fault after provisional restoration rolls back visibility and consumption', async () => {
+    label('no-ai'); await hide(); await walk(reader);
+    const before = await current(), debt = await observations(), start = await cursor();
+    expect(debt).toMatchObject([{ policy: 'none', applied_at: null }]);
+    modified = false; label();
+    await query(`CREATE FUNCTION fail_list_purge() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      PERFORM pg_advisory_xact_lock(2180944); RAISE EXCEPTION 'purge fault'; END $$;
+      CREATE TRIGGER fail_list_purge BEFORE DELETE ON page_embeddings FOR EACH STATEMENT EXECUTE FUNCTION fail_list_purge()`);
+    try {
+      await whileBlocked('SELECT pg_advisory_xact_lock(2180944)', [], async release => {
+        expect(await current()).toEqual(before); expect(await observations()).toEqual(debt);
+        await expect(release()).rejects.toMatchObject({ code: 'P0001' });
+      });
+      expect(await current()).toEqual(before); expect(await observations()).toEqual(debt);
+      expect(await cursor()).toEqual(start); expect(completed).not.toHaveBeenCalled();
+    } finally { await query('DROP TRIGGER fail_list_purge ON page_embeddings; DROP FUNCTION fail_list_purge()'); }
+  });
+
+  it('does not run listing restoration if the observation from a refused overwrite fails at COMMIT', async () => {
+    await hide(); label('no-ai'); page.body!.storage!.value = '<p>refused overwrite</p>';
+    const before = await current(), start = await cursor();
+    await query(`CREATE FUNCTION fail_refused_overwrite() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'fixture'; END $$; CREATE CONSTRAINT TRIGGER fail_refused_overwrite
+      AFTER INSERT ON ai_policy_deferred_ingestion DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_refused_overwrite()`);
+    try {
+      await expect(walk(reader)).rejects.toThrow('Could not confirm the deferred Confluence observation');
+      expect(paths).toEqual([search, article]); expect(await current()).toEqual(before);
+      expect(await observations()).toEqual([]); expect(await cursor()).toEqual(start); expect(completed).not.toHaveBeenCalled();
+    } finally { await query('DROP TRIGGER fail_refused_overwrite ON ai_policy_deferred_ingestion; DROP FUNCTION fail_refused_overwrite()'); }
+  });
+
+  it('uses the actual live policy, not a refusal estimated from the pre-GET policy', async () => {
+    label('no-ai'); atGet = async () => {
+      const result = await updatePageAiPolicies(admin, 'none', [{ pageId: id, expectedRevision: 0 }]);
+      if (!result.ok) throw new Error('Could not set the fixture policy');
+      await setAiPolicyEnforcementForTest(false);
+    };
+    await walk(reader);
+    expect(await observations()).toEqual([]); expect(await current()).toMatchObject({ ai_policy: 'none', deleted_at: null });
+    expect(completed).toHaveBeenCalledOnce();
+  });
+
+  it('classifies a late closed refusal after a formerly sufficient policy was relaxed and the row hidden', async () => {
+    label('no-ai'); await visit(admin); await setAiPolicyEnforcementForTest(false);
+    atGet = async () => {
+      const result = await updatePageAiPolicies(admin, 'all', [{ pageId: id, expectedRevision: 1 }]);
+      if (!result.ok) throw new Error('Could not relax the fixture policy');
+      await hide();
+    };
+    const start = await cursor();
+    await walk(reader);
+    expect(await observations()).toMatchObject([{ observed_by: reader, policy: 'none', observed_revision: '1', applied_at: null }]);
+    expect(await current()).toMatchObject({ ai_policy: 'all', deleted_at: expect.any(Date) });
+    expect(await cursor()).toEqual(start); expect(completed).not.toHaveBeenCalled();
+  });
+
+  it.each(['stable', 'purged', 'rebound', 'hidden', 'commit fault'] as const)(
+    'closed preflight: classifies a consumed twin on the actual %s binding', async branch => {
+      label('no-ai'); await setAiPolicyEnforcementForTest(false);
+      await expect(visit(reader)).rejects.toMatchObject({ reason: 'ai_policy_enforcement_unavailable' });
+      await setAiPolicyEnforcementForTest(true); await visit(admin);
+      const [applied] = await observations();
+      expect(applied).toMatchObject({ applied_at: expect.any(Date), applied_page_id: id, observed_by: reader });
+      expect(await updatePageAiPolicies(admin, 'all', [{ pageId: id, expectedRevision: 1 }])).toMatchObject({ ok: true });
+      await setAiPolicyEnforcementForTest(false);
+      const start = await cursor();
+      atGet = async () => {
+        if (branch === 'purged' || branch === 'commit fault') {
+          await query("UPDATE pages SET deleted_at=NOW()-interval '31 days' WHERE id=$1", [id]);
+          await __internal.purgeDeletedPages(gone, SPACE);
+        } else if (branch === 'rebound') {
+          await query('UPDATE pages SET confluence_id=$2 WHERE id=$1', [id, 'different']);
+          await query('UPDATE pages SET confluence_id=$2 WHERE id=$1', [id, RAW]);
+        } else if (branch === 'hidden') await hide();
+        else await query("UPDATE pages SET title='Still the same binding', remote_version=3 WHERE id=$1", [id]);
+      };
+      if (branch === 'commit fault') await query(`CREATE FUNCTION fail_observation_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'fixture'; END $$; CREATE CONSTRAINT TRIGGER fail_observation_commit
+        AFTER UPDATE ON ai_policy_deferred_ingestion DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+        WHEN (NEW.applied_at IS NULL) EXECUTE FUNCTION fail_observation_commit()`);
+      try {
+        if (branch === 'commit fault') await expect(walk(admin)).rejects.toThrow('Could not confirm the deferred Confluence observation');
+        else await walk(admin);
+        expect(await cursor()).toEqual(start); expect(completed).not.toHaveBeenCalled();
+        expect((await query('SELECT * FROM pending_sync_versions')).rows).toEqual([]);
+        expect(paths).not.toContain(attachments);
+        if (branch === 'stable') {
+          expect(await observations()).toEqual([applied]);
+          expect(await current()).toMatchObject({ ai_policy: 'all', title: 'Still the same binding', remote_version: 3 });
+        } else if (branch === 'commit fault') {
+          expect(paths).not.toContain(content); // no listing after an unconfirmed commit
+          expect(await observations()).toEqual([{ ...applied, applied_page_id: null }]);
+        } else {
+          const [pending] = await observations();
+          expect(pending).toMatchObject({ id: applied.id, observed_by: admin, observed_revision: '1', policy: 'none',
+            applied_at: null, applied_page_id: null });
+          if (branch === 'purged') {
+            expect(await current()).toBeUndefined(); atGet = undefined; label(); await setAiPolicyEnforcementForTest(true);
+            await walk(admin);
+            const replacement = (await query('SELECT id,ai_policy FROM pages WHERE confluence_id=$1', [RAW])).rows[0]!;
+            expect(replacement.id).not.toBe(id); expect(replacement.ai_policy).toBe('none');
+            expect(await observations()).toEqual([{ ...pending, applied_page_id: replacement.id, applied_at: expect.any(Date) }]);
+          } else {
+            expect(await current()).toMatchObject({ deleted_at: branch === 'hidden' ? expect.any(Date) : null,
+              version: 1, ai_policy: 'all', title: 'Original' });
+          }
+        }
+      } finally {
+        if (branch === 'commit fault') await query('DROP TRIGGER fail_observation_commit ON ai_policy_deferred_ingestion; DROP FUNCTION fail_observation_commit()');
+      }
+    });
+
+  it.each(['local-ai-only', undefined])('loss with a stronger pending aggregate records only the new labels (%s)', async name => {
+    label('no-ai'); await setAiPolicyEnforcementForTest(false);
+    await expect(visit(admin)).rejects.toMatchObject({ reason: 'ai_policy_enforcement_unavailable' });
+    const [first] = await observations(); label(name); page.version.number++;
+    atGet = async () => { await hide(); };
+    await walk(reader);
+    const evidence = await observations();
+    expect(evidence[0]).toEqual(first);
+    expect(evidence.slice(1)).toEqual(name ? [expect.objectContaining({ policy: 'local_only', observed_revision: '2',
+      observed_by: reader, applied_at: null })] : []);
+    await walk(admin); expect(await observations()).toEqual(evidence); // a pending twin is not refreshed
+    expect(await current()).toMatchObject({ ai_policy: 'all', deleted_at: expect.any(Date) });
+  });
+
+  it('keeps a sufficient closed observation pending and respects the grace period and a competing intent', async () => {
+    label('no-ai'); await setAiPolicyEnforcementForTest(false);
+    await expect(visit(reader)).rejects.toMatchObject({ reason: 'ai_policy_enforcement_unavailable' });
+    await setAiPolicyEnforcementForTest(true);
+    expect(await updatePageAiPolicies(admin, 'none', [{ pageId: id, expectedRevision: 0 }])).toMatchObject({ ok: true });
+    await hide(); modified = false; label(); const debt = await observations();
+    const intent = await reservePageWriteIntent({ kind: 'pages.update.confluence', pageIds: [id], actorId: admin,
+      effect: { effectClass: 'remote', confluenceId: RAW, expectedLocalVersion: 1, expectedRemoteVersion: 1 } });
+    await walk(admin); expect((await current())!.deleted_at).not.toBeNull();
+    expect(completed).toHaveBeenCalledOnce(); // listing-only refusal is not a global cursor hold
+    await cancelPageWriteIntentBeforeEffect(intent);
+    await query('UPDATE pages SET deleted_at=NOW() WHERE id=$1', [id]);
+    await walk(admin); expect((await current())!.deleted_at).not.toBeNull(); expect(await observations()).toEqual(debt);
+    await hide(); await setAiPolicyEnforcementForTest(false);
+    await walk(reader); expect(await current()).toMatchObject({ ai_policy: 'none', deleted_at: null });
+    expect(await observations()).toEqual(debt); expect(debt).toMatchObject([{ applied_at: null }]);
+  });
+
+  it('does not restore a later generation of the same listed raw ID and PK', async () => {
+    await hide(); modified = false;
+    await whileBlocked('SELECT pg_advisory_xact_lock($1,hashtext($2::text))', [CONFLUENCE_BINDING_LOCK_KEY, RAW], async release => {
+      await query("UPDATE pages SET confluence_id='vacated' WHERE id=$1", [id]);
+      await query('UPDATE pages SET confluence_id=$2 WHERE id=$1', [id, RAW]);
+      await release();
+    });
+    expect(await current()).toMatchObject({ confluence_id: RAW, deleted_at: expect.any(Date) });
+    expect(paths).toEqual([search, content]);
+  });
+});

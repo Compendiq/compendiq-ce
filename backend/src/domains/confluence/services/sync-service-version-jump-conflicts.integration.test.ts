@@ -780,6 +780,22 @@ describe.skipIf(!canRun)('#1772 version-jump sync honours the local-edit conflic
     expect(await row(id)).toMatchObject({ version: 6, remote_version: 6 });
   });
 
+  it('listing restoration cannot unhide a frozen tombstone even without policy debt', async () => {
+    const raw = 'frozen-tombstone';
+    const id = await seedSyncedV5(raw);
+    await query("UPDATE pages SET deleted_at=NOW()-interval '1 day' WHERE id=$1", [id]);
+    await linkBaseline(id, await seedHistory(id, 5, 'Runbook', '<p>A v5</p>', 'A v5'));
+    await query(
+      `UPDATE pages p SET baseline_id=b.id, frozen_version=p.version, frozen_at=NOW(), frozen_by_name='Test',
+         freeze_reason='Fixture', freeze_provenance='authenticated_approval', freeze_reported_signatories='[]'
+       FROM page_baselines b WHERE p.id=$1 AND b.page_id=p.id`, [id]);
+    const before = await pageBytes(id);
+    upstreamPages.set(raw, upstreamPage(raw));
+    await __internal.detectDeletedPages(client, actorId, SPACE, { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 });
+    expect(requestedPaths).toEqual(['/rest/api/content']);
+    expect(await pageBytes(id)).toBe(before);
+  });
+
   it('defers a frozen advance, heals an observation at or below local, and retries the advance after thaw', async () => {
     const id = await seedSyncedV5('vj-frozen');
     const snapshotId = await seedHistory(id, 5, 'Runbook', '<p>A v5</p>', 'A v5');

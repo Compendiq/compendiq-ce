@@ -915,12 +915,12 @@ async function syncPage(
         // Only a closed refusal needs proof of the pre-GET binding. The
         // restrictive fold pinned this key before any journal or lifecycle.
         await lockPageLifecycle(preflight, [observed.id]);
-        const { rows: [live] } = await preflight.query<{ ai_policy: AiPolicy }>(
-          `SELECT ai_policy FROM pages WHERE id=$1 AND source='confluence' AND confluence_id=$2
-             AND confluence_binding_generation=$3::bigint AND deleted_at IS NULL FOR SHARE`,
+        const { rows: [binding] } = await preflight.query<{ ai_policy: AiPolicy; deleted_at: Date | null }>(
+          `SELECT ai_policy, deleted_at FROM pages WHERE id=$1 AND source='confluence' AND confluence_id=$2
+             AND confluence_binding_generation=$3::bigint FOR SHARE`,
           [observed.id, page.id, observed.confluence_binding_generation]);
-        if (!live) throw new FreshPublicationDeferredError(page.id, 'binding_lost');
-        admitAutomaticIngestionPolicy({ identity: page.id, currentPolicy: live.ai_policy, candidate: pendingPolicy });
+        if (!binding || binding.deleted_at !== null) throw new FreshPublicationDeferredError(page.id, 'binding_lost');
+        admitAutomaticIngestionPolicy({ identity: page.id, currentPolicy: binding.ai_policy, candidate: pendingPolicy });
       }
     } else {
       await admitFreshConfluencePublication(preflight, {

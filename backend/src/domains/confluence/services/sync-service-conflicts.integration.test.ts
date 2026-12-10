@@ -534,7 +534,7 @@ describe.skipIf(!dbAvailable)('sync-service conflict policy branch (EE #118 Phas
     expect(final.local_modified_at).toBeNull();
   });
 
-  it('a row that regains the Confluence id after the decision took its lifecycle locks is treated as missing: nothing is published (#2034)', async () => {
+  it('a decision that loses the observed id while waiting for its lifecycle never publishes onto the replacement (#2034)', async () => {
     activePolicy = 'confluence-wins';
     const page = await insertPage({ confluenceId: 'c-flip', spaceKey: 'DOCS', body: 'SYNCED-BODY' });
     const other = await insertPage({ confluenceId: 'c-flip-other', spaceKey: 'DOCS', body: 'OTHER-BODY' });
@@ -543,34 +543,30 @@ describe.skipIf(!dbAvailable)('sync-service conflict policy branch (EE #118 Phas
       [page.id, other.id],
     );
     const before = { page: await getPageRow(page.id), other: await getPageRow(other.id) };
-    // The id sits on another row when the decision reads which lifecycle locks to take.
-    await query(`UPDATE pages SET confluence_id = 'c-flip-parked' WHERE id = $1`, [page.id]);
-    await query(`UPDATE pages SET confluence_id = 'c-flip' WHERE id = $1`, [other.id]);
     const args = makeArgs({
       confluenceId: 'c-flip',
-      // As the walk's pre-GET read sees it now (ee#354): moved once, generation 1.
-      observed: { id: page.id, remote_version: null, confluence_binding_generation: '1' },
+      observed: { id: page.id, remote_version: null, confluence_binding_generation: '0' },
     });
 
     const holder = await getPool().connect();
     let applying: Promise<void> | undefined;
     try {
       await holder.query('BEGIN');
-      await holder.query('SELECT pg_advisory_xact_lock($1, $2)', [PAGE_LIFECYCLE_LOCK_KEY, other.id]);
+      await holder.query('SELECT pg_advisory_xact_lock($1, $2)', [PAGE_LIFECYCLE_LOCK_KEY, page.id]);
       applying = __internal.applyConflictPolicyForExistingPage(args);
       await vi.waitFor(async () => {
         const waiting = await query<{ n: number }>(
           `SELECT count(*)::int AS n FROM pg_locks
             WHERE locktype = 'advisory' AND classid = $1 AND objid = $2 AND objsubid = 2 AND NOT granted
               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
-          [PAGE_LIFECYCLE_LOCK_KEY, other.id],
+          [PAGE_LIFECYCLE_LOCK_KEY, page.id],
         );
         expect(waiting.rows[0]!.n).toBe(1);
       }, { timeout: 10_000 });
-      // The observed row has the id again before it is read FOR UPDATE: the
-      // same row and counters, but its lifecycle lock is not held.
-      await query(`UPDATE pages SET confluence_id = 'c-flip-other' WHERE id = $1`, [other.id]);
-      await query(`UPDATE pages SET confluence_id = 'c-flip' WHERE id = $1`, [page.id]);
+      // A bypassing SQL writer vacates the discovered PK while the conflict
+      // owner waits. A raw-ID-only lookup would now find an unprotected row.
+      await query(`UPDATE pages SET confluence_id = 'c-flip-parked' WHERE id = $1`, [page.id]);
+      await query(`UPDATE pages SET confluence_id = 'c-flip' WHERE id = $1`, [other.id]);
       await holder.query('ROLLBACK');
       await expect(applying).rejects.toMatchObject({ reason: 'binding_lost' });
     } finally {
@@ -579,6 +575,8 @@ describe.skipIf(!dbAvailable)('sync-service conflict policy branch (EE #118 Phas
       await applying?.catch(() => undefined);
     }
 
+    await query(`UPDATE pages SET confluence_id = 'c-flip-other' WHERE id = $1`, [other.id]);
+    await query(`UPDATE pages SET confluence_id = 'c-flip' WHERE id = $1`, [page.id]);
     expect(await getPageRow(page.id)).toEqual(before.page);
     expect(await getPageRow(other.id)).toEqual(before.other);
     expect(args.counts.pagesUpdated).toBe(0);
