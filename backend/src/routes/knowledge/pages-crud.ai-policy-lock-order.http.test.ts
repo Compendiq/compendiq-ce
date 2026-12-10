@@ -70,6 +70,7 @@ const confluence = {
   /** Runs after a page update was read and before Confluence answers it. */
   onUpdate: null as null | (() => Promise<void>),
   onCreate: null as null | (() => Promise<void>),
+  compactCreateReply: false,
   contentReads: [] as string[],
   labelRequests: [] as string[],
   created: 0,
@@ -127,7 +128,7 @@ async function serveConfluence(request: IncomingMessage, response: ServerRespons
     confluence.pages.set(id, page);
     confluence.mutations.push(`create ${id}`);
     await confluence.onCreate?.();
-    return send(200, pageJson(id, page));
+    return send(200, confluence.compactCreateReply ? { id, title: page.title, version: { number: 1 } } : pageJson(id, page));
   }
   const content = /^\/rest\/api\/content\/([^/]+)$/.exec(url.pathname);
   if (!content) return send(404, { message: 'Unexpected request' });
@@ -183,6 +184,7 @@ describe.skipIf(!(dbAvailable && redisAvailable))('page routes: purge lock order
     confluence.created = 0;
     confluence.contentReads = [];
     confluence.labelRequests = [];
+    confluence.compactCreateReply = false;
     userId = await insertUser(`lock-order-${randomUUID()}`);
   });
   afterAll(async () => {
@@ -531,7 +533,11 @@ describe.skipIf(!(dbAvailable && redisAvailable))('page routes: purge lock order
       expectProvider('foreground');
     });
 
-    it('refuses a foreground receipt whose durable provider key no longer matches the completion hint', async () => {
+    it.each([
+      { confluenceId: 'different-key', observedConfluenceId: 'different-key' }, { accepted: false },
+      { expectedVersion: 2, version: 2 }, { expectedVersion: null }, { version: 2 },
+      { observedConfluenceId: 'different-key' }, { titleSha256: '0'.repeat(64) }, { storageSha256: '0'.repeat(64) },
+    ])('refuses contradictory durable foreground evidence: %j', async change => {
       await confluencePage();
       const child = await reserveChildId();
       await seedSyncFirst(child, null);
@@ -541,7 +547,7 @@ describe.skipIf(!(dbAvailable && redisAvailable))('page routes: purge lock order
         await waiter(posting, pid, PAGE_LIFECYCLE_LOCK_KEY, child);
         const journal = await createJournal(true);
         expect(journal).toMatchObject({ status: 'pending', receipt });
-        const other = { ...receipt, confluenceId: 'different-key', observedConfluenceId: 'different-key' };
+        const other = { ...receipt, ...change };
         await query('UPDATE page_write_intents SET remote_terminal_result=$2 WHERE id=$1', [journal.id, JSON.stringify(other)]);
         await gate.query('SELECT pg_advisory_unlock($1,$2)', [PAGE_LIFECYCLE_LOCK_KEY, child]);
         const refused = await posting;
@@ -554,6 +560,20 @@ describe.skipIf(!(dbAvailable && redisAvailable))('page routes: purge lock order
       expect(await debts()).toEqual([]);
       expect(await evidence()).toEqual([]);
       expectProvider('foreground');
+    });
+
+    it('publishes an honest compact POST receipt without inventing a storage observation or reading the page', async () => {
+      await confluencePage();
+      confluence.compactCreateReply = true;
+      const result = await post(null);
+      expect(result.statusCode, result.body).toBe(200);
+      expect((await createJournal()).receipt).toEqual({
+        accepted: true, confluenceId: creation.raw, observedConfluenceId: creation.raw,
+        expectedVersion: 1, version: 1, titleSha256: receipt.titleSha256,
+      });
+      expect((await query('SELECT body_storage, ai_policy FROM pages WHERE confluence_id=$1', [creation.raw])).rows)
+        .toEqual([{ body_storage: creation.storage, ai_policy: 'none' }]);
+      expectProvider('foreground', ['GET', 'POST', 'GET']);
     });
 
     it.each(['bytes', 'source', 'parent', 'receipt', 'unknown'] as const)('recovery refuses a conflicting %s without publication', async fault => {

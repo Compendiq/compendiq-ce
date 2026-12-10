@@ -1440,6 +1440,16 @@ runs on the INSERT transaction of every fresh Confluence row:
   `observedConfluenceId` that is a JSON number `880001` or JSON `null` does
   not match the string command id `'880001'` (strict TS inequality), and
   `version` must be a JSON number numerically equal to `expectedVersion`.
+  Foreground completion also compares the locked receipt with the actual
+  returned ID/version and the title and storage it will publish. A compact
+  success need not echo storage; a contradictory supplied fingerprint keeps
+  the intent pending without a local publication, label debt or second POST.
+  For a fresh journal-backed walk, the provider-key pin precedes discovery
+  of parent lock hints. The walker takes the child's and all hinted parents'
+  lifecycle locks in numeric order, then locks those parent tuples FOR SHARE
+  without waiting. Only then does it read the ordered journal cohort and
+  validate revisions and creator authority. A blocked tuple or an uncovered
+  parent defers the walk; neither a hint nor a lock grants permission.
 - **Unbound intents** (dispatched, no terminal result, a NULL
   `remote_terminal_result`, or a receipt that fails the validation above)
   are a GLOBAL fence: a fresh import whose resolved policy is WEAKER than
@@ -1469,6 +1479,14 @@ runs on the INSERT transaction of every fresh Confluence row:
   principal cannot advance it either; the run does not emit `sync.completed`.
   The next walk re-attempts the row; once the operator settles or recovery
   binds the intent, the import proceeds with the bound statement.
+- If the exact binding disappears after a successful provider read, this
+  walk also holds its cursor and emits no completion webhook. A fresh
+  restrictive label is committed as a pending source observation even if
+  the same tuple was previously consumed. Content-only loss records no
+  policy. A later authorized visit enforces the pending restriction even if
+  the label is gone. This is not a global space hold: without an unbound
+  publication a different principal's empty walk can advance the shared
+  cursor. Rediscovery of an unchanged page on the next walk is not guaranteed.
 
 **Availability cost, by design:** a lost OR invalid acknowledgment holds
 every weaker fresh import across all spaces until the pending intent is

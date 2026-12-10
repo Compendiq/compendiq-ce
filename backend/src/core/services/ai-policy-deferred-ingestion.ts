@@ -23,6 +23,24 @@ export interface IngestionObservation {
   policy: AiPolicy;
 }
 
+/** Reopen a consumed tuple only for a new source observation that lost its
+ * binding. Rollout preflight can include older pending policy, not new evidence. */
+export async function recordDeferredIngestionOnClient(
+  client: PoolClient, observation: IngestionObservation, reason: 'rollout' | 'binding_lost',
+): Promise<void> {
+  const conflict = reason === 'rollout' ? 'DO NOTHING' : `
+    (source, source_scope, source_id, observed_revision, policy) DO UPDATE
+    SET applied_at=NULL, applied_page_id=NULL, observed_by=EXCLUDED.observed_by, observed_at=EXCLUDED.observed_at
+    WHERE ai_policy_deferred_ingestion.applied_at IS NOT NULL`;
+  await client.query(
+    `INSERT INTO ai_policy_deferred_ingestion
+       (id, source, source_scope, source_id, observed_revision, policy, observed_by)
+     VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT ${conflict}`,
+    [randomUUID(), observation.source, observation.sourceScope, ingestionSourceId(observation.source, observation.sourceId),
+      observation.observedRevision, observation.policy, observation.userId],
+  );
+}
+
 /** Run the admission decision and its deferred observation in ONE transaction.
  * A refusal is thrown only AFTER the observation commits. Never wrap this in a
  * transaction that rolls the observation back along with the refused snapshot.
@@ -49,13 +67,7 @@ export async function observeIngestionAdmission<T>(
     } catch (err) {
       if (!(err instanceof FreshPublicationDeferredError)
         || err.reason !== 'ai_policy_enforcement_unavailable' || policy === 'all') throw err;
-      await client.query(
-        `INSERT INTO ai_policy_deferred_ingestion
-         (id, source, source_scope, source_id, observed_revision, policy, observed_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
-        [randomUUID(), observation.source, observation.sourceScope, ingestionSourceId(observation.source, observation.sourceId),
-          observation.observedRevision, policy, observation.userId],
-      );
+      await recordDeferredIngestionOnClient(client, { ...observation, policy }, 'rollout');
       deferred = err;
     }
     await client.query('COMMIT');

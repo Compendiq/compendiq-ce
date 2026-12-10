@@ -286,7 +286,8 @@ export const FRESH_PUBLICATION_FENCE_ACTIVE_SQL = `(
 /** A fresh Confluence import that must wait for durable publication authority. */
 export class FreshPublicationDeferredError extends Error {
   readonly confluenceId: string;
-  readonly reason: 'unbound_create' | 'bound_relocation' | 'unbound_relocation' | 'ai_policy_enforcement_unavailable';
+  readonly reason: 'unbound_create' | 'bound_relocation' | 'unbound_relocation' | 'ai_policy_enforcement_unavailable'
+    | 'binding_lost' | 'creator_parent_changed';
   constructor(confluenceId: string, reason: FreshPublicationDeferredError['reason']) {
     super(`Fresh publication of Confluence page ${confluenceId} deferred: ${reason}`);
     this.name = 'FreshPublicationDeferredError';
@@ -326,6 +327,8 @@ export async function admitFreshConfluencePublication(
   client: PoolClient,
   input: {
     confluenceId: string; resolvedPolicy: AiPolicy; labels: readonly string[];
+    /** Final walker transaction only: tuples stabilized before journal admission. */
+    lockedParentIds?: ReadonlySet<number>;
     /** Server-fetched snapshot, never request metadata. Required to borrow a journal policy. */
     snapshot?: { spaceKey: string; parentId: string | null; title: string; storage: string; version: number };
   },
@@ -395,6 +398,10 @@ export async function admitFreshConfluencePublication(
       continue;
     }
     if (bound !== input.confluenceId) continue;
+    const lockedParents = input.lockedParentIds;
+    if (lockedParents && row.page_ids.some((id) => !lockedParents.has(id))) {
+      throw new FreshPublicationDeferredError(input.confluenceId, 'creator_parent_changed');
+    }
     // The restrictive fallback is a fence, not a recorded authorization.
     // Legacy or unreadable policy metadata must never become permission to
     // publish `none` while activation is closed merely because the ID binds.

@@ -1090,20 +1090,22 @@ describe.skipIf(!canRun)('#1772 version-jump sync honours the local-edit conflic
       await query(`UPDATE pages SET confluence_id = 'vj-flip-other' WHERE id = $1`, [otherId]);
       await query(`UPDATE pages SET confluence_id = 'vj-flip' WHERE id = $1`, [id]);
       await holder.query('ROLLBACK');
-      const counts = await syncing;
+      await expect(syncing).rejects.toMatchObject({ reason: 'binding_lost' });
 
       expect(await row(id)).toMatchObject({ body_html: '<p>A v5</p>', version: 5, remote_version: 5 });
       expect(await row(otherId)).toMatchObject({ body_html: '<p>A v5</p>', version: 5, remote_version: 5 });
       expect(await collabDocStored(id)).toBe(true);
       expect(await snapshots(id)).toEqual([]);
       expect(await syncAudits(id)).toEqual([]);
-      expect(counts).toEqual({ pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 });
+      expect((await query('SELECT policy, applied_at FROM ai_policy_deferred_ingestion WHERE source_id=$1', [page.id])).rows)
+        .toEqual([{ policy: 'none', applied_at: null }]);
       // Not even a policy tighten may target a replacement without its
       // lifecycle. The exact-row lookup never locks this row.
       expect((await query<{ ai_policy: string }>('SELECT ai_policy FROM pages WHERE id = $1', [id])).rows[0]!.ai_policy)
         .toBe('all');
 
       // The next walk holds the row's lock and publishes.
+      page.metadata!.labels!.results = [];
       const next = await runSync(page, RUN_2);
       expect(await row(id)).toMatchObject({ version: 7, remote_version: 7 });
       expect((await query('SELECT ai_policy FROM pages WHERE id=$1', [id])).rows[0]!.ai_policy).toBe('none');

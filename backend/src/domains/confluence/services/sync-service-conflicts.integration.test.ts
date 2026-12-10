@@ -572,7 +572,7 @@ describe.skipIf(!dbAvailable)('sync-service conflict policy branch (EE #118 Phas
       await query(`UPDATE pages SET confluence_id = 'c-flip-other' WHERE id = $1`, [other.id]);
       await query(`UPDATE pages SET confluence_id = 'c-flip' WHERE id = $1`, [page.id]);
       await holder.query('ROLLBACK');
-      await applying;
+      await expect(applying).rejects.toMatchObject({ reason: 'binding_lost' });
     } finally {
       await holder.query('ROLLBACK').catch(() => undefined);
       holder.release();

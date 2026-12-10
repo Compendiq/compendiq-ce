@@ -2489,12 +2489,13 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       ),
     );
     const publishedStorage = page.body?.storage?.value ?? storageBody;
-    if (
-      (createHash('sha256').update(page.title).digest('hex') !==
-        createHash('sha256').update(body.title).digest('hex') ||
-        createHash('sha256').update(publishedStorage).digest('hex') !==
-          createHash('sha256').update(storageBody).digest('hex'))
-    ) {
+    const createPublication = {
+      confluenceId: page.id, version: page.version.number,
+      titleSha256: createHash('sha256').update(page.title).digest('hex'),
+      storageSha256: createHash('sha256').update(publishedStorage).digest('hex'),
+    };
+    if (createPublication.titleSha256 !== createHash('sha256').update(body.title).digest('hex')
+      || createPublication.storageSha256 !== createHash('sha256').update(storageBody).digest('hex')) {
       throw new PageWriteError(
         409,
         'intent_terminal_evidence_mismatch',
@@ -2549,7 +2550,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
         return published;
       },
       // `publishCreatedConfluencePage` applies the admitted initial policy (#2153).
-      { mayPurgeDerivedAiState: true, createConfluenceId: page.id },
+      { mayPurgeDerivedAiState: true, createPublication },
     );
     // The publication has COMMITTED (a thrown publication never reaches
     // here), so a sync-first tighten is now a durable transition.

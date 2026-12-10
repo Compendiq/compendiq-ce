@@ -1256,8 +1256,8 @@ async function pinConfluenceBinding(client: PoolClient, confluenceId: string): P
   await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2::text))', [CONFLUENCE_BINDING_LOCK_KEY, confluenceId]);
 }
 
-export async function planConfluencePublication(
-  client: PoolClient, confluenceId: string, parentIds: readonly number[],
+export async function discoverPinnedConfluenceChild(
+  client: PoolClient, confluenceId: string,
 ): Promise<ConfluenceChildPlan> {
   await pinConfluenceBinding(client, confluenceId);
   const { rows: [row] } = await client.query<{ id: number }>(
@@ -1266,8 +1266,15 @@ export async function planConfluencePublication(
   const childId = row?.id ?? (await client.query<{ id: number }>(
     "SELECT nextval(pg_get_serial_sequence('pages', 'id'))::integer AS id",
   )).rows[0]!.id;
-  await lockPageLifecycle(client, [...parentIds, childId]);
   return { kind: 'create', confluenceId, childId, existing: row !== undefined };
+}
+
+export async function planConfluencePublication(
+  client: PoolClient, confluenceId: string, parentIds: readonly number[],
+): Promise<ConfluenceChildPlan> {
+  const binding = await discoverPinnedConfluenceChild(client, confluenceId);
+  await lockPageLifecycle(client, [...parentIds, binding.childId]);
+  return binding;
 }
 
 async function lockPublicationLifecycle(
@@ -1902,14 +1909,15 @@ export async function acknowledgedGeneratedLabelPrefix(
 export async function completePageWriteIntent<T>(
   intent: PageWriteIntent,
   operation: (client: PoolClient, binding?: ConfluenceChildPlan) => Promise<T>,
-  options?: { hierarchyExclusive?: boolean; mayPurgeDerivedAiState?: boolean; createConfluenceId?: string },
+  options?: { hierarchyExclusive?: boolean; mayPurgeDerivedAiState?: boolean;
+    createPublication?: { confluenceId: string; version: number; titleSha256: string; storageSha256: string } },
 ): Promise<T> {
   beginLocalOperation(true);
   try {
     const result = await inTransaction(async (client) => {
       if (options?.mayPurgeDerivedAiState) await lockDerivedAiPurgeGuard(client);
       const binding = await lockPageWritesAndBinding(client, intent.pageIds, { intent, hierarchyExclusive: options?.hierarchyExclusive },
-        options?.createConfluenceId === undefined ? undefined : { kind: 'create', confluenceId: options.createConfluenceId });
+        options?.createPublication && { kind: 'create', confluenceId: options.createPublication.confluenceId });
       const durable = await loadPendingIntentForUpdate(client, intent);
       const effectClass = durable.effect.effectClass;
       const effectState = localIntentEffects.get(intent.id);
@@ -1926,9 +1934,16 @@ export async function completePageWriteIntent<T>(
           'The owning runtime has not observed durable completion of every required effect',
         );
       }
-      if (binding && (durable.kind !== 'pages.create.confluence' || durable.remote_terminal_result?.accepted !== true
-        || durable.remote_terminal_result.confluenceId !== binding.confluenceId)) {
-        throw new PageWriteError(409, 'intent_terminal_evidence_mismatch', 'The creation receipt does not match the binding');
+      const publication = options?.createPublication;
+      const receipt = durable.remote_terminal_result;
+      if (publication && (durable.kind !== 'pages.create.confluence' || receipt?.accepted !== true
+        || typeof publication.confluenceId !== 'string' || publication.confluenceId.length === 0 || receipt.confluenceId !== publication.confluenceId
+        || !Number.isSafeInteger(publication.version) || publication.version < 1 || receipt.expectedVersion !== publication.version
+        || (receipt.observedConfluenceId !== undefined && receipt.observedConfluenceId !== publication.confluenceId)
+        || (receipt.version !== undefined && receipt.version !== publication.version)
+        || (receipt.titleSha256 !== undefined && receipt.titleSha256 !== publication.titleSha256)
+        || (receipt.storageSha256 !== undefined && receipt.storageSha256 !== publication.storageSha256))) {
+        throw new PageWriteError(409, 'intent_terminal_evidence_mismatch', 'The creation receipt does not match the acknowledged publication');
       }
       const value = await operation(client, binding?.kind === 'create' ? binding : undefined);
       const finalRows = await client.query<PageStateRow>(

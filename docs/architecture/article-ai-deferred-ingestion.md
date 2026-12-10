@@ -15,6 +15,7 @@ flowchart TD
   D --> C[Commit observation then report deferral]
   C --> R[Later snapshot also reads pending restriction]
   T -->|admitted| P[Publication transaction]
+  P -->|exact binding lost after restrictive source read| D
   P --> U[Policy and derived-state purge]
   U --> K[Commit together]
   D --> A[Explicit reconciliation for live bound article]
@@ -34,6 +35,14 @@ lock before the row lock and call `publishIngestionPolicyOnClient` on that
 same transaction. Content SQL preserves the stored policy's canonical label
 until that publisher performs the authority-checked mutation. The sync actor
 is passed explicitly; absent legacy internal actors cannot authorize a move.
+
+When an observed Confluence binding is lost, the walker records only the
+upstream restriction it just read, not the old article's policy or a
+creator's command. A duplicate pending tuple is unchanged; a consumed tuple
+is reopened with the new observer and time. No replacement is updated in the
+lost-binding transaction. The affected space walk neither advances the cursor
+nor emits completion, including when it lost content without a restriction.
+This does not prevent an unrelated principal's later walk advancing the cursor.
 
 The genuine licensed EE test exercises native `syncPage` for same-version
 HTML drift and a new-version upsert: closed rollout defers, a database evidence
