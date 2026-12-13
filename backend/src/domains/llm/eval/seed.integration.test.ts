@@ -200,8 +200,8 @@ describe.skipIf(!dbAvailable)('eval seeder (#1102)', () => {
     expect((await getEmbeddingCoverage(USER)).coverage).toBe(1);
   });
 
-  // #1114 — the tsvector the keyword leg scores against is built by migration
-  // 049's BEFORE INSERT trigger, which reads admin_settings.fts_language at
+  // #1114 — the tsvector the keyword leg scores against is built by the
+  // page's BEFORE INSERT trigger, which reads admin_settings.fts_language at
   // insert time. Nothing in the eval ever wrote that row, so every `--lang de`
   // run measured its lexical leg under 'simple' while reporting German
   // numbers. These two tests are the seed half of the fix; fts-config.test.ts
@@ -287,7 +287,7 @@ describe.skipIf(!dbAvailable)('eval seeder (#1102)', () => {
   });
 
   it('leaves the FTS configuration alone when it clears the corpus', async () => {
-    // fts_language is written BEFORE the seed (migration 049's trigger reads
+    // fts_language is written BEFORE the seed (the page trigger reads
     // it per row), so clearing the corpus must not take it with it — that
     // ordering is what makes the tsvectors and the query-time leg agree.
     await configureFtsLanguage('german');
@@ -295,6 +295,16 @@ describe.skipIf(!dbAvailable)('eval seeder (#1102)', () => {
 
     const { getFtsLanguage } = await import('../../../core/services/fts-language.js');
     expect(await getFtsLanguage()).toBe('german');
+  });
+
+  it('certifies tag-only lexemes against the requested language, not the current setting', async () => {
+    await configureFtsLanguage('english');
+    // Only the tag distinguishes the configurations: the base is just 'demo'.
+    await query(`INSERT INTO pages (source, title, body_text)
+                 VALUES ('standalone', 'demo', '<running>')`);
+    await configureFtsLanguage('simple');
+    await expect(assertSeededFtsLanguage('english')).resolves.toBeUndefined();
+    await expect(assertSeededFtsLanguage('simple')).rejects.toThrow(/1\/1 seeded pages/);
   });
 
   it('assertSeededFtsLanguage catches tsvectors built under a different configuration', async () => {

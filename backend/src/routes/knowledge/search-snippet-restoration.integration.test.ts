@@ -1,7 +1,7 @@
 /**
  * #2111 — keyword full-text snippets show tag-shaped text of the selected
  * passage as text. PostgreSQL still chooses the passage and the highlights;
- * words inside tag-shaped text are still not indexed.
+ * the page vector also indexes words inside tags (#2183).
  *
  * Restoration is optional work after the mandatory answer (rows, facets,
  * total): it may only replace a snippet by its restored form, and no failure
@@ -478,7 +478,7 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
       it.each([
         ['./config after <br>', 'Open<br>./config and edit it', './config', 'Open&lt;br&gt;<mark>./config</mark> and edit it'],
         ['a phrase across <br>', 'alpha <br> bravo', '"alpha bravo"', '<mark>alpha</mark> &lt;br&gt; <mark>bravo</mark>'],
-        ['an exclusion: the page is returned and `br` is not marked', 'alpha <br> bravo', 'alpha -br', '<mark>alpha</mark> &lt;br&gt; bravo'],
+        ['an exclusion: only the positive term is marked', 'alpha <br> bravo', 'alpha -absent', '<mark>alpha</mark> &lt;br&gt; bravo'],
         [
           'the passage words also inside an earlier comment: the later stretch, no comment text',
           '<!-- alpha bravo charlie --> filler one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen. Then alpha <b> bravo charlie ends',
@@ -511,29 +511,35 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
       });
     });
 
-    describe('T6 words inside tag-shaped text are not indexed', () => {
-      it('does not return a page showing <br> for `br`', async () => {
-        await seedPage('Formatting notes', 'Use <br> for a line break');
-        const body = await search('br');
-        expect(body.total).toBe(0);
-        expect(body.items).toEqual([]);
-      });
-
-      it('still returns the page for `alpha -br`, and a phrase matches across the tag', async () => {
-        const id = await seedPage('Formatting notes', 'alpha <br> bravo');
-        expect((await search('alpha -br')).items.map((item) => item.id)).toEqual([id]);
-        expect((await search('"alpha bravo"')).items.map((item) => item.id)).toEqual([id]);
-      });
-
-      it("stores the vector PostgreSQL builds from the title and the unmodified text", async () => {
+    describe('T6 tag words participate in keyword search (#2183)', () => {
+      it('finds <br> by itself, without counting private or trashed hits in rows or facets', async () => {
         const id = await seedPage('Formatting notes', 'Use <br> for a line break');
-        const stored = await query<{ same: boolean; has_br: boolean }>(
-          `SELECT tsv = to_tsvector('${lang}', title || ' ' || body_text) AS same,
-                  tsv @@ to_tsquery('simple', 'br') AS has_br
-             FROM pages WHERE id = $1`,
-          [id],
-        );
-        expect(stored.rows[0]).toEqual({ same: true, has_br: false });
+        const privateId = await seedPage('Private notes', 'secret <br>');
+        const trashedId = await seedPage('Deleted notes', 'deleted <br>');
+        await query("UPDATE pages SET visibility = 'private', created_by_user_id = NULL WHERE id = $1", [privateId]);
+        await query('UPDATE pages SET deleted_at = now() WHERE id = $1', [trashedId]);
+        const body = await search('br', '');
+        expect(body.total).toBe(1);
+        expect(body.items).toMatchObject([{ id, snippet: 'Use &lt;<mark>br</mark>&gt; for a line break' }]);
+        expect(body.facets.spaces).toEqual([{ value: 'DEV', count: 1 }]);
+      });
+
+      it('matches a tag name and a dotted attribute value without rendering markup', async () => {
+        const text = 'See <property name="hibernate.dialect"> for details';
+        await seedPage('Configuration notes', text);
+        for (const term of ['property', 'hibernate.dialect']) {
+          const html = await snippetFor(term);
+          expect(html).toContain(`<mark>${term}</mark>`);
+          expect(parseFragment(html)).toMatchObject({ text, unexpected: [] });
+        }
+      });
+
+      it('excludes a tag hit with NOT, preserves the ordinary phrase and creates no new phrase', async () => {
+        const id = await seedPage('Formatting notes', 'alpha <br> bravo');
+        expect((await search('alpha -br')).total).toBe(0);
+        expect((await search('"alpha bravo"')).items.map((item) => item.id)).toEqual([id]);
+        expect((await search('"alpha br"')).total).toBe(0);
+        expect((await search('"br bravo"')).total).toBe(0);
       });
     });
 
@@ -1082,8 +1088,8 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
         const q = 'a-b-c-d-e-f-g-h-i-j br line';
         expect(chooseLexicalParser(q)).toBe('plainto_tsquery');
         const body = 'Use <br> for a line break';
-        // The title carries the lexemes the body lacks; `br` in the body is still not indexed.
-        await seedPage('a-b-c-d-e-f-g-h-i-j br', body);
+        // The compound is in the title; the body supplies both br and line.
+        await seedPage('a-b-c-d-e-f-g-h-i-j', body);
         const reference = await devSnippet(body, q);
         expect(collapseOntoReference(parseFragment(await snippetFor(q)), reference)).toEqual({
           stretches: ['<br>'],

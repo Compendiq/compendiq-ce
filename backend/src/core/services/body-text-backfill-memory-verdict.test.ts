@@ -2,8 +2,8 @@
  * The verdict of the `body_text` backfill memory evidence (#2117, design B
  * §4.1.8; PR #2178 review A, findings A4, A5, R2-A1 and R2-A3): what a
  * record needs to be a pass, and what the harness may repeat. The
- * observations below are the numbers of the native arm64 M1 records, one per
- * input; the stored texts are cut down to a few copies per input.
+ * memory figures below are from the native arm64 M1 records. W4b uses the
+ * #2184 completion semantics; stored texts are cut down to a few copies.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -124,12 +124,12 @@ const RECORDS: Record<Input, Fixture> = {
   W4b: {
     largeHtmlMib: 10, memoryPeakBytes: 768_331_776, seq: 3,
     expect: {
-      terminal: { outcome: 'waiting' }, state: { status: 'waiting', pass: 1, tooLarge: 1, passTotals: { page_too_large: 1 } },
+      terminal: { outcome: 'done' }, state: done({ page_too_large: 1 }),
       parserStarted: true, heldAtLargeTransferBytes: 63_897_590, largeTextBytes: LARGE_TEXT_BYTES, largeTextTaken: 'below',
       largeUnevaluable: WITHOUT_LAST_KEY, largeTransfers: 1, largestOtherTextBytes: FILLER_TEXT_BYTES,
     },
     terminal: {
-      outcome: 'waiting', parentHeap: HEAP, parser: PARSER,
+      outcome: 'done', parentHeap: HEAP, parser: PARSER,
       held: { maxCorrectedBytes: 63_897_590, maxCorrectedBytesAtLargeTransfer: 63_897_590, largeTransfers: 1, largestTextTakenBytes: 4_150_000 },
     },
     residual: [{ kind: 'decision', reason: 'page_too_large', affectedCopies: 192, correctedBytes: 71_761_909 }],
@@ -300,6 +300,14 @@ describe('memory evidence verdict (#2117, design B §4.1.8)', () => {
           verdict: 'invalid_fixture', repeat: false, failures: [],
           invalid: [`large transfers: ${counted}, seeded pairs that are streamed: ${seeded}`],
         });
+      }
+    });
+
+    it('W4b: a completed pass must still count the refusal and clear its pending count', () => {
+      for (const patch of [{ tooLarge: 1 }, { passTotals: {} }]) {
+        const record = observed('W4b');
+        Object.assign(record.state!, patch);
+        expect(judge(record).verdict).toBe('fail');
       }
     });
 

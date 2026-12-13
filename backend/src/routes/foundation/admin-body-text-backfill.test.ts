@@ -201,7 +201,7 @@ const ATTEMPT_KEYS = ['attemptId', 'code', 'failedAt', 'phase', 'recordedAt'];
 /** Every key a status response may hold, at any depth. */
 const STATUS_KEYS_DEEP = new Set([
   ...STATUS_KEYS, ...STATE_KEYS, ...ATTEMPT_KEYS, ...COUNTERS,
-  'cursor', 'highWater', 'count', 'overflow', 'sample', 'intervalMinutes', 'leaseMinutes',
+  'cursor', 'highWater', 'count', 'overflow', 'sample', 'intervalMinutes', 'leaseMinutes', 'abnormalAttempts', 'startedAt',
 ]);
 const FORBIDDEN_KEYS = [
   'state_md5', 'run_id', 'lastFailedAttempt', 'overdueSince', 'listCoverage', 'pageOutcomes', 'process', 'limits', 'limitBounds',
@@ -267,6 +267,23 @@ describe.skipIf(!dbAvailable)('GET /api/admin/body-text-backfill (T2.7)', () => 
     expect((await get(URL, null)).statusCode).toBe(401);
     expect((await get(URL, await login('member'))).statusCode).toBe(403);
     expect((await get(URL)).statusCode).toBe(200);
+  });
+
+  it('only admins see an unclosed claim with lost contact; neither the owner nor its session identity is returned', async () => {
+    await seedState(JSON.stringify({ ...base, status: 'running', owner: OWNER, lastOwner: null }));
+    const marker = (await query<{ started_at: Date }>(
+      `INSERT INTO body_text_backfill_open_attempts (attempt_id, pass, witness_pid, witness_key)
+       VALUES ($1, 2, pg_backend_pid(), nextval('body_text_backfill_witness_key')) RETURNING started_at`,
+      [OWNER],
+    )).rows[0]!;
+    const before = await stateBytes();
+    expect((await get(URL, null)).statusCode).toBe(401);
+    expect((await get(URL, await login('member'))).statusCode).toBe(403);
+    const body = await status();
+    expect(body.condition).toBe('running');
+    expect(body.abnormalAttempts).toEqual([{ pass: 2, startedAt: marker.started_at.toISOString() }]);
+    expect(JSON.stringify(body)).not.toContain(OWNER);
+    expect(await stateBytes()).toEqual(before);
   });
 
   for (const [index, seeded] of STATES.entries()) {

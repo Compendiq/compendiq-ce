@@ -2,9 +2,9 @@
  * Admin visibility for the `body_text` backfill (#2115, #2116).
  *
  * Two read responses and the answers of the pass request. Neither read
- * carries page text. The status describes the job from its state row and
- * lists the failed attempts that recorded themselves; the two are separate
- * observations and no field orders one against the other. A list response is
+ * carries page text. Only the state row describes the job. Recorded
+ * failures and claims that lost contact are separate observations, not
+ * evidence of who holds the lease. A list response is
  * complete in itself: its rows, its count, its coverage and its time come
  * from one snapshot.
  */
@@ -110,6 +110,7 @@ export const BodyTextBackfillStateSchema = z.object({
   nextFullPassAfter: timestamp.nullable(),
   progress: z.object({ cursor: nonNegative, highWater: nonNegative }).strict(),
   unresolved: z.object({ count: nonNegative, overflow: z.boolean(), sample: z.array(pageId).max(20) }).strict(),
+  /** Pending over-limit count. On completion this clears; passTotals.page_too_large does not. */
   tooLarge: nonNegative,
   passTotals: counters,
   totals: counters,
@@ -128,10 +129,15 @@ export const BodyTextBackfillStatusSchema = z.object({
   /** Null when no state is stored or the stored state is not valid. */
   state: BodyTextBackfillStateSchema.nullable(),
   /**
-   * The latest failure first, at most ten. An empty array does not mean that
-   * no attempt failed: a failure can be in the backend log alone.
+   * The latest reported failure first, at most ten, visible for seven days
+   * from recording. An empty array does not mean that no attempt failed.
    */
   failedAttempts: z.array(BodyTextBackfillFailedAttemptSchema).max(10),
+  /** Unclosed attempts whose database session lock disappeared. Not proof of a crash. */
+  abnormalAttempts: z.array(z.object({
+    pass: z.number().int().positive(),
+    startedAt: timestamp,
+  }).strict()).min(1).max(10).optional(),
   schedule: z.object({ intervalMinutes: z.number().int().positive(), leaseMinutes: z.number().int().positive() }).strict(),
 }).strict();
 export type BodyTextBackfillStatus = z.infer<typeof BodyTextBackfillStatusSchema>;

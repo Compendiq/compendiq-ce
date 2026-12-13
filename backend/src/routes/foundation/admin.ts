@@ -1211,20 +1211,10 @@ export async function adminRoutes(fastify: FastifyInstance) {
            ON CONFLICT (setting_key) DO UPDATE SET setting_value = $1, updated_at = NOW()`,
           [body.ftsLanguage],
         );
-        // No `deleted_at IS NULL` filter (review r2). The maintenance trigger
-        // is `BEFORE INSERT OR UPDATE OF title, body_text`, and the restore
-        // path (`pages-crud.ts`) only clears `deleted_at` — so a page skipped
-        // here comes back out of the trash carrying a `tsv` built with the
-        // PREVIOUS configuration, permanently out of step with the rest of
-        // the corpus and with nothing that ever rebuilds it. Trash is small,
-        // the write is idempotent, and it is what makes "every page" true.
-        await client.query(
-          `UPDATE pages SET tsv = to_tsvector(
-            $1::regconfig,
-            coalesce(title, '') || ' ' || coalesce(body_text, '')
-          )`,
-          [body.ftsLanguage],
-        );
+        // Migration 169 derives the entire vector on assignment to tsv, using
+        // the setting just written above. Include trash: restore clears only
+        // deleted_at, which does not fire the trigger.
+        await client.query('UPDATE pages SET tsv = tsv');
         // ADR-027 D10: the per-chunk lexical document is rebuilt in the SAME
         // transaction, or a language switch leaves derived (and authored) chunk
         // text indexed under the previous configuration with the panel
