@@ -408,6 +408,13 @@ CI-mode run. To test an already-running development installation instead, omit
 `E2E_CI` and set `E2E_BASE_URL` plus the existing collaboration admin credentials;
 normal mode neither provisions nor relaxes instance rate limits.
 
+For `confluence-create.spec.ts`, prefer the disposable CI recipe above. The
+browser runner serves a simulated Confluence on `127.0.0.1` at a random port.
+The backend must share the runner's loopback network; a backend in a separate
+container normally cannot reach it. Outside `E2E_CI=1`, use a disposable
+loopback HTTP origin with open registration and **article AI policy already
+enabled**. Only the fresh CI stack may temporarily enable that policy.
+
 ## Enterprise image
 
 `docker/Dockerfile.enterprise` is a multi-stage template that overlays the

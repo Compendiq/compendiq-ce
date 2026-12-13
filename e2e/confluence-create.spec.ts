@@ -2,8 +2,8 @@ import { randomBytes, randomInt } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { expect, type Page, type Response } from '@playwright/test';
-import { authenticateContext, bearerHeaders, registerUser, uniqueUsername } from './helpers/auth';
-import { privilegedClient } from './helpers/privileged-client';
+import { authenticateContext, registerUser, uniqueUsername } from './helpers/auth';
+import { privilegedClient, type PrivilegedCall } from './helpers/privileged-client';
 import { privilegedFixtureCredentials, spaceRoleTest } from './helpers/space-role';
 
 // Only Confluence is simulated. The real sync creates the space (an unsynced
@@ -40,12 +40,46 @@ function confluence(spaceKey: string, providerId: string) {
 
 type Site = { spaceKey: string; providerId: string; creates: unknown[]; fresh: Page };
 
-// Privileged requests stay out of Playwright traces. Restore the activation
-// switch only if this fixture changed it, and only on the fresh CI stack.
-const test = spaceRoleTest().extend<{ site: Site }>({
-  site: [async ({ baseURL, context, temporarySpaceRoles }, use) => {
+type Cleanup = () => Promise<unknown>;
+type SiteOwner = { check(): void; defer(step: Cleanup): void };
+
+const test = spaceRoleTest().extend<{ siteOwner: SiteOwner; site: Site }>({
+  // Playwright shares each fixture's slot between setup and teardown, and can
+  // skip teardown entirely after a setup timeout. Establish this owner first.
+  siteOwner: [async ({}, use, info) => {
+    const steps: Cleanup[] = [];
+    let closed = false;
+    function check() {
+      if (closed || info.status !== 'passed') throw new Error('Confluence fixture setup has ended');
+    }
+    await use({ check, defer(step) { check(); steps.push(step); } });
+    closed = true;
+    const failures: unknown[] = [];
+    for (const step of steps.reverse()) {
+      try { await step(); } catch (error) { failures.push(error); }
+    }
+    // Playwright reports these alongside the original setup/test failure.
+    if (failures.length === 1) throw failures[0];
+    if (failures.length) throw new AggregateError(failures, `Confluence cleanup failed: ${failures.join('; ')}`);
+  }, { timeout: 75_000 }],
+
+  site: [async ({ baseURL, context, temporarySpaceRoles, siteOwner }, use) => {
+    const { check, defer } = siteOwner;
     const credentials = privilegedFixtureCredentials(baseURL);
     const call = privilegedClient(baseURL!, new AbortController().signal);
+    // Register the drain before dispatch. An HTTP timeout destroys the
+    // request, not the server's transaction: look for the committed effect
+    // before undoing it. Still attempt restoration if that proof fails.
+    function write(action: string, init: PrivilegedCall, committed: () => Promise<boolean>) {
+      defer(async () => {
+        if (!await answered) {
+          await expect.poll(committed, { timeout: 10_000, message: `${action}: write outcome uncertain` }).toBe(true);
+        }
+      });
+      const sent = call(action, init);
+      const answered = sent.then(() => true, () => false);
+      return sent;
+    }
     const login = await call('Admin login', {
       method: 'POST', path: '/api/auth/login', body: credentials, expected: 200, timeoutMs: 5000, readJson: true,
     });
@@ -54,93 +88,125 @@ const test = spaceRoleTest().extend<{ site: Site }>({
     }
     const admin = { bearer: login.accessToken, expected: 200, timeoutMs: 5000 };
     const path = '/api/admin/ai-policy/activation';
-    const state = await call('Reading AI policy activation', { ...admin, method: 'GET', path, readJson: true });
-    if (!state || typeof state !== 'object' || !('enabled' in state) || typeof state.enabled !== 'boolean') {
-      throw new Error('Cannot establish the original AI policy activation state');
+    async function activationEnabled() {
+      const state = await call('Reading AI policy activation', { ...admin, method: 'GET', path, readJson: true });
+      if (!state || typeof state !== 'object' || !('enabled' in state) || typeof state.enabled !== 'boolean') {
+        throw new Error('Cannot establish the AI policy activation state');
+      }
+      return state.enabled;
     }
-    if (!state.enabled && process.env.E2E_CI !== '1') {
+    const enabled = await activationEnabled();
+    if (!enabled && process.env.E2E_CI !== '1') {
       throw new Error('Run with the disposable E2E_CI stack or enable article AI policy on the disposable loopback instance first');
     }
     const spaceKey = `NAV${randomBytes(10).toString('hex').toUpperCase()}`;
     const providerId = String(randomInt(10_000_000, 100_000_000));
     const { server, creates } = confluence(spaceKey, providerId);
-    const cleanup: Array<() => Promise<unknown>> = [];
     async function fixtureSpace() {
       const spaces = await call('Checking fixture space ownership', { ...admin, method: 'GET', path: '/api/spaces', readJson: true });
       if (!Array.isArray(spaces)) throw new Error('Could not check space ownership');
       return spaces.find(space => space.key === spaceKey);
     }
     if (await fixtureSpace()) throw new Error('Refusing to reuse an existing space');
-    const failures: unknown[] = [];
-    try {
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
-      cleanup.push(async () => {
-        const closed = once(server, 'close');
-        server.close();
-        server.closeAllConnections();
-        await closed;
+    defer(async () => {
+      const closed = once(server, 'close');
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback Confluence port');
+    const confluenceUrl = `http://127.0.0.1:${address.port}`;
+    const username = uniqueUsername('e2e_nav');
+    check();
+    const editor = await registerUser(context.request, username);
+    expect(editor.user.username).toBe(username);
+    expect(editor.user.role).toBe('user');
+    // Open both blank tabs before the auth init script: about:blank has no
+    // localStorage origin. The second tab first navigates after publication.
+    const fresh = await context.newPage();
+    await authenticateContext(context, editor);
+    const user = { bearer: editor.accessToken, expected: 200, timeoutMs: 5000 };
+    let rolePending = false;
+    defer(async () => {
+      if (rolePending) throw new Error(`Cannot disconnect ${spaceKey} before role settlement`);
+      await call('Disconnecting the fixture provider', {
+        ...user, method: 'PUT', path: '/api/settings', body: { confluenceUrl: null, confluencePat: null },
       });
-      const address = server.address();
-      if (!address || typeof address === 'string') throw new Error('Expected a loopback Confluence port');
-      const username = uniqueUsername('e2e_nav');
-      const editor = await registerUser(context.request, username);
-      expect(editor.user.username).toBe(username);
-      expect(editor.user.role).toBe('user');
-      // Open both blank tabs before the auth init script: about:blank has no
-      // localStorage origin. The second tab first navigates after publication.
-      const fresh = await context.newPage();
-      await authenticateContext(context, editor);
-      const headers = bearerHeaders(editor);
-      cleanup.push(() => call('Disconnecting the fixture provider', {
-        method: 'PUT', path: '/api/settings', bearer: editor.accessToken, expected: 200, timeoutMs: 5000,
-        body: { confluenceUrl: null, confluencePat: null },
-      }));
-      const settings = await context.request.put('/api/settings', {
-        headers, data: { confluenceUrl: `http://127.0.0.1:${address.port}`, confluencePat: 'loopback-fixture', confluenceEnabled: true },
-      });
-      expect(settings.ok()).toBe(true);
-      const role = temporarySpaceRoles.create({ baseURL, spaceKey, userId: editor.user.id, role: 'editor' });
-      await role.grant();
-      // Unsync deletes assignments too, so settle the confirmed grant first.
-      cleanup.push(async () => {
-        const space = await fixtureSpace();
-        if (!space) return;
-        if (space.name !== `Fixture ${spaceKey}` || space.source !== 'confluence') {
-          throw new Error('Refusing to remove an unconfirmed fixture space');
-        }
-        await call('Removing the fixture space', { ...admin, method: 'DELETE', path: `/api/spaces/${spaceKey}` });
-      });
-      cleanup.push(() => role.release());
-      const sync = await context.request.post('/api/sync', { headers });
-      expect(sync.ok()).toBe(true);
+    });
+    await write('Connecting the fixture provider', {
+      ...user, method: 'PUT', path: '/api/settings', body: { confluenceUrl, confluencePat: 'loopback-fixture', confluenceEnabled: true },
+    }, async () => {
+      const settings = await call('Checking fixture connection', { ...user, method: 'GET', path: '/api/settings', readJson: true });
+      return !!settings && typeof settings === 'object' && 'confluenceUrl' in settings && settings.confluenceUrl === confluenceUrl;
+    });
+
+    check();
+    const role = temporarySpaceRoles.create({ baseURL, spaceKey, userId: editor.user.id, role: 'editor' });
+    let synced = false;
+    defer(async () => {
+      if (!synced) return;
+      if (rolePending) throw new Error(`Cannot unsync ${spaceKey} before role settlement`);
+      const space = await fixtureSpace();
+      if (!space) return;
+      if (space.name !== `Fixture ${spaceKey}` || space.source !== 'confluence') {
+        throw new Error('Refusing to remove an unconfirmed fixture space');
+      }
+      await call('Removing the fixture space', { ...admin, method: 'DELETE', path: `/api/spaces/${spaceKey}` });
+    });
+    // Both unsync and disconnect delete assignments. release() fences even a
+    // pending grant; temporarySpaceRoles also owns its independent fallback.
+    rolePending = true;
+    defer(async () => {
+      await role.release();
+      rolePending = false;
+    });
+    await role.grant();
+
+    // POST detaches the run. For this fresh editor, bare idle can precede
+    // dispatch; require a completion stamp or the terminal error status.
+    async function waitForSync() {
+      let failed = false;
       await expect.poll(async () => {
-        const status = await context.request.get('/api/sync/status', { headers });
-        return (await status.json()).status;
-      }, { timeout: 15_000 }).toBe('idle');
-      const spaces = await context.request.get('/api/spaces', { headers });
-      expect(await spaces.json()).toContainEqual(expect.objectContaining({
-        key: spaceKey, name: `Fixture ${spaceKey}`, source: 'confluence', lastSynced: expect.any(String),
-      }));
-      if (!state.enabled) {
-        cleanup.push(() => call('Restoring AI policy activation', { ...admin, method: 'PUT', path, body: { enabled: false } }));
-        await call('Enabling article AI policy', { ...admin, method: 'PUT', path, body: { enabled: true, acknowledgeLegacyClients: true } });
-      }
-      await use({ spaceKey, providerId, creates, fresh });
-    } catch (error) {
-      failures.push(error);
-    } finally {
-      for (const step of cleanup.reverse()) {
-        try { await step(); } catch (error) { failures.push(error); }
-      }
+        const state = await call('Checking fixture sync', { ...user, method: 'GET', path: '/api/sync/status', readJson: true });
+        if (!state || typeof state !== 'object' || !('status' in state)) return false;
+        failed = state.status === 'error';
+        return failed || (state.status === 'idle' && 'lastSynced' in state && typeof state.lastSynced === 'string');
+      }, { timeout: 15_000, message: `Could not confirm sync completion for ${spaceKey}` }).toBe(true);
+      synced = true;
+      return !failed;
     }
-    if (failures.length === 1) throw failures[0];
-    if (failures.length) throw new AggregateError(failures, 'Confluence fixture failed');
+    defer(async () => {
+      await Promise.allSettled([sync]);
+      if (!synced) await waitForSync();
+    });
+    const sync = call('Starting fixture sync', { ...user, method: 'POST', path: '/api/sync' });
+    await sync;
+    expect(await waitForSync()).toBe(true);
+    const spaces = await call('Reading synced spaces', { ...user, method: 'GET', path: '/api/spaces', readJson: true });
+    expect(spaces).toContainEqual(expect.objectContaining({
+      key: spaceKey, name: `Fixture ${spaceKey}`, source: 'confluence', lastSynced: expect.any(String),
+    }));
+    if (!enabled) {
+      defer(async () => {
+        await call('Restoring AI policy activation', { ...admin, method: 'PUT', path, body: { enabled: false } });
+        if (await activationEnabled()) throw new Error('AI policy activation was not restored');
+      });
+      await write('Enabling article AI policy', {
+        ...admin, method: 'PUT', path, body: { enabled: true, acknowledgeLegacyClients: true },
+      }, activationEnabled);
+    }
+    check();
+    await use({ spaceKey, providerId, creates, fresh });
   }, { timeout: 45_000 }],
 });
 
 test('a newly created Confluence article keeps its local URL, body and policy through reload and sidebar navigation', async ({ page, site }) => {
   const { providerId, spaceKey, creates, fresh } = site;
+  const pageErrors: Error[] = [];
+  page.context().on('weberror', event => pageErrors.push(event.error()));
   const title = `Published article ${providerId}`;
   const body = 'This paragraph was saved through the Confluence editor.';
   await page.goto('/pages/new');
@@ -193,4 +259,5 @@ test('a newly created Confluence article keeps its local URL, body and policy th
     title, space: { key: spaceKey },
     body: { storage: { representation: 'storage', value: expect.stringContaining(body) } },
   })]);
+  expect(pageErrors).toEqual([]);
 });

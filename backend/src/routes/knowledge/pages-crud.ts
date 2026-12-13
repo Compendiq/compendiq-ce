@@ -91,7 +91,7 @@ import {
   userCanAccessPage,
 } from '../../core/services/rbac-service.js';
 import { visiblePagesPredicate } from '../../core/services/page-visibility.js';
-import { currentSpaceAccessSql } from '../../core/services/search-snippet-restoration.js';
+import { canLinkCreatedPage } from './created-page-visibility.js';
 import { pageAiPolicyRoutes } from './page-ai-policy.js';
 import { toPageIcon } from '../../core/services/page-icon.js';
 import { PageListQuerySchema, PageTreeQuerySchema, CreatePageSchema, UpdatePageSchema, SaveDraftSchema, TrashListResponseSchema, RestorePageBodySchema, PagePrimaryKeySchema, type PageEditBase, type PageLifecycleState } from '@compendiq/contracts';
@@ -2576,23 +2576,10 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       },
     });
 
-    // A sync-first child can already be restricted. Check its committed PK,
-    // binding, current grants (not the admission cache) and detail visibility
-    // in one snapshot. An unavailable link must not turn creation into a retry.
-    const visible = await query(
-      `SELECT 1 FROM pages cp
-        WHERE cp.id = $1 AND cp.source = 'confluence' AND cp.confluence_id = $4
-          AND cp.deleted_at IS NULL AND ${visiblePagesPredicate(3, 2)}
-          AND ${currentSpaceAccessSql(2, 'cp.space_key')}
-          AND EXISTS (SELECT 1 FROM users WHERE id = $2 AND deactivated_at IS NULL)`,
-      [published.id, userId, [publication.spaceKey], page.id],
-    ).catch(() => {
-      logger.warn('Could not confirm visibility of the created Confluence page');
-      return null;
-    });
+    const visible = await canLinkCreatedPage(published.id, publication);
     return {
       id: page.id, title: page.title, version: page.version.number, source: 'confluence', synchronization,
-      ...(visible?.rowCount === 1 ? { localPageId: published.id } : {}),
+      ...(visible ? { localPageId: published.id } : {}),
     };
   }));
 

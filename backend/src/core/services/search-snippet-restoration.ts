@@ -226,7 +226,7 @@ interface ClientProtocolState {
  * of an earlier `ReadyForQuery` while a statement is in flight. Anything else,
  * an absent field or method included, is "no".
  */
-function isIdleOnServer(client: PoolClient): boolean {
+export function isIdleOnServer(client: PoolClient): boolean {
   // Structural view of members the published types omit.
   const state = client as unknown as ClientProtocolState;
   return (
