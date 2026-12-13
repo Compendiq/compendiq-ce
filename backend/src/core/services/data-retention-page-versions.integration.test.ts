@@ -477,6 +477,8 @@ describe.skipIf(!available)('page version age retention (#2118)', () => {
     }
   });
 
+  // Seeding and draining more than the real 10,000-row batch can outlast
+  // the default budget. The held lock, not elapsed time, proves the skip.
   it('limits lockable rows, drains multiple batches, and skips a held row without waiting', async () => {
     const p = await page();
     await query(
@@ -484,24 +486,22 @@ describe.skipIf(!available)('page version age retention (#2118)', () => {
       SELECT $1, 'local', n, 'v' || n, '<p>old</p>', NOW() - INTERVAL '200 days' FROM generate_series(1,10051) n`,
       [p],
     );
-    const held = (await ids(p))[0]!;
-    const holder = await getPool().connect();
-    try {
-      // Backfill holds the first history row; retention must not wait for it.
-      await holder.query('BEGIN');
+    const held = (await query<{ id: string }>(
+      'SELECT id FROM page_versions WHERE page_id = $1 ORDER BY id LIMIT 1', [p],
+    )).rows[0]!.id;
+    await inTransaction(async (holder) => {
+      // Bound even a broken sweep waiting on this row: never leave the next
+      // test's TRUNCATE behind a holder abandoned by the test runner.
+      await holder.query(`SET LOCAL idle_in_transaction_session_timeout = '90s'`);
       await holder.query('SELECT id FROM page_versions WHERE id = $1 FOR UPDATE', [held]);
       expect(await runPageVersionsRetention()).toBe(10050);
       expect(await ids(p)).toEqual([held]);
       expect(await heartbeat()).toMatchObject({ rows_pruned: 10050 });
+    });
 
-      // The next sweep can remove the row once its holder commits.
-      await holder.query('COMMIT');
-      expect(await runPageVersionsRetention()).toBe(1);
-    } finally {
-      await holder.query('ROLLBACK');
-      holder.release();
-    }
-  });
+    // The next sweep can remove the row once its holder commits.
+    expect(await runPageVersionsRetention()).toBe(1);
+  }, 120_000);
 
   it('retains committed counts and emits a partial heartbeat when a later page fails', async () => {
     const p = await page();

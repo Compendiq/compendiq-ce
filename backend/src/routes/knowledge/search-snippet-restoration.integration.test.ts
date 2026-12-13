@@ -8,8 +8,9 @@
  * inside it may change or fail a search `dev` answers.
  *
  * Real PostgreSQL, through `GET /api/search`, under `simple` and `english`.
- * Only auth and the space list are controlled. `query` and `getPool` are
+ * Auth and the space list are controlled. `query` and `getPool` are
  * pass-throughs a test can observe or gate; they change no statement.
+ * Functional cases substitute only the optional work's budgets (#2196).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
@@ -20,14 +21,14 @@ import type { FtsLanguage } from '@compendiq/contracts';
 import { setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable } from '../../test-db-helper.js';
 import { closePool, getPool, query } from '../../core/db/postgres.js';
 import { getUserAccessibleSpaces } from '../../core/services/rbac-service.js';
+import type * as RestorationLimits from '../../core/services/search-snippet-restoration-limits.js';
+import { RESTORE_DEADLINE_MS, RESTORE_STATEMENT_TIMEOUT_MS } from '../../core/services/search-snippet-restoration-limits.js';
 import {
   restorationStatementSql,
   restoreKeywordSnippets,
   RESTORATION_BEGIN_SQL,
   RESTORATION_END_SQL,
   RESTORATION_LIMITS_SQL,
-  RESTORE_DEADLINE_MS,
-  RESTORE_STATEMENT_TIMEOUT_MS,
 } from '../../core/services/search-snippet-restoration.js';
 import { isPositiveTermsQuery } from '../../core/utils/headline-projection.js';
 import { chooseLexicalParser } from '../../core/utils/lexical-query.js';
@@ -54,6 +55,7 @@ import {
 type QueryGate = (text: string, values: unknown[] | undefined, run: () => Promise<unknown>) => Promise<unknown>;
 
 const hooks = vi.hoisted(() => ({
+  productionLimits: false,
   /** The space list the route binds: what the 60 s cache would return. */
   spaces: ['DEV'] as string[],
   /** Observes or delays a statement sent through `query`; `run` sends it unchanged. */
@@ -61,6 +63,18 @@ const hooks = vi.hoisted(() => ({
   /** Wraps the pool the route's restoration takes its connection from. */
   wrapPool: null as ((pool: unknown) => unknown) | null,
 }));
+
+// A CPU-starved runner can legitimately lose optional work. Give the route
+// and direct calls headroom in this file only, including negative controls:
+// an empty map must not stand in for a successful authorization check.
+// The real SQL still takes the smaller of the cap and each session limit.
+vi.mock('../../core/services/search-snippet-restoration-limits.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof RestorationLimits>();
+  return {
+    get RESTORE_STATEMENT_TIMEOUT_MS() { return hooks.productionLimits ? actual.RESTORE_STATEMENT_TIMEOUT_MS : 10_000; },
+    get RESTORE_DEADLINE_MS() { return hooks.productionLimits ? actual.RESTORE_DEADLINE_MS : 15_000; },
+  };
+});
 
 vi.mock('../../core/services/rbac-service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof RbacService>()),
@@ -181,6 +195,68 @@ function observedPool(
 }
 
 const sentTexts = (wire: WireEvent[]): string[] => wire.filter((entry) => entry.event === 'sent').map((entry) => entry.text);
+const failureOf = (wire: WireEvent[]): string | undefined =>
+  wire.find((entry) => entry.event === 'failed' && isRestorationStatement(entry.text))?.code;
+
+function expectRestorationAnswered(wire: WireEvent[]): void {
+  expect(wire.filter((entry) => entry.event === 'answered' && isRestorationStatement(entry.text))).toHaveLength(1);
+}
+
+/** Stop only JS time: a real PostgreSQL cancellation must not race the client's deadline. */
+async function withProductionClock<T>(run: () => Promise<T>): Promise<T> {
+  hooks.productionLimits = true;
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldClearNativeTimers: true });
+  try {
+    expect([RESTORE_STATEMENT_TIMEOUT_MS, RESTORE_DEADLINE_MS]).toEqual([300, 400]);
+    return await run();
+  } finally {
+    vi.useRealTimers();
+    hooks.productionLimits = false;
+  }
+}
+
+/** Hold delivery, not execution, of the real statement. Include setup time in the deadline. */
+async function atRestorationDeadline<T>(pool: pg.Pool, start: (observed: pg.Pool) => Promise<T>): Promise<T> {
+  const before = await sessionLimits(pool);
+  const sent = Promise.withResolvers<void>();
+  const deliver = Promise.withResolvers<void>();
+  let statement: Promise<pg.QueryResult> | undefined;
+  const observed = observedPool(pool, {
+    intercept: async (text, run) => {
+      const answer = run();
+      if (text === RESTORATION_BEGIN_SQL) vi.advanceTimersByTime(100);
+      if (isRestorationStatement(text)) {
+        // Destruction can reject the in-flight query before the gate opens.
+        statement = answer;
+        statement.catch(() => undefined);
+        sent.resolve();
+        await deliver.promise;
+      }
+      return answer;
+    },
+  });
+  const result = await withProductionClock(async () => {
+    let settled = false;
+    const pending = start(observed.pool).finally(() => { settled = true; });
+    try {
+      await Promise.race([sent.promise, pending]);
+      expect(sentTexts(observed.wire).filter(isRestorationStatement)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(299);
+      expect(settled).toBe(false);
+      expect([pool.totalCount, pool.idleCount]).toEqual([1, 0]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      expect([pool.totalCount, pool.idleCount]).toEqual([0, 0]);
+      return await pending;
+    } finally {
+      deliver.resolve();
+      await Promise.allSettled([pending, statement]);
+    }
+  });
+  expect(sentTexts(observed.wire)).not.toContain(RESTORATION_END_SQL);
+  expect((await sessionLimits(pool)).pid).not.toBe(before.pid);
+  return result;
+}
 
 /** The columns of a keyword statement row the tests read. */
 interface KeywordRow {
@@ -238,6 +314,7 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
     });
 
     beforeEach(async () => {
+      hooks.productionLimits = false;
       hooks.onQuery = null;
       hooks.wrapPool = null;
       hooks.spaces = ['DEV'];
@@ -579,7 +656,10 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
         expect(control.items[0]!.snippet.startsWith('&lt;b&gt; a a')).toBe(true);
 
         await withDatabaseSettings({ work_mem: '1MB', temp_file_limit: '0' }, async () => {
+          const observed = observedPool(getPool());
+          hooks.wrapPool = () => observed.pool;
           const refused = await search('policycase', '');
+          expect(failureOf(observed.wire)).toBe('53400');
           expect(withoutSnippets(refused)).toEqual(withoutSnippets(control));
           const parsed = parseFragment(refused.items[0]!.snippet);
           expect(parsed.unexpected).toEqual([]);
@@ -704,7 +784,6 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
       }) {
         let keywordAnswered!: () => void;
         const keyword = new Promise<void>((resolve) => { keywordAnswered = resolve; });
-        let facetsAnsweredAt = 0;
         hooks.onQuery = async (text, _values, run) => {
           if (isKeywordStatement(text)) {
             try {
@@ -718,11 +797,9 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
           await schedule.afterKeyword?.();
           const facets = await run();
           await schedule.afterFacets?.();
-          facetsAnsweredAt = performance.now();
           return facets;
         };
-        const response = await app.inject({ method: 'GET', url: '/api/search?q=line&mode=keyword' });
-        return { response, msAfterFacets: performance.now() - facetsAnsweredAt };
+        return app.inject({ method: 'GET', url: '/api/search?q=line&mode=keyword' });
       }
 
       it('answers with dev rows and facets while an exclusive lock is requested between rows and facets, and restores', async () => {
@@ -739,14 +816,12 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
             });
 
             let observed: { in_transaction: number; page_locks: number } | undefined;
-            const { response } = await scheduledSearch({
+            const response = await scheduledSearch({
               afterKeyword: async () => {
-                // Nothing may hold `pages` now: the lock is granted at once.
-                const started = performance.now();
+                // NOWAIT proves immediate grant without timing the runner.
                 await maintenance.query('BEGIN');
-                await maintenance.query(LOCK_PAGES);
+                await maintenance.query(`${LOCK_PAGES} NOWAIT`);
                 await maintenance.query('COMMIT');
-                expect(performance.now() - started).toBeLessThan(2_000);
                 observed = await leftBehind(maintenance);
               },
             });
@@ -791,41 +866,54 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
         }
       });
 
-      it('answers with dev snippets within 400 ms when the lock is held as restoration would run', async () => {
+      it('answers with dev snippets while the lock blocks restoration (55P03)', async () => {
         await seedPage('Formatting notes', 'Use <br> for a line break');
         await query("UPDATE pages SET labels = '{howto}', author = 'ada'");
         const maintenance = await ownClient();
         try {
           await withDatabaseSettings({ lock_timeout: '25ms' }, async () => {
             const control = await search('line', '');
-            let released = false;
-            let release: Promise<unknown> | undefined;
-            const { response, msAfterFacets } = await scheduledSearch({
-              afterFacets: async () => {
-                await maintenance.query('BEGIN');
-                await maintenance.query(LOCK_PAGES);
-                release = new Promise((resolve) => setTimeout(resolve, 1_000)).then(async () => {
-                  released = true;
-                  await maintenance.query('ROLLBACK');
-                });
-              },
-            });
-            // The answer arrived while the lock was still held.
-            expect(released).toBe(false);
-            expect(msAfterFacets).toBeLessThan(400);
-            expect(response.statusCode, response.body).toBe(200);
-            const body = response.json<SearchBody>();
-            expect(withoutSnippets(body)).toEqual(withoutSnippets(control));
-            const parsed = parseFragment(body.items[0]!.snippet);
-            expect({ text: parsed.text, marks: parsed.marks }).toEqual(
-              await devSnippet('Use <br> for a line break', 'line'),
-            );
-            hooks.onQuery = null;
-            await release;
+            expect(control.items[0]!.snippet).toBe('Use &lt;br&gt; for a <mark>line</mark> break');
+            const reference = await devSnippet('Use <br> for a line break', 'line');
+            const observed = observedPool(getPool());
+            hooks.wrapPool = () => observed.pool;
+            try {
+              const response = await withProductionClock(() => scheduledSearch({
+                afterFacets: async () => {
+                  await maintenance.query('BEGIN');
+                  await maintenance.query(LOCK_PAGES);
+                },
+              }));
+              // A fallback without ever trying the locked statement is not evidence.
+              expect(failureOf(observed.wire)).toBe('55P03');
+              expect(response.statusCode, response.body).toBe(200);
+              const body = response.json<SearchBody>();
+              expect(withoutSnippets(body)).toEqual(withoutSnippets(control));
+              expect(body.items[0]!.snippet).toBe('Use   for a <mark>line</mark> break');
+              const parsed = parseFragment(body.items[0]!.snippet);
+              expect({ text: parsed.text, marks: parsed.marks }).toEqual(reference);
+            } finally {
+              await maintenance.query('ROLLBACK');
+              hooks.onQuery = null;
+              hooks.wrapPool = null;
+            }
           });
         } finally {
           await maintenance.end();
         }
+      });
+
+      it('returns the complete fallback response at 400 ms when restoration has not answered', async () => {
+        await seedPage('Formatting notes', 'Use <br> for a line break');
+        await query("UPDATE pages SET labels = '{howto}', author = 'ada'");
+        const control = await search('line', '');
+        expect(control.items[0]!.snippet).toBe('Use &lt;br&gt; for a <mark>line</mark> break');
+        const body = await atRestorationDeadline(await ownPool(), (pool) => {
+          hooks.wrapPool = () => pool;
+          return search('line', '');
+        });
+        expect(withoutSnippets(body)).toEqual(withoutSnippets(control));
+        expect(body.items[0]!.snippet).toBe('Use   for a <mark>line</mark> break');
       });
 
       it('does not mask a real facet failure: the request fails as on dev', async () => {
@@ -833,7 +921,7 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
         const maintenance = await ownClient();
         try {
           await withDatabaseSettings({ lock_timeout: '25ms' }, async () => {
-            const { response } = await scheduledSearch({
+            const response = await scheduledSearch({
               afterKeyword: async () => {
                 await maintenance.query('BEGIN');
                 await maintenance.query(LOCK_PAGES);
@@ -1333,8 +1421,6 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
         return { ids, rows, afterwards };
       }
       const allRestored = (ids: number[]): Array<[number, string]> => ids.map((id, index) => [id, restoredHtml(index)]);
-      const failureOf = (wire: WireEvent[]): string | undefined =>
-        wire.find((entry) => entry.event === 'failed' && isRestorationStatement(entry.text))?.code;
 
       /** Wait until the backend `pid` is blocked on a lock. */
       async function untilWaitingForLock(pid: number): Promise<void> {
@@ -1371,25 +1457,21 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
         const pool = await ownPool();
         const holder = await ownClient();
         try {
-          let sentAt = 0;
+          await holder.query('BEGIN');
+          await holder.query(LOCK_PAGES);
+          let limits: unknown;
           const observed = observedPool(pool, {
-            intercept: async (text, run) => {
-              if (isRestorationStatement(text)) {
-                await holder.query('BEGIN');
-                await holder.query(LOCK_PAGES);
-                sentAt = performance.now();
-              }
+            intercept: async (text, run, client) => {
+              if (isRestorationStatement(text)) limits = (await client.query(EFFECTIVE_LIMITS_SQL)).rows[0];
               return run();
             },
           });
-          const restored = await restoreKeywordSnippets(rows, contextFor(Q), observed.pool);
-          const waited = performance.now() - sentAt;
+          const restored = await withProductionClock(() => restoreKeywordSnippets(rows, contextFor(Q), observed.pool));
           await holder.query('ROLLBACK');
 
           expect(restored.size).toBe(0);
           expect(failureOf(observed.wire)).toBe('57014');
-          expect(waited).toBeGreaterThanOrEqual(RESTORE_STATEMENT_TIMEOUT_MS - 20);
-          expect(waited).toBeLessThan(RESTORE_DEADLINE_MS);
+          expect(limits).toEqual({ statement: '300ms', lock: '0', idle: '400ms' });
           expect(observed.wire.at(-1)).toMatchObject({ event: 'answered', text: RESTORATION_END_SQL });
           expect([pool.totalCount, pool.idleCount]).toEqual([1, 1]);
           await afterwards(pool);
@@ -1401,23 +1483,8 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
       it('returns at the 400 ms deadline when an answer is withheld, and destroys the connection', async () => {
         const { rows, afterwards } = await serviceFixture();
         const pool = await ownPool();
-        const observed = observedPool(pool, {
-          intercept: (text, run) => {
-            if (!isRestorationStatement(text)) return run();
-            // Sent, and its answer never delivered.
-            run().catch(() => undefined);
-            return new Promise(() => undefined);
-          },
-        });
-        const started = performance.now();
-        const restored = await restoreKeywordSnippets(rows, contextFor(Q), observed.pool);
-        const elapsed = performance.now() - started;
-
+        const restored = await atRestorationDeadline(pool, (observed) => restoreKeywordSnippets(rows, contextFor(Q), observed));
         expect(restored.size).toBe(0);
-        expect(elapsed).toBeGreaterThanOrEqual(RESTORE_DEADLINE_MS - 20);
-        expect(elapsed).toBeLessThan(RESTORE_DEADLINE_MS + 200);
-        expect(sentTexts(observed.wire)).not.toContain(RESTORATION_END_SQL);
-        expect(pool.totalCount).toBe(0);
         await afterwards(pool);
       });
 
@@ -1605,7 +1672,7 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
           },
         ];
 
-        it.each(cases)('$name', async ({ options, database, sets, session, inside }) => {
+        it.each(cases)('applies the production limits locally: $name', async ({ options, database, sets, session, inside }) => {
           const ids: number[] = [];
           for (let index = 0; index < 3; index++) ids.push(await seedPage(`${Q} ${index}`, `Use <br> for a line break ${index}`));
           const scenario = async (): Promise<void> => {
@@ -1615,6 +1682,7 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
             expect(before.limits).toBe(session);
             // The mandatory statement runs under the session's own values.
             const rows = await keywordRows(Q, { runner: pool });
+            expect(rows.map((row) => row.id)).toEqual(ids);
             let seen: unknown;
             const observed = observedPool(pool, {
               intercept: async (text, run, client) => {
@@ -1622,15 +1690,41 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
                 return run();
               },
             });
-            const restored = await restoreKeywordSnippets(rows, contextFor(Q), observed.pool);
+            const restored = await withProductionClock(() => restoreKeywordSnippets(rows, contextFor(Q), observed.pool));
+            expect(observed.wire.find((event) => event.text === RESTORATION_LIMITS_SQL)?.values).toEqual([300, 400]);
             expect(seen).toEqual(inside);
             // The same connection, back in the pool: value and source as before.
             expect(await sessionLimits(pool)).toEqual(before);
-            // Where the session allows restoration 45 ms it may run out of time; the limits above are the claim.
-            if (inside.statement !== '45ms') expect([...restored]).toEqual(ids.map((id, index) => [id, restoredHtml(index)]));
+            expect(observed.wire.at(-1)).toMatchObject({ event: 'answered', text: 'ROLLBACK' });
+            // Only a witnessed server cancellation may preclude the positive
+            // result here. The independent cases below always require it.
+            if (failureOf(observed.wire) === '57014') expect(restored.size).toBe(0);
+            else expect([...restored]).toEqual(allRestored(ids));
           };
           if (database) await withDatabaseSettings(database, scenario);
           else await scenario();
+        });
+
+        // Fresh sessions, not overrides on the short-lived sessions above.
+        // Exercise both sides of each functional cap as well as the exact
+        // boundary, with no dependence on a subsecond positive result.
+        it.each([
+          ['disabled', '', []],
+          ['longer client setting', '-c statement_timeout=20000 -c lock_timeout=1000', []],
+          ['session overrides client', '-c statement_timeout=5000', ['SET statement_timeout = 20000', 'SET idle_in_transaction_session_timeout = 5000']],
+          ['disabled over a default', '-c statement_timeout=5000', ['SET statement_timeout = 0']],
+          ['at caps', '-c statement_timeout=10000 -c idle_in_transaction_session_timeout=15000', []],
+          ['above caps', '-c statement_timeout=10001 -c idle_in_transaction_session_timeout=15001', []],
+          ['below caps', '-c statement_timeout=9999 -c idle_in_transaction_session_timeout=14999', []],
+        ] as const)('restores all snippets in order: %s', async (_case, options, sets) => {
+          const { ids, rows, afterwards } = await serviceFixture();
+          const pool = await ownPool(1, options);
+          for (const set of sets) await pool.query(set);
+          const before = await sessionLimits(pool);
+          const restored = await restoreKeywordSnippets(rows, contextFor(Q), pool);
+          expect([...restored]).toEqual(allRestored(ids));
+          expect(await sessionLimits(pool)).toEqual(before);
+          await afterwards(pool);
         });
 
         it('gives the next borrower the 45 ms the session carried; a session-level lower-and-RESET does not (review R5-1)', async () => {
@@ -1639,8 +1733,10 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
 
           const pool = await ownPool();
           await pool.query("SET statement_timeout = '45ms'");
-          const restored = await restoreKeywordSnippets(rows, contextFor(Q), pool);
-          expect(restored.size === 0 || restored.size === ids.length).toBe(true);
+          const observed = observedPool(pool);
+          const restored = await withProductionClock(() => restoreKeywordSnippets(rows, contextFor(Q), observed.pool));
+          if (failureOf(observed.wire) === '57014') expect(restored.size).toBe(0);
+          else expect([...restored]).toEqual(allRestored(ids));
           await expect(pool.query(sleep)).rejects.toMatchObject({ code: '57014' });
 
           // Negative control, never product code: design r5's form on the same kind of session.
@@ -1654,7 +1750,10 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
             );
             await client.query(restorationStatementSql(lang, chooseLexicalParser(Q)), [
               Q, [], userId, rows.map((row) => row.id), rows.map((row) => row.headline),
-            ]);
+            ]).catch((error: unknown) => {
+              // RESET loses the policy even if the short session limit fired.
+              if (sqlState(error) !== '57014') throw error;
+            });
             await client.query('RESET statement_timeout');
           } finally {
             client.release();
@@ -1674,19 +1773,14 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
           const before = await sessionLimits(pool);
           const holder = await ownClient();
           try {
-            const observed = observedPool(pool, {
-              intercept: async (text, run) => {
-                if (isRestorationStatement(text)) {
-                  await holder.query('BEGIN');
-                  await holder.query(LOCK_PAGES);
-                }
-                return run();
-              },
-            });
-            const restored = await restoreKeywordSnippets(rows, contextFor(Q), observed.pool);
+            await holder.query('BEGIN');
+            await holder.query(LOCK_PAGES);
+            const observed = observedPool(pool);
+            const restored = await withProductionClock(() => restoreKeywordSnippets(rows, contextFor(Q), observed.pool));
             await holder.query('ROLLBACK');
             expect(restored.size).toBe(0);
             expect(failureOf(observed.wire)).toBe(code);
+            expect(observed.wire.at(-1)).toMatchObject({ event: 'answered', text: 'ROLLBACK' });
             expect(await sessionLimits(pool)).toEqual(before);
             await afterwards(pool);
           } finally {
@@ -1748,7 +1842,9 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
       const snapshotLeak = async (client: pg.PoolClient): Promise<void> => {
         await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
         await client.query('SELECT count(*) FROM pages');
-        await client.query("SET LOCAL statement_timeout = '45ms'");
+        // Even the deliberately unsafe positive controls below must fit the
+        // leaked transaction's own limit: restoration never raises it.
+        await client.query("SET LOCAL statement_timeout = '5s'");
       };
       const toHr = "UPDATE pages SET body_text = 'Use <hr> for a line break'";
 
@@ -1836,6 +1932,7 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
         const revoked = await run({ change: REVOKE_SPACE, form: 'restoration' });
         expect(revoked.restored.size).toBe(0);
         expect(sentTexts(revoked.wire)).toHaveLength(4);
+        expectRestorationAnswered(revoked.wire);
       });
 
       it.each<[string, Omit<Schedule, 'form'>]>([
@@ -2038,7 +2135,9 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
 
         const [text, values] = change(caller);
         expect((await query(text, values)).rowCount).toBe(1);
-        const restored = await restoreKeywordSnippets(rows, contextFor(ACCESS_Q, caller));
+        const observed = observedPool(getPool());
+        const restored = await restoreKeywordSnippets(rows, contextFor(ACCESS_Q, caller), observed.pool);
+        expectRestorationAnswered(observed.wire);
 
         expect(restored.size).toBe(0);
         expect(devHtml(rows[0]!)).toBe('Use   for a <mark>line</mark> break');
@@ -2058,7 +2157,10 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
         expect(granted.items.map((item) => [item.id, item.snippet])).toEqual([[pageId, ACCESS_RESTORED]]);
 
         await query(REVOKE_SPACE);
+        const observed = observedPool(getPool());
+        hooks.wrapPool = () => observed.pool;
         const revoked = await search(ACCESS_Q);
+        expectRestorationAnswered(observed.wire);
         // The row is returned as on dev (the list is the cached one); its snippet is the dev snippet.
         expect(withoutSnippets(revoked)).toEqual(withoutSnippets(granted));
         expect(revoked.items[0]!.snippet).toBe('Use   for a <mark>line</mark> break');

@@ -45,15 +45,7 @@ import {
 } from '../utils/snippet-html.js';
 import { ALLOWED_FTS_LANGUAGES } from './fts-language.js';
 import { visiblePagesPredicate } from './page-visibility.js';
-
-/** Cap for the restoration statement's `statement_timeout`, in milliseconds. */
-export const RESTORE_STATEMENT_TIMEOUT_MS = 300;
-
-/**
- * The longest restoration may hold up the response, in milliseconds; also the
- * cap for the transaction's `idle_in_transaction_session_timeout`.
- */
-export const RESTORE_DEADLINE_MS = 400;
+import { RESTORE_DEADLINE_MS, RESTORE_STATEMENT_TIMEOUT_MS } from './search-snippet-restoration-limits.js';
 
 export const RESTORATION_BEGIN_SQL = 'BEGIN READ ONLY';
 

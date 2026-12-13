@@ -558,12 +558,13 @@ async function withLostCommitAcknowledgment(
  */
 async function withWithheldAnswer(
   match: string,
-  operation: (held: { count: () => number; abandoned: () => number; release: () => void }) => Promise<void>,
+  operation: (held: { withheld: Promise<void>; count: () => number; abandoned: () => number; release: () => void }) => Promise<void>,
 ): Promise<void> {
   const originalUrl = process.env.POSTGRES_URL!;
   const upstreamUrl = new URL(originalUrl);
   const sockets = new Set<Socket>();
   const releases = new Set<() => void>();
+  const first = Promise.withResolvers<void>();
   let count = 0;
   let abandoned = 0;
   let released = false;
@@ -589,8 +590,10 @@ async function withWithheldAnswer(
       upstream.write(chunk);
     });
     upstream.on('data', (chunk: Buffer) => {
-      if (withheld) withheld.push(chunk);
-      else downstream.write(chunk);
+      if (withheld) {
+        withheld.push(chunk);
+        first.resolve();
+      } else downstream.write(chunk);
     });
     downstream.on('error', () => upstream.destroy());
     upstream.on('error', () => { if (!withheld) downstream.destroy(); });
@@ -619,7 +622,7 @@ async function withWithheldAnswer(
   try {
     await closePool();
     process.env.POSTGRES_URL = proxyUrl.toString();
-    await operation({ count: () => count, abandoned: () => abandoned, release });
+    await operation({ withheld: first.promise, count: () => count, abandoned: () => abandoned, release });
   } finally {
     release();
     await closePool();
@@ -2035,33 +2038,38 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         expect(snapshot.body_text).toBe(pair.fixed);
       });
 
-      it('freeze (real) and thaw (real) move lifecycle_revision', async () => {
+      // Each writer needs two real parser runs. Give independent races their
+      // own fixture and test budget so a slow sequence cannot outlive its reset.
+      it('freeze (real) moves lifecycle_revision', async () => {
         const admin = await freezingAdmin();
         const freezing = await insertPage({ html: pair.html, text: pair.text, createdBy: admin, visibility: 'private' });
         await expectChangedThenResolved(freezing, async () => { await realFreeze(freezing, admin); });
-        await truncateAllTables();
-        armBodyTextBackfill();
-        const admin2 = await freezingAdmin();
-        const thawing = await insertPage({ html: pair.html, text: pair.text, createdBy: admin2, visibility: 'private' });
-        const frozen = await realFreeze(thawing, admin2);
-        await expectChangedThenResolved(thawing, async () => { await realThaw(thawing, admin2, frozen); });
       });
 
-      it('draft publish, sync overwrite and relocation compensation (their protected page updates)', async () => {
+      it('thaw (real) moves lifecycle_revision', async () => {
+        const admin = await freezingAdmin();
+        const thawing = await insertPage({ html: pair.html, text: pair.text, createdBy: admin, visibility: 'private' });
+        const frozen = await realFreeze(thawing, admin);
+        await expectChangedThenResolved(thawing, async () => { await realThaw(thawing, admin, frozen); });
+      });
+
+      it('draft publish (protected page update)', async () => {
         const draft = await insertPage({ html: pair.html, text: pair.text, draftHtml: '<p>draft</p>', draftText: 'draft' });
         await expectChangedThenResolved(draft, async () => {
           await query(`UPDATE pages SET body_html = draft_body_html, body_text = draft_body_text, version = version + 1,
                          draft_body_html = NULL, draft_body_text = NULL WHERE id = $1`, [draft]);
         });
-        await truncateAllTables();
-        armBodyTextBackfill();
+      });
+
+      it('sync overwrite (protected page update)', async () => {
         const synced = await insertPage({ html: pair.html, text: pair.text, source: 'confluence', remoteVersion: 7 });
         await expectChangedThenResolved(synced, async () => {
           await query(`UPDATE pages SET body_html = '<p>upstream</p>', body_text = 'upstream',
                          version = GREATEST(version + 1, 9), remote_version = 9 WHERE id = $1`, [synced]);
         });
-        await truncateAllTables();
-        armBodyTextBackfill();
+      });
+
+      it('relocation compensation (protected page update)', async () => {
         const relocated = await insertPage({ html: pair.html, text: pair.text });
         await expectChangedThenResolved(relocated, async () => {
           await query(`UPDATE pages SET source = 'standalone', body_html = $2, body_text = $3 WHERE id = $1`,
@@ -2069,20 +2077,15 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         });
       });
 
-      it('a member of A edited (same-length html, same-length stored text) or deleted (retention) after the scan → changed', async () => {
-        // Same-length edits: only the digests under the row lock can see them.
-        const edits = [
-          `UPDATE page_versions SET body_html = '<p>Use &amp;lt;br&amp;gt; hers</p>' WHERE id = $1`,
-          `UPDATE page_versions SET body_text = 'Use <br> hare' WHERE id = $1`,
-          'DELETE FROM page_versions WHERE id = $1',
-        ];
-        for (const edit of edits) {
-          await truncateAllTables();
-          armBodyTextBackfill();
-          const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
-          const member = await insertVersion(pageId, { version: 2, html: pair.html, text: pair.text });
-          await expectChangedThenResolved(pageId, async () => { await query(edit, [member]); });
-        }
+      // Same-length edits: only the digests under the row lock can see them.
+      it.each([
+        ['same-length html edit', `UPDATE page_versions SET body_html = '<p>Use &amp;lt;br&amp;gt; hers</p>' WHERE id = $1`],
+        ['same-length stored text edit', `UPDATE page_versions SET body_text = 'Use <br> hare' WHERE id = $1`],
+        ['retention deletion', 'DELETE FROM page_versions WHERE id = $1'],
+      ])('a member of A after the scan: %s → changed', async (_change, edit) => {
+        const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const member = await insertVersion(pageId, { version: 2, html: pair.html, text: pair.text });
+        await expectChangedThenResolved(pageId, async () => { await query(edit, [member]); });
       });
     });
 
@@ -2930,21 +2933,47 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         const loaded: number[] = [];
         // The slice statement of a history pair (the text of `openStreams` does not contain it).
         await withWithheldAnswer('SELECT substr(pv.body_html', async (held) => {
+          // Only a diagnostic bound for cold parser starts and the other owner.
+          // The transfer itself must abandon the checkout at its original deadline.
+          const watchdog = Promise.withResolvers<never>();
+          const timer = setTimeout(() => watchdog.reject(new Error('Backfill did not finish with the slice withheld')), 60_000);
+          const transferMs = 3_000;
+          const beforeSliceMs = 1_000;
           const running = run({
-            // 3 s: every other transaction of the run (claim, reads, closes, release) must finish inside it.
-            limits: { ...STREAMED, transactionTimeoutMs: 3_000 },
-            hooks: { onLoad: (info) => { loaded.push(info.ownerId); } },
+            limits: { ...STREAMED, transactionTimeoutMs: transferMs },
+            hooks: {
+              onLoad: (info) => { loaded.push(info.ownerId); },
+              beforeParserRequest: (_ownerId, keys) => {
+                if (keys.includes(`v:${versionId}`)) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+              },
+              onStatement: ({ kind }) => {
+                // Charge time to the already-armed transfer BEFORE sending the
+                // slice. A fresh full budget on arrival must fail this test.
+                if (kind === 'stream_version' && vi.isFakeTimers()) vi.advanceTimersByTime(beforeSliceMs);
+              },
+            },
           });
-          let timer: NodeJS.Timeout | undefined;
-          const first = await Promise.race([
-            running,
-            new Promise<'still_running'>((resolve) => { timer = setTimeout(() => { resolve('still_running'); }, 15_000); }),
-          ]);
-          clearTimeout(timer);
+          const completed = Promise.race([running, watchdog.promise]);
           try {
-            // The run ended by itself: nothing was released yet.
-            expect(first).not.toBe('still_running');
-            const summary = first as BodyTextBackfillSummary;
+            expect(await Promise.race([held.withheld, completed]), 'run ended before the slice').toBeUndefined();
+            // pg emits release synchronously on discard; the proxy sees the
+            // socket close asynchronously. Check both, not elapsed wall time.
+            const released = vi.fn();
+            const pool = getPool();
+            pool.on('release', released);
+            try {
+              vi.advanceTimersByTime(transferMs - beforeSliceMs - 1);
+              expect(released).not.toHaveBeenCalled();
+              expect(held.abandoned()).toBe(0);
+              vi.advanceTimersByTime(1);
+              expect(released).toHaveBeenCalledWith(expect.any(Error), expect.anything());
+            } finally {
+              pool.off('release', released);
+              vi.useRealTimers();
+            }
+            await expect.poll(held.abandoned, { timeout: 5_000 }).toBe(1);
+            // The whole run must still end without releasing the answer.
+            const summary = await completed;
             expect(held.count()).toBe(1);
             // The job closed the connection of the unanswered read itself (it was not rolled back and reused).
             expect(held.abandoned()).toBe(1);
@@ -2960,13 +2989,14 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
             await expect.poll(openStreams, { timeout: 5_000, interval: 20 }).toEqual([]);
             expect(await outcomeRows()).toEqual([]);
           } finally {
+            vi.useRealTimers();
+            clearTimeout(timer);
             held.release();
             await running.catch(() => undefined);
           }
-          // The answer that arrives now reaches nobody.
-          await new Promise((resolve) => { setTimeout(resolve, 200); });
-          expect(loaded).toEqual([later]);
+          // Read back after release: the late answer reached nobody.
           expect((await versionRow(versionId))!.body_text).toBe(pair.text);
+          expect(loaded).toEqual([later]);
         });
         const second = await run({ limits: STREAMED });
         expect(counts(second)).toMatchObject({ repaired: 1 });

@@ -546,9 +546,11 @@ describe('onboarding milestone: create or edit a page (#1402)', () => {
     );
   }
 
-  it('marks pageCreatedOrEdited after a successful create', async () => {
-    apiFetchMock.mockResolvedValue({ id: 'new-1', title: 'Draft', version: 1 });
-    const { wrapper } = createQueryClientAndWrapper();
+  it('invalidates pages and spaces and marks creation even without a Confluence navigation key', async () => {
+    apiFetchMock.mockResolvedValue({ source: 'confluence', id: '91892189', title: 'Draft', version: 1 });
+    const { queryClient, wrapper } = createQueryClientAndWrapper();
+    queryClient.setQueryData(['pages', 'tree'], MOCK_TREE);
+    queryClient.setQueryData(['spaces'], []);
     const { result } = renderHook(() => useCreatePage(), { wrapper });
 
     act(() => {
@@ -556,6 +558,8 @@ describe('onboarding milestone: create or edit a page (#1402)', () => {
     });
 
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(queryClient.getQueryState(['pages', 'tree'])?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(['spaces'])?.isInvalidated).toBe(true);
     await waitFor(() => expect(settingsPuts()).toHaveLength(1));
     expect(JSON.parse((settingsPuts()[0]![1] as { body: string }).body)).toEqual({
       onboardingState: { pageCreatedOrEdited: true },

@@ -5,6 +5,7 @@ import { createClient, type RedisClientType } from 'redis';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { z, ZodError } from 'zod';
 import { query } from '../../core/db/postgres.js';
+import { confluenceToHtml, htmlToText } from '../../core/services/content-converter.js';
 import { setRedisClient } from '../../core/services/redis-cache.js';
 import {
   _resetWebhookEmitHookForTests,
@@ -73,6 +74,7 @@ const available = (await isDbAvailable()) && (await isRedisAvailable());
 const upstreamRequests: UpstreamRequest[] = [];
 const upstreamPageIds: string[] = [];
 const upstreamLabels = new Map<string, unknown>();
+let onLabelPost: (() => Promise<void>) | undefined;
 const webhookEvents: WebhookEvent[] = [];
 
 let app: FastifyInstance;
@@ -119,7 +121,10 @@ async function handleUpstream(request: IncomingMessage, response: ServerResponse
     }
 
     if (/^\/rest\/api\/content\/[^/]+\/label$/.test(recorded.url)) {
-      if (recorded.method === 'POST') upstreamLabels.set(recorded.url, payload);
+      if (recorded.method === 'POST') {
+        upstreamLabels.set(recorded.url, payload);
+        await onLabelPost?.();
+      }
       sendJson(response, 200, { results: upstreamLabels.get(recorded.url) ?? [] });
       return;
     }
@@ -380,6 +385,7 @@ describe.skipIf(!available)('POST /api/pages with real admission boundaries', ()
     upstreamRequests.length = 0;
     upstreamPageIds.length = 0;
     upstreamLabels.clear();
+    onLabelPost = undefined;
     webhookEvents.length = 0;
     currentUserId = await insertUser('create_route_user');
     otherUserId = await insertUser('create_route_other');
@@ -399,6 +405,7 @@ describe.skipIf(!available)('POST /api/pages with real admission boundaries', ()
     const body = response.json<CreateResponse>();
     const row = await oneRowByTitle('Root note');
     expect(body).toMatchObject({ id: row.id, source: 'standalone', version: 1, pageType: 'page' });
+    expect(body).not.toHaveProperty('localPageId');
     expect(row).toMatchObject({
       body_html: '<p>Hello <strong>world</strong></p>',
       body_text: 'Hello world',
@@ -845,8 +852,8 @@ describe.skipIf(!available)('POST /api/pages with real admission boundaries', ()
 
     expect(automatic.statusCode).toBe(200);
     expect(explicit.statusCode).toBe(200);
-    expect(automaticBody.source).toBe('confluence');
-    expect(explicitBody.source).toBe('confluence');
+    expect(automaticBody).toMatchObject({ source: 'confluence', id: 'auto-remote', localPageId: automaticRow.id });
+    expect(explicitBody).toMatchObject({ source: 'confluence', id: 'explicit-remote', localPageId: explicitRow.id });
     expect(automaticRow.confluence_id).toBe('auto-remote');
     expect(explicitRow.confluence_id).toBe('explicit-remote');
     const requests = createRequests();
@@ -1028,6 +1035,60 @@ describe.skipIf(!available)('POST /api/pages with real admission boundaries', ()
     expect((await oneRowByTitle('Remote child')).parent_id).toBe('3000000000');
   });
 
+  it.each([true, false])('discloses a matching sync-first child only with a readable ACE (granted: %s)', async (granted) => {
+    await configureConfluence(currentUserId);
+    await grantSpace(currentUserId, 'CONF');
+    const parentId = await seedConfluenceParent('remote-parent', 'Parent');
+    const providerId = '91892189';
+    const storage = '<p>child</p>';
+    const html = confluenceToHtml(storage, providerId, 'CONF');
+    const child = await query<{ id: number }>(
+      `INSERT INTO pages (confluence_id, source, space_key, title, body_storage, body_html, body_text,
+                          version, parent_id, inherit_perms, labels)
+       VALUES ($1, 'confluence', 'CONF', 'Synced child', $2, $3, $4, 1, 'remote-parent', FALSE, ARRAY['all-ai'])
+       RETURNING id`, [providerId, storage, html, htmlToText(html)],
+    );
+    const childId = child.rows[0]!.id;
+    await query(
+      `INSERT INTO access_control_entries (resource_type, resource_id, principal_type, principal_id, permission)
+       VALUES ('page', $1, 'user', $2, 'read')`, [childId, granted ? currentUserId : otherUserId],
+    );
+    upstreamPageIds.push(providerId);
+    const response = await app.inject({
+      method: 'POST', url: '/api/pages',
+      payload: { spaceKey: 'CONF', title: 'Synced child', bodyHtml: storage, parentId },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({ id: providerId, source: 'confluence', title: 'Synced child', version: 1 });
+    if (granted) expect(response.json().localPageId).toBe(childId);
+    else expect(response.json()).not.toHaveProperty('localPageId');
+    expect((await oneRowByTitle('Synced child')).id).toBe(childId);
+    expect((await query(`SELECT status FROM page_write_intents WHERE kind = 'pages.create.confluence'`)).rows)
+      .toEqual([{ status: 'completed' }]);
+    const detail = await app.inject({ method: 'GET', url: `/api/pages/${childId}` });
+    expect(detail.statusCode).toBe(granted ? 200 : 404);
+    expect((await app.inject({ method: 'GET', url: `/api/pages/${providerId}` })).statusCode).toBe(404);
+    expect(createRequests()).toHaveLength(1);
+  });
+
+  it('withholds the link when the space grant is revoked after publication despite cached admission', async () => {
+    await configureConfluence(currentUserId);
+    await grantSpace(currentUserId, 'CONF');
+    upstreamPageIds.push('91892189');
+    onLabelPost = async () => {
+      await query(`DELETE FROM space_role_assignments WHERE principal_id = $1 AND space_key = 'CONF'`, [currentUserId]);
+    };
+    const response = await app.inject({
+      method: 'POST', url: '/api/pages',
+      payload: { spaceKey: 'CONF', title: 'Grant revoked', bodyHtml: '<p>remote</p>' },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({ id: '91892189', source: 'confluence' });
+    expect(response.json()).not.toHaveProperty('localPageId');
+    expect((await oneRowByTitle('Grant revoked')).confluence_id).toBe('91892189');
+    expect(createRequests()).toHaveLength(1);
+  });
+
   it('applies Confluence labels to the created row when its numeric content id collides with another row id', async () => {
     await configureConfluence(currentUserId);
     await grantSpace(currentUserId, 'CONF');
@@ -1048,7 +1109,13 @@ describe.skipIf(!available)('POST /api/pages with real admission boundaries', ()
 
     expect(response.statusCode).toBe(200);
     const localResult = await query<{ labels: string[] }>('SELECT labels FROM pages WHERE id = $1', [localId]);
-    const remoteResult = await query<{ labels: string[] }>('SELECT labels FROM pages WHERE confluence_id = $1', [String(localId)]);
+    const remoteResult = await query<{ id: number; labels: string[] }>('SELECT id, labels FROM pages WHERE confluence_id = $1', [String(localId)]);
+    const remoteId = remoteResult.rows[0]!.id;
+    expect(remoteId).not.toBe(localId);
+    expect(response.json()).toMatchObject({ id: String(localId), source: 'confluence', localPageId: remoteId });
+    expect((await app.inject({ method: 'GET', url: `/api/pages/${localId}` })).json().title).toBe('Collision target');
+    expect((await app.inject({ method: 'GET', url: `/api/pages/${remoteId}` })).json().title).toBe('Collision-safe remote');
+    expect(createRequests()).toHaveLength(1);
     expect(localResult.rows[0]?.labels).toEqual([]);
     expect(remoteResult.rows[0]?.labels).toEqual(['remote-label', 'all-ai']);
     expect(response.json().synchronization).toEqual({ status: 'complete', pendingIntentIds: [] });

@@ -29,7 +29,7 @@ import { useInlineCompletionAvailability } from '../../shared/hooks/use-inline-c
 import { NotionImportDialog } from './notion-import/NotionImportDialog';
 import { prefetchNotionConnection } from './notion-import/use-notion-import';
 import { useAuthStore } from '../../stores/auth-store';
-import type { TemplateSummary } from '@compendiq/contracts';
+import { PagePrimaryKeySchema, type TemplateSummary } from '@compendiq/contracts';
 
 const NEW_PAGE_DRAFT_KEY = 'new-page';
 /**
@@ -217,9 +217,7 @@ export function NewPagePage() {
     }, 250);
   }, [extractEditorHeadings, setStoreHeadings]);
 
-  // Labels declared in an imported file's YAML front-matter (#1133). They can
-  // only be applied once the page exists, because `POST /pages` has no labels
-  // field — so they wait here until the create returns an id.
+  // Submit imported labels with the page, never as a second write by provider ID.
   const [pendingLabels, setPendingLabels] = useState<string[]>([]);
   // The title the last import wrote, so a second import can tell its own
   // handiwork from something the user typed.
@@ -463,7 +461,10 @@ export function NewPagePage() {
 
       clearDraft(NEW_PAGE_DRAFT_KEY);
       clearDraft(NEW_PAGE_META_DRAFT_KEY);
-      navigate(`/pages/${result.id}`);
+      // Confluence's id can be another page's PK. Older servers and pages
+      // without a confirmed readable link still represent a successful create.
+      const key = PagePrimaryKeySchema.safeParse(result.source === 'standalone' ? result.id : result.localPageId);
+      navigate(key.success ? `/pages/${key.data}` : '/');
       toast.success('Page created');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to create page');
