@@ -5787,8 +5787,91 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         }
       });
 
-      it.each(['connect', 'lock'])('an unanswered witness setup (%s) is abandoned without claiming', async (stage) => {
-        const match = stage === 'connect' ? 'statement_timeout\0' : 'pg_try_advisory_lock';
+      it.each(['connect', 'close'])('a half-open witness cannot pin %s or the next pass', async (stage) => {
+        await run();
+        await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        // Warm the pool before redirecting only the dedicated witness. The
+        // peer either never answers StartupMessage or relays real PostgreSQL
+        // traffic but never sends FIN, even after receiving the client's FIN.
+        const before = await stateBytes();
+        const originalUrl = process.env.POSTGRES_URL!;
+        const upstream = new URL(originalUrl);
+        let peer: Socket | undefined;
+        let postgres: Socket | undefined;
+        let startup: Buffer = Buffer.alloc(0);
+        let stopping: Promise<void> | undefined;
+        let watchdogFired = false;
+        const proxy = createServer({ allowHalfOpen: true }, (socket) => {
+          peer = socket;
+          // Real TCP and pg deadlines: break a regression's deadlock only,
+          // never supply the close event that a passing test depends on.
+          socket.setTimeout(5_000, () => {
+            watchdogFired = true;
+            socket.destroy();
+          });
+          socket.on('data', (chunk: Buffer) => {
+            if (startup.length < 4 || startup.length < startup.readUInt32BE(0)) startup = Buffer.concat([startup, chunk]);
+          });
+          if (stage === 'close') {
+            postgres = createConnection({ host: upstream.hostname, port: Number(upstream.port || 5432) });
+            socket.pipe(postgres);
+            postgres.pipe(socket, { end: false });
+            socket.once('end', () => { stopping = stopBodyTextBackfill(); });
+          }
+        });
+        proxy.listen(0, '127.0.0.1');
+        await once(proxy, 'listening');
+        const port = (proxy.address() as AddressInfo).port;
+        const target = new URL(originalUrl);
+        target.hostname = '127.0.0.1';
+        target.port = String(port);
+        const connect = vi.spyOn(pg.Client.prototype, 'connect');
+        const witness = () => connect.mock.contexts.find(
+          (client): client is pg.Client => client instanceof pg.Client && client.port === port,
+        )!;
+        try {
+          process.env.POSTGRES_URL = target.toString();
+          const running = run({
+            restart: true,
+            limits: { lockTimeoutMs: 300, statementTimeoutMs: 1_234 },
+            hooks: {
+              atOpen: async () => {
+                const timeout = await witness().query('SHOW statement_timeout');
+                expect(timeout.rows[0].statement_timeout).toBe('1234ms');
+              },
+            },
+          });
+          if (stage === 'connect') {
+            await expect(running).rejects.toMatchObject({ code: 'claim_failed' });
+            expect(await stateBytes()).toEqual(before);
+          } else {
+            expect(await running).toMatchObject({ outcome: 'done', pass: 2 });
+            expect(stopping).toBeDefined();
+            await stopping;
+            expect(await failedAttempts()).toEqual([]);
+          }
+          expect(watchdogFired).toBe(false);
+          expect(witness().connection.stream.destroyed).toBe(true);
+          expect(startup.length).toBeGreaterThanOrEqual(startup.readUInt32BE(0));
+          expect(startup.readUInt32BE(4)).toBe(0x00030000); // PostgreSQL protocol 3.0
+          expect(startup.subarray(8, startup.readUInt32BE(0)).toString().split('\0')).not.toContain('statement_timeout');
+          expect(await markers()).toEqual([]);
+          expect((await readBodyTextBackfillStatus()).abnormalAttempts).toBeUndefined();
+        } finally {
+          process.env.POSTGRES_URL = originalUrl;
+          connect.mockRestore();
+          peer?.destroy();
+          postgres?.destroy();
+          const closed = once(proxy, 'close');
+          proxy.close();
+          await closed;
+          armBodyTextBackfill();
+        }
+        expect(await run({ restart: true })).toMatchObject({ outcome: 'done', pass: stage === 'close' ? 3 : 2 });
+      });
+
+      it.each(['configure', 'lock'])('an unanswered witness setup (%s) is abandoned without claiming', async (stage) => {
+        const match = stage === 'configure' ? `set_config('statement_timeout'` : 'pg_try_advisory_lock';
         await run();
         const before = await stateBytes();
         const coverage = await coverageRow();

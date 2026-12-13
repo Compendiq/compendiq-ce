@@ -75,7 +75,6 @@ const REASON_LABEL: Record<BodyTextBackfillReason, string> = {
 const REASONS = Object.keys(REASON_LABEL) as BodyTextBackfillReason[];
 
 const NEXT_PASS = 'The next pass checks this page again.';
-const LINKED_VERSION = `The linked version is permanently exempt from repair. Neither retention nor a new baseline removes the link. If you can edit the page, saving it can correct the published search text, not the linked version. The page stays listed while it shares that text. ${NEXT_PASS}`;
 
 /**
  * What changes a listed page, per reason and witness kind (design B §4.3.1).
@@ -83,9 +82,9 @@ const LINKED_VERSION = `The linked version is permanently exempt from repair. Ne
  * saying the next pass checks it again and decides on what it then finds.
  */
 const PAIRED_EXEMPT_REMEDY: Record<BodyTextBackfillWitnessKind, string> = {
-  baseline_snapshot: `A version linked to a baseline holds the same text. ${LINKED_VERSION}`,
+  baseline_snapshot: `A version linked to a baseline holds the same text and is permanently exempt from repair. Neither retention nor a new baseline removes the link. If you can edit the page, saving it can correct the published search text, not the linked version. The page stays listed while it shares that text. ${NEXT_PASS}`,
   text_only_snapshot: `A version without a baseline holds the same text, and the job never rewrites it. Nothing to do here: it ends if version retention removes that version. ${NEXT_PASS}`,
-  frozen_page_text: `Freezing the page linked a version with the same text. Thawing the frozen page does not unlink it. ${LINKED_VERSION}`,
+  frozen_page_text: `The job cannot change this text while the page is frozen. If a matching version is linked to a baseline, that version is permanently exempt from repair. Thawing does not remove a baseline link or guarantee repair. ${NEXT_PASS}`,
   other_copy: `Another copy of the page holds the same text. Save the page or the draft that holds that copy, or let version retention remove that version. ${NEXT_PASS}`,
 };
 
@@ -103,7 +102,12 @@ function formatBytes(bytes: number): string {
 function remedyFor(item: BodyTextBackfillPageOutcome): ReactNode {
   switch (item.reason) {
     case 'paired_exempt': {
-      const kind = item.basis.kind === 'witness' ? item.basis.witnessKind : 'other_copy';
+      if (item.basis.kind !== 'witness') return PAIRED_EXEMPT_REMEDY.other_copy;
+      const { witnessKind: kind, witness } = item.basis;
+      if (kind === 'frozen_page_text') {
+        const field = witness === 'draft' ? 'draft' : 'published page';
+        return `The ${field} contained the same text when checked. ${PAIRED_EXEMPT_REMEDY[kind]}`;
+      }
       return PAIRED_EXEMPT_REMEDY[kind];
     }
     case 'identity_conflict':

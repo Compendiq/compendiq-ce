@@ -20,21 +20,23 @@ const WITNESS_PRESENT = `EXISTS (
  * contact after claim is observable, but never changes write authority.
  */
 export class BackfillWitness {
-  private session?: pg.Client;
+  private session?: { client: pg.Client; closeTimeoutMs: number };
   private identity?: { pid: number; key: number };
 
   async open(limits: { lockTimeoutMs: number; statementTimeoutMs: number }): Promise<void> {
     const session = new pg.Client({
       connectionString: process.env.POSTGRES_URL,
       connectionTimeoutMillis: limits.lockTimeoutMs,
-      statement_timeout: limits.statementTimeoutMs,
       query_timeout: limits.statementTimeoutMs,
     });
-    this.session = session;
+    this.session = { client: session, closeTimeoutMs: limits.lockTimeoutMs };
     session.on('error', () => {
       logger.warn({ job: 'body_text_backfill', code: 'witness_disconnected' }, 'Lost backfill observation session');
     });
     await session.connect();
+    // PgBouncer rejects statement_timeout as a startup parameter. The
+    // client query deadline also covers this first, session-local setting.
+    await session.query(`SELECT set_config('statement_timeout', $1, false)`, [`${limits.statementTimeoutMs}ms`]);
     const { rows } = await session.query<{ pid: number; key: number; acquired: boolean }>(
       `SELECT pg_backend_pid() AS pid, key, pg_try_advisory_lock($1::integer, key) AS acquired
          FROM (SELECT nextval('body_text_backfill_witness_key')::integer AS key) witness`,
@@ -65,7 +67,16 @@ export class BackfillWitness {
   }
 
   async close(): Promise<void> {
-    await this.session?.end();
+    if (!this.session) return;
+    const { client, closeTimeoutMs } = this.session;
+    // An idle pg.Client ends only when its peer closes the connection.
+    // Force that same close event if the peer never sends its FIN.
+    const deadline = setTimeout(() => client.connection.stream.destroy(), closeTimeoutMs);
+    try {
+      await client.end();
+    } finally {
+      clearTimeout(deadline);
+    }
   }
 }
 

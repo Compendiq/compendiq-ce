@@ -1716,8 +1716,12 @@ A `write` decision and an empty close delete the row; `paired_exempt`,
 and a `basis` of a closed shape (the witness with its `witnessKind`
 `baseline_snapshot` / `text_only_snapshot` / `frozen_page_text` /
 `other_copy`, taken from two booleans the witness lock statement returns; the
-two rule-(b) members; the occupied slot; `published_text`); a `page_too_large`
-checkpoint upserts it with the figures where the D12 check stopped, the
+two rule-(b) members; the occupied slot; `published_text`).
+`frozen_page_text` identifies the frozen published or draft field, not
+a linked snapshot. A draft need not match a snapshot, and even for
+published text a version-slot collision can prevent a matching link.
+Only `baseline_snapshot` establishes that the witness is linked.
+A `page_too_large` checkpoint upserts the figures where the D12 check stopped, the
 crossing copy included (a page with 500 affected copies is stored with 201:
 nothing is scanned further to produce a total). `busy`, `changed` and `gone`
 write nothing: the page was not decided, and a row it had keeps its older
@@ -1780,7 +1784,9 @@ in-flight promise that a stop awaits includes this transaction.
 
 *Open attempts* (migration 170, #2186). In both scheduler modes and on
 manual restart, after the fast path and before claim, `BackfillWitness`
-opens a dedicated `pg.Client` (5 s connect, 10 s statement/query limits).
+opens a dedicated `pg.Client` (5 s connect, 10 s query limit). It sets the
+server statement deadline after connecting, not in the startup packet,
+and bounds shutdown even if the peer never confirms closure.
 It takes a nonblocking exclusive advisory session lock in the reserved
 two-integer namespace with a positive noncycling sequence key. Under the
 state-row lock, claim rechecks the lock and inserts the attempt in the
@@ -1851,7 +1857,7 @@ again on what it then finds.
 | `page_too_large` | No per-page remedy. Installation-wide retention may shrink history; the next pass decides again | Can stay listed permanently; daily recheck, no block on `done` |
 | `paired_exempt`, the witness is a baseline-linked snapshot | Nothing through the job. A published baseline cannot be deleted (`protect_page_baseline_row`), a newer baseline does not unlink the older snapshot, and retention never deletes a linked snapshot. For search, an ordinary save rewrites the published text with the current converter; the linked snapshot keeps its text by design. No unlink or delete action exists | stays as it is while the page exists |
 | `paired_exempt`, the witness is a text-only snapshot | Nothing to do. It ends if retention removes that row: the installation-wide count cap for any such row, the age window (#2118) only for a Local one, because a body-less Confluence row is age-exempt; there is no targeted deletion | stays as it is |
-| `paired_exempt`, the witness is a frozen page's own text | Nothing while the page is frozen. A thaw does not end it: the freeze linked a snapshot with the same text, so the page is then the baseline-linked case | stays as it is |
+| `paired_exempt`, the witness is a frozen published or draft field | No repair through the freeze. Thawing does not undo any existing baseline link or guarantee repair. The next pass reassesses the copies | Listed while the match blocks repair |
 | `paired_exempt`, the witness is another copy (a diverged, current or no-`&` copy, a copy whose html is over the ceiling), or two affected copies share one stored text | An ordinary write of that column, or retention of that history row | stays as it is |
 | `identity_conflict` (Confluence pages only) | Open the page and save it: the save makes the published text current and clears the local-edit marker, and the next pass corrects the rest. It also ends at the next sync overwrite | stays as it is |
 | `unindexable` | An ordinary edit that shortens the published text to what PostgreSQL can index | permanent |

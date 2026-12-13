@@ -157,8 +157,11 @@ per row) and parses the query at search time (`getFtsLanguage()` in
 `keywordSearch`).
 
 **Comparing across #2183.** Migration 169 adds positionless tag words to
-page vectors, not chunk vectors. `assertSeededFtsLanguage` checks the full
-`page_search_vector` derivation. The investigation reported changed match
+page vectors, not chunk vectors. `assertSeededFtsLanguage` calls
+`page_search_vector` directly: missing `EXECUTE` on the helper fails the
+check, but missing optional privileges can make both seed and check use
+only the ordinary vector. Verify [indexing permissions](../ADMIN-GUIDE.md#keyword-index-language-fts_language)
+before seeding and comparing runs. The investigation reported changed match
 sets for 2 of 197 labelled English queries and none in German; these were
 not measurements of a score change or a guarantee for this implementation.
 Record the revision and reseed both arms on the same index version to

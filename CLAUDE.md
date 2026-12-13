@@ -226,6 +226,8 @@ ids in a fresh snapshot; keep markers through failure until recording commits.
 See `docs/architecture/11-content-pipeline.md` for expiry and pooling.
 `done` permits listed exceptions: clear pending `tooLarge`, not the pass
 count or daily recheck. Never bypass baseline or freeze protection.
+`frozen_page_text` proves a frozen published or draft match, not a link.
+Reassess after thaw; only `baseline_snapshot` proves a linked witness.
 No repair override writes text (#2116): use an ordinary write or the
 retention sweep, after which the next pass decides again, and the two D12
 limits stay constants. A copy named in an outcome's basis is any PostgreSQL
@@ -407,6 +409,8 @@ raised; never `SET`/`RESET` a pooled session for it. The transaction ends with
 Indexing is independent (#2183): migration 169 derives `pages.tsv` on
 insert and assignment to title, body text or vector. Keep the ordinary
 vector and its errors intact; only optional tag lexemes are positionless.
+Keep the trigger invoker-only: denied access to optional work or the
+helper itself must leave ordinary indexing available, never mask base errors.
 Use the same `page_search_vector` for eval. Do not extend this to `chunk_tsv`.
 
 **Invitation password hand-over (#1737, ee#313).** `POST /api/admin/users`

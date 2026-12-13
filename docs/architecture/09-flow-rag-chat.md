@@ -2202,13 +2202,19 @@ test pins that.
   headline projection, and split at whitespace into batches of at most
   32,768 characters. Strip positions **before** unioning the same-language
   vectors; a single positional aggregate can overflow even when the set
-  fits. No safe split, program limit or insufficient resources (including
-  `54000` from concatenation or `53400`) → base alone, never partial tags.
-  Base `make_tsvector` errors still reach ordinary writers and repair D9.
+  fits. No safe split, program limit, insufficient resources or permission
+  denial during optional work (including the size and `<` checks) → base
+  alone, never partial tags. This includes `54000` from concatenation,
+  `53400` and `42501`. If the helper call itself raises `42501` (including
+  denied `EXECUTE` before entry), the trigger computes migration 049's
+  exact base expression as the invoker. Mandatory base errors still
+  propagate, including `make_tsvector` size failures used by repair D9.
 
-  Migration 169 holds `SHARE ROW EXCLUSIVE` on `pages` from before the
-  candidate scan through trigger installation. It skips base `54000` only
-  in that scan. `BEFORE INSERT OR UPDATE OF title, body_text, tsv` derives
+  Migration 169 holds `EXCLUSIVE` on `pages` from before the candidate
+  scan through commit. This permits ordinary reads but excludes locking
+  reads: a writer cannot lock a row first and then wait on the migration's
+  table lock while the migration waits for that row. Only the migration
+  scan skips base `54000`. `BEFORE INSERT OR UPDATE OF title, body_text, tsv` derives
   the entire vector even for an older backend's direct assignment; current
   language saves use `SET tsv = tsv`. This does not serialize concurrent
   content writes against language changes: see the

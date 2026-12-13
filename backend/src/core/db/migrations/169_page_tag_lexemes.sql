@@ -1,7 +1,8 @@
 -- #2183: plain text can contain examples such as <property name="hibernate.dialect">.
--- Keep writes out from before the scan through installation of the new trigger.
--- The migration runner commits both together. Ordinary SELECTs can continue.
-LOCK TABLE pages IN SHARE ROW EXCLUSIVE MODE;
+-- Wait for row lockers *before* scanning. Otherwise a save could hold a
+-- row FOR UPDATE, then wait for our table lock while we wait for its row.
+-- Ordinary reads continue until the scan and trigger change commit together.
+LOCK TABLE pages IN EXCLUSIVE MODE;
 
 CREATE OR REPLACE FUNCTION page_search_vector(lang regconfig, page_title text, page_body text)
 RETURNS tsvector LANGUAGE plpgsql STABLE AS $$
@@ -18,12 +19,11 @@ DECLARE
   boundary integer;
   batch_chars CONSTANT integer := 32768;
 BEGIN
-  -- ts_parse eagerly tokenizes the whole input, even with a streaming plan.
-  IF octet_length(document) > 2097152 OR strpos(document, '<') = 0 THEN
-    RETURN original;
-  END IF;
-
   BEGIN
+    -- ts_parse eagerly tokenizes the whole input, even with a streaming plan.
+    IF octet_length(document) > 2097152 OR strpos(document, '<') = 0 THEN
+      RETURN original;
+    END IF;
     -- Token 13 is a tag only for the default parser (OID 3722). Match the
     -- neutralization in headline-projection.ts, including closing tags.
     IF (SELECT cfgparser FROM pg_ts_config WHERE oid = lang) <> 3722 THEN
@@ -63,8 +63,9 @@ BEGIN
     -- No positions on the right, including for shared words: preserve all
     -- original positions and create no phrase matches into or within tags.
     RETURN original || extra;
-  EXCEPTION WHEN program_limit_exceeded OR insufficient_resources THEN
-    -- Includes 54000 from tsvector_concat and 53400 under temp_file_limit.
+  EXCEPTION WHEN program_limit_exceeded OR insufficient_resources OR insufficient_privilege THEN
+    -- Includes 54000 from concat, 53400 under temp_file_limit and 42501
+    -- when the invoker cannot inspect the parser or execute optional work.
     RETURN original;
   END;
 END;
@@ -83,7 +84,7 @@ DECLARE
 BEGIN
   FOR candidate IN
     SELECT id, title, body_text, tsv FROM pages
-    WHERE tsv IS NULL OR strpos(title, '<') > 0 OR strpos(body_text, '<') > 0
+    WHERE tsv IS NULL OR title LIKE '%<%' OR body_text LIKE '%<%'
   LOOP
     BEGIN
       rebuilt := page_search_vector(lang, candidate.title, candidate.body_text);
@@ -102,7 +103,13 @@ DECLARE
   lang regconfig := coalesce((SELECT setting_value::regconfig FROM admin_settings
                               WHERE setting_key = 'fts_language'), 'simple'::regconfig);
 BEGIN
-  NEW.tsv := page_search_vector(lang, NEW.title, NEW.body_text);
+  BEGIN
+    NEW.tsv := page_search_vector(lang, NEW.title, NEW.body_text);
+  EXCEPTION WHEN insufficient_privilege THEN
+    -- EXECUTE on a newly created helper can be denied before entry. Retry
+    -- only 049's mandatory expression as the same caller; its errors stand.
+    NEW.tsv := to_tsvector(lang, coalesce(NEW.title, '') || ' ' || coalesce(NEW.body_text, ''));
+  END;
   RETURN NEW;
 END;
 $$;

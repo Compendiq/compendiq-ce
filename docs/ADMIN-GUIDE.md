@@ -964,8 +964,10 @@ repair. With `simple`, `br` finds `alpha <br>` and `alpha -br` excludes it
 from full-text matches. The extra words have no positions for phrases.
 Ordinary words keep their positions. Chunk indexing is unchanged.
 
-Allow time for a full `pages` scan under a lock that blocks writes but
-permits ordinary reads. PostgreSQL recomputes vectors for rows containing
+Allow time for a full `pages` scan. Migration 169 takes an `EXCLUSIVE`
+table lock before scanning and holds it until commit. Ordinary reads can
+continue, but writes and locking reads (`SELECT … FOR UPDATE` or `FOR SHARE`)
+must wait. PostgreSQL recomputes vectors for rows containing
 `<` or missing a vector, including trash, and writes only changes. Budget
 CPU and reads for the candidate text and disk, WAL and GIN index updates
 for changed rows. A legacy row whose ordinary vector exceeds PostgreSQL's
@@ -975,11 +977,22 @@ alone remains above 2 MiB (title, one space and body together), if tag text
 cannot be batched at whitespace within 32,768 characters, or if PostgreSQL
 refuses the extra work for size or resource limits.
 
+**Restricted database roles.** For full indexing and verification, check
+the migration, page writer, rebuild and eval roles. In addition to ordinary
+indexing permissions, they need `EXECUTE` on
+`page_search_vector(regconfig, text, text)`, `pg_catalog.ts_parse(oid, text)`
+and the functions used for enrichment, and `SELECT` on `pg_catalog.pg_ts_config`.
+The trigger runs with the writer's privileges. If it cannot call the helper
+or optional work is denied, a successful write or rebuild can store only
+the ordinary vector. Restoring access alone does not add the missing words.
+Restore the required privileges for the affected roles, then rebuild as below.
+
 Avoid language changes during rollout. The new trigger also covers an old
 backend's explicit index assignments, but a concurrent writer can still see
-the previous language. If a language rebuild overlapped writes, **after all
-backends are upgraded**, pause edits, imports, sync and other page and chunk
-writes and let in-flight writes finish. In that quiet window, read
+the previous language. After restoring access or if a language rebuild
+overlapped writes, **once all backends are upgraded**, pause edits, imports,
+sync and other page and chunk writes. Let in-flight writes finish.
+In that quiet window, read
 `ftsLanguage` with an authenticated administrator `GET /api/admin/settings`
 and explicitly **`PUT /api/admin/settings`** with the same credentials,
 `Content-Type: application/json` and only that current value (for example,
@@ -2524,7 +2537,7 @@ page is deleted. A page in the trash is listed by its id without its title.
 
 | Reason | Meaning |
 |---|---|
-| `paired_exempt` | Another copy of the page that the job never rewrites (for example a baseline-linked or text-only version, or the text of a frozen page) holds the same stored text as a copy it would correct. Correcting one and not the other would make them differ, so the page is left as it is |
+| `paired_exempt` | A copy excluded from this repair (for example a baseline-linked or text-only version, or a frozen published or draft field) has the same stored text as a copy due for correction. Repairing only one would make them differ, so the job leaves the page unchanged |
 | `identity_conflict` | Correcting the published text would move the page's current version onto a version slot that is already occupied |
 | `unindexable` | The corrected published text is too long for the keyword index |
 | `page_too_large` | The page has more than 200 copies to correct, or more than 64 MiB of corrected text. Both limits are fixed. They count copies the job would write: the published text, the draft and versions that are not baseline-linked |
@@ -2564,7 +2577,7 @@ again, for the same reason or another.
 | `page_too_large` | No per-page override. Review retention only if losing history across the installation is acceptable | Can remain listed permanently; does not block *complete*. Rechecked daily |
 | `paired_exempt`, held by a baseline-linked version | Permanent protection. No user or job may rewrite that linked snapshot. A published baseline cannot be deleted; newer baselines and retention do not release it. An authorized ordinary save of an editable page can correct the published text, not the snapshot | Remains listed while the matching copy still blocks repair |
 | `paired_exempt`, held by a text-only version | Nothing to do. It ends if version retention removes that version | Stays as it is |
-| `paired_exempt`, held by the text of a frozen page | No repair through the freeze. Thawing leaves a permanently protected linked version with the same text | Remains listed while the match persists |
+| `paired_exempt`, held by a frozen published or draft field | No repair through the freeze. This match does not prove a linked version exists. Thawing cannot remove an existing link and does not guarantee repair | The next pass reassesses the page; it stays listed while the match blocks repair |
 | `paired_exempt`, held by another copy of the page | Save the page or the draft that holds that copy, or let version retention remove that version | Stays as it is |
 | `identity_conflict` (Confluence pages) | Open the page and save it | Stays as it is; it also ends when the next sync overwrites the page |
 | `unindexable` | Shorten the published text of the page | Permanent |

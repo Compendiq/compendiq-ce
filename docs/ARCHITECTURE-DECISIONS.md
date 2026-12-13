@@ -4467,7 +4467,8 @@ neither alternative can do without a second per-chunk structure anyway. So:
   ordinary vector: `br` can find `alpha <br>` and `alpha -br` excludes it
   from page FTS, without inventing phrase positions in or into tags or
   changing existing distances. Bound the extra parse and fall back to the
-  ordinary vector as a whole on enrichment limits (diagram 09). Both
+  ordinary vector as a whole on enrichment limits or denied access to
+  optional indexing, without elevating the writer's privileges (diagram 09). Both
   language rebuilds and eval certification use the database derivation;
   page assignment now invokes the trigger even on `SET tsv = tsv`.
   Chunk ranking and resolution rules above still apply, so a tag-only page

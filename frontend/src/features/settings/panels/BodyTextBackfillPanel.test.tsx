@@ -338,7 +338,8 @@ describe('state line per condition (T4.3)', () => {
     expect(facts.querySelector('time[datetime="2031-03-06T13:00:00.000Z"]')).toBeVisible();
     api.status = () => Promise.resolve(status('done', {}, { pass: 4, passTotals: zeroCounters }));
     await poll();
-    await waitFor(() => expect(stateLine()).not.toHaveTextContent('over the repair limits'));
+    await waitFor(() => expect(stateLine()).toHaveTextContent('Every page was examined. Some pages may still need repair.'));
+    expect(stateLine()).not.toHaveTextContent('exceeded the repair limits');
   });
 
   it('explains retry overflow even if over-limit pages were also found', async () => {
@@ -581,29 +582,34 @@ describe('list rows (T4.4)', () => {
   it('names what changes the page per reason and witness kind, and never says a pass repairs it', async () => {
     api.list = () => Promise.resolve(list({
       items: [
-        row(31, { basis: { kind: 'witness', witness: 'published', witnessKind: 'baseline_snapshot', member: 'draft' } }),
+        row(31, { basis: { kind: 'witness', witness: '00000000-0000-4000-8000-000000000031', witnessKind: 'baseline_snapshot', member: 'draft' } }),
         row(32, { basis: { kind: 'witness', witness: 'published', witnessKind: 'text_only_snapshot', member: 'draft' } }),
-        row(33, { basis: { kind: 'witness', witness: 'published', witnessKind: 'frozen_page_text', member: 'draft' } }),
+        row(33, { basis: { kind: 'witness', witness: 'published', witnessKind: 'frozen_page_text', member: '00000000-0000-4000-8000-000000000033' } }),
         row(34, { basis: { kind: 'witness', witness: 'draft', witnessKind: 'other_copy', member: 'published' } }),
         row(35, { reason: 'identity_conflict', basis: { kind: 'identity_slot', slot: '00000000-0000-4000-8000-000000000001' } }),
         row(36, { reason: 'unindexable', basis: { kind: 'published_text' } }),
         row(37, { reason: 'page_too_large', copies: 201, correctedBytes: 3_250_000, basis: { kind: 'size', affectedCopies: 201, correctedBytes: 3_250_000 } }),
+        row(38, { basis: { kind: 'witness', witness: 'draft', witnessKind: 'frozen_page_text', member: '00000000-0000-4000-8000-000000000038' } }),
       ],
     }));
     renderPanel();
     await ready();
     const remedies = screen.getAllByTestId('backfill-remedy').map((el) => el.textContent ?? '');
-    expect(remedies).toHaveLength(7);
+    expect(remedies).toHaveLength(8);
     expect(remedies[0]).toContain('linked to a baseline');
     expect(remedies[1]).toContain('version retention removes that version');
-    expect(remedies[2]).toContain('frozen');
-    for (const index of [0, 2]) {
-      expect(remedies[index]).toContain('permanently exempt');
-      expect(remedies[index]).toContain('Neither retention nor a new baseline removes the link');
-      expect(remedies[index]).toContain('published search text, not the linked version');
-      expect(remedies[index]).toContain('stays listed');
+    expect(remedies[0]).toContain('permanently exempt');
+    expect(remedies[0]).toContain('Neither retention nor a new baseline removes the link');
+    expect(remedies[0]).toContain('published search text, not the linked version');
+    expect(remedies[0]).toContain('stays listed');
+    expect(remedies[2]).toContain('The published page contained the same text');
+    expect(remedies[7]).toContain('The draft contained the same text');
+    for (const index of [2, 7]) {
+      expect(remedies[index]).toContain('cannot change this text while the page is frozen');
+      expect(remedies[index]).toContain('If a matching version is linked to a baseline, that version is permanently exempt');
+      expect(remedies[index]).toContain('Thawing does not remove a baseline link or guarantee repair');
+      expect(remedies[index]).not.toContain('Freezing the page linked a version');
     }
-    expect(remedies[2]).toContain('Thawing the frozen page does not unlink it');
     expect(remedies[3]).toContain('Save the page or the draft');
     expect(remedies[4]).toContain('already occupied');
     // PR review A9: a sync that keeps or queues the local edit does not end it; only one that overwrites the page does.

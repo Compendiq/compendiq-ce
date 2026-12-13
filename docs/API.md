@@ -325,6 +325,9 @@ a time rather than combine two.
   `draft` or a history row id) and size only: `witness` (with `witnessKind`
   `baseline_snapshot`, `text_only_snapshot`, `frozen_page_text` or
   `other_copy`), `equal_text_split`, `identity_slot`, `published_text`, `size`.
+  `frozen_page_text` identifies a matching frozen published or draft field,
+  not a baseline link, even when the affected copy is a history row.
+  Only `baseline_snapshot` confirms a permanently protected linked witness.
 - `title` and `spaceKey` are returned for pages that are not in the trash. A
   page in the trash is listed with `trashed: true` and both `null`.
 

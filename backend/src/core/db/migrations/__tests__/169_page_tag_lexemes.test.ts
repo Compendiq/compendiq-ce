@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import type { PoolClient } from 'pg';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { getPool } from '../../postgres.js';
-import { isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '../../../../test-db-helper.js';
+import { isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables, waitWhilePending } from '../../../../test-db-helper.js';
 
 const dbAvailable = await isDbAvailable();
 const migration = (name: string) => readFile(new URL(`../${name}.sql`, import.meta.url), 'utf8');
@@ -74,6 +74,123 @@ describe.skipIf(!dbAvailable)('migration 169 — plain-text tags in pages.tsv (#
     // The migration-only exception must not weaken the repair job's D9 signal.
     await expect(client.query(`UPDATE pages SET body_text = body_text WHERE title = 'overflow'`))
       .rejects.toMatchObject({ code: '54000', routine: 'make_tsvector' });
+  });
+
+  it('lets a row-locking save finish before scanning, then allows reads but not new row locks', async ({ onTestFinished }) => {
+    const writer = await getPool().connect();
+    try {
+      // A committed row, so the save needs only FOR UPDATE when the migration
+      // arrives. An uncommitted INSERT already holds a write-conflicting lock.
+      onTestFinished(async () => { await truncateAllTables(); });
+      const seeded = await writer.query<{ id: number }>(`INSERT INTO pages (source, title, body_text)
+        VALUES ('standalone', 'demo', 'old <running>') RETURNING id`);
+      const id = seeded.rows[0]!.id;
+      await writer.query('BEGIN');
+      await writer.query(`SET LOCAL lock_timeout = '2s'`);
+      await writer.query('SELECT id FROM pages WHERE id = $1 FOR UPDATE', [id]);
+      await client.query(`INSERT INTO admin_settings (setting_key, setting_value) VALUES ('fts_language', 'english')`);
+      const { rows } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      const migrating = client.query(await migration('169_page_tag_lexemes'));
+      await waitWhilePending(migrating, 'migration waiting at the pages table lock', async () => {
+        const wait = await writer.query(`SELECT 1 FROM pg_locks
+          WHERE pid = $1 AND relation = 'pages'::regclass AND NOT granted`, [rows[0]!.pid]);
+        return wait.rowCount === 1;
+      });
+      await writer.query(`UPDATE pages SET body_text = 'fast <walking>' WHERE id = $1`, [id]);
+      await writer.query('COMMIT');
+      await migrating;
+      expect((await client.query('SELECT tsv::text FROM pages WHERE id = $1', [id])).rows)
+        .toEqual([{ tsv: "'demo':1 'fast':2 'walk'" }]);
+      await writer.query('BEGIN');
+      await writer.query(`SET LOCAL lock_timeout = '100ms'`);
+      expect((await writer.query('SELECT body_text FROM pages WHERE id = $1', [id])).rows)
+        .toEqual([{ body_text: 'fast <walking>' }]);
+      await expect(writer.query('SELECT id FROM pages WHERE id = $1 FOR SHARE', [id]))
+        .rejects.toMatchObject({ code: '55P03' });
+    } finally {
+      try {
+        await writer.query('ROLLBACK');
+      } finally {
+        writer.release();
+      }
+    }
+  });
+
+  describe('invoker permissions', () => {
+    beforeEach(async () => {
+      // All objects and ACLs (including catalog revocations) are local to
+      // the outer test transaction and disappear on its ROLLBACK.
+      await client.query('CREATE SCHEMA fts_acl AUTHORIZATION pg_signal_backend');
+      await client.query('SET LOCAL search_path = fts_acl, pg_catalog');
+      await client.query('SET LOCAL ROLE pg_signal_backend');
+      await client.query(`CREATE TABLE pages (id integer PRIMARY KEY, title text, body_text text, deleted_at timestamptz)`);
+      await client.query(`CREATE TABLE admin_settings (setting_key text PRIMARY KEY, setting_value text, updated_at timestamptz)`);
+      await client.query(await migration('049_configurable_fts_language'));
+      await client.query(`INSERT INTO pages (id, title, body_text) VALUES (1, 'demo', 'fast <running>')`);
+    });
+
+    it.each([
+      'SELECT ON pg_catalog.pg_ts_config',
+      'EXECUTE ON FUNCTION pg_catalog.ts_parse(oid, text)',
+      'EXECUTE ON FUNCTION pg_catalog.strpos(text, text)',
+      'EXECUTE ON FUNCTION pg_catalog.octet_length(text)',
+    ])('keeps migration and writes usable without %s, then enriches on rebuild', async (privilege) => {
+      await client.query('SET LOCAL ROLE NONE');
+      await client.query(`REVOKE ${privilege} FROM PUBLIC`);
+      await client.query('SET LOCAL ROLE pg_signal_backend');
+      await client.query(await migration('169_page_tag_lexemes'));
+      expect((await client.query('SELECT tsv::text FROM pages')).rows).toEqual([{ tsv: "'demo':1 'fast':2" }]);
+      const inserted = await client.query(`INSERT INTO pages (id, title, body_text)
+        VALUES (2, 'next', 'slow <walking>') RETURNING tsv::text`);
+      expect(inserted.rows).toEqual([{ tsv: "'next':1 'slow':2" }]);
+      const edited = await client.query(`UPDATE pages SET body_text = 'walk <br>' WHERE id = 2 RETURNING tsv::text`);
+      expect(edited.rows).toEqual([{ tsv: "'next':1 'walk':2" }]);
+      await client.query('SET LOCAL ROLE NONE');
+      await client.query(`GRANT ${privilege} TO pg_signal_backend`);
+      await client.query('SET LOCAL ROLE pg_signal_backend');
+      await client.query('UPDATE pages SET tsv = tsv');
+      expect((await client.query('SELECT tsv::text FROM pages ORDER BY id')).rows).toEqual([
+        { tsv: "'demo':1 'fast':2 'running'" }, { tsv: "'br' 'next':1 'walk':2" },
+      ]);
+    });
+
+    it('falls back as the caller when helper entry is refused, without hiding base size errors', async () => {
+      await client.query(await migration('169_page_tag_lexemes'));
+      await client.query(`REVOKE EXECUTE ON FUNCTION page_search_vector(regconfig, text, text)
+        FROM PUBLIC, pg_signal_backend`);
+      await client.query('SAVEPOINT denied');
+      await expect(client.query(`SELECT page_search_vector('simple', 'demo', '<br>')`))
+        .rejects.toMatchObject({ code: '42501' });
+      await client.query('ROLLBACK TO denied');
+      const inserted = await client.query(`INSERT INTO pages (id, title, body_text)
+        VALUES (2, 'intro <br>', NULL) RETURNING tsv::text`);
+      expect(inserted.rows).toEqual([{ tsv: "'intro':1" }]);
+      const edited = await client.query(`UPDATE pages SET body_text = 'walking <br>' WHERE id = 2 RETURNING tsv::text`);
+      expect(edited.rows).toEqual([{ tsv: "'intro':1 'walking':2" }]);
+      await client.query(`UPDATE admin_settings SET setting_value = 'english' WHERE setting_key = 'fts_language'`);
+      const rebuilt = await client.query(`UPDATE pages SET tsv = tsv WHERE id = 2 RETURNING tsv::text`);
+      expect(rebuilt.rows).toEqual([{ tsv: "'intro':1 'walk':2" }]);
+      await client.query(`UPDATE pages SET tsv = to_tsvector('english', title || ' ' || body_text)`);
+      expect((await client.query('SELECT tsv::text FROM pages WHERE id = 1')).rows)
+        .toEqual([{ tsv: "'demo':1 'fast':2" }]);
+      await expect(client.query('UPDATE pages SET body_text = $1 WHERE id = 2', [words(90_000)]))
+        .rejects.toMatchObject({ code: '54000', routine: 'make_tsvector' });
+    });
+
+    it('propagates a denied mandatory to_tsvector instead of bypassing it', async () => {
+      await client.query('SET LOCAL ROLE NONE');
+      await client.query('REVOKE EXECUTE ON FUNCTION pg_catalog.to_tsvector(regconfig, text) FROM PUBLIC');
+      await client.query('SET LOCAL ROLE pg_signal_backend');
+      // Revoke before the first execution: PL/pgSQL can reuse a simple
+      // expression's permissions for the rest of the transaction.
+      await client.query('SAVEPOINT denied');
+      await expect(client.query(await migration('169_page_tag_lexemes'))).rejects.toMatchObject({ code: '42501' });
+      await client.query('ROLLBACK TO denied');
+      await client.query('DELETE FROM pages');
+      await client.query(await migration('169_page_tag_lexemes'));
+      await expect(client.query(`INSERT INTO pages (id, title, body_text) VALUES (1, 'demo', 'new <br>')`))
+        .rejects.toMatchObject({ code: '42501' });
+    });
   });
 
   it('replaces stale title and body tag lexemes on each write, even after a legacy language rebuild', async () => {
