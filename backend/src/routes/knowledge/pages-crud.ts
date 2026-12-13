@@ -91,6 +91,7 @@ import {
   userCanAccessPage,
 } from '../../core/services/rbac-service.js';
 import { visiblePagesPredicate } from '../../core/services/page-visibility.js';
+import { canLinkCreatedPage } from './created-page-visibility.js';
 import { pageAiPolicyRoutes } from './page-ai-policy.js';
 import { toPageIcon } from '../../core/services/page-icon.js';
 import { PageListQuerySchema, PageTreeQuerySchema, CreatePageSchema, UpdatePageSchema, SaveDraftSchema, TrashListResponseSchema, RestorePageBodySchema, PagePrimaryKeySchema, type PageEditBase, type PageLifecycleState } from '@compendiq/contracts';
@@ -2519,7 +2520,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
     };
     const admittedCreateIntent = createIntent;
     const labelWrites: PolicyLabelWrite[] = [];
-    await completePageWriteIntent(
+    const published = await completePageWriteIntent(
       admittedCreateIntent,
       async (writeClient, binding) => {
         const actor = await writeClient.query<{ active: boolean }>(
@@ -2555,9 +2556,7 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
     // The publication has COMMITTED (a thrown publication never reaches
     // here), so a sync-first tighten is now a durable transition.
 
-    // A new Confluence page is visible to every user with space access (#893),
-    // and the cached spaces payload carries per-space pageCount which this
-    // create just changed — clear both caches for every user.
+    // Creation changes the tree and space counts for other readers too.
     await cache.invalidateAcrossUsers('pages');
     await cache.invalidateAcrossUsers('spaces');
 
@@ -2577,7 +2576,11 @@ export async function pagesCrudRoutes(fastify: FastifyInstance) {
       },
     });
 
-    return { id: page.id, title: page.title, version: page.version.number, source: 'confluence', synchronization };
+    const visible = await canLinkCreatedPage(published.id, publication);
+    return {
+      id: page.id, title: page.title, version: page.version.number, source: 'confluence', synchronization,
+      ...(visible ? { localPageId: published.id } : {}),
+    };
   }));
 
   // PUT /api/pages/:id - update page (standalone local or Confluence + local cache)

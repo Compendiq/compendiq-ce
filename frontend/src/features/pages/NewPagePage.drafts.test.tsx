@@ -131,7 +131,7 @@ beforeEach(() => {
     if (url.startsWith('/api/pages/tree')) return json({ items: [], total: 0 });
     if (url === '/api/pages' && method === 'POST') {
       createBodies.push(JSON.parse(String(init?.body)));
-      return json({ id: '77', title: 'created', version: 1 });
+      return json({ source: 'standalone', id: 77, title: 'created', version: 1 });
     }
     if (url === '/api/auth/logout' && method === 'POST') return json({ message: 'Logged out' });
     if (url === '/api/settings') return json({

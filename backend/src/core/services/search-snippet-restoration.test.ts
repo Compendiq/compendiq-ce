@@ -6,6 +6,7 @@ import { getPool, query } from '../db/postgres.js';
 import type { LexicalParser } from '../utils/lexical-query.js';
 import { logger } from '../utils/logger.js';
 import { getUserAccessibleSpaces } from './rbac-service.js';
+import { RESTORE_DEADLINE_MS, RESTORE_STATEMENT_TIMEOUT_MS } from './search-snippet-restoration-limits.js';
 import {
   currentSpaceAccessSql,
   restorationStatementSql,
@@ -13,8 +14,6 @@ import {
   RESTORATION_BEGIN_SQL,
   RESTORATION_END_SQL,
   RESTORATION_LIMITS_SQL,
-  RESTORE_DEADLINE_MS,
-  RESTORE_STATEMENT_TIMEOUT_MS,
   type KeywordSnippetRow,
 } from './search-snippet-restoration.js';
 

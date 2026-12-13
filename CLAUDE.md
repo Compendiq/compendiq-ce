@@ -344,6 +344,13 @@ The sidebar's space-home projection detaches the configured homepage from its
 actual parent before promoting its children to roots. Keep the original page
 IDs for keyboard navigation, and retain the sole-homepage fallback (#1815).
 
+`POST /api/pages` keeps the provider `id` for Confluence creates (#2199).
+Only link to the committed `localPageId` after confirming the live binding,
+current space grant and page visibility, including for a sync-first child.
+An absent or unusable key means success without a link: open the Library,
+never retry creation or treat a numeric provider ID as a PK. Standalone
+creation still links by `id`.
+
 Standalone creation stores the resolved parent's source-aware `parentKeyFor`
 key, not raw request text (#1743). Parent resolution compares identifiers as
 text; only the PK arm normalizes padding, never the Confluence content arm.

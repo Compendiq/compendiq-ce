@@ -38,7 +38,7 @@ export const loopbackOnlyLookup: NonNullable<ClientRequestArgs['lookup']> = (hos
 };
 
 export interface PrivilegedCall {
-  method: 'GET' | 'POST' | 'DELETE';
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   path: string;
   bearer?: string;
   body?: unknown;

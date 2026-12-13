@@ -751,6 +751,8 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       expect((await restoreAudit(pageId))!.carriers).toEqual({ evidence: 'unsupported_content', recovered: {}, unrecovered: {} });
     });
 
+    // Converting and persisting the multi-MB fixture can consume most of
+    // the default budget on CI. This checks exact bytes at dispatch, not speed.
     it('a small version is restored over a large live page: the live storage is pinned whole', async () => {
       const large = `<p>${'live '.repeat(700_000)}</p>`;
       expect(Buffer.byteLength(large)).toBeGreaterThan(3_000_000);
@@ -766,7 +768,7 @@ describe.skipIf(!available)('version restore recovers Confluence carriers from t
       expect(titleOf(confluence.updates()[0]!)).toBe('Version one');
       expect(pinned).toHaveLength(1);
       expect(pinned[0]!.previous_storage).toBe(large);
-    });
+    }, 90_000);
   });
 
   describe('a detail the evidence cannot place is left out and counted', () => {

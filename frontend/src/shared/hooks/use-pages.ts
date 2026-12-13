@@ -281,6 +281,11 @@ export function usePage(id: string | undefined) {
   });
 }
 
+type CreatePageResponse = { title: string; version: number } & (
+  | { source: 'standalone'; id: number }
+  | { source: 'confluence'; id: string; localPageId?: number }
+);
+
 export function useCreatePage() {
   const queryClient = useQueryClient();
   // #1402: the Getting Started checklist's "Create or edit a page" milestone.
@@ -289,7 +294,7 @@ export function useCreatePage() {
   const { markComplete } = useOnboardingActions();
   return useMutation({
     mutationFn: (data: { spaceKey: string; title: string; bodyHtml: string; parentId?: string; pageType?: PageType; source?: string }) =>
-      apiFetch<{ id: string; title: string; version: number }>('/pages', {
+      apiFetch<CreatePageResponse>('/pages', {
         method: 'POST',
         body: JSON.stringify(data),
       }),

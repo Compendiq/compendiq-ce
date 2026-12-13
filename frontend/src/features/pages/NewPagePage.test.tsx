@@ -1442,16 +1442,25 @@ describe('NewPagePage', () => {
       expect(readDraft(META_KEY)).toBeNull();
     });
 
-    it('a successful create removes both keys and no pending write brings them back', async () => {
+    it.each([
+      { link: { localPageId: 42 }, target: '/pages/42' },
+      { link: {}, target: '/' },
+      { link: { localPageId: 0 }, target: '/' },
+      { link: { localPageId: 2147483648 }, target: '/' },
+      { link: { localPageId: 'not-a-key' }, target: '/' },
+    ])('opens $target on Confluence success with $link and clears both drafts without resubmitting', async ({ link, target }) => {
       writeDraftAs(ACCOUNT_A, BODY_KEY, '<p></p>');
       writeDraftAs(ACCOUNT_A, META_KEY, JSON.stringify({ title: '', spaceKey: 'OPS', parentId: null }));
-      mockCreateMutateAsync.mockResolvedValueOnce({ id: 'created-2', title: 'Created page', version: 1 });
+      mockCreateMutateAsync.mockResolvedValueOnce({ source: 'confluence', id: '91892189', title: 'Created page', version: 1, ...link });
       render(<NewPagePage />, { wrapper: createWrapper() });
       await settledOnPreselection();
 
       fireEvent.change(screen.getByTestId('title-input'), { target: { value: 'Created page' } });
       fireEvent.click(screen.getByTestId('create-page-button'));
-      await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith('/pages/created-2'));
+      await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith(target));
+      expect(mockCreateMutateAsync).toHaveBeenCalledTimes(1);
+      expect(mockToastSuccess).toHaveBeenCalledWith('Page created');
+      expect(mockToastError).not.toHaveBeenCalled();
       expect(readDraft(BODY_KEY)).toBeNull();
       expect(readDraft(META_KEY)).toBeNull();
       await advancePastAutosave();
@@ -1464,7 +1473,7 @@ describe('NewPagePage', () => {
       writeDraftAs(ACCOUNT_A, META_KEY, AC1_META);
       mockCreateMutateAsync
         .mockRejectedValueOnce(new Error('Access denied to this space'))
-        .mockResolvedValueOnce({ id: 'created-3', title: 'NEW DRAFT TITLE', version: 1 });
+        .mockResolvedValueOnce({ source: 'standalone', id: 73, title: 'NEW DRAFT TITLE', version: 1 });
       render(<NewPagePage />, { wrapper: createWrapper() });
       await confirmRestore();
 
@@ -1475,7 +1484,7 @@ describe('NewPagePage', () => {
       expect(mockNavigate).not.toHaveBeenCalled();
 
       fireEvent.click(screen.getByTestId('create-page-button'));
-      await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith('/pages/created-3'));
+      await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith('/pages/73'));
       expect(readDraft(BODY_KEY)).toBeNull();
       expect(readDraft(META_KEY)).toBeNull();
     });

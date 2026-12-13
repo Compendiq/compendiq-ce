@@ -49,6 +49,14 @@ Access tokens are obtained via the login endpoint and have a configurable expiry
 | `GET/POST /api/notifications/*` | User notifications |
 | `GET/POST /api/admin/*` | Admin operations (key rotation, audit log, LLM settings, OIDC, RBAC) |
 
+Use the `source` in a successful `POST /api/pages` response to build the
+page link. For `standalone`, `id` is the local primary key. For `confluence`,
+`id` remains the opaque Confluence content ID, even when it looks numeric.
+Use the optional numeric `localPageId` for `/pages/:id` and `GET /api/pages/:id`.
+It identifies the committed page and is returned only when the caller's
+current read access can be confirmed. Older servers also omit it. Without
+that key, open the Library instead of guessing a URL or repeating the POST.
+
 For standalone `POST /api/pages`, `parentId` accepts a numeric page PK
 (including zero-padded decimal text) or an exact Confluence content ID.
 The Confluence text arm supports large and opaque IDs without int4 coercion.
