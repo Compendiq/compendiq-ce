@@ -4415,7 +4415,7 @@ neither alternative can do without a second per-chunk structure anyway. So:
 
 - Migration 116 (#1616) adds `page_embeddings.chunk_tsv tsvector NOT NULL`,
   maintained by a `BEFORE INSERT OR UPDATE OF chunk_text` trigger that reads
-  `admin_settings.fts_language` exactly as `pages_tsv_update()` does, with a
+  `admin_settings.fts_language` as migration 049 did, with a
   GIN index. It is populated for **every** chunk, authored and derived — the
   authored ones are what chunk resolution needs.
 - The admin FTS-language change (`routes/foundation/admin.ts`, the

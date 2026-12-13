@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { FTS_LANGUAGES } from '@compendiq/contracts';
 import type { PoolClient } from 'pg';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { getPool } from '../../postgres.js';
@@ -31,7 +32,7 @@ describe.skipIf(!dbAvailable)('migration 169 — plain-text tags in pages.tsv (#
     }
   });
 
-  it('upgrades the English indexes and live-only 049 rebuild without losing or blocking on legacy trash', async () => {
+  it.each(['simple', 'ENGLISH'])('upgrades the English indexes and live-only 049 rebuild with legacy trash under %s', async (raw) => {
     // Replay the actual index history in a transaction-local schema, not a
     // hand-made NULL on the current pages table. Keep 005's user FK; only
     // the unrelated settings table is borrowed from the migrated schema.
@@ -61,6 +62,8 @@ describe.skipIf(!dbAvailable)('migration 169 — plain-text tags in pages.tsv (#
       { title: 'overflow', missing: true }, { title: 'trash', missing: true },
       { title: 'plain', missing: true }, { title: 'live', missing: false },
     ]);
+    // A restored alias resolves in PostgreSQL but the application uses simple.
+    await client.query(`UPDATE admin_settings SET setting_value = $1 WHERE setting_key = 'fts_language'`, [raw]);
     await client.query(await migration('169_page_tag_lexemes'));
     const after = await client.query(`SELECT title, deleted_at IS NOT NULL AS trashed,
         tsv @@ to_tsquery('simple', 'notes') AS ordinary, tsv @@ to_tsquery('simple', 'br') AS tag
@@ -116,7 +119,7 @@ describe.skipIf(!dbAvailable)('migration 169 — plain-text tags in pages.tsv (#
     }
   });
 
-  describe('invoker permissions', () => {
+  describe('upgrade from 049 as an unprivileged role', () => {
     beforeEach(async () => {
       // All objects and ACLs (including catalog revocations) are local to
       // the outer test transaction and disappear on its ROLLBACK.
@@ -128,6 +131,44 @@ describe.skipIf(!dbAvailable)('migration 169 — plain-text tags in pages.tsv (#
       await client.query(await migration('049_configurable_fts_language'));
       await client.query(`INSERT INTO pages (id, title, body_text) VALUES (1, 'demo', 'fast <running>')`);
     });
+
+    it.each(['klingon', 'ENGLISH'])('upgrades an empty database without changing the restored value %s', async (raw) => {
+      await client.query('DELETE FROM pages');
+      await client.query(`UPDATE admin_settings SET setting_value = $1 WHERE setting_key = 'fts_language'`, [raw]);
+      await client.query(await migration('169_page_tag_lexemes'));
+      expect((await client.query(`SELECT setting_value FROM admin_settings WHERE setting_key = 'fts_language'`)).rows)
+        .toEqual([{ setting_value: raw }]);
+    });
+
+    it.each([...FTS_LANGUAGES, 'klingon', 'ENGLISH', 'pg_catalog.english', null, undefined])(
+      'uses the contract configuration for upgrade, insert and edit with stored value %j',
+      async (raw) => {
+        // Distinguish every supported stemmer from simple, including on tag-only words.
+        const sample = 'running Anwendungen maisons gatos gatti casas huizen husen husene taloissa házakban evlerden машины السيارات caselor';
+        const lang = FTS_LANGUAGES.find((name) => name === raw) ?? 'simple';
+        await client.query(`UPDATE pages SET title = $1, body_text = '<br>'`, [sample]);
+        if (raw === undefined) {
+          await client.query(`DELETE FROM admin_settings WHERE setting_key = 'fts_language'`);
+        } else {
+          await client.query(`UPDATE admin_settings SET setting_value = $1 WHERE setting_key = 'fts_language'`, [raw]);
+        }
+        await client.query(await migration('169_page_tag_lexemes'));
+        const expected = await client.query(`SELECT
+          (to_tsvector($1::regconfig, $2) || strip(to_tsvector($1::regconfig, 'br')))::text AS tsv`, [lang, sample]);
+        expect((await client.query('SELECT tsv::text FROM pages')).rows).toEqual(expected.rows);
+        const inserted = await client.query(`INSERT INTO pages (id, title, body_text)
+          VALUES (2, $1, '<br>') RETURNING tsv::text`, [sample]);
+        expect(inserted.rows).toEqual(expected.rows);
+        const edited = await client.query(`UPDATE pages SET title = 'demo', body_text = $1 WHERE id = 2
+          RETURNING tsv::text`, [`<tag name="${sample}">`]);
+        const tagOnly = await client.query(`SELECT
+          (to_tsvector($1::regconfig, 'demo') || strip(to_tsvector($1::regconfig, $2)))::text AS tsv`,
+          [lang, `tag name ${sample}`]);
+        expect(edited.rows).toEqual(tagOnly.rows);
+        const values = await client.query(`SELECT setting_value FROM admin_settings WHERE setting_key = 'fts_language'`);
+        expect(values.rows).toEqual(raw === undefined ? [] : [{ setting_value: raw }]);
+      },
+    );
 
     it.each([
       'SELECT ON pg_catalog.pg_ts_config',

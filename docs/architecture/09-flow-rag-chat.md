@@ -2193,7 +2193,12 @@ test pins that.
   route and `getFtsLanguage`, and stays closed because search SQL
   interpolates the name.
 
-  **Page derivation (#2183, migration 169).** `page_search_vector` builds
+  **Page derivation (#2183, migration 169).** Both the candidate scan and
+  the page trigger check the stored text against the migration's snapshot
+  of `FTS_LANGUAGES` before casting to `regconfig` (exact `C` collation).
+  As in `getFtsLanguage`, missing, null and unsupported values resolve to
+  `simple`, even PostgreSQL aliases. This does not rewrite the setting or
+  change chunk maintenance. `page_search_vector` builds
   the ordinary vector first over coalesced title, space and coalesced
   `body_text`. Only documents containing `<` and at most 2 MiB including
   that space get a second parse (`ts_parse` eagerly tokenizes). For the

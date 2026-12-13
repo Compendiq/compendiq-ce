@@ -236,7 +236,8 @@ pair cap and average-to-average scoring differ from the per-page candidate scan.
 
 ### Rebuilding the keyword index
 
-Authenticated administrators can read `ftsLanguage` with `GET /api/admin/settings`.
+Authenticated administrators can read the effective `ftsLanguage` with
+`GET /api/admin/settings`. A `simple` fallback does not repair an invalid stored value.
 Including it in `PUT /api/admin/settings` (JSON, e.g. `{"ftsLanguage":"simple"}`)
 rebuilds every page and chunk synchronously even for the current value.
 An unsupported language returns `400`; success returns `200`. A database

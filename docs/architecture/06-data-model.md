@@ -1304,8 +1304,8 @@ together, which matters most for #1114's query-side prefix.
   `embedPage` checks before clearing `embedding_dirty`, so neither worker
   loses the other's update) and `page_embeddings.chunk_tsv` — a per-chunk
   tsvector maintained by a trigger that reads `admin_settings.fts_language`
-  like the page trigger, rebuilt in the SAME transaction as `pages.tsv` on a
-  language change. The QUERY side of that column is #1617's: the keyword leg
+  directly (no migration 169 allow-list), rebuilt alongside `pages.tsv` in one
+  transaction on a language change. The QUERY side of that column is #1617's: the keyword leg
   and the #1107 pin union `pages.tsv` with derived `chunk_tsv` matches, rank a
   page by the greater of the two, and resolve every hit to the matching chunk
   (ADR-027 D10, and see `09-flow-rag-chat.md`). #1617's own DDL is migration

@@ -962,7 +962,8 @@ queries interpolate the configuration name.
 tag examples in titles and stored search text, independently of Search text
 repair. With `simple`, `br` finds `alpha <br>` and `alpha -br` excludes it
 from full-text matches. The extra words have no positions for phrases.
-Ordinary words keep their positions. Chunk indexing is unchanged.
+For supported configurations, ordinary words keep their positions. Chunk
+indexing is unchanged.
 
 Allow time for a full `pages` scan. Migration 169 takes an `EXCLUSIVE`
 table lock before scanning and holds it until commit. Ordinary reads can
@@ -987,16 +988,26 @@ or optional work is denied, a successful write or rebuild can store only
 the ordinary vector. Restoring access alone does not add the missing words.
 Restore the required privileges for the affected roles, then rebuild as below.
 
+**After a restore with an invalid language**, rebuild explicitly. The page
+migration and trigger use `simple` for missing or unrecognized settings,
+including `ENGLISH` and `pg_catalog.english`. PostgreSQL may previously
+have stemmed words under those aliases. Switching to `simple` can change
+ordinary terms or make the vector too large: the migration skips that row,
+but a later write can fail. The fallback does not fix the stored setting,
+reindex noncandidate pages or change the chunk trigger. Chunk writes can
+still fail on an unknown name.
+
 Avoid language changes during rollout. The new trigger also covers an old
 backend's explicit index assignments, but a concurrent writer can still see
-the previous language. After restoring access or if a language rebuild
-overlapped writes, **once all backends are upgraded**, pause edits, imports,
-sync and other page and chunk writes. Let in-flight writes finish.
-In that quiet window, read
-`ftsLanguage` with an authenticated administrator `GET /api/admin/settings`
-and explicitly **`PUT /api/admin/settings`** with the same credentials,
-`Content-Type: application/json` and only that current value (for example,
-`{"ftsLanguage":"simple"}` if it is `simple`). An unchanged panel Save may
+the previous language. For restore recovery, restored privileges or a
+rebuild that overlapped writes, **once all backends are upgraded**, pause
+edits, imports, sync and other page and chunk writes. Let in-flight writes
+finish. In that quiet window, use an authenticated administrator
+`GET /api/admin/settings` to read the effective `ftsLanguage`. After a bad
+restore choose the intended valid language from the list above; otherwise
+keep the current value. Explicitly **`PUT /api/admin/settings`** with the
+same credentials, `Content-Type: application/json` and only that setting
+(e.g. `{"ftsLanguage":"english"}`). An unchanged panel Save may
 omit it. Wait for success before resuming writes. Unlike the migration, a
 full rebuild can fail on an oversized ordinary vector, even in trash.
 

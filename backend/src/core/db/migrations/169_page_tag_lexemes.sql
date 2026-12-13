@@ -77,8 +77,17 @@ $$;
 -- candidate scan: restore only clears deleted_at. Write changed vectors only.
 DO $$
 DECLARE
-  lang regconfig := coalesce((SELECT setting_value::regconfig FROM admin_settings
-                              WHERE setting_key = 'fts_language'), 'simple'::regconfig);
+  -- Match getFtsLanguage before casting: even valid regconfig aliases are
+  -- outside the contract. Keep this FTS_LANGUAGES snapshot in both places
+  -- so resolving the mandatory base needs no additional function privilege.
+  lang regconfig := coalesce((
+    SELECT setting_value FROM admin_settings
+    WHERE setting_key = 'fts_language' AND setting_value COLLATE "C" IN (
+      'simple', 'english', 'german', 'french', 'spanish', 'italian', 'portuguese',
+      'dutch', 'swedish', 'norwegian', 'danish', 'finnish', 'hungarian', 'turkish',
+      'russian', 'arabic', 'romanian'
+    )
+  ), 'simple')::regconfig;
   candidate record;
   rebuilt tsvector;
 BEGIN
@@ -100,8 +109,15 @@ $$;
 
 CREATE OR REPLACE FUNCTION pages_tsv_update() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
-  lang regconfig := coalesce((SELECT setting_value::regconfig FROM admin_settings
-                              WHERE setting_key = 'fts_language'), 'simple'::regconfig);
+  -- Same exact FTS_LANGUAGES check as the upgrade above.
+  lang regconfig := coalesce((
+    SELECT setting_value FROM admin_settings
+    WHERE setting_key = 'fts_language' AND setting_value COLLATE "C" IN (
+      'simple', 'english', 'german', 'french', 'spanish', 'italian', 'portuguese',
+      'dutch', 'swedish', 'norwegian', 'danish', 'finnish', 'hungarian', 'turkish',
+      'russian', 'arabic', 'romanian'
+    )
+  ), 'simple')::regconfig;
 BEGIN
   BEGIN
     NEW.tsv := page_search_vector(lang, NEW.title, NEW.body_text);
