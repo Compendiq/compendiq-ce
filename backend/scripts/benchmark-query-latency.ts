@@ -180,9 +180,9 @@ async function main(): Promise<void> {
     // truncates the corpus, so a failure in between (the provider probe, the
     // full-chunk check, the width check) leaves the PREVIOUS corpus standing
     // under a CHANGED configuration. `resetEvalCorpus` deliberately does not
-    // clear that row, because migration 049's trigger has to read it per
-    // inserted row. Certifying it is a single SELECT that recomputes
-    // to_tsvector — a read, so this stays the non-destructive script it says
+    // clear that row, because the page trigger has to read it per inserted
+    // row. Certifying it is a single SELECT that recomputes the page vector
+    // — a read, so this stays the non-destructive script it says
     // it is — and it refuses rather than reports, because the search half's
     // keyword leg genuinely runs against the mismatched index and the timing
     // is affected too, not only the label.

@@ -234,6 +234,17 @@ Standalone rows' historical Confluence IDs are not source identifiers.
 `GET /api/admin/duplicates` scans the same caller-visible corpus, but its
 pair cap and average-to-average scoring differ from the per-page candidate scan.
 
+### Rebuilding the keyword index
+
+Authenticated administrators can read the effective `ftsLanguage` with
+`GET /api/admin/settings`. A `simple` fallback does not repair an invalid stored value.
+Including it in `PUT /api/admin/settings` (JSON, e.g. `{"ftsLanguage":"simple"}`)
+rebuilds every page and chunk synchronously even for the current value.
+An unsupported language returns `400`; success returns `200`. A database
+rebuild refusal returns `503` and rolls back the language and both indexes,
+not other settings saved earlier in the request. A proxy timeout is not a
+rollback. See [the upgrade procedure](ADMIN-GUIDE.md#keyword-index-language-fts_language).
+
 ### Search text repair status (#2115)
 
 Two read-only routes for administrators (`401` without a token, `403` for
@@ -249,17 +260,29 @@ claims or repairs anything, and neither returns page text.
 | `condition` | what the job is, from its stored state alone: `not_started`, `running`, `stalled` (claimed, and no progress reported for 15 minutes), `paused` (a pass is unfinished and continues at the next hourly run), `retrying` (the pass is retrying pages that were busy), `waiting`, `done`, or `invalid` (the stored state is not valid; the job does not run) |
 | `state` | `null` when no state is stored or it is invalid; otherwise `status`, `pass`, `phase`, `passStartedAt`, `firstCompletedAt`, `completedAt`, `nextFullPassAfter`, `progress { cursor, highWater }` (page ids), `unresolved { count, overflow, sample }` (at most 20 page ids), `tooLarge`, `passTotals` and `totals` (17 counters each), and `heartbeatAt` and `leaseExpiresAt`, both `null` unless `status` is `running` |
 | `failedAttempts` | at most ten records, the latest reported failure first: `attemptId`, `code` and `phase` (fixed identifiers), `failedAt`, `recordedAt` |
+| `abnormalAttempts` | optional array, omitted when empty: at most ten `{ pass, startedAt }` records, newest database start first (positive pass number, ISO timestamp); no attempt id, PID or lock key |
 | `schedule` | `intervalMinutes` (60) and `leaseMinutes` (15) |
 
-`condition` and `failedAttempts` are two separate observations. No field
-relates a record to the state or says which is newer: a failed attempt can be
-listed beside a later healthy state, and beside `running`. `failedAt` is the
-failing backend's own clock and `recordedAt` the database's; both are
-returned as stored, and `failedAt` can be the later one when a backend clock
-runs ahead. The records are ordered by `failedAt` as reported, also after a
-clock adjustment and across backends whose clocks differ. An empty array does
-not mean that no attempt failed: a failure whose record could not be written
-is in the backend log alone.
+`done` means no transient work remains. It clears the pending `tooLarge`
+count, **not** `passTotals.page_too_large`, lifetime `totals` or listed
+exceptions. An over-limit pass schedules a full check 24 hours after
+`passStartedAt` or at an earlier carried deadline. Older `waiting` states
+with only over-limit pages remain valid until due. Protected `paired_exempt`
+copies can remain listed indefinitely. Neither reason grants a repair override.
+
+Only the state determines the lease. Neither array orders an event against
+the state. Of the ten failures retained by reported `failedAt` (backend
+clock, uncorrected across replicas), only those with `recordedAt` less than
+168 hours old by database time are returned. `failedAt` can be later than
+`recordedAt`.
+
+`abnormalAttempts` reports still-open claims whose observation session lock
+was missing, not confirmed deaths. A disconnect alone suffices; a recorded
+failure suppresses the same attempt. Visibility lasts less than 168 hours
+from `startedAt`, or longer while the validated state names that owner,
+even if stalled. No claim evidence exists before claim or for older writers.
+An absent array does not prove success. Older status servers omit the field;
+strict clients must accept the optional field before rollout.
 
 **`GET /api/admin/body-text-backfill/pages`** lists the pages a pass left
 unrepaired as a whole. Query: `reason` (`paired_exempt`, `identity_conflict`,
@@ -303,6 +326,9 @@ a time rather than combine two.
   `draft` or a history row id) and size only: `witness` (with `witnessKind`
   `baseline_snapshot`, `text_only_snapshot`, `frozen_page_text` or
   `other_copy`), `equal_text_split`, `identity_slot`, `published_text`, `size`.
+  `frozen_page_text` identifies a matching frozen published or draft field,
+  not a baseline link, even when the affected copy is a history row.
+  Only `baseline_snapshot` confirms a permanently protected linked witness.
 - `title` and `spaceKey` are returned for pages that are not in the trash. A
   page in the trash is listed with `trashed: true` and both `null`.
 
@@ -782,11 +808,14 @@ image-only page with descriptive alt text).
    found and is not searched again. Marks inside such text appear only for
    queries made of plain terms (no `-`, no quotes, no compound words such as
    `my-widget`).
-4. **Words inside tag-shaped text are not indexed.** A page showing `<br>` is
-   not found by `br` alone and is not excluded by `-br`. A mark inside such
-   text means the word is in the shown text, not that the page matched through
-   it: `br OR line` finds that page through `line` and shows
-   `Use &lt;<mark>br</mark>&gt; for a <mark>line</mark> break`. Typo-tolerant
+4. **Full-text matches need not have highlights.** With `simple`, `br` finds
+   `alpha <br>` and `alpha -br` excludes it from the page full-text arm,
+   not necessarily the separate typo-tolerant title results. Words from
+   literal tag tokens in title or search text have no positions: they cannot
+   supply part or all of a multiword phrase. Existing positions, including
+   those of ordinary words on either side, are unchanged. The extra terms
+   are [bounded](ADMIN-GUIDE.md#keyword-index-language-fts_language) and
+   do not change the chunk index or snippet selection. Typo-tolerant
    title snippets (the first 300 characters of the page text) and semantic and
    hybrid snippets (the first 300 characters of the matched chunk, flattened
    from Markdown) can display such text when it falls in the excerpt, but never

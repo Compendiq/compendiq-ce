@@ -6,9 +6,10 @@
  * the acceptance bullet (AC1–AC11, numbered as in the issue body) or the
  * maintainer decision (D1–D13) they prove.
  */
-import type { ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import type * as ChildProcessModule from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -32,11 +33,13 @@ import {
 import { isRedisAvailable } from '../../test-redis-helper.js';
 import {
   BODY_TEXT_BACKFILL_FAILED_ATTEMPTS_LOCK_ID,
+  BODY_TEXT_BACKFILL_WITNESS_LOCK_KEY,
   PAGE_HIERARCHY_LOCK_ID,
   PAGE_LIFECYCLE_LOCK_KEY,
 } from '../db/advisory-locks.js';
 import { closePool, getPool, query } from '../db/postgres.js';
 import { logger } from '../utils/logger.js';
+import { missingBackfillWitnesses } from './body-text-backfill-witness.js';
 import {
   BODY_TEXT_BACKFILL_STATE_KEY,
   armBodyTextBackfill,
@@ -725,13 +728,14 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       const pageId = await insertPage({ html: pair.html, text: pair.text });
       await seedSentinels(pageId);
       const before = await pageRow(pageId);
-      expect((await consequences(pageId)).tsv_br).toBe(false);
+      expect((await consequences(pageId)).tsv_br).toBe(true);
 
       const summary = await run();
 
       expect(summary.outcome).toBe('done');
       const after = await pageRow(pageId);
       expect(after.body_text).toBe(pair.fixed);
+      expect(after.tsv).not.toEqual(before.tsv);
       const effect = await consequences(pageId);
       expect(Number(effect.content_revision)).toBe(Number(before.content_revision) + 1);
       expect(effect.tsv_br).toBe(true);
@@ -876,7 +880,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       expect(counts(summary)).toMatchObject({ frozen: 1, no_text: 1, repaired: 1 });
     });
 
-    it('AC1: keyword search through the real route finds `br` on a neutral-title page only after the repair', async () => {
+    it('AC1/#2183: keyword search finds `br` on a neutral-title page both before and after the repair', async () => {
       const userId = await insertUser();
       await query(`INSERT INTO spaces (space_key, space_name) VALUES ('DEV', 'Dev')`);
       const role = await query<{ id: number }>(
@@ -900,7 +904,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
           expect(response.statusCode).toBe(200);
           return (response.json() as { items: { title: string }[] }).items.map((item) => item.title);
         };
-        expect(await search()).toEqual([]);
+        expect(await search()).toEqual(['Release notes']);
         await run();
         expect(await search()).toEqual(['Release notes']);
       } finally {
@@ -1408,6 +1412,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       expect(summary.outcome).toBe('done');
       const doc = await state();
       expect(doc).toMatchObject({ status: 'done', owner: null, lastOwner: summary.runId });
+      expect((await query('SELECT * FROM body_text_backfill_open_attempts')).rows).toEqual([]);
     });
 
     it('a step found not committed (session ended before COMMIT) is recorded busy and redone later', async () => {
@@ -1554,6 +1559,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       expect(summary.outcome).toBe('done');
       expect((await pageRow(pageId)).body_text).toBe(preFix().fixed);
       expect(await state()).toMatchObject({ status: 'done', owner: null, lastOwner: summary.runId });
+      expect((await query('SELECT * FROM body_text_backfill_open_attempts')).rows).toEqual([]);
     });
 
     it('a claim found not committed (session ended before COMMIT) is never reported as another runner: interrupted, nothing claimed, the next run claims', async () => {
@@ -1568,6 +1574,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       const refused = await run({ restart: true, hooks: { beforeCommit: terminateOn('claim') } });
       expect(refused).toMatchObject({ outcome: 'interrupted', interruptCode: 'claim_transaction_refused' });
       expect(await state()).toEqual(before);
+      expect((await query('SELECT * FROM body_text_backfill_open_attempts')).rows).toEqual([]);
       await query('UPDATE pages SET body_text = $2 WHERE id = $1', [pageId, preFix().text]);
       const next = await run({ restart: true });
       expect(next.outcome).toBe('done');
@@ -1694,6 +1701,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       expect(terminated).toBe(1);
       expect(summary.outcome).toBe('done');
       expect(await state()).toMatchObject({ status: 'done', owner: null, lastOwner: summary.runId });
+      expect((await query('SELECT * FROM body_text_backfill_open_attempts')).rows).toEqual([]);
     });
 
     it('a stop during the close of an unaffected owner (after its scan) ends the run interrupted with nothing recorded', async () => {
@@ -1702,6 +1710,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       expect(summary.outcome).toBe('interrupted');
       expect(counts(summary)).toEqual({});
       expect(await state()).toMatchObject({ cursor: 0, passTotals: {}, owner: null });
+      expect((await query('SELECT * FROM body_text_backfill_open_attempts')).rows).toEqual([]);
     });
 
     it('an unaffected page held FOR UPDATE by another session is busy within the lock deadline; a later affected page is repaired in the same run', async () => {
@@ -2268,7 +2277,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       );
     }
 
-    it('D12: 201 affected copies → nothing written, page_too_large, status never done; exactly 200 → written', async () => {
+    it('D12: 201 affected copies → nothing written, page_too_large still listed at completion; exactly 200 → written', async () => {
       const tooLarge = await insertPage({ html: '<p>plain</p>', text: 'plain' });
       await affectedHistory(tooLarge, 201);
       const atLimit = await insertPage({ html: '<p>plain</p>', text: 'plain' });
@@ -2278,7 +2287,16 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       expect(await versionRows(tooLarge)).toEqual(before);
       expect(counts(summary)).toMatchObject({ page_too_large: 1, repaired: 200 });
       const doc = await state();
-      expect(doc).toMatchObject({ status: 'waiting', tooLarge: 1 });
+      expect(summary.outcome).toBe('done');
+      expect(doc).toMatchObject({ status: 'done', tooLarge: 0, firstCompletedAt: expect.any(String), completedAt: doc.firstCompletedAt });
+      expect(await readBodyTextBackfillStatus()).toMatchObject({
+        condition: 'done',
+        state: { tooLarge: 0, unresolved: { count: 0 }, passTotals: { page_too_large: 1 }, totals: { page_too_large: 1 } },
+      });
+      expect(await readBodyTextBackfillPages({ limit: 10 })).toMatchObject({
+        coverage: { status: 'complete', sincePass: 1, scannedPass: 1 }, total: 1,
+        items: [{ pageId: tooLarge, current: true, reason: 'page_too_large', copies: 201 }],
+      });
       expect(Date.parse(doc.nextFullPassAfter!)).toBe(Date.parse(doc.passStartedAt!) + 24 * 3600_000);
     });
 
@@ -2289,6 +2307,8 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       const limits = { maxCorrectedBytes: corrected * 3 - 1 };
       const first = await run({ limits });
       expect(counts(first)).toMatchObject({ page_too_large: 1 });
+      expect(first.outcome).toBe('done');
+      expect(await state()).toMatchObject({ tooLarge: 0, passTotals: { page_too_large: 1 } });
       expect((await versionRows(over)).map((row) => row.body_text)).toEqual(['<br>', '<br>', '<br>']);
       const second = await run({ restart: true, limits: { maxCorrectedBytes: corrected * 3 } });
       expect(counts(second)).toMatchObject({ repaired: 3 });
@@ -3091,7 +3111,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         expect(residual.filter((line) => line.reason === 'page_too_large')).toEqual([
           expect.objectContaining({ kind: 'decision', pageId, affectedCopies: 2, correctedBytes: total }),
         ]);
-        expect(await state()).toMatchObject({ status: 'waiting', tooLarge: 1 });
+        expect(await state()).toMatchObject({ status: 'done', tooLarge: 0, passTotals: { page_too_large: 1 } });
 
         // The same texts exactly at the limit are taken and repaired.
         const admitted = await run({ restart: true, parserEntry: entry.url, limits: { scanRows: 1, maxCorrectedBytes: total } });
@@ -3581,6 +3601,9 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       expect(first.outcome).toBe('retry');
       let doc = await state();
       expect(doc).toMatchObject({ status: 'idle', phase: 'retry', tooLarge: 1, unresolved: { ids: [busy] } });
+      expect((await readBodyTextBackfillStatus()).state).toMatchObject({
+        unresolved: { count: 1, sample: [busy] }, tooLarge: 1, passTotals: { page_too_large: 1 },
+      });
       expect(Date.parse(doc.nextFullPassAfter!)).toBe(Date.parse(doc.passStartedAt!) + DAY);
       expect((await run({ limits })).outcome).toBe('retry');
       await query('DELETE FROM page_versions WHERE id = $1', [ids[0]]);
@@ -3597,11 +3620,30 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       for (let index = 0; index < 3; index += 1) await insertPage();
       await run({ limits: { maxAffectedCopies: 0, transientListMax: 2 } });
       const doc = await state();
-      expect(doc).toMatchObject({ status: 'waiting', tooLarge: 3, overflowBackoffMs: null });
+      expect(doc).toMatchObject({ status: 'done', tooLarge: 0, passTotals: { page_too_large: 3 }, overflowBackoffMs: null });
       expect(Date.parse(doc.nextFullPassAfter!)).toBe(Date.parse(doc.passStartedAt!) + DAY);
     });
 
-    it('D12 after an explicit restart: the too-large checkpoint keeps the earlier carried re-check — at the waiting release and across an interruption and resume; a consumed due trigger starts its pass with NULL and the daily time', async () => {
+    it('a pre-upgrade over-limit waiting state stays untouched until due, then completes and keeps the daily recheck', async () => {
+      const limits = { maxAffectedCopies: 0 };
+      await insertPage();
+      await run({ limits });
+      await patchState({ status: 'waiting', tooLarge: 1, firstCompletedAt: null, completedAt: null });
+      const old = await state();
+      expect(await run({ limits })).toMatchObject({ outcome: 'waiting', pass: 1, counts: {} });
+      expect(await state()).toEqual(old);
+      expect(await readBodyTextBackfillStatus()).toMatchObject({ condition: 'waiting', state: { tooLarge: 1 } });
+      await patchState({ nextFullPassAfter: new Date((await dbNow()) - 1000).toISOString() });
+      expect(await run({ limits })).toMatchObject({ outcome: 'done', pass: 2, counts: { page_too_large: 1 } });
+      const current = await state();
+      expect(current).toMatchObject({
+        status: 'done', tooLarge: 0, passTotals: { page_too_large: 1 }, totals: { page_too_large: 2 },
+        firstCompletedAt: expect.any(String), completedAt: current.firstCompletedAt,
+      });
+      expect(Date.parse(current.nextFullPassAfter!)).toBe(Date.parse(current.passStartedAt!) + DAY);
+    });
+
+    it('D12 after an explicit restart: the too-large checkpoint keeps the earlier carried re-check at completion and across an interruption and resume; a consumed due trigger starts its pass with NULL and the daily time', async () => {
       await insertPage();
       await run();
       const carried = new Date((await dbNow()) + 3_600_000).toISOString();
@@ -3609,9 +3651,9 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       const big = await insertPage();
       const later = await insertPage({ html: '<p>plain</p>', text: 'plain' });
       const limits = { maxAffectedCopies: 0 };
-      // Immediate release: waiting, and the carried time is still the next one.
-      expect((await run({ restart: true, limits })).outcome).toBe('waiting');
-      expect(await state()).toMatchObject({ status: 'waiting', tooLarge: 1, nextFullPassAfter: carried });
+      // Immediate completion, and the carried time is still the next one.
+      expect((await run({ restart: true, limits })).outcome).toBe('done');
+      expect(await state()).toMatchObject({ status: 'done', tooLarge: 0, passTotals: { page_too_large: 1 }, nextFullPassAfter: carried });
       // Interrupted after the checkpoint: the stored time is already the carried one.
       const interrupted = await run({
         restart: true, limits, hooks: { atOpen: (ownerId) => { if (ownerId === later) void stopBodyTextBackfill(); } },
@@ -3619,15 +3661,15 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       expect(interrupted.outcome).toBe('interrupted');
       expect(await state()).toMatchObject({ status: 'idle', cursor: big, tooLarge: 1, nextFullPassAfter: carried });
       armBodyTextBackfill();
-      expect((await run({ limits })).outcome).toBe('waiting');
-      expect((await state()).nextFullPassAfter).toBe(carried);
+      expect((await run({ limits })).outcome).toBe('done');
+      expect(await state()).toMatchObject({ tooLarge: 0, passTotals: { page_too_large: 1 }, nextFullPassAfter: carried });
       // A due trigger is consumed: the fresh pass starts with NULL; the checkpoint stores the daily time.
       await patchState({ nextFullPassAfter: new Date((await dbNow()) - 1000).toISOString() });
       const atOpen: (string | null)[] = [];
       await run({ limits, hooks: { atOpen: async () => { atOpen.push((await state()).nextFullPassAfter); } } });
       expect(atOpen[0]).toBeNull();
       const doc = await state();
-      expect(doc.status).toBe('waiting');
+      expect(doc.status).toBe('done');
       expect(Date.parse(doc.nextFullPassAfter!)).toBe(Date.parse(doc.passStartedAt!) + DAY);
     });
 
@@ -3688,7 +3730,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       await insertVersion(pageId, { version: 1, ...preFix() });
       await run({ limits: { maxAffectedCopies: 1 } });
       const doc = await state();
-      expect(doc).toMatchObject({ tooLarge: 1, unresolved: { ids: [] }, status: 'waiting' });
+      expect(doc).toMatchObject({ tooLarge: 0, unresolved: { ids: [], count: 0 }, status: 'done' });
       expect(doc.passTotals.page_too_large).toBe(1);
     });
 
@@ -4204,13 +4246,14 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       }
       const BYTES = Buffer.byteLength(preFix('w1').fixed);
 
-      it('(a) an eligible set that retention does not reduce enough: the copies kept at the count in force are still over the byte limit → the next pass refuses the page again as page_too_large, the row carries the new pass, the state is waiting with the re-check a day later, and nothing of the page is written', async () => {
+      it('(a) retention leaves the page over the byte limit → each pass completes with a current refusal and a daily re-check; nothing of the page is written', async () => {
         const limits = { maxCorrectedBytes: 30 };
         const pageId = await insertPage({ html: '<p>plain</p>', text: 'plain' });
         await affectedVersions(pageId, 4);
         const size = { kind: 'size', affectedCopies: 2, correctedBytes: 2 * BYTES };
         const first = await leftAsItIs([pageId], () => run({ limits }));
-        expect(first.outcome).toBe('waiting');
+        expect(first.outcome).toBe('done');
+        const completed = (await state()).firstCompletedAt;
         expect(counts(first)).toMatchObject({ page_too_large: 1 });
         expect(await decisions()).toEqual([{ page_id: pageId, reason: 'page_too_large', pass: 1, basis: size }]);
 
@@ -4219,12 +4262,15 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         expect(await versionNumbers(pageId)).toEqual([2, 3, 4]);
         await dayOver();
         const second = await leftAsItIs([pageId], () => run({ limits }));
-        expect(second.outcome).toBe('waiting');
+        expect(second.outcome).toBe('done');
         expect(counts(second)).toMatchObject({ page_too_large: 1 });
         expect(counts(second).repaired ?? 0).toBe(0);
         expect(await decisions()).toEqual([{ page_id: pageId, reason: 'page_too_large', pass: 2, basis: size }]);
         const doc = await state();
-        expect(doc).toMatchObject({ status: 'waiting', pass: 2, tooLarge: 1 });
+        expect(doc).toMatchObject({
+          status: 'done', pass: 2, tooLarge: 0, firstCompletedAt: completed,
+          passTotals: { page_too_large: 1 }, totals: { page_too_large: 2 },
+        });
         expect(Date.parse(doc.nextFullPassAfter!)).toBe(Date.parse(doc.passStartedAt!) + DAY);
         expect(await versionNumbers(pageId)).toEqual([2, 3, 4]);
       });
@@ -4282,7 +4328,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         const linkedPage = await pageRow(linked);
 
         const first = await leftAsItIs([counted], () => run({ limits }));
-        expect(first.outcome).toBe('waiting');
+        expect(first.outcome).toBe('done');
         // `owners` counts the pages a pass closed: the refused page is counted as page_too_large alone.
         expect(counts(first)).toMatchObject({ page_too_large: 1, repaired: 2, baseline_referenced: 2, owners: 1 });
         expect(await decisions()).toEqual([{
@@ -4355,7 +4401,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         for (const version of [1, 2, 3]) await insertVersion(pageId, { version, ...preFix(`w${version}`) });
         await ageByVersion(pageId);
         const first = await leftAsItIs([pageId], () => run({ limits }));
-        expect(first.outcome).toBe('waiting');
+        expect(first.outcome).toBe('done');
         expect(await decisions()).toEqual([{
           page_id: pageId, reason: 'page_too_large', pass: 1, basis: { kind: 'size', affectedCopies: 3, correctedBytes: 57 },
         }]);
@@ -4376,7 +4422,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         const { pageId } = await refusedThenReduced();
         const resting = await stateRow();
         const early = await leftAsItIs([pageId], () => run({ limits }));
-        expect(early).toMatchObject({ outcome: 'waiting', counts: {} });
+        expect(early).toMatchObject({ outcome: 'already_completed', counts: {} });
         expect(await stateRow()).toEqual(resting);
         expect(await decisions()).toHaveLength(1);
 
@@ -4439,7 +4485,11 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       expect(await decisions()).toEqual([{ ...decision, pass: 2 }]);
       expect((await pageRow(pageId)).body_text).toBe(pair.text);
 
-      // The remedy for search: an ordinary save. The job writes nothing of the page afterwards either.
+      expect(await readBodyTextBackfillPages({ reason: 'paired_exempt', limit: 10 })).toMatchObject({
+        total: 1, coverage: { status: 'complete' }, items: [{ pageId, pass: 2, current: true, basis: decision.basis }],
+      });
+
+      // An ordinary save changes the editable text only, not the linked snapshot.
       const edited = `${pair.html}<p>edited</p>`;
       await savePublished(pageId, edited);
       const third = await leftAsItIs([pageId], () => run({ restart: true }));
@@ -4506,6 +4556,11 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       }]);
       expect((await pageRow(pageId)).body_text).toBe(pair.text);
       expect((await versionRow(history))!.body_text).toBe(pair.text);
+      expect((await versionRow(freezeSnapshot))!.body_text).toBe(pair.text);
+      expect(await readBodyTextBackfillPages({ reason: 'paired_exempt', limit: 10 })).toMatchObject({
+        total: 1, coverage: { status: 'complete' },
+        items: [{ pageId, current: true, pass: 2, basis: { witness: freezeSnapshot, witnessKind: 'baseline_snapshot' } }],
+      });
     });
 
     it('T3.7 unindexable: after an ordinary edit that makes the published text fit, the next pass repairs the rest of the page', async () => {
@@ -4780,14 +4835,15 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         expect((await pageRow(pageId)).body_text).toBe(pair.fixed);
         expect(await state()).toMatchObject({ status: 'done', pass: 2 });
 
-        // After it has ended: the next pass; this one refuses the page, so the state rests on waiting.
+        // The next requested pass completes even though it refuses the page.
         await breakAgain();
         passOptions = { limits: { maxAffectedCopies: 0 } };
         expect(await request()).toEqual(started(3));
         await passEnded(3);
-        expect(await state()).toMatchObject({ status: 'waiting', pass: 3, tooLarge: 1 });
+        expect(await state()).toMatchObject({ status: 'done', pass: 3, tooLarge: 0, passTotals: { page_too_large: 1 } });
 
-        // From waiting.
+        // From the waiting state an older backend wrote after that same refusal.
+        await patchState({ status: 'waiting', tooLarge: 1 });
         passOptions = {};
         expect(await request()).toEqual(started(4));
         await passEnded(4);
@@ -5565,6 +5621,384 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       });
     });
 
+    describe('#2186: observation of unclosed claims', () => {
+      const namespace = BODY_TEXT_BACKFILL_WITNESS_LOCK_KEY;
+      const markers = async () => (await query<{
+        attempt_id: string; pass: number; started_at: Date; witness_pid: number; witness_key: number;
+      }>('SELECT * FROM body_text_backfill_open_attempts ORDER BY started_at DESC, attempt_id DESC')).rows;
+
+      // A separate backend, with its own one-slot pool. Pause after a real
+      // claim, or after release but before a failed invocation can record.
+      it.each(['BullMQ processor', 'legacy timer', 'requested pass failure gap'])(
+        '%s: the first read after SIGKILL sees the missing witness, not a change of lease',
+        async (mode) => {
+          const pageId = await insertPage();
+          const gap = mode === 'requested pass failure gap';
+          const script = `
+            import { processBodyTextBackfillJob, startBodyTextBackfillWorker, requestBodyTextBackfillPass }
+              from './src/core/services/body-text-backfill.ts';
+            const pause = () => {
+              process.send('ready');
+              return new Promise(() => {});
+            };
+            const mode = process.argv[1];
+            if (mode === 'legacy timer') {
+              startBodyTextBackfillWorker(3600000, 0, { hooks: { atOpen: pause } });
+            } else if (mode === 'BullMQ processor') {
+              await processBodyTextBackfillJob({}, { hooks: { atOpen: pause } });
+            } else {
+              await requestBodyTextBackfillPass({
+                hooks: { atOpen() { throw new Error('scan failed'); }, beforeFailureRecord: pause },
+              });
+            }
+          `;
+          const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', script, mode], {
+            cwd: backendDir, stdio: ['ignore', 'ignore', 'inherit', 'ipc'], timeout: 20_000, killSignal: 'SIGKILL',
+            env: {
+              NODE_ENV: 'test', LOG_LEVEL: 'silent', PG_POOL_MAX: '1', POSTGRES_URL: process.env.POSTGRES_URL,
+              USE_BULLMQ: String(mode !== 'legacy timer'),
+            },
+          });
+          const exited = once(child, 'exit');
+          try {
+            const [message] = await Promise.race([once(child, 'message'), exited]);
+            expect(message).toBe('ready');
+            const before = await stateBytes();
+            const current = await state();
+            const [marker] = await markers();
+            expect(marker).toMatchObject({ attempt_id: gap ? current.lastOwner : current.owner, pass: 1 });
+            const live = await readBodyTextBackfillStatus();
+            expect(live.condition).toBe(gap ? 'paused' : 'running');
+            expect(live.abnormalAttempts).toBeUndefined();
+            expect(child.kill('SIGKILL')).toBe(true);
+            expect(await exited).toEqual([null, 'SIGKILL']);
+
+            // Let PostgreSQL observe the socket close. No status polling or
+            // advancing the clock: the very next read must show the loss.
+            await expect.poll(async () => (await query<{ free: boolean }>(
+              'SELECT pg_try_advisory_xact_lock($1, $2) AS free', [namespace, marker!.witness_key],
+            )).rows[0]!.free).toBe(true);
+            const lost = await readBodyTextBackfillStatus();
+            expect(lost.abnormalAttempts).toEqual([{ pass: 1, startedAt: marker!.started_at.toISOString() }]);
+            expect(lost.failedAttempts).toEqual([]);
+            expect(lost.condition).toBe(live.condition);
+            expect(lost.state).toEqual(live.state);
+            expect(JSON.stringify(lost)).not.toContain(marker!.attempt_id);
+            expect(await stateBytes()).toEqual(before);
+            if (!gap) {
+              expect(Date.parse(lost.state!.leaseExpiresAt!)).toBeGreaterThan(Date.parse(lost.serverTime));
+              expect((await run({ restart: true })).outcome).toBe('already_running');
+              expect(await stateBytes()).toEqual(before);
+              await patchState({}, '16 minutes');
+              expect((await readBodyTextBackfillStatus()).condition).toBe('stalled');
+            }
+            expect(await run()).toMatchObject({ outcome: 'done', pass: 1, counts: { repaired: 1 } });
+            expect((await pageRow(pageId)).body_text).toBe(pair.fixed);
+            expect((await readBodyTextBackfillStatus()).abnormalAttempts).toEqual(lost.abnormalAttempts);
+            await query(`UPDATE body_text_backfill_open_attempts SET started_at = NOW() - interval '8 days'`);
+            expect((await readBodyTextBackfillStatus()).abnormalAttempts).toBeUndefined();
+          } finally {
+            child.kill('SIGKILL');
+            await exited;
+          }
+        },
+      );
+
+      it('DISCARD ALL loses the witness even on the same PID; other keys, shared locks and a new holder cannot revive it', async () => {
+        const session = new pg.Client({ connectionString: process.env.POSTGRES_URL });
+        await session.connect();
+        const other = await withHeldClient();
+        try {
+          const { pid, key } = (await session.query<{ pid: number; key: number }>(
+            `SELECT pg_backend_pid() AS pid, nextval('body_text_backfill_witness_key')::int AS key`,
+          )).rows[0]!;
+          await session.query('SELECT pg_advisory_lock($1, $2)', [namespace, key]);
+          await query(
+            `INSERT INTO body_text_backfill_open_attempts (attempt_id, pass, witness_pid, witness_key)
+             VALUES (gen_random_uuid(), 3, $1, $2)`, [pid, key],
+          );
+          expect((await readBodyTextBackfillStatus()).abnormalAttempts).toBeUndefined();
+          await session.query('DISCARD ALL');
+          expect((await session.query('SELECT pg_backend_pid() AS pid')).rows[0].pid).toBe(pid);
+          const lost = (await readBodyTextBackfillStatus()).abnormalAttempts;
+          expect(lost).toEqual([{ pass: 3, startedAt: expect.any(String) }]);
+          await session.query('SELECT pg_advisory_lock_shared($1, $2)', [namespace, key]);
+          expect((await readBodyTextBackfillStatus()).abnormalAttempts).toEqual(lost);
+          await session.query('DISCARD ALL');
+          await session.query('SELECT pg_advisory_lock($1, $2)', [namespace, key + 1]);
+          await other.client.query('SELECT pg_advisory_xact_lock($1, $2)', [namespace, key]);
+          expect((await readBodyTextBackfillStatus()).abnormalAttempts).toEqual(lost);
+        } finally {
+          await other.done();
+          await session.end();
+        }
+      });
+
+      it.each(['release', 'failure record'])(
+        'two replicas: a missing witness is revalidated when the %s commits between observation and status',
+        async (end) => {
+          await insertPage({ html: '<p>plain</p>', text: 'plain' });
+          const reader = await replica();
+          const gate = pause<[]>();
+          const failing = end === 'failure record';
+          const running = run({
+            hooks: failing
+              ? { atOpen: () => { throw new Error('failed'); }, beforeFailureRecord: gate.hook }
+              : { atOpen: gate.hook },
+          }).catch((error: unknown) => error);
+          try {
+            await gate.reached;
+            const [marker] = await markers();
+            expect((await reader.job.readBodyTextBackfillStatus()).abnormalAttempts).toBeUndefined();
+            await query('SELECT pg_terminate_backend($1, 5000)', [marker!.witness_pid]);
+            const lost = await reader.job.readBodyTextBackfillStatus();
+            expect(lost.abnormalAttempts).toEqual([{ pass: 1, startedAt: marker!.started_at.toISOString() }]);
+            expect(lost.condition).toBe(failing ? 'paused' : 'running');
+            const after = await reader.job.readBodyTextBackfillStatus(async () => {
+              gate.release();
+              expect(await running).toMatchObject(failing ? { code: 'internal' } : { outcome: 'done' });
+            });
+            expect(after.abnormalAttempts).toBeUndefined();
+            expect(after.condition).toBe(failing ? 'paused' : 'done');
+            expect(after.failedAttempts.map((row) => row.attemptId)).toEqual(failing ? [marker!.attempt_id] : []);
+            expect(await markers()).toEqual([]);
+          } finally {
+            gate.release();
+            await running;
+            await reader.close();
+          }
+        },
+      );
+
+      it('a parser failure releases idle, but a recorder refused at its deadline leaves the claim visible', async () => {
+        await insertPage();
+        const holder = await withHeldClient();
+        try {
+          await holder.client.query('SELECT pg_advisory_xact_lock($1)', [BODY_TEXT_BACKFILL_FAILED_ATTEMPTS_LOCK_ID]);
+          await expect(run({ parserEntry: fakeEntry('process.exit(3);'), limits: { lockTimeoutMs: 300 } }))
+            .rejects.toMatchObject({ code: 'parser_unavailable' });
+          const [marker] = await markers();
+          expect((await state()).lastOwner).toBe(marker!.attempt_id);
+          expect(await readBodyTextBackfillStatus()).toMatchObject({
+            condition: 'paused', failedAttempts: [], abnormalAttempts: [{ pass: 1, startedAt: marker!.started_at.toISOString() }],
+          });
+        } finally {
+          await holder.done();
+        }
+      });
+
+      it.each(['connect', 'close'])('a half-open witness cannot pin %s or the next pass', async (stage) => {
+        await run();
+        await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        // Warm the pool before redirecting only the dedicated witness. The
+        // peer either never answers StartupMessage or relays real PostgreSQL
+        // traffic but never sends FIN, even after receiving the client's FIN.
+        const before = await stateBytes();
+        const originalUrl = process.env.POSTGRES_URL!;
+        const upstream = new URL(originalUrl);
+        let peer: Socket | undefined;
+        let postgres: Socket | undefined;
+        let startup: Buffer = Buffer.alloc(0);
+        let stopping: Promise<void> | undefined;
+        let watchdogFired = false;
+        const proxy = createServer({ allowHalfOpen: true }, (socket) => {
+          peer = socket;
+          // Real TCP and pg deadlines: break a regression's deadlock only,
+          // never supply the close event that a passing test depends on.
+          socket.setTimeout(5_000, () => {
+            watchdogFired = true;
+            socket.destroy();
+          });
+          socket.on('data', (chunk: Buffer) => {
+            if (startup.length < 4 || startup.length < startup.readUInt32BE(0)) startup = Buffer.concat([startup, chunk]);
+          });
+          if (stage === 'close') {
+            postgres = createConnection({ host: upstream.hostname, port: Number(upstream.port || 5432) });
+            socket.pipe(postgres);
+            postgres.pipe(socket, { end: false });
+            socket.once('end', () => { stopping = stopBodyTextBackfill(); });
+          }
+        });
+        proxy.listen(0, '127.0.0.1');
+        await once(proxy, 'listening');
+        const port = (proxy.address() as AddressInfo).port;
+        const target = new URL(originalUrl);
+        target.hostname = '127.0.0.1';
+        target.port = String(port);
+        target.searchParams.set('query_timeout', '90000');
+        const connect = vi.spyOn(pg.Client.prototype, 'connect');
+        const witness = () => connect.mock.contexts.find(
+          (client): client is pg.Client => client instanceof pg.Client && client.port === port,
+        )!;
+        try {
+          process.env.POSTGRES_URL = target.toString();
+          const running = run({
+            restart: true,
+            limits: { lockTimeoutMs: 300, statementTimeoutMs: 1_234 },
+            hooks: {
+              atOpen: async () => {
+                const timeout = await witness().query('SHOW statement_timeout');
+                expect(timeout.rows[0].statement_timeout).toBe('1234ms');
+              },
+            },
+          });
+          if (stage === 'connect') {
+            await expect(running).rejects.toMatchObject({ code: 'claim_failed' });
+            expect(await stateBytes()).toEqual(before);
+          } else {
+            expect(await running).toMatchObject({ outcome: 'done', pass: 2 });
+            expect(stopping).toBeDefined();
+            await stopping;
+            expect(await failedAttempts()).toEqual([]);
+          }
+          expect(watchdogFired).toBe(false);
+          expect(witness().connection.stream.destroyed).toBe(true);
+          expect(startup.length).toBeGreaterThanOrEqual(startup.readUInt32BE(0));
+          expect(startup.readUInt32BE(4)).toBe(0x00030000); // PostgreSQL protocol 3.0
+          expect(startup.subarray(8, startup.readUInt32BE(0)).toString().split('\0')).not.toContain('statement_timeout');
+          expect(await markers()).toEqual([]);
+          expect((await readBodyTextBackfillStatus()).abnormalAttempts).toBeUndefined();
+        } finally {
+          process.env.POSTGRES_URL = originalUrl;
+          connect.mockRestore();
+          peer?.destroy();
+          postgres?.destroy();
+          const closed = once(proxy, 'close');
+          proxy.close();
+          await closed;
+          armBodyTextBackfill();
+        }
+        expect(await run({ restart: true })).toMatchObject({ outcome: 'done', pass: stage === 'close' ? 3 : 2 });
+      });
+
+      describe.each([
+        { urlMs: undefined, statementMs: 300 },
+        { urlMs: 90_000, statementMs: 300 },
+        { urlMs: 300, statementMs: 10_000 },
+      ])('witness reads with URL query_timeout=$urlMs', ({ urlMs, statementMs }) => {
+        it.each(['configure', 'lock'])('an unanswered witness setup (%s) is abandoned without claiming', async (stage) => {
+          const match = stage === 'configure' ? `set_config('statement_timeout'` : 'pg_try_advisory_lock';
+          await run();
+          const before = await stateBytes();
+          const coverage = await coverageRow();
+          await withWithheldAnswer(match, async (held) => {
+            // Keep the proxy pool on its ordinary settings and vary only the
+            // dedicated session. The proxy restores the original URL on exit.
+            getPool();
+            if (urlMs !== undefined) {
+              const url = new URL(process.env.POSTGRES_URL!);
+              url.searchParams.set('query_timeout', String(urlMs));
+              process.env.POSTGRES_URL = url.toString();
+            }
+            // Test the actual driver timer against a withheld protocol reply.
+            // A regression releases the reply before either longer deadline,
+            // so the run would claim instead of abandoning the connection.
+            const watchdog = setTimeout(held.release, 5_000);
+            try {
+              await expect(run({ restart: true, limits: { lockTimeoutMs: 300, statementTimeoutMs: statementMs } }))
+                .rejects.toMatchObject({ code: 'claim_failed' });
+              expect(held.count()).toBe(1);
+              await expect.poll(held.abandoned).toBe(1);
+            } finally {
+              clearTimeout(watchdog);
+            }
+          });
+          expect(await stateBytes()).toEqual(before);
+          expect(await coverageRow()).toEqual(coverage);
+          expect(await markers()).toEqual([]);
+          expect((await readBodyTextBackfillStatus()).abnormalAttempts).toBeUndefined();
+        });
+      });
+
+      it('a role that cannot read pg_locks gets a read error, not evidence of a disconnect', async () => {
+        // The ACL changes stay private to this transaction and roll back.
+        const reader = await withHeldClient();
+        try {
+          await reader.client.query(
+            `INSERT INTO body_text_backfill_open_attempts (attempt_id, pass, witness_pid, witness_key)
+             VALUES (gen_random_uuid(), 1, pg_backend_pid(), nextval('body_text_backfill_witness_key'))`,
+          );
+          await reader.client.query('GRANT SELECT ON body_text_backfill_open_attempts TO pg_signal_backend');
+          await reader.client.query('REVOKE SELECT ON pg_catalog.pg_locks FROM PUBLIC');
+          await reader.client.query('SET LOCAL ROLE pg_signal_backend');
+          expect((await reader.client.query('SELECT 1 FROM body_text_backfill_open_attempts')).rowCount).toBe(1);
+          await expect(missingBackfillWitnesses(reader.client)).rejects.toMatchObject({ code: '42501' });
+        } finally {
+          await reader.done();
+        }
+      });
+
+      it('a refused marker rolls the state and coverage back together, and the next invocation can claim', async () => {
+        await run();
+        const before = await stateBytes();
+        const coverage = await coverageRow();
+        const holder = await withHeldClient();
+        try {
+          await holder.client.query('LOCK TABLE body_text_backfill_open_attempts IN ACCESS EXCLUSIVE MODE');
+          expect(await run({ restart: true, limits: { lockTimeoutMs: 300 } }))
+            .toMatchObject({ outcome: 'interrupted', interruptCode: 'state_timeout' });
+          expect(await stateBytes()).toEqual(before);
+          expect(await coverageRow()).toEqual(coverage);
+        } finally {
+          await holder.done();
+        }
+        expect(await markers()).toEqual([]);
+        expect(await run({ restart: true })).toMatchObject({ outcome: 'done', pass: 2 });
+      });
+
+      it('bounds unclosed claims, retains an old current owner after release rollback and expires it on legacy takeover', async () => {
+        await query(
+          `INSERT INTO body_text_backfill_open_attempts (attempt_id, pass, started_at, witness_pid, witness_key)
+           SELECT gen_random_uuid(), n, NOW() - n * interval '1 hour', pg_backend_pid(), nextval('body_text_backfill_witness_key')
+             FROM generate_series(1, 10) n`,
+        );
+        await insertPage({ html: '<p>plain</p>', text: 'plain' });
+        const refused = await run({ hooks: {
+          beforeCommit: (step) => { if (step === 'release') throw new Error('release refused'); },
+        } });
+        expect(refused).toMatchObject({ outcome: 'interrupted', interruptCode: 'release_failed' });
+        expect((await markers()).map((m) => m.pass)).toEqual([1, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        expect((await readBodyTextBackfillStatus()).abnormalAttempts).toHaveLength(10);
+        await query(`UPDATE body_text_backfill_open_attempts SET started_at = NOW() - interval '8 days'`);
+        const previous = await state();
+        expect(previous.owner).toBe(refused.runId);
+        const visible = await readBodyTextBackfillStatus();
+        expect(visible.abnormalAttempts).toEqual([{ pass: 1, startedAt: expect.any(String) }]);
+        await patchState({ seq: -1 });
+        const invalid = await readBodyTextBackfillStatus();
+        expect(invalid.condition).toBe('invalid');
+        expect(invalid.abnormalAttempts).toBeUndefined();
+        await patchState(previous, '16 minutes');
+        expect(await readBodyTextBackfillStatus()).toMatchObject({ condition: 'stalled', abnormalAttempts: visible.abnormalAttempts });
+        const before = await markers();
+        expect(await run({ legacyWriter: true })).toMatchObject({ outcome: 'done', pass: 1 });
+        expect(await markers()).toEqual(before);
+        const superseded = await readBodyTextBackfillStatus();
+        expect(superseded.condition).toBe('done');
+        expect(superseded.abnormalAttempts).toBeUndefined();
+      });
+
+      it('ages notices by recording time on the database clock, not by the reporting clock; never shows a failure twice', async () => {
+        await run();
+        const recent = randomUUID();
+        await query(
+          `INSERT INTO body_text_backfill_failed_attempts (attempt_id, code, phase, failed_at, recorded_at) VALUES
+             (gen_random_uuid(), 'internal', 'scan', NOW() + interval '30 days', NOW() - interval '169 hours'),
+             ($1, 'internal', 'scan', NOW() - interval '30 days', NOW() - interval '167 hours')`,
+          [recent],
+        );
+        await query(
+          `INSERT INTO body_text_backfill_open_attempts (attempt_id, pass, witness_pid, witness_key)
+           VALUES ($1, 1, pg_backend_pid(), nextval('body_text_backfill_witness_key'))`, [recent],
+        );
+        const status = await readBodyTextBackfillStatus();
+        expect(status.condition).toBe('done');
+        expect(status.failedAttempts.map((f) => f.attemptId)).toEqual([recent]);
+        expect(status.abnormalAttempts).toBeUndefined();
+        expect(await failedAttempts()).toHaveLength(2);
+      });
+    });
+
     // ─── T2.6: failed attempts ─────────────────────────────────────────────
 
     describe('T2.6 failed attempts', () => {
@@ -5661,6 +6095,8 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
             expect(lines.record()).toEqual([]);
             const status = await readBodyTextBackfillStatus();
             expect(status.condition).toBe(failure.condition);
+            expect(status.abnormalAttempts).toBeUndefined();
+            expect((await query('SELECT * FROM body_text_backfill_open_attempts')).rows).toEqual([]);
             expect(status.failedAttempts).toEqual([{
               attemptId: runId, code: failure.code, phase: failure.phase,
               failedAt: at.toISOString(), recordedAt: rows[0]!.recorded_at.toISOString(),
@@ -5713,6 +6149,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
           failedAt: recorded[0]!.failed_at.toISOString(), recordedAt: recorded[0]!.recorded_at.toISOString(),
         };
         expect(whileLocked).toMatchObject({ condition: 'running', failedAttempts: [record] });
+        expect(whileLocked.abnormalAttempts).toBeUndefined();
         expect(Date.parse(whileLocked.state!.leaseExpiresAt!)).toBeGreaterThan(Date.parse(whileLocked.serverTime));
 
         // The lease runs out: nobody released the row.
@@ -6259,6 +6696,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
           // The record changed nothing of the successor's state.
           expect(await state()).toEqual(taken);
           expect(taken.owner).not.toBe(predecessorId);
+          expect((await query('SELECT attempt_id FROM body_text_backfill_open_attempts')).rows).toEqual([{ attempt_id: taken.owner }]);
           const status = await readBodyTextBackfillStatus();
           expect(status.condition).toBe('running');
           expect(status.failedAttempts).toEqual([expect.objectContaining({ attemptId: predecessorId, code: 'ownership_lost' })]);

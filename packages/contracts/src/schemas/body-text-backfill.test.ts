@@ -36,6 +36,7 @@ const state = {
   passTotals: zeroCounters, totals: zeroCounters, heartbeatAt: TIME, leaseExpiresAt: TIME,
 };
 const attempt = { attemptId: UUID_A, code: 'parser_heap_limit', phase: 'scan', failedAt: TIME, recordedAt: EARLIER };
+const abnormal = { pass: 3, startedAt: EARLIER };
 const status = {
   serverTime: TIME, condition: 'running', state, failedAttempts: [attempt],
   schedule: { intervalMinutes: 60, leaseMinutes: 15 },
@@ -140,6 +141,16 @@ describe('body_text backfill contracts (#2115)', () => {
         state: { ...state, status: 'new', pass: 0, passStartedAt: null, heartbeatAt: null, leaseExpiresAt: null },
       }],
       ['ten records', { ...status, failedAttempts: Array.from({ length: 10 }, () => attempt) }],
+      ['ten abnormal attempts beside a live lease', { ...status, abnormalAttempts: Array(10).fill(abnormal) }],
+      ['a completed pass with refusals', {
+        ...status, condition: 'done',
+        state: {
+          ...state, status: 'done', firstCompletedAt: TIME, completedAt: TIME, nextFullPassAfter: TIME,
+          progress: { cursor: 0, highWater: 12400 }, unresolved: { count: 0, overflow: false, sample: [] },
+          passTotals: { ...zeroCounters, page_too_large: 1 }, totals: { ...zeroCounters, page_too_large: 2 },
+          heartbeatAt: null, leaseExpiresAt: null,
+        },
+      }],
     ])('accepts %s', (_label, value) => {
       expect(BodyTextBackfillStatusSchema.safeParse(value).success).toBe(true);
     });
@@ -162,6 +173,13 @@ describe('body_text backfill contracts (#2115)', () => {
       ['a counter outside the set', { ...status, state: { ...state, totals: { ...zeroCounters, failed: 1 } } }],
       ['an unknown condition', { ...status, condition: 'failed' }],
       ['eleven records', { ...status, failedAttempts: Array.from({ length: 11 }, () => attempt) }],
+      ['an empty abnormal list instead of omission', { ...status, abnormalAttempts: [] }],
+      ['eleven abnormal attempts', { ...status, abnormalAttempts: Array(11).fill(abnormal) }],
+      ['an invalid pass', { ...status, abnormalAttempts: [{ ...abnormal, pass: 0 }] }],
+      ['an invalid start', { ...status, abnormalAttempts: [{ ...abnormal, startedAt: 'yesterday' }] }],
+      ['a witness PID', { ...status, abnormalAttempts: [{ ...abnormal, pid: 73 }] }],
+      ['a lock key', { ...status, abnormalAttempts: [{ ...abnormal, witnessKey: 12 }] }],
+      ['an owner id', { ...status, abnormalAttempts: [{ ...abnormal, attemptId: UUID_A }] }],
       ['a record with a message', { ...status, failedAttempts: [{ ...attempt, message: 'connection refused' }] }],
       ['a record with a run id', { ...status, failedAttempts: [{ ...attempt, run_id: UUID_A }] }],
       ['a record with a page', { ...status, failedAttempts: [{ ...attempt, pageId: 7 }] }],

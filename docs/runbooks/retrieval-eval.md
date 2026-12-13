@@ -152,9 +152,21 @@ see "Image corpus axis" below.
 
 Retrieval has two legs, and `--fts-language` names the lexical one: the
 PostgreSQL text-search configuration that both builds `pages.tsv` at seed time
-(migration 049's `BEFORE INSERT` trigger reads `admin_settings.fts_language`
+(migration 169's `BEFORE INSERT` trigger reads `admin_settings.fts_language`
 per row) and parses the query at search time (`getFtsLanguage()` in
 `keywordSearch`).
+
+**Comparing across #2183.** Migration 169 adds positionless tag words to
+page vectors, not chunk vectors. `assertSeededFtsLanguage` calls
+`page_search_vector` directly: missing `EXECUTE` on the helper fails the
+check, but missing optional privileges can make both seed and check use
+only the ordinary vector. Verify [indexing permissions](../ADMIN-GUIDE.md#keyword-index-language-fts_language)
+before seeding and comparing runs. The investigation reported changed match
+sets for 2 of 197 labelled English queries and none in German; these were
+not measurements of a score change or a guarantee for this implementation.
+Record the revision and reseed both arms on the same index version to
+isolate other retrieval changes. `ftsLanguage` alone cannot detect this
+difference in historical reports.
 
 ```bash
 npx tsx scripts/run-retrieval-eval.ts --lang de --fts-language german --out /tmp/de-german.json
@@ -1184,8 +1196,8 @@ matching CHUNK instead of `substring(body_text, 1, 500)`. That reaches
 AUTHORED keyword hits too — it moves the reranker's input and the
 `/api/search?mode=hybrid` snippet for all of them — which is exactly why B − A
 is the whole product change and why a legacy-revision C is worth capturing as
-its regression control. `pages.tsv` itself is untouched, so an authored-only
-page's lexical `ts_rank` is bit-identical to the historical runs'.
+its regression control. #1617 itself left `pages.tsv` untouched; that
+comparison does not extend across the later #2183 index change.
 
 **Recorded asymmetry (ADR-027 erratum #1617/Q2).**
 `/api/search?mode=keyword` is a separate SQL path — its own `ts_rank`,

@@ -4,7 +4,7 @@
  *
  * Endpoints:
  *   - `GET  /api/admin/body-text-backfill`       — what the job is, from its
- *     state row, and the failed attempts that recorded themselves
+ *     state row, plus recorded failures and claims that lost contact
  *   - `GET  /api/admin/body-text-backfill/pages` — the pages a pass left
  *     unrepaired as a whole, with what the list covers
  *   - `POST /api/admin/body-text-backfill/pass`  — request a new full pass

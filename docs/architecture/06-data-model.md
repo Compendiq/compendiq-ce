@@ -111,6 +111,7 @@ erDiagram
         text body_storage "XHTML"
         text body_html
         text body_text
+        tsvector tsv "169: title and body_text plus bounded positionless tag terms; GIN"
         int version "local revision counter, advances past a replaced snapshot"
         int remote_version "last observed Confluence version; null for standalone"
         bigint confluence_binding_generation "migration 163 (ee#354): DEFAULT 0; +1 on any source or confluence_id change, else kept (trigger pages_confluence_binding_generation_guard); not protected"
@@ -1303,8 +1304,8 @@ together, which matters most for #1114's query-side prefix.
   `embedPage` checks before clearing `embedding_dirty`, so neither worker
   loses the other's update) and `page_embeddings.chunk_tsv` — a per-chunk
   tsvector maintained by a trigger that reads `admin_settings.fts_language`
-  like migration 049's, rebuilt in the SAME transaction as `pages.tsv` on a
-  language change. The QUERY side of that column is #1617's: the keyword leg
+  directly (no migration 169 allow-list), rebuilt alongside `pages.tsv` in one
+  transaction on a language change. The QUERY side of that column is #1617's: the keyword leg
   and the #1107 pin union `pages.tsv` with derived `chunk_tsv` matches, rank a
   page by the greater of the two, and resolve every hit to the matching chunk
   (ADR-027 D10, and see `09-flow-rag-chat.md`). #1617's own DDL is migration
@@ -1595,9 +1596,9 @@ together, which matters most for #1114's query-side prefix.
   "recompute"; an empty array means "computed, no assets". This trigger is
   independent of the migration 060 `local_modified` trigger (disjoint columns).
 
-## `body_text` backfill outcome tables (migration 168, #2115)
+## `body_text` backfill outcome tables (migrations 168, 170)
 
-Three auxiliary tables of the `body_text` backfill job (#1965); none has a
+Four auxiliary tables of the `body_text` backfill job (#1965); none has a
 text column of a page. Flow, write points and the two read routes:
 [`11-content-pipeline.md`](./11-content-pipeline.md), *What administrators
 can read*.
@@ -1628,6 +1629,13 @@ erDiagram
         timestamptz failed_at "the failing process's clock, as given"
         timestamptz recorded_at "the database's clock"
     }
+    body_text_backfill_open_attempts {
+        uuid attempt_id PK "claim id"
+        integer pass "positive"
+        timestamptz started_at "database clock"
+        integer witness_pid "observation session"
+        integer witness_key UK "positive noncycling sequence"
+    }
 ```
 
 - **`body_text_backfill_page_outcomes`**: one row per page that a pass decided
@@ -1645,6 +1653,11 @@ erDiagram
   attempts with the latest `failed_at`; no key to another table, and nothing
   but the status read reads it. `failed_at` may be later than `recorded_at`
   (a backend clock that runs ahead); no constraint relates the two.
+- **`body_text_backfill_open_attempts`** (170): at most ten claims without
+  confirmed ends, no FK or lease authority. `body_text_backfill_witness_key`
+  is an integer sequence owned by `witness_key`; never recycle its values
+  on cleanup. A PID alone cannot identify the session after reuse. Claim,
+  release, failure recording and the status read are detailed in diagram 11.
 
 ## Enterprise article AI policy governance (EE migration 930, SPEC-EE-001)
 

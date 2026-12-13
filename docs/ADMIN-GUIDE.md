@@ -954,13 +954,62 @@ stemming at all. Allowed values: `simple`, `english`, `german`, `french`,
 `spanish`, `italian`, `portuguese`, `dutch`, `swedish`, `norwegian`, `danish`,
 `finnish`, `hungarian`, `turkish`, `russian`, `arabic`, `romanian`.
 
-Two things separate it from the knobs below. **Saving it re-indexes the whole
-corpus inside the request** — every page's `tsv` is rebuilt with the new
-configuration, pages in the trash included, so a restored page cannot come back
-indexed in the previous language — rather than taking effect on the next cached
-read. And the value is not a range but a closed allow-list, because PostgreSQL
-has no bind-parameter form for a `regconfig`, so the name is interpolated into
-the search SQL.
+**Saving the language re-indexes every page (including trash) and every
+embedding chunk inside the request.** The allow-list is closed because search
+queries interpolate the configuration name.
+
+**Upgrade window (migration 169).** The index now includes words in literal
+tag examples in titles and stored search text, independently of Search text
+repair. With `simple`, `br` finds `alpha <br>` and `alpha -br` excludes it
+from full-text matches. The extra words have no positions for phrases.
+For supported configurations, ordinary words keep their positions. Chunk
+indexing is unchanged.
+
+Allow time for a full `pages` scan. Migration 169 takes an `EXCLUSIVE`
+table lock before scanning and holds it until commit. Ordinary reads can
+continue, but writes and locking reads (`SELECT … FOR UPDATE` or `FOR SHARE`)
+must wait. PostgreSQL recomputes vectors for rows containing
+`<` or missing a vector, including trash, and writes only changes. Budget
+CPU and reads for the candidate text and disk, WAL and GIN index updates
+for changed rows. A legacy row whose ordinary vector exceeds PostgreSQL's
+limit is left as it was, even if unindexed. Other migration errors roll
+back the migration. The extra words are all or nothing: the ordinary index
+alone remains above 2 MiB (title, one space and body together), if tag text
+cannot be batched at whitespace within 32,768 characters, or if PostgreSQL
+refuses the extra work for size or resource limits.
+
+**Restricted database roles.** For full indexing and verification, check
+the migration, page writer, rebuild and eval roles. In addition to ordinary
+indexing permissions, they need `EXECUTE` on
+`page_search_vector(regconfig, text, text)`, `pg_catalog.ts_parse(oid, text)`
+and the functions used for enrichment, and `SELECT` on `pg_catalog.pg_ts_config`.
+The trigger runs with the writer's privileges. If it cannot call the helper
+or optional work is denied, a successful write or rebuild can store only
+the ordinary vector. Restoring access alone does not add the missing words.
+Restore the required privileges for the affected roles, then rebuild as below.
+
+**After a restore with an invalid language**, rebuild explicitly. The page
+migration and trigger use `simple` for missing or unrecognized settings,
+including `ENGLISH` and `pg_catalog.english`. PostgreSQL may previously
+have stemmed words under those aliases. Switching to `simple` can change
+ordinary terms or make the vector too large: the migration skips that row,
+but a later write can fail. The fallback does not fix the stored setting,
+reindex noncandidate pages or change the chunk trigger. Chunk writes can
+still fail on an unknown name.
+
+Avoid language changes during rollout. The new trigger also covers an old
+backend's explicit index assignments, but a concurrent writer can still see
+the previous language. For restore recovery, restored privileges or a
+rebuild that overlapped writes, **once all backends are upgraded**, pause
+edits, imports, sync and other page and chunk writes. Let in-flight writes
+finish. In that quiet window, use an authenticated administrator
+`GET /api/admin/settings` to read the effective `ftsLanguage`. After a bad
+restore choose the intended valid language from the list above; otherwise
+keep the current value. Explicitly **`PUT /api/admin/settings`** with the
+same credentials, `Content-Type: application/json` and only that setting
+(e.g. `{"ftsLanguage":"english"}`). An unchanged panel Save may
+omit it. Wait for success before resuming writes. Unlike the migration, a
+full rebuild can fail on an oversized ordinary vector, even in trash.
 
 The row and the rebuild are **one transaction**, with `statement_timeout`
 lifted for its duration (a `PG_STATEMENT_TIMEOUT` deployment would otherwise
@@ -996,7 +1045,9 @@ the language was not changed" means it rolled back and Save is the retry. If
 you front Compendiq with your own proxy and expect a rebuild longer than its
 read timeout, raise that timeout before changing the language, or run the
 rebuild during a window where a five-minute request is acceptable. Re-saving
-the same language is always safe — it just repeats the work.
+the same language explicitly repeats the work. For a same-value PUT, a
+matching setting cannot prove completion after a timeout: check the server
+logs and retry in the quiet window with enough time for a confirmed response.
 
 > **`FTS_LANGUAGE` is removed (#1114).** It was documented as the way to set
 > this and never worked on a migrated instance: migration 049 seeds the
@@ -2420,9 +2471,9 @@ Compendiq logs user actions and system events. Query audit logs via the admin AP
 
 ## Search text repair
 
-Versions before 0.10.0 stored the search text of some pages wrongly: text
-that a page shows as `<br>` was stored as a tag and could not be found. A
-background job corrects such pages by itself, hourly, a whole page with its
+Versions before 0.10.0 sometimes decoded entities twice, storing `<br>`
+where the page showed `&lt;br&gt;`. Indexing the stored words does not fix
+the text itself. An hourly job repairs one whole page with its
 drafts and version history at a time. Two administrator-only reads show what
 it is doing and which pages it left as they are
 (`GET /api/admin/body-text-backfill` and
@@ -2434,9 +2485,7 @@ itself (every 5 seconds while a pass runs, otherwise every 30), but reads the
 list of pages only when you press First page, Next or Refresh or change the
 reason; each list shows the time it was read.
 
-### What the job is, and failed attempts
-
-The status has two parts, and they are separate observations.
+### Reading the status
 
 - **The condition** comes from the job's stored state alone: not started,
   running, no progress (a pass is claimed and no backend has reported
@@ -2446,14 +2495,30 @@ The status has two parts, and they are separate observations.
   with `state_invalid`) until the stored row (`admin_settings`, key
   `body_text_backfill_1735`) is repaired.
 - **Failed attempts** are records that a failed run writes about itself: a
-  fixed code, the phase, and two times. The ten latest are kept.
+  fixed code, the phase, and two times. Of the ten latest, only records
+  stored less than seven days ago are shown.
+- **Lost contact** means a claimed attempt has no confirmed end and its
+  database observation lock disappeared. Check backend and container logs
+  for the pass and start time. A kill can show up on the first status read
+  after PostgreSQL detects the disconnect, before the lease expires. A
+  dropped connection alone can do the same, even if work continues. This is
+  not proof of a crash or permission to take over. Either notice can appear
+  beside *running* or a later *complete* state.
 
-Neither part says which is newer, and nothing compares them. A failed attempt
-can stand beside a state that says *running* (a run failed and could not
-release the job; the state says *running* until the 15-minute lease has run
-out) and beside a later *complete* state (the failure happened earlier and
-stays listed, with its date, until ten later failures have been recorded).
-Go by the date of the record.
+The database keeps at most ten open attempts. Notices expire seven days
+after the database start time, except while the valid state still names that
+attempt as owner (even with a stale lease). Expiry hides notices, not rows.
+Only upgraded workers create this evidence, in both scheduler modes and on
+manual requests. A failure before claim or on an older worker can leave
+neither notice. Older status servers do not report lost contact or apply
+the new expiry rules.
+
+**Connection requirement (migration 170).** Allow one extra PostgreSQL
+session outside `PG_POOL_MAX` per invocation reaching claim, including
+competing replicas. Use a direct connection or session pooling with
+`DISCARD ALL` on disconnect, never transaction pooling. Do not time out
+idle observation sessions mid-pass. Failure to establish the observation
+prevents a new claim; inability to read `pg_locks` fails the status read.
 
 About the two times of a record:
 
@@ -2469,15 +2534,10 @@ About the two times of a record:
   the true one, and two failures with the same reported time have no known
   order.
 
-A failure is in the backend log alone, and not in the status, when its
-record could not be written (the log line `body_text backfill failure
-record` with the code `failure_record_failed`), when the backend process
-died first, or when the failing backend runs an older version. The code
-`failure_record_unconfirmed` means that the record may or may not exist: the
-database connection ended before it confirmed the write. An empty list of
-failed attempts therefore does not prove that no attempt failed; the terminal
-log line `body_text backfill run finished` with `outcome: failed` is the
-complete record.
+`failure_record_failed` means the failure record could not be written;
+`failure_record_unconfirmed` means the connection ended before confirmation.
+Look for `body_text backfill run finished` with `outcome: failed` in the
+backend log. A killed process may never emit that line.
 
 ### Pages left unrepaired
 
@@ -2488,7 +2548,7 @@ page is deleted. A page in the trash is listed by its id without its title.
 
 | Reason | Meaning |
 |---|---|
-| `paired_exempt` | Another copy of the page that the job never rewrites (for example a baseline-linked or text-only version, or the text of a frozen page) holds the same stored text as a copy it would correct. Correcting one and not the other would make them differ, so the page is left as it is |
+| `paired_exempt` | A copy excluded from this repair (for example a baseline-linked or text-only version, or a frozen published or draft field) has the same stored text as a copy due for correction. Repairing only one would make them differ, so the job leaves the page unchanged |
 | `identity_conflict` | Correcting the published text would move the page's current version onto a version slot that is already occupied |
 | `unindexable` | The corrected published text is too long for the keyword index |
 | `page_too_large` | The page has more than 200 copies to correct, or more than 64 MiB of corrected text. Both limits are fixed. They count copies the job would write: the published text, the draft and versions that are not baseline-linked |
@@ -2525,10 +2585,10 @@ again, for the same reason or another.
 
 | Listed as | What changes the page | If you do nothing |
 |---|---|---|
-| `page_too_large` | Keep fewer versions (see *The two limits* below) | The page stays listed, the job does not reach *complete* and checks the page again once a day |
-| `paired_exempt`, held by a baseline-linked version | Nothing makes the job correct it: a published baseline cannot be deleted, a newer baseline does not release the older version, and retention keeps a linked version. To make the page findable, open it and save it: the save stores the published text correctly. The linked version keeps its text | Stays as it is while the page exists |
+| `page_too_large` | No per-page override. Review retention only if losing history across the installation is acceptable | Can remain listed permanently; does not block *complete*. Rechecked daily |
+| `paired_exempt`, held by a baseline-linked version | Permanent protection. No user or job may rewrite that linked snapshot. A published baseline cannot be deleted; newer baselines and retention do not release it. An authorized ordinary save of an editable page can correct the published text, not the snapshot | Remains listed while the matching copy still blocks repair |
 | `paired_exempt`, held by a text-only version | Nothing to do. It ends if version retention removes that version | Stays as it is |
-| `paired_exempt`, held by the text of a frozen page | Nothing while the page is frozen. Thawing does not end it, because freezing linked a version with the same text; the page is then the baseline-linked case | Stays as it is |
+| `paired_exempt`, held by a frozen published or draft field | No repair through the freeze. This match does not prove a linked version exists. Thawing cannot remove an existing link and does not guarantee repair | The next pass reassesses the page; it stays listed while the match blocks repair |
 | `paired_exempt`, held by another copy of the page | Save the page or the draft that holds that copy, or let version retention remove that version | Stays as it is |
 | `identity_conflict` (Confluence pages) | Open the page and save it | Stays as it is; it also ends when the next sync overwrites the page |
 | `unindexable` | Shorten the published text of the page | Permanent |
@@ -2547,16 +2607,16 @@ is no setting. They count what the job would write: the published text, the
 draft and the versions that are not linked to a baseline. A baseline-linked
 version is never counted.
 
-The only remedy is version retention, and it is not per page. It has two
-rules, each one value for the whole installation, and the daily retention
-run applies them to **every** page. `RETENTION_VERSIONS_MAX` (default 50,
+Retention can reduce history, **irreversibly and across the installation**.
+Do not lower it just to clear a warning. The daily sweep applies both rules
+to **every** page. `RETENTION_VERSIONS_MAX` (default 50,
 minimum 1) deletes all but the newest that many versions of a page. On
 Community Edition, `page_versions_retention_days` (default 90, 7 to 3650;
 see *Background Job Queue (BullMQ)*) also deletes versions older than that
-many days, including a page's last one; on Enterprise this window is not
-applied. Neither rule deletes a version that a baseline is linked to,
-although such a
-version still takes one of the kept places, or any version of a page with
+many days, even a page's last one. Body-less Confluence versions are
+exempt from age deletion, and Enterprise does not apply the age window.
+Neither rule deletes baseline-linked versions (which still take up kept
+places) or any version of a page with
 an unfinished write. After retention has run, the next pass checks the page
 again. It is corrected whole only if its remaining copies are then inside
 both limits and no other reason applies; this is not promised.
@@ -2564,13 +2624,16 @@ both limits and no other reason applies; this is not promised.
 A page whose remaining copies are still over a limit at the retention values
 in force has no remedy of its own. Under the default count that is a page
 with more than 64 MiB of corrected text in at most 52 copies. It stays
-listed, and the job stays short of *complete*, until its history shrinks.
+listed while the limit still applies. **Complete means the pass finished
+examining pages, not that every page was repaired.** Check the pass counts
+and unrepaired list even after completion.
 
 ### Requesting a pass
 
-The job starts a full pass by itself: a day after a pass that listed a
-`page_too_large` page, a day after its first completion, and every 30 days
-after later ones. To have a page checked again sooner, an administrator can
+After an over-limit decision a full pass is due 24 hours from that pass's
+**start**. Otherwise the first completion schedules a check 24 hours later,
+subsequent completions after 30 days. An earlier scheduled check wins.
+The hourly job picks up due work. To check sooner, an administrator can
 request a pass (`POST /api/admin/body-text-backfill/pass`). The backend that
 receives the request starts the pass itself and answers what became of its
 own attempt. The request is written to the audit log

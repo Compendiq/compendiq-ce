@@ -254,8 +254,7 @@ async function seed(input: Input, manifestPath: string, largeHtmlMib: number): P
       const { copies, heldAtLargeTransferBytes, largestOrdinaryTextBytes } = await composed(
         seeder, BYTE_LIMIT - 3 * MIB, unchanged(large), false,
       );
-      expect.terminal = { outcome: 'waiting' };
-      expect.state = { status: 'waiting', pass: 1, tooLarge: 1, passTotals: { page_too_large: 1 } };
+      expect.state = done({ page_too_large: 1 });
       expect.heldAtLargeTransferBytes = heldAtLargeTransferBytes;
       expect.largeTransfers = 1;
       expect.largestOtherTextBytes = largestOrdinaryTextBytes;

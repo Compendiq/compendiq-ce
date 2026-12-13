@@ -219,8 +219,16 @@ records itself in a transaction of its own after it has ended, under its own
 advisory lock; only the status read reads the record, which never decides or
 describes the state or the lease. Records are kept per attempt (the ten
 latest), ordered by the failure time the failing process reported, stored as
-given; nothing orders a record against the state. No way out for an
-unrepaired page writes text (#2116): each is an ordinary write or the
+given; nothing orders a record against the state.
+Migration 170 adds open claims with a dedicated session-lock witness.
+Only the state grants authority. Revalidate missing locks against still-open
+ids in a fresh snapshot; keep markers through failure until recording commits.
+See `docs/architecture/11-content-pipeline.md` for expiry and pooling.
+`done` permits listed exceptions: clear pending `tooLarge`, not the pass
+count or daily recheck. Never bypass baseline or freeze protection.
+`frozen_page_text` proves a frozen published or draft match, not a link.
+Reassess after thaw; only `baseline_snapshot` proves a linked witness.
+No repair override writes text (#2116): use an ordinary write or the
 retention sweep, after which the next pass decides again, and the two D12
 limits stay constants. A copy named in an outcome's basis is any PostgreSQL
 `uuid` as `id::text` prints it, not only an RFC 4122 pattern. A requested pass (`POST
@@ -398,8 +406,12 @@ page would be found again. Its limits are transaction-local
 (`set_config(…, true)`), taken from the session's effective values and never
 raised; never `SET`/`RESET` a pooled session for it. The transaction ends with
 `ROLLBACK`, and a connection goes back to the pool only once that is answered.
-Words inside tag-shaped text are not indexed (#2111); `pages.tsv` is
-unchanged.
+Indexing is independent (#2183): migration 169 derives `pages.tsv` on
+insert and assignment to title, body text or vector. Keep the ordinary
+vector and its errors intact; only optional tag lexemes are positionless.
+Keep the trigger invoker-only: denied access to optional work or the
+helper itself must leave ordinary indexing available, never mask base errors.
+Use the same `page_search_vector` for eval. Do not extend this to `chunk_tsv`.
 
 **Invitation password hand-over (#1737, ee#313).** `POST /api/admin/users`
 and the Enterprise bulk import send invitations through
@@ -779,6 +791,6 @@ on CE: on a `community` deployment (public `login-page-config` edition) the
 SPA does not send it for logged-out or non-admin callers; an administrator
 and an enterprise or unknown edition request it as before.
 
-**Removed (do not revive): `FTS_LANGUAGE`** — the keyword-index language lives in `admin_settings.fts_language`, edited in Settings → AI Models → Retrieval; the env var was inert on every migrated instance because migration 049 seeds that row before any request, so the fallback it fed was unreachable, and a leftover value is now reported as ignored at startup. The allow-list is `FTS_LANGUAGES` in `packages/contracts` and stays **closed**: PostgreSQL has no bind-parameter form for a `regconfig`, so the chosen name is interpolated into SQL. It is not one of the Retrieval panel's nine cheap knobs — saving it re-indexes every page inside the request — and the mechanism, its transaction and its failure modes are documented where they belong, in `docs/architecture/09-flow-rag-chat.md` and `docs/ADMIN-GUIDE.md`.
+**Removed (do not revive): `FTS_LANGUAGE`** — the keyword-index language lives in `admin_settings.fts_language`, edited in Settings → AI Models → Retrieval; the env var was inert on every migrated instance because migration 049 seeds that row before any request, so the fallback it fed was unreachable, and a leftover value is now reported as ignored at startup. The allow-list is `FTS_LANGUAGES` in `packages/contracts` and stays **closed**: search SQL interpolates the chosen name. It is not one of the Retrieval panel's nine cheap knobs — saving it re-indexes every page and chunk inside the request. See `docs/architecture/09-flow-rag-chat.md` and `docs/ADMIN-GUIDE.md`.
 
 OIDC/SSO is EE-only.

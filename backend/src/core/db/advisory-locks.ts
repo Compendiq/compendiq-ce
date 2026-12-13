@@ -100,3 +100,10 @@ export const CONFLUENCE_BINDING_LOCK_KEY = 2_180_001;
  * it, so a recorder never waits for the job's state and never delays it.
  */
 export const BODY_TEXT_BACKFILL_FAILED_ATTEMPTS_LOCK_ID = 2_161_001;
+
+/**
+ * First key of the backfill's session-scoped observation lock (#2186).
+ * The second is a positive, noncycling body_text_backfill_witness_key.
+ * Not a mutex for the job: only the state row grants its lease.
+ */
+export const BODY_TEXT_BACKFILL_WITNESS_LOCK_KEY = 2_186_001;
