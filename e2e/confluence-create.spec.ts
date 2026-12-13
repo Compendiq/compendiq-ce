@@ -165,15 +165,16 @@ const test = spaceRoleTest().extend<{ siteOwner: SiteOwner; site: Site }>({
     });
     await role.grant();
 
-    // POST detaches the run. For this fresh editor, bare idle can precede
-    // dispatch; require a completion stamp or the terminal error status.
+    // Bare idle can precede dispatch. A stamped embedding status means the
+    // space walk finished; the remaining dirty-page scan is global.
     async function waitForSync() {
       let failed = false;
       await expect.poll(async () => {
         const state = await call('Checking fixture sync', { ...user, method: 'GET', path: '/api/sync/status', readJson: true });
         if (!state || typeof state !== 'object' || !('status' in state)) return false;
         failed = state.status === 'error';
-        return failed || (state.status === 'idle' && 'lastSynced' in state && typeof state.lastSynced === 'string');
+        return failed || ((state.status === 'embedding' || state.status === 'idle')
+          && 'lastSynced' in state && typeof state.lastSynced === 'string');
       }, { timeout: 15_000, message: `Could not confirm sync completion for ${spaceKey}` }).toBe(true);
       synced = true;
       return !failed;
