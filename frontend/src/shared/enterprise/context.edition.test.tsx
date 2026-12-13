@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, act, cleanup } from '@testing-library/react';
 import { EnterpriseProvider } from './context';
 import { useEnterprise } from './use-enterprise';
-import { _resetForTesting, _setScriptLoaderForTesting } from './loader';
 import { useAuthStore } from '../../stores/auth-store';
 
 /**
@@ -92,8 +91,6 @@ function mount() {
 
 describe('EnterpriseProvider deployment edition (#2133)', () => {
   beforeEach(() => {
-    _resetForTesting();
-    _setScriptLoaderForTesting(() => Promise.reject(new Error('not available')));
     useAuthStore.getState().clearAuth();
   });
 
@@ -160,8 +157,6 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
 
   it('an administrator mount makes no edition lookup and one license request (CE and EE)', async () => {
     for (const [edition, license] of [['community', COMMUNITY_LICENSE], ['enterprise', EE_LICENSE]] as const) {
-      _resetForTesting();
-      _setScriptLoaderForTesting(() => Promise.reject(new Error('not available')));
       login('admin');
       const h = installFetch({ kind: 'edition', edition }, license);
       const view = mount();
@@ -276,12 +271,11 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
     const EE_ADMIN_LICENSE = { ...EE_LICENSE, canUpdate: true };
 
     function PrincipalConsumer() {
-      const { ui, license, isEnterprise, hasFeature } = useEnterprise();
+      const { license, isEnterprise, hasFeature } = useEnterprise();
       return (
         <div>
           <span data-testid="p-enterprise">{String(isEnterprise)}</span>
           <span data-testid="p-license">{license === null ? 'null' : license.tier}</span>
-          <span data-testid="p-ui">{ui === null ? 'null' : 'loaded'}</span>
           <span data-testid="p-feature">{String(hasFeature('oidc_sso'))}</span>
         </div>
       );
@@ -322,13 +316,6 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
       };
     }
 
-    beforeEach(() => {
-      _setScriptLoaderForTesting(async () => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (window as any).__COMPENDIQ_UI__ = { LicenseStatusCard: () => null, version: '1.0.0' };
-      });
-    });
-
     async function mountLicensedAdmin(mode: Parameters<typeof installEe>[0]) {
       loginAs('a1', 'admin', 'tok-a1');
       const ctl = installEe(mode);
@@ -341,7 +328,6 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
       );
       await waitFor(() => {
         expect(screen.getByTestId('p-enterprise').textContent).toBe('true');
-        expect(screen.getByTestId('p-ui').textContent).toBe('loaded');
       });
       expect(screen.getByTestId('p-feature').textContent).toBe('true');
       mode.admin = failAdminAfterLoad;
@@ -351,7 +337,6 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
     function expectMasked() {
       expect(screen.getByTestId('p-enterprise').textContent).toBe('false');
       expect(screen.getByTestId('p-license').textContent).toBe('null');
-      expect(screen.getByTestId('p-ui').textContent).toBe('null');
       expect(screen.getByTestId('p-feature').textContent).toBe('false');
     }
 
@@ -359,17 +344,16 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
       ['demotion', () => loginAs('a1', 'user', 'tok-a1')],
       ['another user', () => loginAs('b2', 'user', 'tok-b2')],
       ['logout', () => useAuthStore.getState().clearAuth()],
-    ] as const)('no render after a %s carries the previous principal\'s license, ui or feature', async (_n, change) => {
+    ] as const)('no render after a %s carries the previous principal\'s license or feature', async (_n, change) => {
       await mountLicensedAdmin({ nonAdmin: 'refuse', admin: 'ok' });
       cleanup();
       useAuthStore.getState().clearAuth();
       loginAs('a1', 'admin', 'tok-a1');
-      const renders: Array<{ license: string | null; ui: boolean; enterprise: boolean; feature: boolean }> = [];
+      const renders: Array<{ license: string | null; enterprise: boolean; feature: boolean }> = [];
       function Recorder() {
-        const { ui, license, isEnterprise, hasFeature } = useEnterprise();
+        const { license, isEnterprise, hasFeature } = useEnterprise();
         renders.push({
           license: license === null ? null : license.tier,
-          ui: ui !== null,
           enterprise: isEnterprise,
           feature: hasFeature('oidc_sso'),
         });
@@ -380,7 +364,7 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
           <Recorder />
         </EnterpriseProvider>,
       );
-      await waitFor(() => expect(renders.some((r) => r.ui && r.enterprise && r.feature)).toBe(true));
+      await waitFor(() => expect(renders.some((r) => r.enterprise && r.feature)).toBe(true));
       const before = renders.length;
       act(() => {
         change();
@@ -391,7 +375,7 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
       const after = renders.slice(before);
       expect(after.length).toBeGreaterThan(0);
       for (const r of after) {
-        expect(r).toEqual({ license: null, ui: false, enterprise: false, feature: false });
+        expect(r).toEqual({ license: null, enterprise: false, feature: false });
       }
     });
 
@@ -439,14 +423,13 @@ describe('EnterpriseProvider deployment edition (#2133)', () => {
           <PrincipalConsumer />
         </EnterpriseProvider>,
       );
-      await waitFor(() => expect(screen.getByTestId('p-ui').textContent).toBe('loaded'));
+      await waitFor(() => expect(screen.getByTestId('p-enterprise').textContent).toBe('true'));
       failNext = true;
       loginAs('a1', 'admin', 'tok-rotated');
       await act(async () => {
         await new Promise((r) => setTimeout(r, 30));
       });
       expect(screen.getByTestId('p-enterprise').textContent).toBe('true');
-      expect(screen.getByTestId('p-ui').textContent).toBe('loaded');
       expect(screen.getByTestId('p-feature').textContent).toBe('true');
     });
   });

@@ -25,7 +25,6 @@ const enterpriseState = {
   isEnterprise: false,
   hasFeature: (_feature: string) => false,
   isLoading: false,
-  ui: null,
   license: null,
 };
 vi.mock('../../shared/enterprise/use-enterprise', () => ({

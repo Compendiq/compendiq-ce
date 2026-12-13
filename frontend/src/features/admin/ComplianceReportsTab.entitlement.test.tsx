@@ -18,7 +18,7 @@ function LicenseObserver() {
     queryKey: ['admin', 'license'], queryFn: () => apiFetch('/admin/license'), staleTime: 60_000,
   });
   return <EnterpriseContext.Provider value={{
-    ui: null, license: data ?? null, isLoading: !data,
+    license: data ?? null, isLoading: !data,
     isEnterprise: data?.edition === 'enterprise' && data.valid,
     hasFeature: (feature) => data?.valid === true && data.features.includes(feature),
   }}><ComplianceReportsTab /></EnterpriseContext.Provider>;

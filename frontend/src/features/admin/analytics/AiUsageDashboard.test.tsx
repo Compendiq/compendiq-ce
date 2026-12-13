@@ -35,7 +35,6 @@ function createQueryClient() {
 
 function makeEnterpriseValue(features: string[]): EnterpriseContextValue {
   return {
-    ui: null,
     license: {
       edition: 'enterprise' as const,
       tier: 'enterprise' as const,
