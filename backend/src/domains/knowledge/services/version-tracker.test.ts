@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable } from '../../../test-db-helper.js';
 import { query } from '../../../core/db/postgres.js';
@@ -111,6 +112,32 @@ describe.skipIf(!dbAvailable)('VersionTracker', () => {
       expect(versions[0].versionNumber).toBe(3);
       expect(versions[1].versionNumber).toBe(2);
       expect(versions[2].versionNumber).toBe(1);
+    });
+
+    it('prefers the current namespace for numeric reads and retains history from before relocation', async () => {
+      await saveVersionSnapshotByPageId(pageId, 1, 'Confluence v1', null, null, 'confluence');
+      await saveVersionSnapshotByPageId(pageId, 2, 'Confluence v2', null, null, 'confluence');
+      await saveVersionSnapshotByPageId(pageId, 2, 'Local v2', null, null, 'local');
+
+      await query(`UPDATE page_versions SET synced_at = '2026-01-01'::date
+        + make_interval(days => version_number, hours => CASE WHEN source = 'local' THEN 1 ELSE 0 END)
+        WHERE page_id = $1`, [pageId]);
+      expect(await getVersion(pageId, 2)).toMatchObject({ source: 'confluence', title: 'Confluence v2' });
+      expect(await getVersion(pageId, 2, { source: 'local' })).toMatchObject({ source: 'local', title: 'Local v2' });
+      expect((await getVersionHistory(pageId)).map(({ source, title }) => ({ source, title }))).toEqual([
+        { source: 'local', title: 'Local v2' },
+        { source: 'confluence', title: 'Confluence v2' },
+        { source: 'confluence', title: 'Confluence v1' },
+      ]);
+
+      await query("UPDATE pages SET source = 'standalone', confluence_id = NULL WHERE id = $1", [pageId]);
+      expect(await getVersion(pageId, 2)).toMatchObject({ source: 'local', title: 'Local v2' });
+      expect(await getVersion(pageId, 1)).toMatchObject({ source: 'confluence', title: 'Confluence v1' });
+      expect((await getVersionHistory(pageId)).map(({ source, title }) => ({ source, title }))).toEqual([
+        { source: 'local', title: 'Local v2' },
+        { source: 'confluence', title: 'Confluence v2' },
+        { source: 'confluence', title: 'Confluence v1' },
+      ]);
     });
 
     it('should not include bodyHtml or bodyText in list response', async () => {
@@ -310,6 +337,37 @@ describe.skipIf(!dbAvailable)('VersionTracker', () => {
       expect(live.rows[0].body_html).toBe('<p>live body</p>');
       expect(live.rows[0].body_text).toBe('live body');
     });
+
+    // #2146: the row a local restore supersedes is stored with the digest of
+    // its storage only while it is the page's Confluence version.
+    it.each([
+      ['a synced row', { locallyModified: false }, true],
+      ['a locally modified row', { locallyModified: true }, false],
+    ] as const)('snapshots %s with or without the digest of its storage', async (_name, row, recorded) => {
+      const storage = '<p>live</p><ac:structured-macro ac:name="toc"/>';
+      await query(
+        `UPDATE pages SET source = 'confluence', version = 3, remote_version = 3, body_html = '<p>live</p>',
+                body_storage = $2, local_modified_at = CASE WHEN $3::boolean THEN NOW() END
+          WHERE id = $1`,
+        [pageId, storage, row.locallyModified],
+      );
+      await saveVersionSnapshotByPageId(pageId, 2, 'Old Title', '<p>old body</p>', 'old body', 'confluence');
+
+      await restoreVersion(pageId, 2, { source: 'confluence' });
+
+      const snapshot = await query<{ source: string; source_storage_sha256: string | null }>(
+        'SELECT source, source_storage_sha256 FROM page_versions WHERE page_id = $1 AND version_number = 3',
+        [pageId],
+      );
+      expect(snapshot.rows).toEqual([{
+        source: recorded ? 'confluence' : 'local',
+        source_storage_sha256: recorded ? createHash('sha256').update(storage, 'utf8').digest('hex') : null,
+      }]);
+      expect((await getVersion(pageId, 3, { source: recorded ? 'confluence' : 'local' }))!.sourceStorageSha256)
+        .toBe(snapshot.rows[0]!.source_storage_sha256);
+      // The target, written without a transaction client, has none.
+      expect((await getVersion(pageId, 2, { source: 'confluence' }))!.sourceStorageSha256).toBeNull();
+    });
   });
 
   describe('getSemanticDiff', () => {
@@ -352,7 +410,7 @@ describe.skipIf(!dbAvailable)('VersionTracker', () => {
       const fakeClient = {} as never;
       let diff: string;
       try {
-        diff = await getSemanticDiff(pageId, 1, 2, 'test-model', 'vt-page-1', fakeClient, userId);
+        diff = await getSemanticDiff(pageId, { versionNumber: 1, source: 'confluence' }, { versionNumber: 2, source: 'confluence' }, 'test-model', 'vt-page-1', fakeClient, userId);
       } finally {
         setGlobalDispatcher(previous);
         await agent.close();

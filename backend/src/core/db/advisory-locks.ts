@@ -88,3 +88,22 @@ export const PAGE_WRITE_INVALIDATION_LOCK_ID = 279_003;
  * This also covers creation, whose new page has no lifecycle key yet.
  */
 export const PAGE_HIERARCHY_LOCK_ID = 279_004;
+
+/** Two-key xact lock for assigning one exact pages.confluence_id (hashtext). */
+export const CONFLUENCE_BINDING_LOCK_KEY = 2_180_001;
+
+/**
+ * Transaction mutex of the `body_text` backfill's failed-attempt recorders
+ * (#2115): each takes it first, so an insert and its prune see every
+ * committed record and the table never holds more than ten rows after a
+ * commit. Used for nothing else: no state, lease or page transaction takes
+ * it, so a recorder never waits for the job's state and never delays it.
+ */
+export const BODY_TEXT_BACKFILL_FAILED_ATTEMPTS_LOCK_ID = 2_161_001;
+
+/**
+ * First key of the backfill's session-scoped observation lock (#2186).
+ * The second is a positive, noncycling body_text_backfill_witness_key.
+ * Not a mutex for the job: only the state row grants its lease.
+ */
+export const BODY_TEXT_BACKFILL_WITNESS_LOCK_KEY = 2_186_001;

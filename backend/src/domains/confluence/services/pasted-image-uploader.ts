@@ -70,6 +70,10 @@ export async function planLocalImagesForConfluence(html: string): Promise<Pasted
   let changed = false;
 
   for (const img of doc.querySelectorAll('img[src^="/api/attachments/"]')) {
+    // htmlToConfluence replaces every `.confluence-drawio` wrapper with the
+    // draw.io macro and drops its preview img, so an upload would never be
+    // referenced (#1935). Skip before any marker check or file read.
+    if (img.closest('.confluence-drawio')) continue;
     if (img.getAttribute('data-confluence-filename')) continue;
     if (img.getAttribute('data-confluence-image-source')) continue;
 
@@ -220,22 +224,4 @@ export async function uploadPreparedPastedImage(
       ? { attachmentVersion }
       : {}),
   };
-}
-
-/**
- * Compatibility wrapper for the ordinary page-save path. Its caller already
- * reserves a terminal-only page intent before invoking this function.
- */
-export async function uploadLocalImagesToConfluence(
-  html: string,
-  confluencePageId: string,
-  client: ConfluenceClient,
-  log: FastifyBaseLogger,
-): Promise<string> {
-  const plan = await planLocalImagesForConfluence(html);
-  const prepared = await preparePastedImagePlan(plan);
-  for (const image of prepared) {
-    await uploadPreparedPastedImage(image, confluencePageId, client, log);
-  }
-  return plan.bodyHtml;
 }

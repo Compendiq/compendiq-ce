@@ -35,6 +35,7 @@ import {
 import { isRedisAvailable } from '../../test-redis-helper.js';
 import { query, getPool } from '../../core/db/postgres.js';
 import {
+  COLLAB_INIT_LOCK_KEY,
   ATTACHMENT_SNAPSHOT_LOCK_ID,
   PAGE_MOVE_ADVISORY_LOCK_ID,
 } from '../../core/db/advisory-locks.js';
@@ -49,6 +50,10 @@ import { userHasGlobalPermission } from '../../core/services/rbac-service.js';
 import { confluenceToHtml } from '../../core/services/content-converter.js';
 import { ConfluenceError } from '../../domains/confluence/services/confluence-client.js';
 import { registerPageRelocateReconciler } from '../../domains/knowledge/services/page-relocate-service.js';
+import { registerOrdinaryPageWriteReconcilers } from '../../domains/confluence/services/ordinary-page-write-reconciler.js';
+import {
+  acknowledgedCreate, bindingKey, bindingNamespace, blockedWriter, expectBeforeLifecycleAndJournal,
+} from './pages-relocate-binding.test-helpers.js';
 
 
 // The attachment stores resolve their root from ATTACHMENTS_DIR at call time,
@@ -262,7 +267,9 @@ async function createPage(opts: {
 async function addVersions(pageId: number, count: number): Promise<void> {
   for (let i = 1; i <= count; i++) {
     await query(
-      'INSERT INTO page_versions (page_id, version_number, title, body_html) VALUES ($1, $2, $3, $4)',
+      `INSERT INTO page_versions (page_id, source, version_number, title, body_html)
+       SELECT id, CASE WHEN source = 'confluence' THEN 'confluence' ELSE 'local' END, $2, $3, $4
+         FROM pages WHERE id = $1`,
       [pageId, i, `v${i}`, `<p>v${i}</p>`],
     );
   }
@@ -891,12 +898,206 @@ describe.skipIf(!dbAvailable || !redisAvailable)('POST /api/pages/:id/relocate (
     );
   }
 
-  // ── local → Confluence ────────────────────────────────────────────────────
+  describe('relocation binding races (#2180)', () => {
+    const raw = '000218000';
+    const otherRaw = '218000'; // Equal as numbers, distinct provider keys.
+    const recover = (id: string) => reconcilePageWriteIntent(id, {
+      actorId: recoveryAdminId, reason: 'Verify acknowledged provider state during a binding race',
+    });
 
+    beforeAll(() => { registerOrdinaryPageWriteReconcilers(); });
+
+    it.each(['assign', 'compensate'] as const)('pins the raw key before foreground %s locks its page or journal', async (operation) => {
+      const assign = operation === 'assign';
+      const id = await createPage(assign
+        ? { title: 'A', source: 'standalone', spaceKey: 'LOCAL', ownerId: userId }
+        : { title: 'A', source: 'confluence', spaceKey: 'CONF', confluenceId: raw, bodyStorage: '<p>body</p>' });
+      const original = await getRow(id);
+      resolveCreatedPage(raw);
+      h.client.deletePage.mockRejectedValue(new ConfluenceError('provider refused deletion', 500));
+      h.client.getPage.mockResolvedValue(createdPage(raw));
+      const key = await bindingKey(raw);
+      const gate = await getPool().connect();
+      const work: Promise<unknown>[] = [];
+      try {
+        await gate.query('BEGIN');
+        const { rows: [{ pid }] } = await gate.query('SELECT pg_backend_pid() pid, pg_advisory_xact_lock($1, $2)', [bindingNamespace, key]);
+        const move = Promise.resolve(assign ? toConfluence(id) : toLocal(id, raw));
+        work.push(move);
+        const waiter = await blockedWriter(move, pid, { namespace: bindingNamespace, key });
+        const intent = await latestRelocateIntent(id);
+        expect(intent).toMatchObject({ status: 'pending', remote_terminal_result: { outcome: assign ? 'committed' : 'live' } });
+        await expectBeforeLifecycleAndJournal(waiter, intent!.id);
+        // In particular, clearing a key during to-local cutover didn't need K.
+        expect(await getRow(id)).toMatchObject({ source: 'standalone', confluence_id: null });
+        await gate.query('COMMIT');
+        const response = await move;
+        expect(response.statusCode, response.body).toBe(assign ? 200 : 500);
+      } finally {
+        await gate.query('ROLLBACK');
+        gate.release();
+        await Promise.allSettled(work);
+      }
+      expect(await getRow(id)).toMatchObject(assign ? { id, source: 'confluence', confluence_id: raw } : original);
+      expect((await latestRelocateIntent(id))?.status).toBe('completed');
+      expect(h.client.createPage).toHaveBeenCalledTimes(assign ? 1 : 0);
+      expect(h.client.deletePage).toHaveBeenCalledTimes(assign ? 0 : 1);
+    });
+
+    it.each(['commit', 'rollback without edit', 'rollback with edit'] as const)('waits for a recovered assignment: %s', async (outcome) => {
+      const parent = { raw: 'binding-parent', id: await createPage({
+        title: 'Parent', source: 'confluence', confluenceId: 'binding-parent', spaceKey: 'CONF',
+      }) };
+      const moved = await createPage({
+        title: 'A', source: 'standalone', spaceKey: 'LOCAL', parentRef: parent.raw, ownerId: userId,
+      });
+      // A later authoritative policy revision survives on an exact existing row.
+      await query('UPDATE pages SET ai_policy_revision = 7 WHERE id = $1', [moved]);
+      h.client.createPage.mockResolvedValue({ id: raw });
+      h.client.getPage.mockRejectedValue(new ConfluenceError('readback unavailable', 404));
+      expect((await toConfluence(moved)).statusCode).toBe(404);
+      const relocation = (await latestRelocateIntent(moved))!;
+      const reader = await createUser('former-creator', 'user');
+      await grantRole(reader, 'CONF', 'peer-role', outcome === 'rollback with edit' ? ['read', 'edit'] : ['read']);
+      const peer = await acknowledgedCreate({ actor: reader, raw, parent, restrictive: true });
+      const otherParent = { raw: 'other-parent', id: await createPage({
+        title: 'Other parent', source: 'confluence', confluenceId: 'other-parent', spaceKey: 'CONF',
+      }) };
+      const unrelated = await acknowledgedCreate({ actor: userId, raw: otherRaw, parent: otherParent });
+      h.client.getPage.mockImplementation(async (id: string) => ({
+        ...createdPage(id), ancestors: [{ id: id === raw ? parent.raw : otherParent.raw }],
+      }));
+      h.client.getPage.mockClear();
+
+      const key = await bindingKey(raw);
+      const gate = await getPool().connect();
+      const work: Promise<unknown>[] = [];
+      try {
+        // The collab retirement lock follows the UPDATE on the same client:
+        // install is real, but the new binding is invisible to other readers.
+        await gate.query('BEGIN');
+        const { rows: [{ pid }] } = await gate.query('SELECT pg_backend_pid() pid, pg_advisory_xact_lock($1, $2)', [COLLAB_INIT_LOCK_KEY, moved]);
+        // Release just K first; the same installer must advance to collab-init
+        // with its assignment still uncommitted.
+        await gate.query('SAVEPOINT before_key');
+        await gate.query('SELECT pg_advisory_xact_lock($1, $2)', [bindingNamespace, key]);
+        const install = withFencedIntentRuntime(relocation, () => recover(relocation.id)).catch((err: unknown) => err);
+        work.push(install);
+        const installer = await blockedWriter(install, pid, { namespace: bindingNamespace, key });
+        await expectBeforeLifecycleAndJournal(installer, relocation.id);
+        await gate.query('ROLLBACK TO before_key');
+        expect(await blockedWriter(install, pid, { namespace: COLLAB_INIT_LOCK_KEY, key: moved })).toBe(installer);
+        expect((await getRow(moved)).confluence_id).toBeNull();
+        const publication = recover(peer).catch((err: unknown) => err);
+        work.push(publication);
+        const waiter = await blockedWriter(publication, installer, { namespace: bindingNamespace, key });
+        await expectBeforeLifecycleAndJournal(waiter, peer);
+
+        // The raw key, not a global gate or the parsed provider number, waits.
+        const control = recover(unrelated).catch((err: unknown) => err);
+        work.push(control);
+        expect(await waitForDatabaseCondition(async () =>
+          (await query("SELECT 1 FROM page_write_intents WHERE id = $1 AND status = 'reconciled_applied'", [unrelated])).rowCount === 1,
+        )).toBe(true);
+        expect(await control).toEqual({ intentId: unrelated, status: 'reconciled_applied' });
+        expect((await query('SELECT parent_id FROM pages WHERE confluence_id = $1', [otherRaw])).rows)
+          .toEqual([{ parent_id: otherParent.raw }]);
+        if (outcome !== 'commit') {
+          expect((await gate.query('SELECT pg_cancel_backend($1) AS canceled', [installer])).rows[0]?.canceled).toBe(true);
+          expect(await install).toMatchObject({ code: '57014' });
+        }
+        await gate.query('COMMIT');
+        if (outcome === 'commit') {
+          expect(await install).toEqual({ intentId: relocation.id, status: 'reconciled_applied' });
+          expect(await publication).toEqual({ intentId: peer, status: 'reconciled_applied' });
+          expect((await query('SELECT id, ai_policy, ai_policy_revision::text FROM pages WHERE confluence_id = $1', [raw])).rows)
+            .toEqual([{ id: moved, ai_policy: 'all', ai_policy_revision: '7' }]);
+        } else if (outcome === 'rollback with edit') {
+          expect(await publication).toEqual({ intentId: peer, status: 'reconciled_applied' });
+          const fresh = (await query('SELECT id, ai_policy, labels FROM pages WHERE confluence_id = $1', [raw])).rows;
+          expect(fresh).toEqual([{ id: expect.any(Number), ai_policy: 'none', labels: ['no-ai'] }]);
+          expect(fresh[0]!.id).not.toBe(moved);
+          expect((await getRow(moved)).confluence_id).toBeNull();
+        } else {
+          // Same actor and journal, now no exact row: fresh restrictive
+          // publication must recheck current creation authority.
+          expect(await publication).toMatchObject({ statusCode: 403, body: { error: 'ai_policy_denied', pageIds: [] } });
+          expect((await query('SELECT id FROM pages WHERE confluence_id = $1', [raw])).rows).toEqual([]);
+          expect((await query("SELECT id FROM page_write_intents WHERE id = ANY($1::uuid[]) AND status = 'pending'", [[peer, relocation.id]])).rowCount).toBe(2);
+        }
+      } finally {
+        await gate.query('ROLLBACK');
+        gate.release();
+        await Promise.allSettled(work);
+      }
+      expect(h.client.createPage).toHaveBeenCalledTimes(1); // original dispatch; neither recovery creates.
+      expect(h.client.getPage.mock.calls.map(([id]) => id)).toEqual([raw, otherRaw, raw]);
+    });
+
+    it.each(['commit', 'rollback'] as const)('never adopts the compensating replacement when a discovered binding deletion will %s', async (outcome) => {
+      const replacement = await createPage({
+        title: 'A', source: 'confluence', confluenceId: raw, spaceKey: 'CONF', bodyStorage: '<p>body</p>',
+      });
+      const original = await getRow(replacement);
+      const compensation = await seedInterruptedLocalCutover(replacement, raw, userId, { includeAttachment: false });
+      const old = await createPage({
+        title: 'A', source: 'confluence', confluenceId: raw, spaceKey: 'CONF', bodyStorage: '<p>body</p>',
+      });
+      await query("UPDATE pages SET body_text = 'body' WHERE id = $1", [old]);
+      const peer = await acknowledgedCreate({ actor: userId, raw });
+      const key = await bindingKey(raw);
+      const vacater = await getPool().connect();
+      const work: Promise<unknown>[] = [];
+      try {
+        await vacater.query('BEGIN');
+        const { rows: [{ pid }] } = await vacater.query('SELECT pg_backend_pid() pid');
+        // Delete during provider verification, after discovery under K but
+        // before the publisher's exact (raw, id) FOR UPDATE.
+        h.client.getPage.mockResolvedValue(createdPage(raw)).mockImplementationOnce(async () => {
+          await vacater.query('DELETE FROM pages WHERE id = $1', [old]);
+          return createdPage(raw);
+        });
+        const publication = recover(peer).catch((err: unknown) => err);
+        work.push(publication);
+        const publisher = await blockedWriter(publication, pid, 'transactionid');
+        const restore = recover(compensation).catch((err: unknown) => err);
+        work.push(restore);
+        const waiter = await blockedWriter(restore, publisher, { namespace: bindingNamespace, key });
+        await expectBeforeLifecycleAndJournal(waiter, compensation);
+        await vacater.query(outcome === 'commit' ? 'COMMIT' : 'ROLLBACK');
+        if (outcome === 'commit') {
+          expect(await publication).toMatchObject({ statusCode: 409, reason: 'intent_local_identity_changed' });
+          expect(await restore).toEqual({ intentId: compensation, status: 'reconciled_not_applied' });
+          expect(await getRow(replacement)).toEqual(original);
+          expect((await query('SELECT status FROM page_write_intents WHERE id = $1', [peer])).rows).toEqual([{ status: 'pending' }]);
+          expect(await relocationProgress(compensation)).toBeUndefined();
+        } else {
+          expect(await publication).toEqual({ intentId: peer, status: 'reconciled_applied' });
+          expect(await restore).toMatchObject({ code: '23505' }); // still occupied: no partial restoration.
+          expect(await getRow(replacement)).toMatchObject({ source: 'standalone', confluence_id: null });
+          expect((await latestRelocateIntent(replacement))?.status).toBe('pending');
+          expect(await relocationProgress(compensation)).toBeDefined();
+        }
+        expect((await query('SELECT id FROM pages WHERE confluence_id = $1', [raw])).rows)
+          .toEqual([{ id: outcome === 'commit' ? replacement : old }]);
+      } finally {
+        await vacater.query('ROLLBACK');
+        vacater.release();
+        await Promise.allSettled(work);
+      }
+      expect(h.client.createPage).not.toHaveBeenCalled();
+      expect(h.client.deletePage).not.toHaveBeenCalled();
+      expect(h.client.getPage.mock.calls).toEqual([[raw], [raw]]);
+    });
+  });
+
+
+  // ── local → Confluence ────────────────────────────────────────────────────
   describe('local → Confluence', () => {
     it('flips the same row in place and keeps dependent rows on the universal page_id', async () => {
       const id = await createPage({ title: 'Article', source: 'standalone', spaceKey: 'LOCAL', ownerId: userId });
       await addVersions(id, 3);
+      await query('UPDATE pages SET version = 6 WHERE id = $1', [id]);
       await query(
         `INSERT INTO page_embeddings (page_id, chunk_index, chunk_text, embedding)
          VALUES ($1, 0, 'chunk', $2)`,
@@ -912,6 +1113,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('POST /api/pages/:id/relocate (
       expect(row.source).toBe('confluence');
       expect(row.confluence_id).toBe('900001');
       expect(row.space_key).toBe('CONF');
+      expect((await query('SELECT version, remote_version FROM pages WHERE id = $1', [id])).rows)
+        .toEqual([{ version: 6, remote_version: 1 }]);
 
       // page_embeddings is keyed on the integer page_id (migration 030) and
       // must survive untouched; page_versions is discarded by decision 3.
@@ -1085,6 +1288,61 @@ describe.skipIf(!dbAvailable || !redisAvailable)('POST /api/pages/:id/relocate (
       expect((await getRow(id)).body_storage).toBe(storage);
     });
 
+
+    it('publishes no ri:url link that is not a web address: a standalone page has no stored origin (#1955)', async () => {
+      const id = await createPage({
+        title: 'URL links',
+        source: 'standalone',
+        spaceKey: 'LOCAL',
+        ownerId: userId,
+        bodyHtml: '<p>Odd <a href="#confluence-url:javascript%3Aalert%281%29?body=plain">click me</a>,'
+          + ' web <a href="https://example.com/" class="#confluence-url:https%3A%2F%2Fexample.com%2F">example</a>,'
+          + ' space <a href="#confluence-space:OPS">OPS</a>.</p>',
+      });
+      resolveCreatedPage('900014');
+
+      const res = await toConfluence(id);
+      expect(res.statusCode, res.body).toBe(200);
+
+      const storage = String(h.client.createPage.mock.calls[0]?.[2]);
+      expect(storage).toBe(
+        '<p>Odd click me,'
+        + ' web <ac:link><ri:url ri:value="https://example.com/"></ri:url><ac:plain-text-link-body><![CDATA[example]]></ac:plain-text-link-body></ac:link>,'
+        + ' space <ac:link><ri:space ri:space-key="OPS"></ri:space></ac:link>.</p>',
+      );
+      expect((await getRow(id)).body_storage).toBe(storage);
+    });
+
+    it('refuses a move whose storage would carry a link past the check, before any remote call, changing nothing (#1955)', async () => {
+      const bodyHtml = '<p>x</p><style><ac:link><ri:url ri:value="javascript:alert(1)"></ri:url></ac:link></style>';
+      const id = await createPage({ title: 'Refused move', source: 'standalone', spaceKey: 'LOCAL', ownerId: userId, bodyHtml });
+
+      const res = await toConfluence(id);
+
+      expect(res.statusCode, res.body).toBe(422);
+      expect(h.client.createPage).not.toHaveBeenCalled();
+      const row = await getRow(id);
+      expect(row).toMatchObject({ source: 'standalone', confluence_id: null, space_key: 'LOCAL', body_html: bodyHtml });
+      expect((await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::int[]', [id])).rowCount).toBe(0);
+    });
+
+    // #2147: relocation re-sends existing HTML with no stored storage to prove a target, so a page, attachment or
+    // anchor target holding its own closing tag (what a pre-#2147 reading injected) is refused, genuine or not.
+    it.each([
+      ['an anchor a pre-#2147 reading cut', '<p><a href="#confluence-anchor:See%20%3E%3C%2Fac%3Alink%3E%20here" data-confluence-link="anchor">jump</a></p>'],
+      ['a page title holding its closing tag', '<p><a href="#confluence-page:CI%20%3E%3C%2Fri%3Apage%3E%20CD" data-confluence-link="page">r</a></p>'],
+    ])('refuses a move holding %s as an unverified target, before any remote call, changing nothing (#2147)', async (_name, bodyHtml) => {
+      const id = await createPage({ title: 'Unverified move', source: 'standalone', spaceKey: 'LOCAL', ownerId: userId, bodyHtml });
+
+      const res = await toConfluence(id);
+
+      expect(res.statusCode, res.body).toBe(422);
+      // The relocate route answers with the refusal's message (no reason field).
+      expect(res.json()).toEqual({ error: expect.stringContaining('holds a target that could not be verified') });
+      expect(h.client.createPage).not.toHaveBeenCalled();
+      expect(await getRow(id)).toMatchObject({ source: 'standalone', confluence_id: null, space_key: 'LOCAL', body_html: bodyHtml });
+      expect((await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::int[]', [id])).rowCount).toBe(0);
+    });
 
     it('never deletes the committed upstream page when protected filesystem cleanup fails', async () => {
       const id = await createPage({
@@ -1924,12 +2182,15 @@ describe.skipIf(!dbAvailable || !redisAvailable)('POST /api/pages/:id/relocate (
         title: 'Synced', source: 'confluence', confluenceId: '700001', spaceKey: 'CONF',
       });
 
+      await query('UPDATE pages SET version = 6, remote_version = 5 WHERE id = $1', [id]);
       const res = await toLocal(id, '700001', { visibility: 'private' });
       expect(res.statusCode).toBe(200);
 
       const row = await getRow(id);
       expect(row.source).toBe('standalone');
       expect(row.confluence_id).toBeNull();
+      expect((await query('SELECT version, remote_version FROM pages WHERE id = $1', [id])).rows)
+        .toEqual([{ version: 6, remote_version: null }]);
       expect(row.space_key).toBe('LOCAL');
       expect(row.visibility).toBe('private');
       // A private page with a NULL owner would be invisible to everyone,
@@ -2246,6 +2507,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('POST /api/pages/:id/relocate (
       const child = await createPage({
         title: 'Child', source: 'confluence', confluenceId: '700008', spaceKey: 'CONF', parentRef: '700007',
       });
+      await query('UPDATE pages SET version = 6, remote_version = 5 WHERE id = $1', [parent]);
       await writeStoreA('700007', 'pic.png', 'bytes');
       h.client.deletePage.mockRejectedValue(new ConfluenceError('server error', 500));
       // The confirmation probe finds the page alive and current.
@@ -2257,6 +2519,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('POST /api/pages/:id/relocate (
       const row = await getRow(parent);
       expect(row.source).toBe('confluence');
       expect(row.confluence_id).toBe('700007');
+      expect((await query('SELECT version, remote_version FROM pages WHERE id = $1', [parent])).rows)
+        .toEqual([{ version: 6, remote_version: 5 }]);
       expect(row.space_key).toBe('CONF');
       expect(row.body_html).toContain('/api/attachments/700007/pic.png');
       expect((await getRow(child)).parent_id).toBe('700007');

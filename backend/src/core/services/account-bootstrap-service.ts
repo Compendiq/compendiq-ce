@@ -1,5 +1,6 @@
-import type { PoolClient } from 'pg';
+import pg, { type PoolClient } from 'pg';
 import { getPool } from '../db/postgres.js';
+import { isDatabaseConnectionUnavailableError } from '../db/database-connection-errors.js';
 import {
   getEffectiveRegistrationPolicy,
   realAdminExists,
@@ -32,12 +33,34 @@ export type RegistrationUserResult =
  * decision and user/settings writes in one transaction, and unrelated user
  * mutations cannot cross that decision. Password hashing happens before this
  * short critical section.
+ *
+ * The transaction owns its connection's errors for the whole checkout
+ * (#2154). pg-pool removes its idle `error` listener while a client is
+ * checked out, and pg emits `error` on the client when its socket dies, so
+ * without a listener here a connection lost mid-transaction or at COMMIT
+ * would be an uncaught exception instead of reaching the route. A client
+ * whose connection failed, or that could not roll back, is discarded.
+ *
+ * The error it rejects with: (1) a definitive server answer (a
+ * DatabaseError whose SQLSTATE is not connection-class, such as 23505) as it
+ * is, even if a socket or rollback error follows it, so the routes' existing
+ * mappings hold; (2) otherwise the captured connection error, because the
+ * operation often reports only its secondary symptom ("Client has
+ * encountered a connection error and is not queryable"); (3) otherwise the
+ * operation's error. A connection lost at COMMIT therefore still reaches the
+ * route as a connection failure, although the transaction may have committed.
  */
 async function withSerializedUserBootstrap<T>(
   work: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
   const client = await getPool().connect();
+  let connectionError: Error | undefined;
+  const onConnectionError = (error: Error) => {
+    connectionError ??= error;
+  };
+  client.on('error', onConnectionError);
   let transactionStarted = false;
+  let rollbackError: Error | undefined;
 
   try {
     await client.query('BEGIN');
@@ -49,11 +72,17 @@ async function withSerializedUserBootstrap<T>(
     return result;
   } catch (err) {
     if (transactionStarted) {
-      await client.query('ROLLBACK').catch(() => undefined);
+      try {
+        await client.query('ROLLBACK');
+      } catch (failedRollback) {
+        rollbackError = failedRollback instanceof Error ? failedRollback : new Error(String(failedRollback));
+      }
     }
-    throw err;
+    if (err instanceof pg.DatabaseError && !isDatabaseConnectionUnavailableError(err)) throw err;
+    throw connectionError ?? err;
   } finally {
-    client.release();
+    client.removeListener('error', onConnectionError);
+    client.release(connectionError ?? rollbackError);
   }
 }
 
@@ -66,7 +95,8 @@ export async function createRegistrationUser(
   input: RegistrationUserInput,
 ): Promise<RegistrationUserResult> {
   return withSerializedUserBootstrap(async (client) => {
-    const policy = await getEffectiveRegistrationPolicy(client);
+    // A lost connection is an outage, never `registration_disabled` (#2154).
+    const policy = await getEffectiveRegistrationPolicy(client, { propagateConnectionErrors: true });
     if (!policy.allowRegistration) {
       return { kind: 'registration_disabled' };
     }

@@ -3,15 +3,18 @@ import fs from 'node:fs/promises';
 import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
 import { createClient, type RedisClientType } from 'redis';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { request } from 'undici';
 import type * as Undici from 'undici';
 import type { WebSocket } from 'ws';
+import * as Y from 'yjs';
+import * as encoding from 'lib0/encoding';
 import {
   isDbAvailable,
   setupTestDb,
   teardownTestDb,
   truncateAllTables,
+  waitForDatabaseCondition,
 } from '../../../test-db-helper.js';
 import { isRedisAvailable } from '../../../test-redis-helper.js';
 import { attachmentCacheDir } from '../../../core/services/attachment-store.js';
@@ -20,18 +23,17 @@ import { getPool, query } from '../../../core/db/postgres.js';
 import { assertNoLiveCollabRoom } from '../../../core/services/collab-guard.js';
 import {
   type CollabRuntime,
+  collabDocChannel,
   createCollabRuntime,
   getDefaultCollabRuntime,
   initCollabBus,
 } from '../../../core/services/collab-room-service.js';
 import { setRedisClient } from '../../../core/services/redis-cache.js';
 import {
-  type PageRuntimeAdmission,
   type RuntimeQuiescenceAcknowledgment,
   fencePageWriterRuntime,
   quiescePageWriterRuntime,
   reconcilePageWriteIntent,
-  releasePageRuntime,
   withPageWriteTransaction,
 } from '../../../core/services/page-write-admission.js';
 import { encryptPat } from '../../../core/utils/crypto.js';
@@ -170,6 +172,7 @@ async function seedPendingLabelIntent(input: {
 
 async function seedPendingPublicationIntent(
   kind: 'pages.update.confluence' | 'pages.draft.publish.confluence',
+  diverged = false,
 ): Promise<{
   actorId: string;
   recoveryAdminId: string;
@@ -181,6 +184,9 @@ async function seedPendingPublicationIntent(
   const actorId = await seedRecoveryActor('publication-recovery');
   const recoveryAdminId = await seedRecoveryAdmin('publication-recovery');
   const confluenceId = `publication-${randomUUID()}`;
+  const providerVersion = diverged ? 5 : 1;
+  const isDraft = kind === 'pages.draft.publish.confluence';
+  const localVersion = providerVersion + Number(diverged) + Number(isDraft);
   const page = await query<{
     id: number;
     content_revision: string;
@@ -188,12 +194,12 @@ async function seedPendingPublicationIntent(
   }>(
     `INSERT INTO pages
        (confluence_id, space_key, title, body_storage, body_html, body_text,
-        version, source, visibility, created_by_user_id,
+        version, remote_version, source, visibility, created_by_user_id,
         summary_status, summary_retry_count, quality_status, quality_retry_count)
      VALUES ($1, 'REC', 'Old title', '<p>Old</p>', '<p>Old</p>', 'Old',
-             1, 'confluence', 'private', $2, 'summarized', 4, 'analyzed', 5)
+             $3, $4, 'confluence', 'private', $2, 'summarized', 4, 'analyzed', 5)
      RETURNING id, content_revision::text, lifecycle_revision::text`,
-    [confluenceId, actorId],
+    [confluenceId, actorId, localVersion, providerVersion],
   );
   const pageRow = page.rows[0]!;
   const runtimeId = await seedFencedRuntime(recoveryAdminId);
@@ -201,7 +207,7 @@ async function seedPendingPublicationIntent(
   const remote = {
     title: 'Recovered title',
     storage: '<p>Recovered body</p>',
-    version: 2,
+    version: providerVersion + 1,
   };
   await query(
     `INSERT INTO page_write_intents
@@ -222,7 +228,12 @@ async function seedPendingPublicationIntent(
           lifecycleRevision: pageRow.lifecycle_revision,
         },
       }),
-      JSON.stringify({ effectClass: 'remote', confluenceId }),
+      JSON.stringify({
+        effectClass: 'remote', confluenceId,
+        ...(diverged
+          ? { expectedLocalVersion: localVersion, expectedRemoteVersion: providerVersion }
+          : { expectedVersion: providerVersion }),
+      }),
       JSON.stringify({
         accepted: true,
         expectedVersion: remote.version,
@@ -378,14 +389,38 @@ function recordingSocket(closes: RecordedClose[]): WebSocket {
   } as unknown as WebSocket;
 }
 
+/** A paragraph typed into a fresh document. */
+function typedDocument(text: string): Y.Doc {
+  const doc = new Y.Doc();
+  const paragraph = new Y.XmlElement('paragraph');
+  const content = new Y.XmlText();
+  content.insert(0, text);
+  paragraph.insert(0, [content]);
+  doc.getXmlFragment('default').push([paragraph]);
+  return doc;
+}
+
+/** `text` typed by a client, as the sync update frame it sends. */
+function editFrame(text: string): Uint8Array {
+  const doc = typedDocument(text);
+  try {
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, 0); // sync
+    encoding.writeVarUint(encoder, 2); // update
+    encoding.writeVarUint8Array(encoder, Y.encodeStateAsUpdate(doc));
+    return encoding.toUint8Array(encoder);
+  } finally {
+    doc.destroy();
+  }
+}
+
 const REMOTE_DELETE_KINDS = ['pages.delete.confluence', 'pages.bulk.delete.remote'] as const;
 type RemoteDeleteKind = (typeof REMOTE_DELETE_KINDS)[number];
 
-/** Rooms the #1780 cases opened; released before the next case truncates. */
+/** Rooms the #1780 cases opened; closed before the next case truncates. */
 const seededRooms: Array<{
   runtime: CollabRuntime;
   pageId: number;
-  admission: PageRuntimeAdmission | null;
 }> = [];
 
 /**
@@ -431,11 +466,7 @@ async function seedRecoverableRemoteDelete(input: {
     userId: actorId,
     writable: input.writable,
   });
-  seededRooms.push({
-    runtime: input.runtime,
-    pageId,
-    admission: input.runtime.getRoom(pageId)?.admission ?? null,
-  });
+  seededRooms.push({ runtime: input.runtime, pageId });
   const hidden = await query<{ content_revision: string; lifecycle_revision: string }>(
     `UPDATE pages SET deleted_at = NOW() WHERE id = $1
      RETURNING content_revision::text, lifecycle_revision::text`,
@@ -532,6 +563,85 @@ afterAll(async () => {
 });
 
 const describeDb = dbAvailable && redisAvailable ? describe : describe.skip;
+
+describeDb('a recovered editor publication ends a leftover collaborative lineage (#2127)', () => {
+  const openedPages: number[] = [];
+
+  afterEach(async () => {
+    for (const pageId of openedPages.splice(0)) {
+      await getDefaultCollabRuntime()?.tombstone(pageId, 1001, 'test_cleanup');
+    }
+  });
+
+  it('a recovered pages.update.confluence publication ends a leftover collaborative lineage, so the next room cannot overwrite the published body', async () => {
+    const seeded = await seedPendingPublicationIntent('pages.update.confluence');
+    // An earlier collaborative session of the page persisted this document; its row was left behind.
+    const earlier = typedDocument('Earlier collaborative document');
+    try {
+      await query(
+        `INSERT INTO page_collaborative_docs (page_id, doc_state, state_vector, version, updated_at)
+         VALUES ($1, $2, $3, 1, NOW())`,
+        [seeded.pageId, Buffer.from(Y.encodeStateAsUpdate(earlier)), Buffer.from(Y.encodeStateVector(earlier))],
+      );
+    } finally {
+      earlier.destroy();
+    }
+    const hints: unknown[] = [];
+    const observer = redis.duplicate();
+    await observer.connect();
+    onTestFinished(() => observer.quit().then(() => undefined));
+    await observer.subscribe(collabDocChannel(seeded.pageId), (message) => { hints.push(JSON.parse(message)); });
+    mockRequest.mockResolvedValueOnce(jsonResponse({
+      id: seeded.confluenceId,
+      title: seeded.remote.title,
+      status: 'current',
+      version: { number: seeded.remote.version },
+      body: { storage: { value: seeded.remote.storage } },
+    }) as never);
+
+    await expect(reconcilePageWriteIntent(seeded.intentId, {
+      actorId: seeded.recoveryAdminId,
+      reason: 'Recover the exact terminal ordinary page update',
+    })).resolves.toEqual({ intentId: seeded.intentId, status: 'reconciled_applied' });
+    const rowsAfterSettlement = (await query(
+      'SELECT 1 FROM page_collaborative_docs WHERE page_id = $1',
+      [seeded.pageId],
+    )).rowCount;
+
+    // The editor opens the page on the reconciling pod, types and leaves: the
+    // last writer's release flushes the room into `body_html`.
+    const runtime = getDefaultCollabRuntime()!;
+    const connId = `recovered-editor-${randomUUID()}`;
+    const joined = await runtime.attachSocket(seeded.pageId, {
+      id: connId,
+      ws: recordingSocket([]),
+      userId: seeded.actorId,
+      writable: true,
+    });
+    openedPages.push(seeded.pageId);
+    expect(joined.writable).toBe(true);
+    const admissionId = runtime.getRoom(seeded.pageId)!.admission!.id;
+    expect(await runtime.handleInboundFrame(seeded.pageId, connId, editFrame('EDIT_AFTER_RECOVERY'))).toBe('ok');
+    await runtime.detachSocket(seeded.pageId, connId);
+    expect(await waitForDatabaseCondition(async () => {
+      const admission = await query<{ released: boolean }>(
+        'SELECT released_at IS NOT NULL AS released FROM page_runtime_admissions WHERE id = $1',
+        [admissionId],
+      );
+      return admission.rows[0]?.released === true;
+    })).toBe(true);
+
+    const page = await query<{ body_html: string }>('SELECT body_html FROM pages WHERE id = $1', [seeded.pageId]);
+    expect(page.rows[0]!.body_html).toContain('Recovered body');
+    expect(page.rows[0]!.body_html).toContain('EDIT_AFTER_RECOVERY');
+    expect(page.rows[0]!.body_html).not.toContain('Earlier collaborative document');
+    // The settlement deleted the row; the retire hint followed its COMMIT.
+    expect(rowsAfterSettlement).toBe(0);
+    await vi.waitFor(() => {
+      expect(hints).toContainEqual(expect.objectContaining({ kind: 'tombstone', reason: 'doc_reset', hint: true }));
+    }, { timeout: 8_000 });
+  });
+});
 
 describeDb('ordinary page-write reconciliation', () => {
   it('rechecks administrator authority while claiming real recovery ownership', async () => {
@@ -758,8 +868,8 @@ describeDb('ordinary page-write reconciliation', () => {
     expect(String(mockRequest.mock.calls[0]?.[1]?.method ?? 'GET')).toBe('GET');
   });
 
-  it('resets derived work when recovering an ordinary body publication', async () => {
-    const seeded = await seedPendingPublicationIntent('pages.update.confluence');
+  it.each([false, true])('resets derived work when recovering an ordinary body publication (diverged: %s)', async (diverged) => {
+    const seeded = await seedPendingPublicationIntent('pages.update.confluence', diverged);
     mockRequest.mockResolvedValueOnce(jsonResponse({
       id: seeded.confluenceId,
       title: seeded.remote.title,
@@ -776,12 +886,14 @@ describeDb('ordinary page-write reconciliation', () => {
     const page = await query<{
       title: string;
       body_storage: string;
+      version: number;
+      remote_version: number;
       summary_status: string;
       summary_retry_count: number;
       quality_status: string;
       quality_retry_count: number;
     }>(
-      `SELECT title, body_storage, summary_status, summary_retry_count,
+      `SELECT title, body_storage, version, remote_version, summary_status, summary_retry_count,
               quality_status, quality_retry_count
          FROM pages WHERE id = $1`,
       [seeded.pageId],
@@ -789,6 +901,8 @@ describeDb('ordinary page-write reconciliation', () => {
     expect(page.rows[0]).toEqual({
       title: seeded.remote.title,
       body_storage: seeded.remote.storage,
+      version: diverged ? 7 : 2,
+      remote_version: seeded.remote.version,
       summary_status: 'pending',
       summary_retry_count: 0,
       quality_status: 'pending',
@@ -796,8 +910,8 @@ describeDb('ordinary page-write reconciliation', () => {
     });
   });
 
-  it('does not reset derived work when recovering draft publication mirroring', async () => {
-    const seeded = await seedPendingPublicationIntent('pages.draft.publish.confluence');
+  it.each([false, true])('retains derived work when recovering draft publication mirroring (diverged: %s)', async (diverged) => {
+    const seeded = await seedPendingPublicationIntent('pages.draft.publish.confluence', diverged);
     mockRequest.mockResolvedValueOnce(jsonResponse({
       id: seeded.confluenceId,
       title: seeded.remote.title,
@@ -812,16 +926,20 @@ describeDb('ordinary page-write reconciliation', () => {
     })).resolves.toEqual({ intentId: seeded.intentId, status: 'reconciled_applied' });
 
     const page = await query<{
+      version: number;
+      remote_version: number;
       summary_status: string;
       summary_retry_count: number;
       quality_status: string;
       quality_retry_count: number;
     }>(
-      `SELECT summary_status, summary_retry_count, quality_status, quality_retry_count
+      `SELECT version, remote_version, summary_status, summary_retry_count, quality_status, quality_retry_count
          FROM pages WHERE id = $1`,
       [seeded.pageId],
     );
     expect(page.rows[0]).toEqual({
+      version: diverged ? 7 : 2,
+      remote_version: seeded.remote.version,
       summary_status: 'summarized',
       summary_retry_count: 4,
       quality_status: 'analyzed',
@@ -939,12 +1057,8 @@ describeDb('ordinary page-write reconciliation', () => {
     });
 
     afterEach(async () => {
-      // A writable room's durable admission outlives a committed delete (its
-      // final flush finds no page). Release it while its row still exists so
-      // the quiescence case below can drain this process.
       for (const room of seededRooms.splice(0)) {
         await room.runtime.tombstone(room.pageId, 1001, 'test_cleanup');
-        if (room.admission) await releasePageRuntime(room.admission).catch(() => undefined);
       }
     });
 
@@ -1004,6 +1118,13 @@ describeDb('ordinary page-write reconciliation', () => {
         // Read straight after the response: the room was closed before it.
         expect(runtime.getRoom(seeded.pageId)).toBeUndefined();
         expect(await redis.sMembers(`collab:active:${seeded.pageId}`)).toEqual([]);
+        // The page row is gone, and so is the room's durable admission (#1922).
+        expect((await query<{ released: boolean; kind: string | null }>(
+          `SELECT released_at IS NOT NULL AS released, release_kind AS kind
+             FROM page_runtime_admissions WHERE page_id = $1`,
+          [seeded.pageId],
+        )).rows).toEqual([{ released: true, kind: 'clean_disconnect' }]);
+        await expect(assertNoLiveCollabRoom(seeded.pageId)).resolves.toBeUndefined();
       },
       15_000,
     );

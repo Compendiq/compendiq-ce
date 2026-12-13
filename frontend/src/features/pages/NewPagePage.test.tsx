@@ -892,7 +892,27 @@ describe('NewPagePage', () => {
     expect(screen.getByTestId('skill-postmortem')).toBeInTheDocument();
   });
 
-  it('generates a draft using AI assistant create modal', async () => {
+  it('generates a draft using AI assistant create modal via authenticated SSE', async () => {
+    useAuthStore.setState({ accessToken: 'test-jwt-token' });
+    const encoder = new TextEncoder();
+    const sseBody = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"content":"# Distributed Cache Service\\n\\n## Overview\\n\\nReal AI draft."}\n\n'
+            + 'data: {"done":true}\n\n',
+          ),
+        );
+        controller.close();
+      },
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(sseBody, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }),
+    );
+
     render(<NewPagePage />, { wrapper: createWrapper() });
     fireEvent.click(screen.getByTestId('starter-ai-btn'));
     expect(await screen.findByTestId('ai-draft-modal')).toBeInTheDocument();
@@ -905,6 +925,43 @@ describe('NewPagePage', () => {
       expect(screen.queryByTestId('ai-draft-modal')).not.toBeInTheDocument();
       expect(mockSetContent).toHaveBeenCalled();
     });
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/llm/generate',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer test-jwt-token',
+        }),
+      }),
+    );
+    fetchSpy.mockRestore();
+  });
+
+  it('shows an inline error and keeps the modal open when AI draft generation fails', async () => {
+    useAuthStore.setState({ accessToken: 'test-jwt-token' });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ message: 'LLM provider unavailable' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    render(<NewPagePage />, { wrapper: createWrapper() });
+    fireEvent.click(screen.getByTestId('starter-ai-btn'));
+    expect(await screen.findByTestId('ai-draft-modal')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('ai-prompt-input'), { target: { value: 'My custom prompt' } });
+    fireEvent.click(screen.getByTestId('ai-generate-submit-btn'));
+
+    const alert = await screen.findByTestId('ai-draft-error');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveTextContent('LLM provider unavailable');
+    expect(screen.getByTestId('ai-draft-modal')).toBeInTheDocument();
+    expect(screen.getByTestId('ai-prompt-input')).toHaveValue('My custom prompt');
+    expect(mockSetContent).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
   });
 
 
@@ -1385,16 +1442,25 @@ describe('NewPagePage', () => {
       expect(readDraft(META_KEY)).toBeNull();
     });
 
-    it('a successful create removes both keys and no pending write brings them back', async () => {
+    it.each([
+      { link: { localPageId: 42 }, target: '/pages/42' },
+      { link: {}, target: '/' },
+      { link: { localPageId: 0 }, target: '/' },
+      { link: { localPageId: 2147483648 }, target: '/' },
+      { link: { localPageId: 'not-a-key' }, target: '/' },
+    ])('opens $target on Confluence success with $link and clears both drafts without resubmitting', async ({ link, target }) => {
       writeDraftAs(ACCOUNT_A, BODY_KEY, '<p></p>');
       writeDraftAs(ACCOUNT_A, META_KEY, JSON.stringify({ title: '', spaceKey: 'OPS', parentId: null }));
-      mockCreateMutateAsync.mockResolvedValueOnce({ id: 'created-2', title: 'Created page', version: 1 });
+      mockCreateMutateAsync.mockResolvedValueOnce({ source: 'confluence', id: '91892189', title: 'Created page', version: 1, ...link });
       render(<NewPagePage />, { wrapper: createWrapper() });
       await settledOnPreselection();
 
       fireEvent.change(screen.getByTestId('title-input'), { target: { value: 'Created page' } });
       fireEvent.click(screen.getByTestId('create-page-button'));
-      await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith('/pages/created-2'));
+      await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith(target));
+      expect(mockCreateMutateAsync).toHaveBeenCalledTimes(1);
+      expect(mockToastSuccess).toHaveBeenCalledWith('Page created');
+      expect(mockToastError).not.toHaveBeenCalled();
       expect(readDraft(BODY_KEY)).toBeNull();
       expect(readDraft(META_KEY)).toBeNull();
       await advancePastAutosave();
@@ -1407,7 +1473,7 @@ describe('NewPagePage', () => {
       writeDraftAs(ACCOUNT_A, META_KEY, AC1_META);
       mockCreateMutateAsync
         .mockRejectedValueOnce(new Error('Access denied to this space'))
-        .mockResolvedValueOnce({ id: 'created-3', title: 'NEW DRAFT TITLE', version: 1 });
+        .mockResolvedValueOnce({ source: 'standalone', id: 73, title: 'NEW DRAFT TITLE', version: 1 });
       render(<NewPagePage />, { wrapper: createWrapper() });
       await confirmRestore();
 
@@ -1418,7 +1484,7 @@ describe('NewPagePage', () => {
       expect(mockNavigate).not.toHaveBeenCalled();
 
       fireEvent.click(screen.getByTestId('create-page-button'));
-      await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith('/pages/created-3'));
+      await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith('/pages/73'));
       expect(readDraft(BODY_KEY)).toBeNull();
       expect(readDraft(META_KEY)).toBeNull();
     });

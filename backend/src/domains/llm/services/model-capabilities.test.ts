@@ -77,21 +77,21 @@ describe.skipIf(!dbAvailable)('model capabilities', () => {
     expect(mockProbeVision).toHaveBeenCalledTimes(0);
   });
 
-  it('caches a false verdict rather than re-probing it', async () => {
+  it.each([true, false])('reuses a 29-day-old %s verdict and refreshes it after 30 days', async (vision) => {
     const id = await seedProvider();
-    // Pre-seed a fresh row with vision=false
     await query(
       `INSERT INTO llm_model_capabilities (provider_id, model, vision, probed_at)
-       VALUES ($1,'llama3.1',false, NOW())`,
-      [id],
+       VALUES ($1,'m',$2, NOW() - INTERVAL '29 days')`, [id, vision],
     );
-    mockProbeVision.mockResolvedValue({ vision: true }); // Try to return different value
+    mockProbeVision.mockResolvedValue({ vision: !vision });
+    expect(await getVisionCapability(id, 'm')).toBe(vision);
+    await __flushRefreshesForTests();
+    expect(mockProbeVision).not.toHaveBeenCalled();
 
-    // Should return cached false, not call probeVision
-    expect(await getVisionCapability(id, 'llama3.1')).toBe(false);
-    mockProbeVision.mockResolvedValue({ vision: true });
-    expect(await getVisionCapability(id, 'llama3.1')).toBe(false);
-    expect(mockProbeVision).toHaveBeenCalledTimes(0);
+    await query(`UPDATE llm_model_capabilities SET probed_at = NOW() - INTERVAL '30 days 1 minute' WHERE provider_id = $1`, [id]);
+    expect(await getVisionCapability(id, 'm')).toBe(vision);
+    await __flushRefreshesForTests();
+    expect(await getVisionCapability(id, 'm')).toBe(!vision);
   });
 
   it('schedules (but does not await) a background refresh when verdict is NULL', async () => {
@@ -149,23 +149,25 @@ describe.skipIf(!dbAvailable)('model capabilities', () => {
     expect(await getVisionCapability(id, 'm')).toBe(false);
   });
 
-  it('applies a cooldown to prevent repeatedly scheduling refreshes for NULL verdicts', async () => {
+  it('retries an inconclusive verdict on read only after the five-minute cooldown', async () => {
     const id = await seedProvider();
-    // Insert a NULL row with a recent timestamp (within cooldown)
     await query(
       `INSERT INTO llm_model_capabilities (provider_id, model, vision, probed_at)
-       VALUES ($1,'m',NULL, NOW())`,
+       VALUES ($1,'m',NULL, NOW() - INTERVAL '4 minutes')`,
       [id],
     );
-    mockProbeVision.mockResolvedValue({ vision: null, error: 'still unknown' });
+    mockProbeVision.mockResolvedValue({ vision: true });
 
     // First call should not schedule a refresh because we're inside the cooldown window
     expect(await getVisionCapability(id, 'm')).toBeNull();
-    expect(mockProbeVision).toHaveBeenCalledTimes(0);
+    await __flushRefreshesForTests();
+    expect(mockProbeVision).not.toHaveBeenCalled();
 
-    // Verify that a second call also respects the cooldown
+    await query(`UPDATE llm_model_capabilities SET probed_at = NOW() - INTERVAL '5 minutes 1 second' WHERE provider_id = $1`, [id]);
     expect(await getVisionCapability(id, 'm')).toBeNull();
-    expect(mockProbeVision).toHaveBeenCalledTimes(0);
+    await __flushRefreshesForTests();
+    expect(mockProbeVision).toHaveBeenCalledTimes(1);
+    expect(await getVisionCapability(id, 'm')).toBe(true);
   });
 
   it('keeps verdicts independent per model on one provider', async () => {

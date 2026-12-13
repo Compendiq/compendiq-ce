@@ -54,6 +54,9 @@ describe('bulk Confluence refresh policy publication', () => {
     const response = await refresh();
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ succeeded: 0, failed: 1 });
+    expect(response.json().errors).toEqual([
+      expect.stringMatching(/^Page remote-policy: Publication deferred by AI policy enforcement \(/),
+    ]);
     expect(calls).toBe(1);
     expect((await query('SELECT title, ai_policy FROM pages WHERE id = $1', [pageId])).rows[0])
       .toEqual({ title: 'Original', ai_policy: 'all' });

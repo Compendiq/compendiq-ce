@@ -2,14 +2,27 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable } from '../../../../test-db-helper.js';
-import { query } from '../../postgres.js';
+import type { PoolClient } from 'pg';
+import {
+  setupTestDb, truncateAllTables, teardownTestDb, isDbAvailable, laterFunctionRedefinitions, holdLease,
+} from '../../../../test-db-helper.js';
+import { getPool, query } from '../../postgres.js';
 
 const dbAvailable = await isDbAvailable();
-const sql = fs.readFileSync(
-  path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '136_article_ai_policy_labels.sql'),
-  'utf8',
-);
+const migrationsDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const MIGRATION = '136_article_ai_policy_labels.sql';
+const sql = fs.readFileSync(path.join(migrationsDir, MIGRATION), 'utf8');
+
+/** Definitions of every function 136 defines, as installed now (on `client`, if given). */
+async function functionDefinitions(client?: PoolClient): Promise<string[]> {
+  const names = [...sql.matchAll(/FUNCTION\s+([a-z_][a-z0-9_]*)\s*\(/gi)].map((m) => m[1]!.toLowerCase());
+  const text = `SELECT pg_get_functiondef(p.oid) AS def FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = ANY($1::text[]) ORDER BY p.proname, def`;
+  const { rows } = client
+    ? await client.query<{ def: string }>(text, [names])
+    : await query<{ def: string }>(text, [names]);
+  return rows.map((r) => r.def);
+}
 
 async function insertPage(title: string, labels: string[], aiPolicy = 'all'): Promise<number> {
   const r = await query<{ id: number }>(
@@ -24,7 +37,54 @@ async function insertPage(title: string, labels: string[], aiPolicy = 'all'): Pr
 
 describe.skipIf(!dbAvailable)('Migration 136 — frozen AI policy label table (#280)', () => {
   beforeAll(async () => { await setupTestDb(); });
-  afterAll(async () => { await teardownTestDb(); });
+  afterAll(async () => {
+    try {
+      // #2053: the cases replay 136, which reinstalls 136's body of every
+      // function a later migration rewrote (138's `ai_policy_apply_label`).
+      // Hand the database on with the migrated definitions.
+      const rewriters = laterFunctionRedefinitions(MIGRATION);
+      for (const file of rewriters) {
+        await query(fs.readFileSync(path.join(migrationsDir, file), 'utf8'));
+      }
+      // The migrated definitions, whatever state this file received: 136 and
+      // its rewriters applied in order inside a transaction that is rolled back.
+      const client = await getPool().connect();
+      // A lost connection rejects the pending statement AND emits 'error' on
+      // the client; the lease handles the event for as long as it is held.
+      const lease = holdLease(client);
+      let migrated: string[] = [];
+      let failed: unknown;
+      try {
+        await client.query('BEGIN');
+        for (const file of [MIGRATION, ...rewriters]) {
+          await client.query(fs.readFileSync(path.join(migrationsDir, file), 'utf8'));
+        }
+        migrated = await functionDefinitions(client);
+      } catch (err) {
+        failed = err;
+      }
+      let rollbackFailed: unknown;
+      try {
+        await client.query('ROLLBACK');
+      } catch (err) {
+        rollbackFailed = err;
+      } finally {
+        // Always released, exactly once, so teardownTestDb()'s pool.end()
+        // never waits on it; a client whose ROLLBACK failed, or that saw a
+        // transport error, is retired, never reused.
+        lease.release(rollbackFailed !== undefined);
+      }
+      if (failed !== undefined && rollbackFailed !== undefined) {
+        throw new AggregateError([failed, rollbackFailed],
+          'computing the migrated definitions failed, and so did its ROLLBACK');
+      }
+      if (failed !== undefined) throw failed;
+      if (rollbackFailed !== undefined) throw rollbackFailed;
+      expect(await functionDefinitions()).toEqual(migrated);
+    } finally {
+      await teardownTestDb();
+    }
+  });
   beforeEach(async () => { await truncateAllTables(); });
 
   it('is idempotent', async () => {

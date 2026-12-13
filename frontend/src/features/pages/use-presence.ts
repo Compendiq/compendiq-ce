@@ -2,7 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { PageLifecycleEventSchema, type PageLifecycleEvent } from '@compendiq/contracts';
 import { useAuthStore } from '../../stores/auth-store';
-import { refreshAccessTokenOnce, RefreshUnavailableError } from '../../shared/lib/api';
+import {
+  assertRefreshGeneration,
+  captureRefreshGeneration,
+  refreshAccessTokenOnce,
+  RefreshUnavailableError,
+} from '../../shared/lib/api';
 
 export interface PresenceViewer {
   userId: string;
@@ -76,6 +81,10 @@ export function usePresence(pageId: string | null | undefined): {
     let backoffMs = 1000;
     let cancelled = false;
     let pausedToken: string | null | undefined;
+    // One generation for the whole subscription (#2179), checked before every
+    // connection, before a 401 admits a refresh and before acting on its
+    // result: stale work parks like an indeterminate refresh and sends nothing.
+    const generation = captureRefreshGeneration();
 
     const resumeWithNewToken = () => {
       const state = useAuthStore.getState();
@@ -96,6 +105,7 @@ export function usePresence(pageId: string | null | undefined): {
       if (cancelled) return;
       const { accessToken } = useAuthStore.getState();
       try {
+        assertRefreshGeneration(generation);
         // Re-read the token on each connection, including after recovery.
         const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}/presence`, {
           method: 'GET',
@@ -119,7 +129,9 @@ export function usePresence(pageId: string | null | undefined): {
         if (res.status === 401) {
           // Only a successful refresh or retry-safe busy failure may reconnect.
           // An indeterminate rotation parks until a replacement token arrives.
+          assertRefreshGeneration(generation);
           const newToken = await refreshAccessTokenOnce();
+          assertRefreshGeneration(generation);
           if (!newToken) {
             cancelled = true;
             if (heartbeatTimer) {

@@ -145,7 +145,7 @@ describe.skipIf(!canRun)('Confluence sync does not own standalone historical ide
     const before = await localState();
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await __internal.detectDeletedPages(client, spaceKey, counts);
+    await __internal.detectDeletedPages(client, syncActorId, spaceKey, counts);
 
     expect(await localState()).toEqual(before);
     expect(counts.pagesDeleted).toBe(0);

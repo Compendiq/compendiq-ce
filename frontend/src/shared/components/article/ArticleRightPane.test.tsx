@@ -22,6 +22,8 @@ const mockRequalityPage = vi.fn();
 let resyncIsPending = false;
 let reembedIsPending = false;
 let requalityIsPending = false;
+// What the stubbed `usecase-default?usecase=auto_tag` answers (#2133).
+let autoTagAnswer: 'assigned' | 'unassigned' | 'not-found' | 'unavailable' = 'assigned';
 
 vi.mock('react-router-dom', async () => {
   const actual = await vi.importActual('react-router-dom');
@@ -119,7 +121,20 @@ vi.mock('../../hooks/use-settings', () => ({
 // `accessChange.from`.
 vi.mock('../../lib/api', () => ({
   apiFetch: vi.fn(async (url: string) => {
-    if (url.includes('usecase-default')) return { provider: 'p1', model: 'bge-x' };
+    if (url.includes('usecase-default')) {
+      if (autoTagAnswer === 'not-found') throw Object.assign(new Error('Not found'), { statusCode: 404 });
+      if (autoTagAnswer === 'unavailable') throw Object.assign(new Error('Unavailable'), { statusCode: 503 });
+      if (autoTagAnswer === 'unassigned') {
+        return { usecase: 'auto_tag', providerId: null, providerName: null, model: null, vision: null };
+      }
+      return {
+        usecase: 'auto_tag',
+        providerId: '11111111-1111-4111-8111-111111111111',
+        providerName: 'Local',
+        model: 'bge-x',
+        vision: null,
+      };
+    }
     if (url.includes('/relocate/preview')) {
       return {
         pageId: 1,
@@ -272,12 +287,32 @@ describe('ArticleRightPane', () => {
     expect(screen.getByRole('tab', { name: 'Details' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('heading', { name: 'Source' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Document health' })).toBeInTheDocument();
-    expect(screen.getByTestId('details-notes-section')).toBeInTheDocument();
     expect(screen.getByTestId('document-lifecycle')).not.toHaveAttribute('open');
+    // Notes is its own tab now, so the Details column carries no notes region.
+    expect(screen.queryByTestId('details-notes-section')).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /Notes/ })).toBeInTheDocument();
     // Read-mode page actions, danger zone, and duplicate labels moved to the read toolbar.
     expect(screen.queryByTestId('article-actions')).not.toBeInTheDocument();
     expect(screen.queryByTestId('danger-zone')).not.toBeInTheDocument();
     expect(screen.queryByTestId('document-labels')).not.toBeInTheDocument();
+  });
+
+  it('orders Details as Source, AI policy, Document lifecycle, Document health', () => {
+    render(<ArticleRightPane />, { wrapper: createWrapper() });
+
+    const policy = document.querySelector('details[aria-label="Article AI policy"]');
+    expect(policy, 'AI policy section must be mounted in Details').not.toBeNull();
+    const order = [
+      screen.getByTestId('details-source'),
+      policy!,
+      screen.getByTestId('document-lifecycle'),
+      screen.getByTestId('document-health'),
+    ];
+    for (let i = 1; i < order.length; i += 1) {
+      expect(
+        order[i - 1]!.compareDocumentPosition(order[i]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
   });
 
   it('opens on the outline when the page has document structure', () => {
@@ -362,6 +397,21 @@ describe('ArticleRightPane', () => {
     expect(screen.getByTestId('article-right-pane')).toBeInTheDocument();
   });
 
+  it('keeps the inspector toggle in the top 48px band when collapsed', () => {
+    useUiStore.setState({ articleSidebarCollapsed: true });
+
+    render(<ArticleRightPane />, { wrapper: createWrapper() });
+
+    const expand = screen.getByLabelText('Expand inspector');
+    const band = expand.parentElement!;
+    // Same 48px row, same 8px inset and same 28px control as the expanded tab
+    // row, at the rail's first slot — closing must not move the toggle.
+    expect(band.className).toContain('h-12');
+    expect(band.className).toContain('px-2');
+    expect(band.className).toContain('panel-toolbar');
+    expect(screen.getByTestId('article-right-pane-rail').firstElementChild).toBe(band);
+  });
+
   it('starts collapsed below xl even when the wide-layout preference is expanded', () => {
     window.innerWidth = 1024;
     useUiStore.setState({
@@ -417,6 +467,39 @@ describe('ArticleRightPane', () => {
     expect(autoTagger).toHaveAttribute('data-page-id', 'page-1');
   });
 
+  describe('AI-Tagging availability from usecase-default (#2133)', () => {
+    afterEach(() => {
+      autoTagAnswer = 'assigned';
+    });
+
+    it('asks with unassigned=empty and keeps AI-Tagging for an assigned use case', async () => {
+      useArticleViewStore.setState({ editing: true });
+      vi.mocked(apiFetch).mockClear();
+
+      render(<ArticleRightPane />, { wrapper: createWrapper() });
+
+      await waitFor(() =>
+        expect(apiFetch).toHaveBeenCalledWith('/llm/usecase-default?usecase=auto_tag&unassigned=empty'),
+      );
+      // Let the answer settle: the tagger stays.
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.getByTestId('auto-tagger')).toBeInTheDocument();
+    });
+
+    it.each([
+      ['a null tuple (200, nothing assigned)', 'unassigned'],
+      ['a 404 (older backend)', 'not-found'],
+      ['a 503 (resolver failure)', 'unavailable'],
+    ] as const)('hides AI-Tagging for %s', async (_name, answer) => {
+      autoTagAnswer = answer;
+      useArticleViewStore.setState({ editing: true });
+
+      render(<ArticleRightPane />, { wrapper: createWrapper() });
+
+      await waitFor(() => expect(screen.queryByTestId('auto-tagger')).not.toBeInTheDocument());
+    });
+  });
+
   it('hides the Version history trigger while editing (#709)', () => {
     useArticleViewStore.setState({ editing: true });
 
@@ -432,7 +515,7 @@ describe('ArticleRightPane', () => {
 
     expect(screen.getByRole('heading', { name: 'Source' })).toBeInTheDocument();
     expect(screen.getByText('Confluence · ENG')).toBeInTheDocument();
-    expect(screen.getByText('v7')).toBeInTheDocument();
+    expect(screen.queryByText('v7')).not.toBeInTheDocument();
     expect(screen.getByText('Document health')).toBeInTheDocument();
     expect(screen.getByTestId('embedding-status-badge')).toBeInTheDocument();
     expect(screen.getByTestId('quality-score-badge')).toBeInTheDocument();
@@ -448,12 +531,12 @@ describe('ArticleRightPane', () => {
     expect(screen.getByLabelText('Version history')).toBeInTheDocument();
   });
 
-  it('wires onRetry on EmbeddingStatusBadge to trigger reembed', () => {
+  it('does not render a duplicate retry button inside EmbeddingStatusBadge', () => {
+    currentMockPage = { ...mockPage, embeddingStatus: 'failed' };
     render(<ArticleRightPane />, { wrapper: createWrapper() });
 
-    const retryBtn = screen.getByTestId('mock-embedding-retry-btn');
-    expect(retryBtn).toBeInTheDocument();
-    fireEvent.click(retryBtn);
+    expect(screen.queryByTestId('mock-embedding-retry-btn')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('health-remedy-retry-index'));
 
     expect(mockReembedPage).toHaveBeenCalledTimes(1);
     expect(mockReembedPage.mock.calls[0]![0]).toBe('page-1');
@@ -605,14 +688,16 @@ describe('ArticleRightPane', () => {
   });
 
   describe('document health remedies', () => {
-    it('names quality with its band in the healthy sentence and offers no remedy', () => {
+    it('renders structured health rows without a redundant summary callout when healthy', () => {
       render(<ArticleRightPane />, { wrapper: createWrapper() });
 
-      expect(screen.getByTestId('document-health-summary')).toHaveTextContent('Indexed for AI search · Quality 85 Good');
-      const actions = screen.getByTestId('document-health-actions');
-      expect(actions.querySelector('[data-testid^="health-"]')).toBeNull();
-      expect(screen.getByTestId('article-reembed-btn')).toBeInTheDocument();
-      expect(screen.getByTestId('article-requality-btn')).toBeInTheDocument();
+      expect(screen.queryByTestId('document-health-callout')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('document-health-summary')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('document-health-actions')).not.toBeInTheDocument();
+      expect(screen.getByTestId('health-row-quality')).toContainElement(screen.getByTestId('article-requality-btn'));
+      expect(screen.getByTestId('health-row-indexing')).toContainElement(screen.getByTestId('article-reembed-btn'));
+      expect(screen.getByTestId('health-row-verification')).toContainElement(screen.getByTestId('verify-btn'));
+      expect(screen.getByTestId('health-row-freshness')).toBeInTheDocument();
     });
 
     it('offers Index now first for an unindexed page and drops the duplicate re-index', () => {
@@ -715,12 +800,14 @@ describe('ArticleRightPane', () => {
     });
   });
 
-  it('names the Details tabpanel exactly “Details” even with open notes counted on the tab', async () => {
+  it('counts open notes on the Notes tab and names its panel exactly “Notes”', async () => {
     mockNotes = [{ id: 'n1', parentId: null, resolved: false }];
     render(<ArticleRightPane />, { wrapper: createWrapper() });
 
-    await waitFor(() => expect(screen.getByTestId('page-context-tab-details')).toHaveTextContent('1'));
-    expect(screen.getByRole('tabpanel', { name: 'Details' })).toHaveAttribute('id', 'page-context-panel-details');
+    await waitFor(() => expect(screen.getByTestId('page-context-tab-notes')).toHaveTextContent('1'));
+    expect(screen.getByTestId('page-context-tab-details')).not.toHaveTextContent('1');
+    fireEvent.click(screen.getByTestId('page-context-tab-notes'));
+    expect(screen.getByRole('tabpanel', { name: 'Notes' })).toHaveAttribute('id', 'page-context-panel-notes');
   });
 
   it('mounts the verification status region before anything is recorded', () => {
@@ -813,13 +900,12 @@ describe('ArticleRightPane', () => {
       expect(screen.getByTestId('article-details-rail-btn').className).not.toMatch(/text-action/);
     });
 
-    it('holds the collapsed rail on the expanded toolbar row’s 48px, unlined', () => {
+    it('holds the collapsed rail on the expanded toolbar row’s 48px with the shared bottom hairline', () => {
       renderRail();
       const chrome = screen.getByTestId('article-right-pane-rail').querySelector('.h-12');
       expect(chrome).toHaveClass('h-12');
-      // ADR-010 v1.1 took the 48px rule off every pane; the height is the
-      // alignment now, so a border-b here would be one line starting mid-width.
-      expect(chrome?.className).not.toMatch(/\bborder-b\b/);
+      expect(chrome?.className).toMatch(/\bborder-b\b/);
+      expect(chrome?.className).toMatch(/\bborder-border\b/);
     });
 
     it('keeps Assistant above Outline and parks pin and maintenance behind More', () => {
@@ -847,6 +933,29 @@ describe('ArticleRightPane', () => {
       expect(screen.getByTestId('article-history-rail-btn')).toBeInTheDocument();
       expect(screen.getByLabelText('Export PDF')).toBeInTheDocument();
       expect(screen.getByText('Maintenance & AI')).toBeInTheDocument();
+    });
+
+    it.each([
+      ['Установка', 'установка.pdf', 'установка.pdf'],
+      ['A guide!', null, 'a-guide.pdf'],
+      ['手順書', null, '.pdf'], // The legacy title fallback is nullish, not truthy.
+    ])('downloads %s from the rail', async (title, filename, expected) => {
+      currentMockPage = { ...mockPage, title: title! };
+      const blob = new Blob(['%PDF']);
+      mockExportPdfAsync.mockResolvedValue({ blob, filename });
+      const createUrl = vi.fn(() => 'blob:test');
+      vi.stubGlobal('URL', class extends URL {
+        static createObjectURL = createUrl;
+        static revokeObjectURL = vi.fn();
+      });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+      renderRail();
+      fireEvent.click(screen.getByTestId('article-actions-rail'));
+      fireEvent.click(screen.getByRole('button', { name: 'Export PDF' }));
+      await waitFor(() => expect(click).toHaveBeenCalledOnce());
+      expect(click.mock.contexts[0]).toHaveProperty('download', expected);
+      expect(createUrl).toHaveBeenCalledWith(blob);
     });
 
     it('names Re-embed without RAG jargon', async () => {
@@ -1306,11 +1415,15 @@ describe('ArticleRightPane', () => {
     });
   });
 
-  it('renders version and space key in the footer', () => {
+  it('renders the source space key without version or type rows', () => {
     render(<ArticleRightPane />, { wrapper: createWrapper() });
 
-    expect(screen.getByText(/v7/)).toBeInTheDocument();
-    expect(screen.getByText(/ENG/)).toBeInTheDocument();
+    expect(screen.getByText('Confluence · ENG')).toBeInTheDocument();
+    // Version and Type left the Source section (owner, 2026-11-19): version
+    // history is the toolbar's job and page type added no decision.
+    expect(screen.queryByText('v7')).not.toBeInTheDocument();
+    expect(screen.queryByText('Version')).not.toBeInTheDocument();
+    expect(screen.queryByText('Type')).not.toBeInTheDocument();
   });
 
   it('places a visible resize grip on the pane edge matching the tree resize affordance', () => {
@@ -1397,7 +1510,7 @@ describe('ArticleRightPane', () => {
       expect(screen.getByTestId('verification-chip')).toHaveTextContent('Not verified');
       const verifyBtn = screen.getByTestId('verify-btn');
       expect(verifyBtn).toHaveAttribute('aria-busy', 'false');
-      expect(verifyBtn).toHaveTextContent('Record verification');
+      expect(verifyBtn).toHaveTextContent('Verify');
 
       fireEvent.click(verifyBtn);
 
@@ -1422,6 +1535,7 @@ describe('ArticleRightPane', () => {
         day: 'numeric',
       });
       expect(screen.getByTestId('verification-chip')).toHaveTextContent(`Verified ${expected}`);
+      expect(screen.getByTestId('verify-btn')).toHaveTextContent('Re-verify');
     });
   });
 
@@ -1435,16 +1549,19 @@ describe('ArticleRightPane', () => {
       const assistantTab = screen.getByTestId('page-context-tab-assistant');
       const outlineTab = screen.getByTestId('page-context-tab-outline');
       const detailsTab = screen.getByTestId('page-context-tab-details');
+      const notesTab = screen.getByTestId('page-context-tab-notes');
 
       expect(outlineTab).toHaveAttribute('tabIndex', '0');
       expect(assistantTab).toHaveAttribute('tabIndex', '-1');
       expect(detailsTab).toHaveAttribute('tabIndex', '-1');
+      expect(notesTab).toHaveAttribute('tabIndex', '-1');
 
       fireEvent.click(assistantTab);
 
       expect(assistantTab).toHaveAttribute('tabIndex', '0');
       expect(outlineTab).toHaveAttribute('tabIndex', '-1');
       expect(detailsTab).toHaveAttribute('tabIndex', '-1');
+      expect(notesTab).toHaveAttribute('tabIndex', '-1');
     });
 
     it('retains the mounted assistant panel with hidden class when switching tabs to preserve staged state', () => {
@@ -1503,7 +1620,7 @@ describe('ArticleRightPane', () => {
       expect(screen.getByText('No outline yet')).toBeInTheDocument();
     });
 
-    it('reports open notes and opens them with Alt+N', async () => {
+    it('reports open notes on the Notes tab and opens it with Alt+N', async () => {
       useArticleViewStore.setState({
         headings: [{ id: 'h1', text: 'Section 1', level: 1 }],
       });
@@ -1513,29 +1630,45 @@ describe('ArticleRightPane', () => {
       ];
       render(<ArticleRightPane />, { wrapper: createWrapper() });
 
-      // Top tablist has 3 tabs, not 4
-      expect(screen.queryByTestId('page-context-tab-notes')).toBeNull();
+      // Four tabs now: Assistant, Outline, Details, Notes.
+      const notesTab = screen.getByTestId('page-context-tab-notes');
       const detailsTab = screen.getByTestId('page-context-tab-details');
       expect(detailsTab).toBeInTheDocument();
-      // Details tab shows open notes count
-      await waitFor(() => expect(detailsTab).toHaveTextContent('2'));
+      // The open-notes count rides on the Notes tab.
+      await waitFor(() => expect(notesTab).toHaveTextContent('2'));
 
-      // Switch to details tab
-      fireEvent.click(detailsTab);
-      expect(detailsTab).toHaveAttribute('aria-selected', 'true');
-
-      const notesSection = screen.getByTestId('details-notes-section');
-      expect(notesSection).toBeInTheDocument();
-      expect(notesSection).toHaveTextContent('Notes');
-      expect(notesSection).toHaveTextContent('2 open');
+      fireEvent.click(notesTab);
+      expect(notesTab).toHaveAttribute('aria-selected', 'true');
+      expect(detailsTab).toHaveAttribute('aria-selected', 'false');
       expect(screen.getByTestId('notes-inspector-panel')).toBeInTheDocument();
 
-
-      // Alt+N hotkey switches to Details tab
+      // Alt+N reaches the same tab from Outline.
       fireEvent.click(screen.getByTestId('page-context-tab-outline'));
-      expect(detailsTab).toHaveAttribute('aria-selected', 'false');
+      expect(notesTab).toHaveAttribute('aria-selected', 'false');
       fireEvent.keyDown(window, { key: 'n', altKey: true });
-      expect(detailsTab).toHaveAttribute('aria-selected', 'true');
+      expect(notesTab).toHaveAttribute('aria-selected', 'true');
+    });
+
+    it('highlights the collapsed rail Notes button only when the Notes view is active', () => {
+      useArticleViewStore.setState({
+        headings: [{ id: 'h1', text: 'Section 1', level: 1 }],
+      });
+      useUiStore.setState({ articleSidebarCollapsed: false });
+      render(<ArticleRightPane />, { wrapper: createWrapper() });
+
+      // Switch to Details, then collapse to rail: Notes button must NOT be active.
+      fireEvent.click(screen.getByTestId('page-context-tab-details'));
+      act(() => {
+        useUiStore.setState({ articleSidebarCollapsed: true });
+      });
+      expect(screen.getByTestId('article-notes-rail-btn')).not.toHaveClass('nm-pill-active');
+
+      // Click Notes on the collapsed rail (expands to Notes), then collapse again: Notes button IS active.
+      fireEvent.click(screen.getByTestId('article-notes-rail-btn'));
+      act(() => {
+        useUiStore.setState({ articleSidebarCollapsed: true });
+      });
+      expect(screen.getByTestId('article-notes-rail-btn')).toHaveClass('nm-pill-active');
     });
   });
 });

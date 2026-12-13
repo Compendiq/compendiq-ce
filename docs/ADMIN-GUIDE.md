@@ -8,9 +8,25 @@ This guide covers installation, configuration, maintenance, and troubleshooting 
 |-----------|---------|-------------|
 | **Docker** | 24.0+ | Latest stable |
 | **Docker Compose** | v2.20+ | Latest stable |
-| **RAM** | 4 GB | 8 GB+ |
+| **RAM** (host) | 6 GB | 8 GB+ |
+| **Backend container memory** (`BACKEND_MEM_LIMIT`) | 1024m | 2048m (default) |
 | **Disk** | 10 GB | 20 GB+ (depends on attachment cache size) |
 | **CPU** | 2 cores | 4 cores |
+
+The backend container is capped at 2048m by default. 1024m is the lowest
+supported value: the backend idles at about 330 MiB and background jobs such
+as the `body_text` repair can add several hundred MiB for a short time. The
+default caps of all services add up to about 4 GiB; the 6 GB host minimum
+leaves room for the operating system and Docker. Both figures were measured
+without users working on the system: plan for more with active users, large
+syncs or a local LLM on the same host. The backend may be started with Node's
+`--max-old-space-size` (for example through `NODE_OPTIONS`): the `body_text`
+repair job parses in a process of its own, whose memory bound does not depend
+on that setting. The job starts a pass only when the backend has 224 MiB of
+free JavaScript heap. An idle backend uses about 150 MiB of heap, so a limit
+below roughly 400 MiB leaves too little: the job then logs
+`parent_heap_limit` and repairs nothing until the backend is restarted with a
+larger limit or none.
 
 Additionally, the backend needs at least one OpenAI-compatible `/v1` endpoint —
 local **Ollama** / LM Studio / vLLM, or a hosted API such as **OpenAI** or
@@ -223,7 +239,12 @@ exchange is refused with "Reload this page to continue" until they load the
 current bundle. Reloading is enough; drafts kept per user survive. During an
 upgrade, signing in does not carry across tabs running different builds; an
 explicit sign-out (from builds 0.9.0 and later) still signs out every tab of
-the browser.
+the browser that shows the same account. A current tab showing another
+account ignores the sign-out message and the draft sign-out signal of a
+current build that name a different account; it does not ignore every effect
+of another account's sign-out: an older build's sign-out, and a change of the
+browser's saved session, can still sign it out (see the limits under Logout in
+[`docs/architecture/07-flow-auth.md`](architecture/07-flow-auth.md#logout)).
 
 **Turning off** needs no preconditions and is the emergency lever, not a
 routine state. Stored restrictions stay enforced on every AI path; only new
@@ -232,6 +253,26 @@ closed while it is off. Every transition records actor and time
 (`AI_POLICY_ENFORCEMENT_ACTIVATED` / `…_DEACTIVATED` in the audit log).
 Details, failure handling and the bulk runtime-retirement loop:
 [`docs/architecture/article-ai-policy-activation.md`](architecture/article-ai-policy-activation.md).
+
+**Writes that can remove derived AI state wait for an embedding-model
+migration step.** A write that can delete a page's vectors and other derived
+AI state (a policy change to `none`, a page save that requests `none`, label
+writes, Confluence sync and re-sync, Notion import, and the recovery of such a
+write) locks the vectors table first, before it touches anything else (#2153).
+While a shadow re-embed start, swap, abort, rollback or cleanup holds or waits
+for its exclusive lock on the vectors, such a write waits at that first step.
+The migration step's five-second timeout applies per lock acquisition
+attempt; once the step obtains the lock, the write can wait until the step's
+transaction ends. Ordinary page saves (without an AI policy, or with `all` or
+`local_only`) and policy changes to `all` or `local_only` do not take this
+lock. An index build on the vectors (`CREATE INDEX`) does not block the first
+lock of a page save that requests `none`, a label write, sync, Notion import or
+recovery; such a write waits for the build only if it then deletes vectors.
+Two cases still wait for a running build: a policy change to `none` takes a
+stronger first lock and waits for the build before it checks the page or the
+user's authority, even when it is refused afterwards; and any of these writes
+that starts after a migration step has queued behind the build waits behind
+that step.
 
 ### Client inference (on-device editor model)
 
@@ -432,6 +473,46 @@ Compendiq uses BullMQ (Redis-backed) for reliable background job processing. Six
 - `webhook_deliveries_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Webhook delivery attempts retention** under Retention windows (below), or as `webhookDeliveriesRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_WEBHOOK_DELIVERIES_DAYS` when the row is absent): the daily `maintenance` retention sweep prunes `webhook_deliveries` attempt rows older than this, in batches of 10 000, and always emits a `RETENTION_PRUNED` heartbeat (zero-row runs included). Only attempts of finished deliveries (`webhook_outbox.status` `done`/`dead`) are pruned, because the delivery worker counts a pending item's ledger rows to pick its next attempt number. `webhook_outbox` rows are never deleted by this sweep.
 - `job_history_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Job history retention** under Retention windows (below), or as `jobHistoryRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_JOB_HISTORY_DAYS` only while the row is absent): the daily `maintenance` retention sweep deletes `job_history` rows older than this, in batches of 10 000, and always emits a `RETENTION_PRUNED` heartbeat (zero-row runs included). Every `job_history` row records a finished job (`completed` or `failed`), so age alone decides; no other table is touched. If the setting cannot be read, the sweep is skipped and logged instead of running with a default. **Upgrading deletes `job_history` rows older than 90 days at the first sweep unless you set the window first (see the upgrade paragraph below).**
 - `notifications_read_retention_days` (admin setting, default 90, range [7, 3650]; edited as **Read notifications retention** under Retention windows (below), or as `notificationsReadRetentionDays` in `GET`/`PUT /api/admin/settings`; env fallback `RETENTION_NOTIFICATIONS_READ_DAYS` only while the row is absent): the same sweep deletes notifications that have been read (`is_read = TRUE`) and are older than this, in batches of 10 000, with its own `RETENTION_PRUNED` heartbeat (zero-row runs included). **Unread notifications are never deleted, whatever their age**, and `notification_preferences` is untouched. If the setting cannot be read, the sweep is skipped and logged instead of running with a default. **Upgrading deletes read notifications older than 90 days at the first sweep unless you set the window first (see the upgrade paragraph below).**
+- `page_versions_retention_days` (default 90, whole days [7, 3650], env fallback `RETENTION_PAGE_VERSIONS_DAYS`): **Page version history retention** / `pageVersionsRetentionDays` in `GET`/`PUT /api/admin/settings`. Automated purge of stored page versions older than the window. Age counts from when Compendiq stored a version, or from its Confluence edit time if that is later; downloading its content later does not restart that time. Local versions are included and cannot be recovered once removed, and a page's only stored version can expire. Reusing an identical Local snapshot does not restart its retention period. Versions a frozen baseline refers to and all versions of a page with an unfinished write are protected from both limits. Confluence history entries whose content was never downloaded are kept whatever their age, but the per-page limit still applies. That limit (`RETENTION_VERSIONS_MAX`, default 50, minimum 1) removes excess versions even when they are younger than the window. Batches remove up to 10 000 available versions per page, skipping busy pages and versions without waiting. Each run emits one `RETENTION_PRUNED` with committed totals, separate age/per-page-limit counts (the per-page limit takes precedence on overlap), busy-page count, window and limit; a later failure adds `partial: true` without losing earlier committed counts. An unreadable setting switches off age-based removal for that run, not the per-page limit. Invalid, zero or empty stored values fall back to the environment, then 90; they do not switch off age-based removal.
+
+**Upgrading to page-version age retention (#2118).** Before starting this
+release, stop **every previous-release backend process**, including its timers
+and BullMQ workers, and verify that no producer can reconnect or submit work.
+Drain any intermediary that can still submit previously accepted work too.
+Then, from a separate fresh operator connection, confirm the application's
+database role has no session left in `pg_stat_activity` other than your own:
+
+```sql
+SELECT pid, state, query
+FROM pg_stat_activity
+WHERE usename = 'your_application_role' AND pid <> pg_backend_pid();
+```
+
+Use the actual application role. If previous-release sessions cannot be told
+apart from other sessions, stop the whole application fleet and confirm the
+role has no session at all (except your operator connection if using that
+role). **Ambiguity keeps the maintenance hold.** A connected process that has
+not sent a visible statement, a blocked DELETE, and an idle session after
+rollback all keep the hold. A search for a visible previous-release
+`page_versions` DELETE is diagnostic only, never the release criterion.
+Nothing is cancelled automatically and the new backend does not wait for this
+precondition; its migration would wait behind a previous-release delete.
+Starting it earlier is unsupported: old sweeps can still prune a pending
+restore target or baseline snapshot. Already-pending restores keep the old
+behaviour: a previously pruned target can yield
+`intent_restore_target_unavailable`; draining is not a repair operation.
+Set `RETENTION_PAGE_VERSIONS_DAYS` **before the first upgraded sweep** if 90
+days is too short (a stored row wins; no migration seeds it). The first sweep
+can delete many snapshots and removed Local versions cannot be recovered.
+Confluence bodies can be fetched again only if Confluence still has them.
+Run the **same edition on every replica sharing a database**: a missing
+Enterprise package on one server does not establish the edition of the fleet.
+
+**Rolling updates — page-version history.** This release requires the offline
+producer-stop **and** database-session-end boundary above, not merely draining
+HTTP traffic or finding no running old DELETE. Do not start any upgraded
+replica until both conditions hold; stop the whole fleet if session ownership
+is ambiguous. This is a one-time operator precondition, not a startup gate.
 
 **Upgrading to the job history and read notification windows.** Migration 154
 seeds both windows at 90 days, so the first daily sweep after the upgrade
@@ -451,24 +532,49 @@ is right at start, so inserting the rows first is the only guaranteed way. The
 windows also apply to restored data: after a restore, the next sweep deletes
 restored `job_history` rows and read notifications older than the window.
 
-**Retention windows.** **Settings → Governance → Data & Compliance → Retention**
-opens with a *Retention windows* section holding the single-table windows
-the daily sweep applies: **Admin access-denied audit retention**
+**Retention windows (Enterprise screen).** **Settings → Governance → Data & Compliance → Retention**
+is part of the Enterprise Data & Compliance area and is not available to
+Community administrators. It opens with a *Retention windows* section holding
+the single-table windows: **Admin access-denied audit retention**
 (`admin_access_denied_retention_days`, `ADMIN_ACCESS_DENIED` rows of
 `audit_log`), **Webhook delivery attempts retention**
 (`webhook_deliveries_retention_days`), **Job history retention**
-(`job_history_retention_days`) and **Read notifications retention**
-(`notifications_read_retention_days`). All take whole days from 7 to 3650;
+(`job_history_retention_days`), **Read notifications retention**
+(`notifications_read_retention_days`) and **Page version history retention**
+(`page_versions_retention_days`). All take whole days from 7 to 3650;
 an out-of-range or fractional value is rejected inline and cannot be saved.
 Each window has its own **Save** (or Enter in its field), which sends only
 that one setting, so saving one never changes another window or any other admin
 setting. A failed save keeps the typed value and shows the server's reason.
 If the settings cannot be read, the section says so and offers **Retry**
 instead of showing defaults. The section sits above, and is independent of,
-the Enterprise per-table policy matrix. The Retention tab itself is shown only
-under an Enterprise licence with the `data_retention_policies` feature; other
-deployments set these windows through `PUT /api/admin/settings` (or the env
-fallbacks while the rows are absent).
+the Enterprise per-table policy matrix.
+
+**Community page-version window.** Set `RETENTION_PAGE_VERSIONS_DAYS` before
+the first run (only a valid stored row takes precedence), or use
+`PUT /api/admin/settings` with `{"pageVersionsRetentionDays": N}`. For example,
+to retain 120 days with an administrator's access token:
+
+```bash
+curl -X PUT -H "Authorization: Bearer <admin-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"pageVersionsRetentionDays": 120}' \
+  http://localhost:8081/api/admin/settings
+```
+
+This page-version window applies age-based removal only on a Community server.
+The API reports this as `pageVersionsAgeRule: "active"`; it does not report
+whether the last sweep succeeded. On the Enterprise Retention windows screen,
+the page-version window is shown but not applied: the age of page versions is
+governed by the Page Versions policy under Data Retention Policies (a licensed
+feature). This value is saved but has no effect there, and the per-page limit still
+applies. Other inactive notes explain a failed Enterprise package load that
+requires checking the backend log, or a server that has not finished starting.
+The API supplies the reason as `pageVersionsAgeRuleReason`. An older
+server without these fields is shown as not supporting age-based removal,
+not as a default 90. Saving is confirmed only when PUT echoes the submitted
+value in `applied.pageVersionsRetentionDays`; an older server's “No changes”
+is not success.
 
 ### LLM Request Queue
 
@@ -552,8 +658,8 @@ Compendiq can send email notifications for key events. Configure SMTP in **Setti
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SMTP_HOST` | _(empty)_ | SMTP server hostname |
-| `SMTP_PORT` | `587` | SMTP port (587 for STARTTLS, 465 for TLS) |
-| `SMTP_SECURE` | `false` | Use TLS/SSL |
+| `SMTP_PORT` | `587` | SMTP port (587 for STARTTLS, 465 for implicit TLS) |
+| `SMTP_SECURE` | `false` | Implicit TLS on connect (typically port 465). `false` means no implicit TLS; STARTTLS still applies when the server offers it |
 | `SMTP_USER` | _(empty)_ | SMTP username |
 | `SMTP_PASS` | _(empty)_ | SMTP password |
 | `SMTP_FROM` | `noreply@compendiq.local` | Sender address |
@@ -566,7 +672,7 @@ Compendiq can send email notifications for key events. Configure SMTP in **Setti
 
 Settings configured via the admin UI are persisted in the `admin_settings` database table and take precedence over environment variables. Use the **Send Test** button to verify SMTP connectivity.
 
-A save applies on every backend replica without a restart: the replica that handles it writes the rows first, then re-reads them, and signals the others through Redis (`smtp:config:changed`) to re-read them too; a replica whose Redis connection was interrupted re-reads them when it reconnects. A failed save changes nothing: neither the stored settings nor the mail transport in use. A field that has no stored row falls back to that replica's `SMTP_*` environment variable, so keep those identical on every replica. The exception is `secure`: once any `smtp_*` row exists, TLS is off unless an `smtp_secure` row says `true`, even when `SMTP_SECURE=true` (unchanged behaviour). Saving from the admin UI always writes that row.
+A save applies on every backend replica without a restart: the replica that handles it writes the rows first, then re-reads them, and signals the others through Redis (`smtp:config:changed`) to re-read them too; a replica whose Redis connection was interrupted re-reads them when it reconnects. A failed save changes nothing: neither the stored settings nor the mail transport in use. A field that has no stored row falls back to that replica's `SMTP_*` environment variable, so keep those identical on every replica. This includes `secure`: without a stored `smtp_secure` row it follows `SMTP_SECURE`, and a stored row wins in both directions. Saving from the admin UI always writes that row.
 
 Edits made while a save is in progress remain in the form and require a subsequent save; the completed request only saves the values submitted with it.
 
@@ -635,13 +741,19 @@ RAG retrieval in CE already post-filters candidate chunks by the user's readable
 **How it works**
 
 1. The Confluence sync calls `/rest/api/content/{pageId}/restriction` for each page it walks (and walks ancestors — Confluence view restrictions **are** inherited; when the audit log confirms a page's restrictions are unchanged, the fetch is skipped) and writes the effective read list into `access_control_entries` as `source='confluence'` rows with `synced_at=<run start>`.
-2. A stale-ACE sweep at the end of the sync removes the `source='confluence'` rows that were not refreshed on the pages whose restrictions this run re-read — so a restriction removed in Confluence, or a user de-listed from one, propagates on the next sync that re-reads the page. Pages a run does not re-read keep their last mirrored entries: an incremental run walks only recently edited pages (before #1771 it deleted those entries and hid unmodified restricted pages from their readers).
+2. Sync re-reads overdue restrictions on already restricted pages in spaces it walked successfully, including unchanged pages. The end-of-run sweep removes Confluence ACEs older than the page's last successful restriction read in the run's spaces.
 3. The RAG hybrid retrieval (`hybridSearch`) fetches `max(rag_fetch_width, topK, ceil(topK × 1.5))` candidates per leg (see *Retrieval fetch width* below). After the RRF merge, a second post-filter calls `userCanAccessPage(userId, pageId)` per candidate — in order-preserving batches, stopping once `topK` candidates have passed — and drops blocked pages. Rank order is preserved.
 4. `source='local'` (admin-created) ACEs are never touched by sync. Manual overrides survive.
 
 **Sync cadence and leak-window behaviour**
 
-Restriction changes in Confluence take effect when a sync next re-reads the affected page. Incremental runs (every `SYNC_INTERVAL_MIN`, default 15 min) re-read only pages edited inside their modified-pages window (the space's last sync minus a 24 h overlap); a full walk re-reads every page but only runs on a space's first sync or after it went ≥24 h without a successful sync. A restriction-only change on a page nobody edits — a new restriction, a restriction removed, or a user de-listed — is therefore applied at the next full walk or the next edit of the page; on a healthy schedule, where every run succeeds, that means the next edit. Until then, RAG answers and page views reflect the previous restrictions. A sync that fails partway still applies the de-listings of the pages it already re-read, unless the end-of-sync sweep itself fails (a database error) or the process dies first; those pages then wait for their next re-read.
+Set `RESTRICTION_REFRESH_INTERVAL_HOURS` to a positive number of hours (default 24). The restriction-only pass selects up to 100 overdue, already restricted pages across the spaces walked successfully, oldest first. A readable restriction change on one of those pages, including a reader removal or a return to space permissions, propagates within one interval plus one scheduled sync period (`SYNC_INTERVAL_MIN`, default 15 minutes) when the runs succeed and the due set fits the cap. A backlog beyond the cap is processed in subsequent runs. The pass bypasses the content walk's audit fast path and the same rate limiter applies to both.
+
+A failed restriction read logs and counts the failure and keeps the last successful mirror. The retry delay applies to that sync user's page attempts only. Other sync users can re-read the due page in their next refresh pass, subject to a successful space walk and the cap. The failed attempt also moves the page behind older due work for that user. The pass treats an unresolved 403 or 404 as a failed read. A Confluence build that responds with 404 on both paths for an unrestricted page keeps its existing permission mode during this pass.
+
+If a run mirrors a page successfully and the sweep is interrupted or fails, the next successful sweep for that space completes the cleanup from the stored mirror stamp without another re-read.
+
+New restrictions on previously unrestricted pages, including a newly restricted ancestor of an unrestricted descendant, are still picked up by the normal content walk when it re-reads the affected pages. The restriction-only pass covers pages already marked restricted.
 
 While a run is in progress, page restrictions are mirrored page by page as the run reaches each page: this is the trade-off for synchronous sync mode in v0.4; an async-backfill mode (content first, ACLs after) is a future v0.5 option that shrinks the content-sync duration at the cost of a briefly larger leak window.
 
@@ -842,13 +954,62 @@ stemming at all. Allowed values: `simple`, `english`, `german`, `french`,
 `spanish`, `italian`, `portuguese`, `dutch`, `swedish`, `norwegian`, `danish`,
 `finnish`, `hungarian`, `turkish`, `russian`, `arabic`, `romanian`.
 
-Two things separate it from the knobs below. **Saving it re-indexes the whole
-corpus inside the request** — every page's `tsv` is rebuilt with the new
-configuration, pages in the trash included, so a restored page cannot come back
-indexed in the previous language — rather than taking effect on the next cached
-read. And the value is not a range but a closed allow-list, because PostgreSQL
-has no bind-parameter form for a `regconfig`, so the name is interpolated into
-the search SQL.
+**Saving the language re-indexes every page (including trash) and every
+embedding chunk inside the request.** The allow-list is closed because search
+queries interpolate the configuration name.
+
+**Upgrade window (migration 169).** The index now includes words in literal
+tag examples in titles and stored search text, independently of Search text
+repair. With `simple`, `br` finds `alpha <br>` and `alpha -br` excludes it
+from full-text matches. The extra words have no positions for phrases.
+For supported configurations, ordinary words keep their positions. Chunk
+indexing is unchanged.
+
+Allow time for a full `pages` scan. Migration 169 takes an `EXCLUSIVE`
+table lock before scanning and holds it until commit. Ordinary reads can
+continue, but writes and locking reads (`SELECT … FOR UPDATE` or `FOR SHARE`)
+must wait. PostgreSQL recomputes vectors for rows containing
+`<` or missing a vector, including trash, and writes only changes. Budget
+CPU and reads for the candidate text and disk, WAL and GIN index updates
+for changed rows. A legacy row whose ordinary vector exceeds PostgreSQL's
+limit is left as it was, even if unindexed. Other migration errors roll
+back the migration. The extra words are all or nothing: the ordinary index
+alone remains above 2 MiB (title, one space and body together), if tag text
+cannot be batched at whitespace within 32,768 characters, or if PostgreSQL
+refuses the extra work for size or resource limits.
+
+**Restricted database roles.** For full indexing and verification, check
+the migration, page writer, rebuild and eval roles. In addition to ordinary
+indexing permissions, they need `EXECUTE` on
+`page_search_vector(regconfig, text, text)`, `pg_catalog.ts_parse(oid, text)`
+and the functions used for enrichment, and `SELECT` on `pg_catalog.pg_ts_config`.
+The trigger runs with the writer's privileges. If it cannot call the helper
+or optional work is denied, a successful write or rebuild can store only
+the ordinary vector. Restoring access alone does not add the missing words.
+Restore the required privileges for the affected roles, then rebuild as below.
+
+**After a restore with an invalid language**, rebuild explicitly. The page
+migration and trigger use `simple` for missing or unrecognized settings,
+including `ENGLISH` and `pg_catalog.english`. PostgreSQL may previously
+have stemmed words under those aliases. Switching to `simple` can change
+ordinary terms or make the vector too large: the migration skips that row,
+but a later write can fail. The fallback does not fix the stored setting,
+reindex noncandidate pages or change the chunk trigger. Chunk writes can
+still fail on an unknown name.
+
+Avoid language changes during rollout. The new trigger also covers an old
+backend's explicit index assignments, but a concurrent writer can still see
+the previous language. For restore recovery, restored privileges or a
+rebuild that overlapped writes, **once all backends are upgraded**, pause
+edits, imports, sync and other page and chunk writes. Let in-flight writes
+finish. In that quiet window, use an authenticated administrator
+`GET /api/admin/settings` to read the effective `ftsLanguage`. After a bad
+restore choose the intended valid language from the list above; otherwise
+keep the current value. Explicitly **`PUT /api/admin/settings`** with the
+same credentials, `Content-Type: application/json` and only that setting
+(e.g. `{"ftsLanguage":"english"}`). An unchanged panel Save may
+omit it. Wait for success before resuming writes. Unlike the migration, a
+full rebuild can fail on an oversized ordinary vector, even in trash.
 
 The row and the rebuild are **one transaction**, with `statement_timeout`
 lifted for its duration (a `PG_STATEMENT_TIMEOUT` deployment would otherwise
@@ -884,7 +1045,9 @@ the language was not changed" means it rolled back and Save is the retry. If
 you front Compendiq with your own proxy and expect a rebuild longer than its
 read timeout, raise that timeout before changing the language, or run the
 rebuild during a window where a five-minute request is acceptable. Re-saving
-the same language is always safe — it just repeats the work.
+the same language explicitly repeats the work. For a same-value PUT, a
+matching setting cannot prove completion after a timeout: check the server
+logs and retry in the quiet window with enough time for a confirmed response.
 
 > **`FTS_LANGUAGE` is removed (#1114).** It was documented as the way to set
 > this and never worked on a migrated instance: migration 049 seeds the
@@ -1247,24 +1410,21 @@ Confluence is the system of record for synced pages, but Compendiq supports loca
 |--------|-----------|-------------|
 | `Confluence wins` (default) | Apply the Confluence-side change; discard the local edit. Audit emits `SYNC_OVERWROTE_LOCAL_EDITS` whenever a local edit was actually present so you have a forensic record. No queue. | Compendiq is read-mostly — admins rarely edit pages locally, and Confluence remains the canonical source. The legacy v0.3 behaviour. |
 | `Compendiq wins` | Skip the inbound write; preserve the local edit. Audit emits `SYNC_CONFLICT_DETECTED` with `resolution: 'kept_local'`. The local edit must be pushed back to Confluence manually (the editor's "Publish to Confluence" button) — otherwise the two systems drift further apart on every sync cycle. | Short-window edits where you definitely want the local copy to take precedence (e.g. an AI-improvement run is mid-publish and you don't want a remote overwrite to land on top of it). Use sparingly: drift compounds. |
-| `Manual review` | Stash the inbound Confluence body in `pending_sync_versions`, flip `pages.conflict_pending = TRUE`, and surface the page in **Settings → Knowledge → Spaces & Sync → Conflicts queue** for admin review. The live row stays unchanged until the admin diff-reviews and picks. Audit emits `SYNC_CONFLICT_DETECTED` with `resolution: 'queued_for_review'`. | High-control workflows where every conflict needs explicit review (regulated documentation, contractual content). Trades sync latency for safety. |
+| `Manual review` | Stash the inbound Confluence title and body in `pending_sync_versions`, flip `pages.conflict_pending = TRUE`, and surface the page in **Settings → Knowledge → Spaces & Sync → Conflicts queue** for admin review. The live row stays unchanged until the admin diff-reviews and picks. Audit emits `SYNC_CONFLICT_DETECTED` with `resolution: 'queued_for_review'`. | High-control workflows where every conflict needs explicit review (regulated documentation, contractual content). Trades sync latency for safety. |
 
 **Important fall-through**: the policy only kicks in when there are *actual* local edits (`local_modified_at > last_synced`). If the page has no local edits, both `compendiq-wins` and `manual-review` transparently fall through to `confluence-wins` — there's nothing to preserve, so the queue isn't padded with non-conflicts and the routine sync rate isn't degraded.
 
-**Where the policy applies**: a page's **Re-sync** / **Force re-sync** (`POST /api/pages/bulk/sync`), and the scheduled or manual space sync, including when Confluence's version of the page moved ahead of the local one (see *Upstream version jumps* below). Edits made while the Confluence integration was switched off are local edits too.
+**Where the policy applies**: a page's **Re-sync** / **Force re-sync** (`POST /api/pages/bulk/sync`), and the scheduled or manual space sync, including when Confluence's version of the page moved ahead of the last recorded Confluence number (see *Upstream version jumps* below). Edits made while the Confluence integration was switched off are local edits too. Under `Confluence wins` every overwrite of a local edit saves it to Version History first, whether the scheduled sync finds a newer Confluence version or the same one, or a page's Re-sync runs (see *Overwriting a local edit* below).
 
-**Upstream version jumps (#1772)**: the policy also applies when the Confluence version moved since the last sync. On such a version jump a local rename counts as a local edit even when the body still matches Confluence; a local save that left title and body equal to Confluence's new version does not. When the version moved and the policy keeps or queues the local edit, sync also leaves the page's cached attachments alone and downloads nothing. The kept row keeps its older version, so every later sync run that fetches the page records the conflict again: one `SYNC_CONFLICT_DETECTED` per run under `Compendiq wins`, one more queued version per run under `Manual review`. Incremental runs re-fetch pages edited in Confluence during the last 24 hours. Pages with draw.io diagrams are also re-walked by the missing-attachment retry on every incremental run, so they can record the conflict twice per run and keep recording it, beyond those 24 hours, until it is resolved. Under `Confluence wins`, the overwritten local version is saved to the page's version history first, unless that version number is already taken there (for example by a Confluence version that opening Version History imported); then no history entry is added.
+**Upstream version jumps (#1772)**: the policy also applies when the Confluence version moved since the last sync. On such a version jump a local rename counts as a local edit even when the body still matches Confluence; a local save that left title and body equal to Confluence's new version does not. When the version moved and the policy keeps or queues the local edit, sync also leaves the page's cached attachments alone and downloads nothing. The local edit stays in place and its counter advances only if needed to record the Confluence number. While bodies differ, later runs that fetch the page record the conflict again: one `SYNC_CONFLICT_DETECTED` per run under `Compendiq wins`, one more queued version per run under `Manual review`. Incremental runs re-fetch pages edited in Confluence during the last 24 hours. Pages with draw.io diagrams are also re-walked by the missing-attachment retry on every incremental run, so they can record the conflict twice per run and keep recording it, beyond those 24 hours, until it is resolved.
 
-**Rename-only conflicts under Manual review**: the conflicts queue stores page bodies, not titles. A rename-only conflict (the local title differs, the bodies match) therefore appears in the queue with an empty body diff. **Keep local** keeps the local title. **Take Confluence** applies the queued body (the same text) and Confluence's version number and clears the local-edit markers, but it does not apply Confluence's title: the local title stays until Confluence's next edit of the page brings its title in. No content is lost either way; rename the page by hand to adopt Confluence's title sooner.
+**Overwriting a local edit under `Confluence wins` (#2091)**: sync overwrites a local edit only if its version can be preserved in Version History. This holds for a scheduled sync when Confluence's version moved ahead, for one where the version did not change since the last sync (a page edited in Confluence within the last 24 hours and then locally, a full walk after a standalone period, or a page whose draw.io diagrams are re-walked on each run), and for Re-sync. Sync saves the edit in Local history and advances the live revision past it, so the saved copy appears as non-current **Local** history and an editor that opened the page before the overwrite must reload. It can reuse a body-less Local placeholder if no baseline references it, or accept an identical Local snapshot already stored. A history collision or storage error leaves the local edit in place: title, content and version stay as they were, the sync still records the Confluence version, applies the page's AI policy label and refreshes its restrictions, the page counts as a per-page failure, and no overwrite audit event is written. The log names only a fixed reason, never page content. To resolve a history collision, save the page with the Confluence integration off to give the edit a new version number. Sync re-evaluates the page the next time it is fetched. A page without a local edit is refreshed as before, with no history entry and no change to its version number.
 
-**Re-sync specifics**: a re-sync sets the page's version number to Confluence's, unless the local number is higher, which it keeps (the number never goes down). Under `Confluence wins` it first stores the local text in the page's version history (`page_versions`) and then applies the Confluence text. When Confluence's version was ahead of the local one, that entry is listed in **Version history** and can be viewed. When Confluence was behind or at the same number — for example right after an edit made while the integration was off — the entry carries the page's current version number, and **Version history** does not list it until the page's version changes again; an administrator can read it from `page_versions` (by page id and version number) in the meantime. Restoring the entry, like saving the page, publishes to Confluence and is subject to the next paragraph. If the history already holds other content under the local version number, the re-sync leaves that page unchanged and lists it among the failed pages (the request itself still succeeds); saving the page with the Confluence integration off gives the edit a new version number for the next re-sync. A page the policy kept or queued still counts as re-synced, and the audit rows of a re-sync carry the user who triggered it (`user_id`; null for the scheduled sync).
+**Rename-only conflicts under Manual review** have an empty body diff because the bodies match. New queue entries record the incoming Confluence title. The review dialog shows both titles when they differ and the deployed Enterprise API supplies the queued title. **Take Confluence** applies the queued body, version and title in one write. An entry with no queued title that Take Confluence accepts keeps the local title. An entry queued before migration 155 also predates migration 163, so its binding is unknown and Take Confluence refuses it without touching the page (see the upgrade note below). **Keep local** keeps the local title.
 
-**Publishing after local edits**: an edit made while the integration was off moves the page's version number ahead of Confluence's, and a re-sync does not move it back. Until Confluence's version catches up with the local one:
+**Re-sync specifics**. Under **Confluence wins**, a re-sync commits the overwritten edit and its Confluence replacement together. The local revision advances past the saved edit, even when Confluence's version is equal or lower. The saved edit appears immediately as **Local** in **Version history** with its original title and body. Restore publishes it to Confluence when the integration is on and restores it locally when the integration is off. A collision with different content in Local history leaves the edit in place and counts as a per-page failure. To give the edit a new version number, save it with the integration off. Kept and queued pages count as re-synced, and the audit records who triggered the re-sync.
 
-- Publishing the page from Compendiq fails and blocks it. The editor save (and a version restore) sends the number after the local one without checking Confluence first, and Confluence accepts only its own next number. The refused write stays unresolved and blocks every later change to the page — re-sync included — until a system administrator resolves it under page-write recovery. The collaborative editor's commit refuses the mismatch up front (409 "modified in Confluence") and blocks nothing.
-- The scheduled sync treats a newer Confluence version that is still at or below the local number as "not newer": its content is applied through the conflict policy, cached attachments are downloaded only when missing (a changed attachment with the same file name is not refreshed), and an open collaborative session keeps the change out.
-
-Once Confluence's version passes the local one, the scheduled sync realigns the number when the conflict policy lets Confluence's version in; under `Compendiq wins` and `Manual review` a kept or queued local edit keeps the local number until it is resolved (see *Upstream version jumps* above).
+**Publishing after local edits**. Compendiq keeps a local revision for editing and a separate last observed Confluence version for publishing. Older pages whose provider counter was initialized from a higher local revision heal on the next scheduled fetch or **Re-sync**. A fresh fetch applies the configured conflict policy. **Confluence wins** can replace local edits. After any `Confluence wins` overwrite (scheduled sync or Re-sync), you can restore the saved Local entry and publish it using Confluence’s next version. **Compendiq wins** preserves the local edit and records the upstream number, so publishing the kept edit replaces the observed upstream content. **Manual review** queues the conflict and blocks all Confluence publishing until a reviewer resolves it. You can still save locally with the integration off.
 
 **Resolution flow (manual-review)**
 
@@ -1273,9 +1433,33 @@ Once Confluence's version passes the local one, the scheduled sync realigns the 
 3. The dialog shows a side-by-side / unified diff of the local body against the queued Confluence body.
 4. Admin picks one of three actions:
    - **Keep local** — drop the queued Confluence version, keep the local row. Audit emits `SYNC_CONFLICT_RESOLVED_LOCAL`.
-   - **Take Confluence** — apply the queued version to the live row, clear `local_modified_at`. Audit emits `SYNC_CONFLICT_RESOLVED_REMOTE`.
+   - **Take Confluence** — apply the queued version to the live row, clear `local_modified_at`. Audit emits `SYNC_CONFLICT_RESOLVED_REMOTE`. See *Take Confluence* below for what it records and when it refuses.
    - **Cancel** — close the dialog without resolving; the queue row remains.
 5. The row clears from the conflicts list; if the page had multiple queued versions, the flag stays on until all are resolved.
+
+**Take Confluence (Compendiq/compendiq-ee#354)**
+
+Each queued version records the Confluence binding the page had when the version was fetched. Moving a page to a local space and back, re-binding it to another Confluence page, or re-binding it to the same Confluence page ID gives the page a new binding, even when its ID and version numbers look the same.
+
+Take Confluence applies a queued version only to the binding it was queued for. It refuses, and changes nothing, when:
+
+- the page is in the trash (restore the page first if this version should still be applied);
+- the page is no longer a Confluence page;
+- the page's binding changed since the version was queued;
+- the binding cannot be verified because the version was queued before this upgrade.
+
+Each refusal message names its reason. **Keep local** (or `DELETE /api/admin/sync-conflicts/:id`) removes only that queue entry and applies none of its content; it stays available for every refused entry. If the queue lists a newer entry for the same page, that one may still be applicable. To reconcile by hand, compare the title and text shown in the dialog and check the Confluence page if needed: the dialog compares text, so differences only in markup do not show.
+
+When Take Confluence applies a version:
+
+- A local edit (the page was edited after its last sync) is first saved as a **Local** entry in **Version history**, and the local revision advances past it. A page without a local edit gets no new history entry.
+- The page's last recorded Confluence version becomes the queued version, and the local revision never goes down. The next publish sends the version after the queued one.
+- After you take an older entry while a newer one is still queued (for example 5 while 7 is listed), the page stays blocked for publishing until the remaining entries are resolved. A publish based on the older version is then refused by Confluence, because Confluence is already further ahead. The page can lag Confluence until the next sync.
+- If **Version history** already holds a different Local entry with the same version number, Take Confluence refuses (`local_edit_snapshot_conflict`) and changes nothing. Use Keep local, or save the page with the Confluence integration off (which gives the edit a new version number) and take the entry again.
+
+**Upgrade note.** Conflicts queued before this upgrade cannot be applied with Take Confluence: their binding is unknown, and the page is left untouched. Their text stays visible in the dialog for manual reconciliation; an entry queued before migration 155 has no recorded incoming title, so there is no title to compare. Keep local removes them. Nothing re-queues them automatically.
+
+**Rolling updates.** A backend replica still running the previous Enterprise overlay applies none of these refusals and does not record the queued Confluence version. During a rolling backend update, hold Take Confluence until the old replicas have drained.
 
 **Retention**
 
@@ -1297,6 +1481,25 @@ Saving a new policy publishes on the `sync:conflict:policy:changed` cache-bus ch
 **Lost-update guard**
 
 The conflict-detection branch in `sync-service.ts::syncPage` runs the inbound-update UPDATE inside a transaction that opens with `SELECT … FOR UPDATE`. Two concurrent sync runs that touch the same page now serialise on the row lock — the second caller blocks until the first commits, then re-reads and either short-circuits (the first run already applied the same content) or queues a fresh `pending_sync_versions` row reflecting the post-merge truth. Without this lock, a second concurrent run could read the same `local_modified_at` snapshot, decide independently to apply the policy-driven UPDATE, and silently clobber the first run's writes. When the Confluence version moved, the policy decision takes the same lock before the cached attachments are touched, and the later write re-reads the row under its own lock. If a local save landed while attachments were downloading, that run writes nothing and the next sync decides on the new edit.
+
+### Editor save conflicts
+
+With collaborative editing off, a save is refused with *Version conflict detected* when the page's title or text changed after the editor was opened. This includes a change that a Confluence sync or Re-sync applied without raising the local version number (#2175). A sync that changed only tags, the icon or an attachment does not refuse the save.
+
+**Rolling updates.** The content check applies to an editing session that was opened on this release and whose save is handled by a backend replica running this release. A replica still running the previous release ignores the check and tests the version number only, and an editor tab opened before the update keeps the version check alone until the user reloads the page and presses **Edit** again. During a rolling backend update, an inbound overwrite that keeps the local version can therefore still be saved over until the old replicas have drained and open editors were reloaded. If a save reaches an old replica, the editor of this release sends no further save from that session and shows the same conflict message; **Reload** keeps the draft.
+
+### Version History titles
+
+Opening **Version History** in Confluence mode imports missing versions and
+fills missing edit metadata. Existing snapshot titles and bodies are
+preserved. Imported versions start with a `vN` title, where `N` is the
+version number. Restoring a version with that title keeps the live title
+and restores the body, including when the restore publishes to Confluence.
+
+A genuine title that matches its own version label has the same behavior.
+For example, restoring version 6 titled `v6` keeps the live title. Older
+rows already labeled `vN` follow this rule too. Their original titles
+cannot be recovered from the import.
 
 ### AI Review Policy (Enterprise, v0.4+)
 
@@ -1543,6 +1746,18 @@ Pick one of the following when upgrading an existing install:
   command line (no state in a volume), so setting a new `REDIS_PASSWORD`
   and running `up -d` re-creates it with the new password.
 
+### Behaviour change: version restores to Confluence follow no redirect (#2146)
+
+Until now every request to Confluence followed redirects, so a connection
+whose stored URL only works through one (`http://` that redirects to
+`https://`, an old host name, a moved context path) worked everywhere. A
+version restore to Confluence no longer follows a redirect, because what it
+sends is bound to the address of the connection. Such a connection keeps
+syncing and saving, but every restore to Confluence is refused until the
+stored URL is the final address. Check the connections of your users before
+or after the upgrade; see
+[A version restore is refused because the Confluence address redirects](#a-version-restore-is-refused-because-the-confluence-address-redirects).
+
 ### Docker Compose Upgrade
 
 1. **Pull the latest images:**
@@ -1618,12 +1833,38 @@ settlement; it is not a timeout-based cancellation. Conditional Confluence
 recovery reads exact provider history and atomically publishes the matching
 local content and completion metadata before clearing the intent. It never
 reissues an unknown remote mutation.
+A version restore reserved by this release publishes from the inputs pinned
+beside its intent (`page_restore_recovery_inputs`; page content at rest,
+included in backups, removed when the intent settles), so recovery reproduces
+the reserved bytes whatever the live page holds by then (#2146). Three
+refusals leave such an intent pending and publish nothing:
+`intent_restore_evidence_unavailable` (the pinned row is gone and the
+reserved bytes cannot be reproduced; do not delete rows of that table),
+`intent_restore_destination_changed` (the original writer's Confluence URL,
+or `CONFLUENCE_DOCKER_HOST`, no longer leads to the server the restore read
+from; restore that connection and retry, nothing was read from the other
+server) and `intent_restore_target_changed` (the history row or a pinned
+input no longer reproduces the digest). A backend of the previous release
+refuses these intents with `intent_restore_derivation_unsupported` before it
+takes ownership; recover them on a backend of this release.
 Recovery itself belongs to the process performing it: quiescence waits for its
 verification, repair and settlement. If that process dies, fence its new runtime
 ID before retrying. A failed provider read after an acknowledged page PUT keeps
 the acknowledgment and retries only observation/local publication, never PUT.
 Committed local changes and hard deletes also retain cache-publication work
 through Redis outages; the worker retries it after Redis returns.
+
+Migration 167 of this release adds a nullable column to `page_versions` and
+its CHECK constraint (`page_versions_source_storage_sha256_check`) as
+`NOT VALID`: the upgrade takes its exclusive lock on the history table for a
+catalog change only and does not scan the table, however much history there
+is, and the check applies to every row written afterwards. Nothing is
+validated later and nothing needs to be: every row that existed before the
+upgrade holds NULL, which satisfies the check. The constraint therefore
+shows as not validated in `pg_constraint`. An operator who wants it marked
+valid can run `ALTER TABLE page_versions VALIDATE CONSTRAINT
+page_versions_source_storage_sha256_check` at a quiet time; that scans the
+table once without blocking reads or writes.
 
 The complete activation, storage, canonical digest, capacity, API, recovery,
 and backup procedure is
@@ -1830,9 +2071,12 @@ for restore verification.
   History refreshes while a run is active.
 - **Failures:** if `pg_dump` fails to start or exits non-zero, or an attachment
   vanishes or becomes unreadable mid-backup, the backup fails without affecting
-  the server: a download is cut off and audited as `BACKUP_EXPORT_FAILED`, an
-  S3 run is marked `failed` with the `pg_dump` or file error and its multipart
-  upload is aborted. The lock is released at once, so the next run can retry.
+  the server. Before download headers are sent, the server returns a JSON error
+  (503 for a dump failure) without starting a download. The message gives a
+  safe cause; diagnostic details are in the server log. After the download
+  starts, a failure cuts it off. Both outcomes are audited as `BACKUP_EXPORT_FAILED`.
+  An S3 run is marked `failed` with the `pg_dump` or file error and its multipart
+  upload is aborted. The lock is released so the next run can retry.
 - **Retention prune failures (#1710):** once the upload has completed, the run
   is recorded as `success` with its object key and size, and `backup_last_run_at`
   is set, so the schedule interval is honoured. Retention (keep-last-N and
@@ -2097,6 +2341,14 @@ Compendiq provides Kubernetes-compatible health probes:
 
 During a database outage, rate limits stay in force: each backend process keeps applying the rate limits it last loaded (or the built-in defaults if it never loaded any) and retries the settings read at most once every 10 seconds instead of on every request.
 
+Sign-in and session refresh answer `503 Service temporarily unavailable` while the backend has no database connection for the request (PostgreSQL stopped or unreachable, or the backend's connection pool exhausted). A signed-in user who reloads the page during the outage stays signed in: the page reports that the session could not be refreshed, and a reload after the database is back restores it without signing in again. The sign-in page shows "Cannot reach the server" for an attempt made during the outage. One limit remains: if the connection is lost at the instant a refresh is being committed, the server cannot know whether it committed, and that browser may be asked to sign in again on its next reload.
+
+Registration, first-admin setup (`POST /api/setup/admin`) and the setup status probe (`GET /api/health/setup-status`) answer the same `503` during an outage instead of `500` or a misleading "registration is disabled". That `503` does not say whether the account was created. If PostgreSQL committed the account before the connection was lost, the account exists: the person should try signing in, and registering again is refused as a duplicate (or as closed registration once an administrator exists). If it did not commit, nothing was created, and the same request succeeds once the database is back, as long as registration (or first-admin setup) is still allowed. A connection lost while waiting for the answer to the commit does not tell which happened, so the person should try signing in first. A failure while issuing the session after the account was created always leaves the account in place. The backend process keeps running when the database connection drops during a registration or setup request. Sign-out during an outage tells the user that sign-out did not finish, keeps them signed in and offers **Retry**; once the database is back, Retry signs them out (if the connection was lost exactly while the sign-out committed, the session may already be revoked, and the next refresh asks them to sign in). SSO sign-in is not changed. A refresh that fails for a server-side reason other than a lost connection now answers `500` instead of `401`, so it no longer signs the user out.
+
+A sign-out request names the account it is for (#2179). If the access token or refresh cookie sent with it belongs to another account — for example a browser tab that still shows one user while another user has signed in elsewhere in the same browser — the server refuses with `409` (`logout_account_mismatch`) and changes nothing: no session is revoked, nothing is written to the audit log and the other user's cookie is kept. The backend writes one warning line with the request's correlation id and no user id. The refusal does not need the database, so it is also answered during an outage. Upgrade the backend before, or together with, the web app; an older backend ignores the account and signs out as before. The Enterprise `POST /api/auth/oidc/logout` route refuses in the same way when the refresh cookie belongs to another account than the access token (Compendiq/compendiq-ee#377; see `docs/ENTERPRISE-ARCHITECTURE.md` §10.6).
+
+The tab that asked then ends only its own session: it shows the sign-in page, does not refresh its session again until someone signs in there, and tells no other tab. It does the same when it sees that the browser's saved session already belongs to another user. This is accepted behaviour (decided on 2026-12-06), with consequences that matter on shared computers: the signed-out user's saved editor drafts and recent searches stay stored in the browser under that user, and an unsaved edit may be saved there too; the user's other tabs stay signed in until their own sign-out or session end; and the end does not outlast a reload. A reloaded tab shows whichever user the browser's saved session names. If that is still the signed-out user and the session cannot be refreshed (for example during an outage), the tab can show that user again, including drafts it can restore locally. An ordinary sign-out still removes the user's drafts and recent searches.
+
 Example response from `GET /api/health`:
 
 ```json
@@ -2145,23 +2397,45 @@ instrumentation.
 
 #### Query-string credentials in spans (GHSA-3v2p-hm54-8qcq)
 
-HTTP server spans carry the request's query string in `url.query`
-(outgoing client spans carry `url.full`). Before `@opentelemetry/instrumentation-http` 0.222.0 the value
-was exported verbatim, so `GET /api/internal/health?token=<secret>` sent the
-persistent health token to the collector. The backend now configures the
-instrumentation's `redactedQueryParamsServer` option (experimental upstream;
-it replaces the built-in list, so the defaults are re-listed) to replace the
-values of `token` and the seven built-in names (`sig`, `Signature`,
-`AWSAccessKeyId`, `X-Goog-Signature`, `X-Amz-Signature`, `X-Amz-Credential`,
-`X-Amz-Security-Token`) with `REDACTED`; parameter names and every other
-parameter stay visible. The list lives in `backend/src/telemetry.ts` and
-covers the Community Edition routes only. Routes added by an Enterprise
-overlay, and any other credential passed in a query string (for example
-through a reverse proxy), are not covered — keep a collector-side redaction
-rule for `url.query` (and `url.full` on client spans) (for example the OpenTelemetry Collector
-`redaction` or `attributes` processor). A health token exported by an earlier
-release with tracing enabled should be rotated
-(`POST /api/admin/health-api/rotate`).
+Before exporting backend HTTP server spans, Compendiq replaces the values
+of these `url.query` parameters with `REDACTED` in both editions:
+
+- `token`: the CE internal health credential.
+- `code`, `state`: Enterprise OIDC, Slack and Teams callback parameters.
+- `login_code`: the one-time code in the OIDC redirect to the browser. The
+  subsequent API exchange sends it in the POST body, not in the query.
+- `sig`, `Signature`, `AWSAccessKeyId`, `X-Goog-Signature`, `X-Amz-Signature`,
+  `X-Amz-Credential`, `X-Amz-Security-Token`: the seven instrumentation defaults.
+
+Matching is by name on any backend request, not just on successful callbacks.
+Other query fields, including `error`, remain visible. The CE telemetry
+maintainer owns the list in `backend/src/telemetry.ts`; the upstream
+`redactedQueryParamsServer` option is experimental and replaces its defaults.
+To verify it after an instrumentation upgrade, run
+`npm test -w backend -- src/telemetry.integration.test.ts -t 'HTTP server instrumentation'`:
+the test inspects an exported loopback span using fake values.
+
+This setting does not sanitize a frontend or proxy access log, a response
+`Location` header, a download ticket in a URL path, or a client's `url.full`.
+Redact those at their source or collector, and filter `url.query` for any
+additional credentials introduced by your deployment. Rotate a health token
+exposed by a previously unredacted trace (`POST /api/admin/health-api/rotate`).
+
+#### Database error text in spans (#2146)
+
+A PostgreSQL client span (`pg.query`, `pg.connect`, `pg-pool.connect`) that
+ends in error keeps its ERROR status, but its status message is the fixed
+text `PostgreSQL error; the server text is not exported (SQLSTATE in the
+exception event)` instead of the server's message. The server's message can
+quote the row a statement was refused for, and for a page write that row is
+page content. The span's exception event still names the error type and the
+SQLSTATE, and the statement text is still in `db.query.text`; the values
+bound to a statement are never exported. This applies to every database
+span of the backend and does not depend on the exporter: OTLP, the console
+fallback and `OTEL_TRACES_EXPORTER` behave as before. An alert or dashboard
+that matched on the status message of a database span has to match on the
+SQLSTATE in the exception event instead. The server's full text is in the
+PostgreSQL server log.
 
 #### Stable semantic conventions (since the 0.221 OTel release)
 
@@ -2194,6 +2468,192 @@ Compendiq logs user actions and system events. Query audit logs via the admin AP
 - Page operations (create, update, delete)
 - Admin actions (role changes, settings updates)
 - Sync operations
+
+## Search text repair
+
+Versions before 0.10.0 sometimes decoded entities twice, storing `<br>`
+where the page showed `&lt;br&gt;`. Indexing the stored words does not fix
+the text itself. An hourly job repairs one whole page with its
+drafts and version history at a time. Two administrator-only reads show what
+it is doing and which pages it left as they are
+(`GET /api/admin/body-text-backfill` and
+`GET /api/admin/body-text-backfill/pages`, see `docs/API.md`). Neither
+returns page text.
+The same reads and the pass request are on **Settings → AI Models → Search
+text repair** (administrators only). The panel refreshes the job status by
+itself (every 5 seconds while a pass runs, otherwise every 30), but reads the
+list of pages only when you press First page, Next or Refresh or change the
+reason; each list shows the time it was read.
+
+### Reading the status
+
+- **The condition** comes from the job's stored state alone: not started,
+  running, no progress (a pass is claimed and no backend has reported
+  progress for 15 minutes; the next hourly run takes it over), paused,
+  retrying, waiting, complete, or *not valid*. A state that is not valid is
+  never overwritten by the job, and the job does not run (every attempt fails
+  with `state_invalid`) until the stored row (`admin_settings`, key
+  `body_text_backfill_1735`) is repaired.
+- **Failed attempts** are records that a failed run writes about itself: a
+  fixed code, the phase, and two times. Of the ten latest, only records
+  stored less than seven days ago are shown.
+- **Lost contact** means a claimed attempt has no confirmed end and its
+  database observation lock disappeared. Check backend and container logs
+  for the pass and start time. A kill can show up on the first status read
+  after PostgreSQL detects the disconnect, before the lease expires. A
+  dropped connection alone can do the same, even if work continues. This is
+  not proof of a crash or permission to take over. Either notice can appear
+  beside *running* or a later *complete* state.
+
+The database keeps at most ten open attempts. Notices expire seven days
+after the database start time, except while the valid state still names that
+attempt as owner (even with a stale lease). Expiry hides notices, not rows.
+Only upgraded workers create this evidence, in both scheduler modes and on
+manual requests. A failure before claim or on an older worker can leave
+neither notice. Older status servers do not report lost contact or apply
+the new expiry rules.
+
+**Connection requirement (migration 170).** Allow one extra PostgreSQL
+session outside `PG_POOL_MAX` per invocation reaching claim, including
+competing replicas. Use a direct connection or session pooling with
+`DISCARD ALL` on disconnect, never transaction pooling. Do not time out
+idle observation sessions mid-pass. Failure to establish the observation
+prevents a new claim; inability to read `pg_locks` fails the status read.
+
+About the two times of a record:
+
+- The first is when the attempt failed, by the clock of the backend that
+  failed. The second is when the database stored the record, by the
+  database's clock. Both are shown as stored.
+- When a backend's clock runs ahead of the database's, the failure time is
+  the later of the two. Nothing corrects for this.
+- The ten kept records, and their order, follow the reported failure times.
+  That is the order in which the attempts failed only as far as the
+  reporting clocks are stable and agree: after a clock adjustment on one
+  backend, or between backends whose clocks differ, the order can differ from
+  the true one, and two failures with the same reported time have no known
+  order.
+
+`failure_record_failed` means the failure record could not be written;
+`failure_record_unconfirmed` means the connection ended before confirmation.
+Look for `body_text backfill run finished` with `outcome: failed` in the
+backend log. A killed process may never emit that line.
+
+### Pages left unrepaired
+
+A page is listed when a pass decided not to correct it as a whole. One row
+per page; the row is replaced when a later pass decides the page again and
+removed when a pass corrects the page, finds nothing left to correct, or the
+page is deleted. A page in the trash is listed by its id without its title.
+
+| Reason | Meaning |
+|---|---|
+| `paired_exempt` | A copy excluded from this repair (for example a baseline-linked or text-only version, or a frozen published or draft field) has the same stored text as a copy due for correction. Repairing only one would make them differ, so the job leaves the page unchanged |
+| `identity_conflict` | Correcting the published text would move the page's current version onto a version slot that is already occupied |
+| `unindexable` | The corrected published text is too long for the keyword index |
+| `page_too_large` | The page has more than 200 copies to correct, or more than 64 MiB of corrected text. Both limits are fixed. They count copies the job would write: the published text, the draft and versions that are not baseline-linked |
+
+For `page_too_large` the row's figures (copies and corrected bytes) are where
+the check of the page stopped, the first copy over a limit included. They are
+not the page's totals: a page with 500 affected versions is listed with 201,
+and the copies after that point were not checked.
+
+**What the list covers.** Each answer says whether the list is known to
+match the pages:
+
+- *complete*: every page has been visited by a pass of this version, and no
+  other backend has written the job's state since.
+- *partial*: such a pass is rebuilding the list. Rows from earlier passes are
+  marked as possibly out of date.
+- *unknown*: the list is historical. This is the state directly after the
+  upgrade, until a pass of this version has run, and again after a backend of
+  an older version has run the job (during a rolling upgrade, or with one
+  replica left on an older version). An empty list then means "not known",
+  not "no pages"; a listed page may have been repaired by the older backend,
+  and a page that backend left as it is may be missing. The next full pass of
+  this version rebuilds the list.
+
+The list does not refresh by itself: each answer carries the time it was
+read, and a row can be overtaken while it is on screen.
+
+### What to do about a listed page
+
+No action here corrects a page directly, and none writes search text. Each
+one changes the page in an ordinary way; the next pass then checks the page
+again and decides on what it finds. It may correct the page, or list it
+again, for the same reason or another.
+
+| Listed as | What changes the page | If you do nothing |
+|---|---|---|
+| `page_too_large` | No per-page override. Review retention only if losing history across the installation is acceptable | Can remain listed permanently; does not block *complete*. Rechecked daily |
+| `paired_exempt`, held by a baseline-linked version | Permanent protection. No user or job may rewrite that linked snapshot. A published baseline cannot be deleted; newer baselines and retention do not release it. An authorized ordinary save of an editable page can correct the published text, not the snapshot | Remains listed while the matching copy still blocks repair |
+| `paired_exempt`, held by a text-only version | Nothing to do. It ends if version retention removes that version | Stays as it is |
+| `paired_exempt`, held by a frozen published or draft field | No repair through the freeze. This match does not prove a linked version exists. Thawing cannot remove an existing link and does not guarantee repair | The next pass reassesses the page; it stays listed while the match blocks repair |
+| `paired_exempt`, held by another copy of the page | Save the page or the draft that holds that copy, or let version retention remove that version | Stays as it is |
+| `identity_conflict` (Confluence pages) | Open the page and save it | Stays as it is; it also ends when the next sync overwrites the page |
+| `unindexable` | Shorten the published text of the page | Permanent |
+
+Two more outcomes concern single copies, not whole pages. They are counted in
+the status (`oversized`, `unevaluable`) and never listed per page: a column
+above 32 MiB is never loaded, and a copy the parser could not evaluate is
+skipped. The job never repairs such a copy. The other copies of the page are
+corrected, and the job still reaches *complete*. The copy changes only when
+an ordinary save replaces it or version retention removes that version; a
+copy that could not be evaluated is not certain to be repairable afterwards.
+
+**The two limits.** A page is `page_too_large` with more than 200 copies to
+correct or more than 64 MiB of corrected text. Both numbers are fixed; there
+is no setting. They count what the job would write: the published text, the
+draft and the versions that are not linked to a baseline. A baseline-linked
+version is never counted.
+
+Retention can reduce history, **irreversibly and across the installation**.
+Do not lower it just to clear a warning. The daily sweep applies both rules
+to **every** page. `RETENTION_VERSIONS_MAX` (default 50,
+minimum 1) deletes all but the newest that many versions of a page. On
+Community Edition, `page_versions_retention_days` (default 90, 7 to 3650;
+see *Background Job Queue (BullMQ)*) also deletes versions older than that
+many days, even a page's last one. Body-less Confluence versions are
+exempt from age deletion, and Enterprise does not apply the age window.
+Neither rule deletes baseline-linked versions (which still take up kept
+places) or any version of a page with
+an unfinished write. After retention has run, the next pass checks the page
+again. It is corrected whole only if its remaining copies are then inside
+both limits and no other reason applies; this is not promised.
+
+A page whose remaining copies are still over a limit at the retention values
+in force has no remedy of its own. Under the default count that is a page
+with more than 64 MiB of corrected text in at most 52 copies. It stays
+listed while the limit still applies. **Complete means the pass finished
+examining pages, not that every page was repaired.** Check the pass counts
+and unrepaired list even after completion.
+
+### Requesting a pass
+
+After an over-limit decision a full pass is due 24 hours from that pass's
+**start**. Otherwise the first completion schedules a check 24 hours later,
+subsequent completions after 30 days. An earlier scheduled check wins.
+The hourly job picks up due work. To check sooner, an administrator can
+request a pass (`POST /api/admin/body-text-backfill/pass`). The backend that
+receives the request starts the pass itself and answers what became of its
+own attempt. The request is written to the audit log
+(`ADMIN_ACTION`, resource `body_text_backfill`).
+
+| Answer | Meaning |
+|---|---|
+| `202`, `started` with a pass number | This request started that pass. It says nothing about how the pass ends: read the status |
+| `409 pass_not_started`, `lease_held` | No new pass was started: the job was claimed by a run. Request again when the status shows it has finished |
+| `409 pass_not_started`, `local_run_active` | No new pass was started: this backend is inside a run of the job (an hourly run that has nothing to do is over within milliseconds). Request again |
+| `409 pass_not_started`, `state_invalid` | The stored job state is not valid; see *What the job is* above |
+| `409 pass_not_started`, `parent_heap_limit` | The backend has less than 224 MiB of free JavaScript heap. Nothing was started; the failed attempt is listed in the status |
+| `409 pass_not_started`, `claim_failed` | The database refused the attempt. Nothing was started; see the backend log |
+| `503 pass_not_started` with another reason | The attempt was interrupted (the backend is shutting down, no database connection, a lock or statement deadline, a lost connection). Nothing was started |
+| `503 pass_unknown` | The backend could not confirm whether a pass started. The status shows what happened. Do not request again while a pass is shown as running; if a pass started and no backend is running it, its lease ends within 15 minutes and the first hourly run after that takes it over |
+
+No answer says which backend holds the job, and none says that a pass is
+running: that is what the status is for. The backend repeats nothing by
+itself, and a request is never queued, so with several replicas the pass
+runs in the replica that answered `202`.
 
 ## Managing Users
 
@@ -2271,10 +2731,12 @@ Both flows share the same audit semantics as the per-user CRUD: a wrapper `BULK_
 | `email` | yes | RFC-5321 mailbox; max 254 chars. Lower-cased before comparison. Unique. |
 | `displayName` | no | 1–100 chars. Free text. |
 | `role` | yes | `admin` or `user` (lower-case). Per-space role assignment lives in RBAC and is **not** writeable through this CSV. |
-| `initialPassword` | no | When set, the imported user can log in immediately with this password. When blank, the server falls back to the invitation flow if `sendInvitation=true`. |
-| `sendInvitation` | no (default `true`) | When true and SMTP is configured, the new user is emailed a temporary password with a forced reset prompt. When SMTP is not configured the temp password is shown in the import response so the admin can hand it over out-of-band. |
+| `initialPassword` | no | When set, the imported user can sign in immediately with this password. No email is sent and nothing is returned. When blank, the row needs `sendInvitation=true`. |
+| `sendInvitation` | no | `true` or `false` (any letter case). When the column is left out of the file, every row counts as `true`. An empty cell in this column is invalid and the preview rejects the row. With a blank `initialPassword` and `true`, a new user gets a generated temporary password, and the server tries to email it to the user. If the email is not confirmed as sent, the password is shown to you once the import finishes (see *Invitations and password hand-over*). A row with neither a password nor `sendInvitation=true` fails and creates nothing. |
 
 A header row is required and must match the column names verbatim — the parser is column-name driven, not positional.
+
+Rows are numbered as in the file: the header is row 1, so the first record is row 2. The preview, the hand-over table, its CSV download and the per-row errors all use this **CSV row** number. Completely empty records are skipped and not counted, so after an empty line the number is lower than the line number in a text editor.
 
 #### Example CSV
 
@@ -2293,10 +2755,29 @@ A starter template ships with the repository: [`docs/assets/bulk-users-template.
 
 The confirm step asks which mode to apply:
 
-- **Create only** — the safe default. The server errors out as soon as any row collides with an existing username or email. Use this for first-time onboarding batches where you are sure none of the rows overlap with the live roster.
-- **Upsert** — duplicates are updated in place (display name, role, optionally password); new rows are created. Useful for periodic full-roster syncs from an HRIS export.
+- **Create only** — the safe default. A row whose username or email already exists is skipped and reported in the result's errors; the other rows are created. Use this for first-time onboarding batches.
+- **Upsert** — existing users matched by username or email get their email, display name and role updated in place; new rows are created. Passwords of existing users are not changed. Useful for periodic full-roster syncs from an HRIS export.
 
-Both modes apply atomically against the database — either every row in the batch lands or none of them do (the EE overlay wraps the apply in a single transaction). The preview step is read-only; nothing is written until you press the apply button.
+Rows are applied one at a time, not in one transaction: a row that fails is reported with its CSV row number and the other rows still apply. Updated and skipped rows are never emailed. The preview step is read-only; nothing is written until you press the apply button.
+
+#### Invitations and password hand-over
+
+An *invited row* is a valid new user without `initialPassword` and with `sendInvitation=true`. For each invited row the server creates the account with a generated temporary password and tries to send the invitation email, waiting at most 15 seconds per email. Emails are attempted five at a time, so waiting for 50 invitations takes at most about two and a half minutes.
+
+- **One import invites at most 50 users.** A file with more invited rows is refused as a whole before any account is written; the preview says so and Import stays disabled. Split the file, or set `initialPassword` for some rows. The 50 000-row limit for other rows is unchanged.
+- **Delivery confirmed:** the email carries the password; the dialog shows nothing more and closes as usual.
+- **Delivery not confirmed** (SMTP not configured, the server refused the email, or it did not answer within 15 seconds): the dialog shows a table with the CSV row, the exact username and the temporary password for each such user. Hand each password over through a secure channel. The table is shown only in that dialog: closing it asks for confirmation, and the passwords cannot be shown again. **Download CSV** saves the table as a plaintext file (`compendiq-bulk-import-passwords.csv`); delete it once the passwords are handed over.
+- In the downloaded file a username that starts with `=`, `+`, `-` or `@` gets a leading `'` so spreadsheets do not run it as a formula. The table shows the exact username. In a spreadsheet, import both columns as text.
+- Each user's audit entry records `invited: true` and `invitationSent` (whether delivery was confirmed). Passwords never appear in the audit log or the server log.
+
+What the 15-second limit does and does not cover:
+
+- It limits how long the import waits for each email, not the email itself. An email that did not answer in time is not cancelled and may still arrive later, so a password shown to you can also reach the user by email.
+- Creating, updating and auditing the rows takes additional time that the limit does not cover.
+- If the browser reports a network failure after the request was sent (a proxy cut the request, the server stopped, or the connection dropped), the dialog shows **The import result is unknown**: accounts may have been created and unconfirmed passwords are lost. Check the user list before importing again. Delete each invited user whose email did not arrive and create them again. The import and its emails are never retried automatically.
+- If the request stays pending, the dialog keeps waiting and cannot be closed, because a late answer may still carry passwords. Reloading or leaving the page discards that answer: check the user list afterwards, as above. Before the request is sent (while the dialog checks your session), Back, Close and Escape cancel the import and nothing is sent.
+
+A browser tab that loaded Compendiq before this version cannot import a file with invited rows: the server refuses it before writing anything. Reload the page and import again.
 
 #### Bulk-action catalogue
 
@@ -2476,6 +2957,56 @@ Migrations run automatically on startup. If a migration fails:
 2. Ensure the PostgreSQL user has sufficient privileges.
 3. The pgvector extension must be available (the `pgvector/pgvector:pg17` Docker image includes it).
 
+### A page write fails with a database error
+
+When PostgreSQL refuses a statement of a page write (save, publish, restore,
+sync of history, recovery), the backend log and the error record show
+`Database statement failed (SQLSTATE …)` with the constraint, table, column,
+type and server routine PostgreSQL named, and nothing else. The server's
+message, detail, hint and context are left out on purpose: they can quote the
+row, which is page content (#2146). Look up the SQLSTATE and the named
+constraint or table, and read the full text in the PostgreSQL server log
+(`docker compose -f docker/docker-compose.yml logs postgres`) at the same
+time. Connection failures are logged as before.
+
+### A version restore is refused because the Confluence address redirects
+
+**How to recognise it.** The user sees: *The Confluence address stored for
+this connection answers with a redirect. Version restores do not follow
+redirects. No update was sent and the live page was not changed. …* The
+backend log has
+`Version restore refused: the Confluence address answers with a redirect`
+with `responseClass: "redirect"`, the page id and the request that was
+answered with the redirect (`lazy_fill`, `evidence` or `probe`). Nothing was
+reserved, no update was sent and the live page is as it was. One thing can
+have changed: a version that was known by its metadata only may have had its
+body filled from Confluence, if that first read was answered before a later
+one met the redirect. The log never shows where the redirect points.
+
+**Remedy.** Store the final address. The owner of the connection opens
+**Settings → Confluence** and enters the URL Confluence actually answers on
+(the scheme, host and context path after the redirect), then repeats the
+restore. To find it, ask for any REST resource of the stored URL outside the
+application and read the `Location` header, for example
+`curl -sI <stored URL>/rest/api/space`. Changing the URL removes that user's
+own space role assignments, as every change of the URL or the token does;
+they set up their spaces again.
+
+**A restore left unfinished by a redirect.** A redirect that appears only on
+the update itself (a proxy that redirects `PUT` but not `GET`, or an address
+that started to redirect in that moment) cannot be seen beforehand. The user
+then gets `Internal Server Error`, the log has `Confluence API error` with
+the 3xx `statusCode` and `responseClass: "redirect"`, the error record has
+the type `ConfluenceRedirectError`, and the page keeps a pending write of
+unknown outcome. Nothing was sent to the address the redirect names. Recover
+that write with the page-write recovery procedure described under
+[Immutable Page Baseline Foundation](#immutable-page-baseline-foundation)
+(`/api/admin/page-write-recovery`): it publishes the restore if Confluence
+applied the update, and otherwise leaves the write pending, as for any page
+write whose outcome is unknown. Recover it while the connection still has the
+address the restore was made with: a restore that recovered details from
+Confluence refuses another address with `intent_restore_destination_changed`.
+
 ### High memory usage
 
 - Redis is configured with `maxmemory 256mb` and **`noeviction`** by default —
@@ -2510,10 +3041,12 @@ LLM providers → **Image analysis (vision)**.
   previous assignment untouched: **provider not found**, **no model
   resolves**, **the model refused the test image** (text-only — pick a
   vision-capable model) and **image support could not be confirmed**
-  (the provider did not answer — unreachable, auth, 429, open breaker — or it
-  answered but the reply was cut off before a visible answer, as a reasoning
-  model can when it uses up the probe's token budget; not a verdict about the
-  model; fix the endpoint and save again, or **Re-check**).
+  (the probe got no usable visible answer, not proof the model is text-only).
+  A provider failure, a cut-off reply, or a reply containing only reasoning
+  can all leave support unconfirmed. If the provider did not respond or denied
+  access, check its endpoint and credentials. Save again to retry the proposed
+  model, or choose a vision-capable one. For a saved model, inspect the probe
+  error and use **Re-check**.
 - **Pause, not purge.** Unassigning stops new analysis; descriptions already
   indexed and still valid stay searchable. The **Index identity** line shows
   the model identity the index was built under; if the provider's endpoint

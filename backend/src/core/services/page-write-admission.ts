@@ -1,11 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { PAGE_HIERARCHY_LOCK_ID, PAGE_LIFECYCLE_LOCK_KEY } from '../db/advisory-locks.js';
-import { getPool } from '../db/postgres.js';
+import type { RedisClientType } from 'redis';
+import { CONFLUENCE_BINDING_LOCK_KEY, PAGE_HIERARCHY_LOCK_ID, PAGE_LIFECYCLE_LOCK_KEY } from '../db/advisory-locks.js';
+import { getPool, query } from '../db/postgres.js';
+import { withoutRowContent } from '../db/sanitized-database-error.js';
 import { logger } from '../utils/logger.js';
-import { flushPageWriteInvalidations } from './page-write-invalidation.js';
+import { vitestIntOr } from '../utils/safe-int.js';
+import { flushPageWriteInvalidations, withPagePublicationTransaction } from './page-write-invalidation.js';
+import { getRedisClient } from './redis-cache.js';
 import { PAGE_WRITER_ENFORCEMENT_VERSION } from './page-baseline-governance.js';
 import { AI_POLICY_ENFORCEMENT_VERSION } from './ai-policy-runtime-guard.js';
+import { lockDerivedAiPurgeGuard, PURGE_VECTOR_TABLES_LOCK } from './ai-policy-purge-guard.js';
 import {
   capturePageWriterDeploymentIdentity,
   verifyLocalPageWriterTermination,
@@ -184,6 +189,64 @@ export class PageWriteError extends Error {
   }
 }
 
+/**
+ * Quiescence waits this long for a full drain before it classifies what still
+ * blocks it (#1934). The same order as a room's 30 s release-retry cap.
+ */
+export const PAGE_WRITER_QUIESCE_OWN_COMMIT_WAIT_MS = vitestIntOr('PAGE_WRITER_QUIESCE_OWN_COMMIT_WAIT_MS', 30_000);
+/** End-to-end deadline of one classification: checkout, BEGIN, administrator lock, read and cleanup. */
+export const PAGE_WRITER_QUIESCE_CLASSIFY_BUDGET_MS = vitestIntOr('PAGE_WRITER_QUIESCE_CLASSIFY_BUDGET_MS', 10_000);
+/** From the bound on, durable state is re-read at least this often without a local change. */
+export const PAGE_WRITER_QUIESCE_RECLASSIFY_MS = vitestIntOr('PAGE_WRITER_QUIESCE_RECLASSIFY_MS', 5_000);
+export const RUNTIME_QUIESCE_BLOCKED_REASON = 'runtime_quiesce_blocked_by_collab_commit';
+export const RUNTIME_QUIESCE_CLASSIFICATION_UNAVAILABLE_REASON = 'runtime_quiesce_classification_unavailable';
+
+export type QuiesceBlockingIntent = { intentId: string; kind: string; pageIds: number[] };
+
+/**
+ * Quiescence cannot finish because every remaining blocker is a room admission
+ * of this runtime held by its page's own unknown-outcome collaborative commit
+ * (#1934). The gate stays closed; nothing was released, fenced or acknowledged.
+ */
+export class RuntimeQuiesceBlockedError extends PageWriteError {
+  readonly blockingIntents: readonly QuiesceBlockingIntent[];
+
+  constructor(blockingIntents: readonly QuiesceBlockingIntent[]) {
+    super(
+      409,
+      RUNTIME_QUIESCE_BLOCKED_REASON,
+      'This runtime cannot acknowledge quiescence while a collaborative room is held by its own '
+        + 'collaborative Save whose outcome is unknown. Terminate the process and fence it with '
+        + 'verified_local_termination, then reconcile the named intents.',
+    );
+    this.blockingIntents = blockingIntents;
+  }
+}
+
+export const CONFLUENCE_CONTENT_PUBLICATION_KINDS = [
+  'pages.update.confluence',
+  'pages.draft.publish.confluence',
+  'page.version_restore',
+  'page.ai_apply',
+  'collab.commit.confluence',
+  'collab.commit.confluence.media',
+] as const;
+
+const confluenceContentPublicationKinds: ReadonlySet<string> = new Set(CONFLUENCE_CONTENT_PUBLICATION_KINDS);
+export const SYNC_CONFLICT_PENDING_CODE = 'sync_conflict_pending';
+
+/** Refuse provider publication while a manual-review conflict is unresolved. */
+export async function assertNoPendingSyncConflict(pageIds: readonly number[], client?: PoolClient): Promise<void> {
+  const read: typeof query = client ? client.query.bind(client) : query;
+  const pending = await read(
+    'SELECT 1 FROM pages WHERE id = ANY($1::int[]) AND conflict_pending IS TRUE LIMIT 1', [pageIds],
+  );
+  if (pending.rows.length > 0) {
+    throw new PageWriteError(409, SYNC_CONFLICT_PENDING_CODE,
+      'Resolve the pending Confluence sync conflict before publishing. Your local edits are still available.');
+  }
+}
+
 /** A room persist refused only because its page's own collaborative Save has not settled (#1763). */
 export function isCollabCommitPending(error: unknown): boolean {
   return error instanceof PageWriteError && error.reason === 'collab_commit_pending';
@@ -319,6 +382,7 @@ export type PageWriteRecoveryIntent = PageWriteIntent & {
 export type PageWriteIntentReconciler = (
   client: PoolClient,
   intent: PageWriteRecoveryIntent,
+  binding?: ConfluenceBinding,
 ) => Promise<
   | {
       outcome: 'applied' | 'not_applied';
@@ -342,8 +406,24 @@ export type PageWriteIntentReconciler = (
 
 export type PageWriteIntentRepairer = (intent: PageWriteRecoveryIntent) => Promise<void>;
 
+/**
+ * A refusal that must come before recovery takes ownership of an intent
+ * (#1953): this runtime cannot verify what the intent recorded, another one
+ * can. `reconcilePageWriteIntent` runs it in the claim transaction on the
+ * locked durable row, after the original runtime's fence, the page state and
+ * the acting administrator were checked and before the claim is written. A
+ * throw leaves the owner, `recovery_started_at` and the recovery history as
+ * they were, so the other runtime still finds the intent with its fenced
+ * owner. It reads the intent only: every other refusal is the reconciler's,
+ * after the claim.
+ */
+export type PageWriteIntentPreflight = (intent: PageWriteRecoveryIntent) => void;
+
 const intentReconcilers = new Map<IntentKind, PageWriteIntentReconciler>();
 const intentRepairers = new Map<IntentKind, PageWriteIntentRepairer>();
+const intentPreflights = new Map<IntentKind, PageWriteIntentPreflight>();
+/** Kinds whose verifier can purge derived AI state; their settlement takes the guard first (#2153). */
+const purgingIntentReconcilers = new Set<IntentKind>();
 let generatedLabelCompensator: PageWriteIntentRepairer | undefined;
 let canonicalLabelRepairer: PageWriteIntentRepairer | undefined;
 let committedPolicyLabelDispatcher: PageWriteIntentRepairer | undefined;
@@ -390,11 +470,15 @@ function isAcknowledgedGeneratedLabelIntent(row: IntentRow): boolean {
 /**
  * Register trusted server code for one closed intent kind. HTTP handlers must
  * never translate request bodies into proof objects or verifier callbacks.
+ * `mayPurgeDerivedAiState` declares that the verifier can reach the AI-policy
+ * primitive and so purge (#2153): its settlement transaction then takes the
+ * `page_embeddings` guard first. Other kinds keep their transaction unchanged.
  */
 export function registerPageWriteIntentReconciler(
   kind: IntentKind,
   reconciler: PageWriteIntentReconciler,
   repairer?: PageWriteIntentRepairer,
+  options: { mayPurgeDerivedAiState?: boolean } = {},
 ): void {
   const policy = INTENT_POLICIES[kind];
   if (repairer && policy.recoveryMode !== 'local_verified') {
@@ -405,6 +489,15 @@ export function registerPageWriteIntentReconciler(
   }
   intentReconcilers.set(kind, reconciler);
   if (repairer) intentRepairers.set(kind, repairer);
+  if (options.mayPurgeDerivedAiState) purgingIntentReconcilers.add(kind);
+}
+
+/** Register the {@link PageWriteIntentPreflight} of one closed intent kind. */
+export function registerPageWriteIntentPreflight(kind: IntentKind, preflight: PageWriteIntentPreflight): void {
+  if (intentPreflights.has(kind)) {
+    throw new PageWriteError(409, 'reconciler_already_registered', `A preflight is already registered for ${kind}`);
+  }
+  intentPreflights.set(kind, preflight);
 }
 
 export type PageWriteRecoveryState = {
@@ -499,7 +592,12 @@ const deferredRequestReleases = new Map<string, PageRuntimeAdmission>();
 let deferredRequestReleaseTimer: NodeJS.Timeout | undefined;
 const localRecoveries = new Map<string, 'running' | 'failed'>();
 const localRecoveryAdmins = new Map<string, string>();
-const localDrainWaiters = new Set<() => void>();
+// Woken on every change of `localBlockerGeneration`; each waiter re-checks.
+const localBlockerWaiters = new Set<() => void>();
+// Incremented at every transition that can change quiescence's view of what
+// blocks this runtime: operation start/finish, admission add/release and
+// intent effect state changes (#1934).
+let localBlockerGeneration = 0;
 
 // Successful phases are continuations, not terminal work: only settlement
 // releases their ownership. Failed effects may drain because their durable
@@ -513,10 +611,22 @@ function localRuntimeDrained(): boolean {
   return true;
 }
 
-function notifyLocalDrainWaiters(): void {
-  if (!localRuntimeDrained()) return;
-  for (const resolve of localDrainWaiters) resolve();
-  localDrainWaiters.clear();
+function localBlockersChanged(): void {
+  localBlockerGeneration += 1;
+  for (const wake of localBlockerWaiters) wake();
+  localBlockerWaiters.clear();
+}
+
+function setLocalIntentEffect(
+  intentId: string,
+  state: 'reserved' | 'reserved_uncommitted' | 'running' | 'succeeded' | 'failed',
+): void {
+  localIntentEffects.set(intentId, state);
+  localBlockersChanged();
+}
+
+function deleteLocalIntentEffect(intentId: string): void {
+  if (localIntentEffects.delete(intentId)) localBlockersChanged();
 }
 
 function beginLocalOperation(allowWhileQuiescing: boolean): void {
@@ -528,16 +638,169 @@ function beginLocalOperation(allowWhileQuiescing: boolean): void {
     );
   }
   localOperationCount += 1;
+  localBlockersChanged();
 }
 
 function finishLocalOperation(): void {
   localOperationCount -= 1;
-  notifyLocalDrainWaiters();
+  localBlockersChanged();
 }
 
-async function waitForLocalRuntimeDrain(): Promise<void> {
-  while (!localRuntimeDrained()) {
-    await new Promise<void>((resolve) => localDrainWaiters.add(resolve));
+/** Test-only: quiescence requests currently parked on a local blocker change. */
+export function _pageWriterQuiescenceWaitersForTest(): number {
+  return localBlockerWaiters.size;
+}
+
+/**
+ * The blocking intents when every remaining local blocker is a `collab_room`
+ * admission of this runtime on a page whose own collaborative commit of this
+ * runtime has an unknown outcome (#1934), otherwise null. Such an intent is a
+ * sufficient blocker of the room's protected flush; this does not claim it is
+ * the only possible cause. The administrator is rechecked at this disclosure
+ * point. One end-to-end deadline covers checkout, BEGIN, the administrator
+ * lock, the read and cleanup; on expiry the lease is destroyed, not awaited,
+ * and a lease that arrives later runs no SQL. An outcome observed after the
+ * monotonic cutoff is discarded even when the deadline timer has not run yet.
+ */
+async function classifyQuiescenceBlockers(
+  runtimeId: string,
+  actorId: string,
+): Promise<QuiesceBlockingIntent[] | null> {
+  if (localOperationCount !== 0 || localAdmissions.size === 0) return null;
+  for (const state of localIntentEffects.values()) {
+    if (state === 'running' || state === 'succeeded') return null;
+  }
+  const admissionIds = [...localAdmissions];
+  const unavailable = new PageWriteError(
+    503,
+    RUNTIME_QUIESCE_CLASSIFICATION_UNAVAILABLE_REASON,
+    'The runtime could not determine what blocks its quiescence; the gate stays closed. Retry the request.',
+  );
+  const controller = new AbortController();
+  // The backend's ES lib predates `Promise.withResolvers`.
+  const expired = new Promise<never>((_resolve, reject) => {
+    controller.signal.addEventListener('abort', () => reject(unavailable), { once: true });
+  });
+  const cutoff = performance.now() + PAGE_WRITER_QUIESCE_CLASSIFY_BUDGET_MS;
+  const deadline = setTimeout(() => controller.abort(unavailable), PAGE_WRITER_QUIESCE_CLASSIFY_BUDGET_MS);
+  const read = withPagePublicationTransaction(async (client) => {
+    await assertActiveRecoveryAdmin(client, actorId);
+    const rows = await client.query<{
+      admission_id: string;
+      intent_id: string | null;
+      kind: string | null;
+      page_ids: number[] | null;
+    }>(
+      `SELECT a.id AS admission_id, i.id AS intent_id, i.kind, i.page_ids
+         FROM page_runtime_admissions a
+         LEFT JOIN page_write_intents i
+           ON i.runtime_id = a.runtime_id
+          AND i.status = 'pending'
+          AND i.kind = ANY($3::text[])
+          AND i.page_ids = ARRAY[a.page_id]
+          AND i.remote_effect_started_at IS NOT NULL
+          AND i.remote_terminal_result IS NULL
+        WHERE a.id = ANY($1::uuid[])
+          AND a.runtime_id = $2
+          AND a.purpose = 'collab_room'
+          AND a.released_at IS NULL`,
+      [admissionIds, runtimeId, COLLAB_COMMIT_INTENT_KINDS],
+    );
+    return rows.rows;
+  }, controller.signal);
+  // The race below may abandon this transaction; its late outcome is ignored.
+  read.catch(() => undefined);
+  let rows: Awaited<typeof read>;
+  try {
+    rows = await Promise.race([read, expired]);
+  } catch (error) {
+    if (performance.now() >= cutoff) throw unavailable;
+    if (error instanceof PageWriteError && error.reason === 'recovery_admin_required') throw error;
+    if (error !== unavailable) {
+      logger.warn({ err: error, runtimeId }, 'page-writer quiescence: blocker classification failed');
+    }
+    throw unavailable;
+  } finally {
+    clearTimeout(deadline);
+  }
+  if (performance.now() >= cutoff) throw unavailable;
+  const blocked = new Set<string>();
+  const intents = new Map<string, QuiesceBlockingIntent>();
+  for (const row of rows) {
+    if (row.intent_id === null || row.kind === null || row.page_ids === null) continue;
+    blocked.add(row.admission_id);
+    intents.set(row.intent_id, { intentId: row.intent_id, kind: row.kind, pageIds: row.page_ids });
+  }
+  if (admissionIds.some((id) => !blocked.has(id))) return null;
+  return [...intents.values()].sort((left, right) => left.intentId.localeCompare(right.intentId));
+}
+
+/**
+ * Wait for a full drain (#1934). Until the bound only a drain ends the wait.
+ * From the bound on, the remaining blockers are classified at the bound, on
+ * every local blocker change and every re-classification interval; a result
+ * is discarded when the generation moved while it was read. A full drain
+ * always wins, also over a classification that has just completed or failed.
+ * Any other set of blockers keeps today's unbounded wait.
+ */
+async function waitForQuiescentRuntime(runtimeId: string, actorId: string): Promise<void> {
+  if (localRuntimeDrained()) return;
+  let boundReached = false;
+  let reclassifyDue = false;
+  let classifiedGeneration: number | undefined;
+  let reclassifyTimer: NodeJS.Timeout | undefined;
+  let wake: (() => void) | undefined;
+  const signal = () => {
+    const pending = wake;
+    if (!pending) return;
+    wake = undefined;
+    localBlockerWaiters.delete(pending);
+    pending();
+  };
+  const boundTimer = setTimeout(() => {
+    boundReached = true;
+    signal();
+  }, PAGE_WRITER_QUIESCE_OWN_COMMIT_WAIT_MS);
+  try {
+    while (!localRuntimeDrained()) {
+      if (boundReached && (reclassifyDue || classifiedGeneration !== localBlockerGeneration)) {
+        reclassifyDue = false;
+        clearTimeout(reclassifyTimer);
+        const generation = localBlockerGeneration;
+        let blockingIntents: QuiesceBlockingIntent[] | null;
+        try {
+          blockingIntents = await classifyQuiescenceBlockers(runtimeId, actorId);
+        } catch (error) {
+          if (localRuntimeDrained()) return;
+          if (generation !== localBlockerGeneration) continue;
+          throw error;
+        }
+        if (localRuntimeDrained()) return;
+        if (generation !== localBlockerGeneration) continue;
+        if (blockingIntents) {
+          logger.warn(
+            { runtimeId, blockingIntents },
+            'page-writer quiescence refused: room admissions held by their own unknown-outcome collaborative commit',
+          );
+          throw new RuntimeQuiesceBlockedError(blockingIntents);
+        }
+        classifiedGeneration = generation;
+        reclassifyTimer = setTimeout(() => {
+          reclassifyDue = true;
+          signal();
+        }, PAGE_WRITER_QUIESCE_RECLASSIFY_MS);
+        continue;
+      }
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+        localBlockerWaiters.add(resolve);
+      });
+      wake = undefined;
+    }
+  } finally {
+    clearTimeout(boundTimer);
+    clearTimeout(reclassifyTimer);
+    if (wake) localBlockerWaiters.delete(wake);
   }
 }
 
@@ -651,7 +914,17 @@ function recoveryIntentFromRow(row: IntentRow): PageWriteRecoveryIntent {
   };
 }
 
-async function inTransaction<T>(operation: (client: PoolClient) => Promise<T>): Promise<T> {
+/**
+ * One READ COMMITTED transaction of a page write. An error the PostgreSQL
+ * server reported leaves it without the server's text (#2146,
+ * `withoutRowContent`): the operation's statements, the settlement of an
+ * intent (whose trigger deletes a restore's pinned inputs) and COMMIT can
+ * all report a row of page content, and what leaves here goes to the request
+ * logger and the error record. The SQLSTATE and the schema identifiers are
+ * kept; a `PageWriteError`, a driver error and a socket error pass as they
+ * are. A COMMIT that failed stays a failure with an unknown outcome.
+ */
+export async function inTransaction<T>(operation: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await getPool().connect();
   let discard: Error | undefined;
   let began = false;
@@ -660,7 +933,11 @@ async function inTransaction<T>(operation: (client: PoolClient) => Promise<T>): 
   const recordConnectionError = (error: Error) => { discard = error; };
   client.on('error', recordConnectionError);
   try {
-    await client.query('BEGIN');
+    // Pinned, not the database or role default: every caller locks first and
+    // reads after the lock, so each statement needs a snapshot taken after
+    // the lock it waited for. Under REPEATABLE READ the snapshot would date
+    // from the first statement, before the page lifecycle lock (#2127).
+    await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     began = true;
     const result = await operation(client);
     if (discard) throw discard;
@@ -674,7 +951,7 @@ async function inTransaction<T>(operation: (client: PoolClient) => Promise<T>): 
         discard = rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError));
       }
     }
-    throw error;
+    throw withoutRowContent(error);
   } finally {
     client.release(discard);
     client.off('error', recordConnectionError);
@@ -968,6 +1245,54 @@ export async function lockPageLifecycle(
   }
 }
 
+export type ConfluenceChildPlan = { kind: 'create'; confluenceId: string; childId: number; existing: boolean };
+export type ConfluenceBinding = ConfluenceChildPlan | { kind: 'relocate'; confluenceId: string };
+type BindingRequest = Pick<ConfluenceBinding, 'kind' | 'confluenceId'>;
+
+/** Pin before discovery: an uncommitted installer must not look like a free key.
+ * The later statement's READ COMMITTED snapshot sees the winner of this wait. */
+export async function pinConfluenceBinding(client: PoolClient, confluenceId: string): Promise<void> {
+  await lockPageLifecycle(client, []);
+  await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2::text))', [CONFLUENCE_BINDING_LOCK_KEY, confluenceId]);
+}
+
+export async function discoverPinnedConfluenceChild(
+  client: PoolClient, confluenceId: string,
+): Promise<ConfluenceChildPlan> {
+  await pinConfluenceBinding(client, confluenceId);
+  const { rows: [row] } = await client.query<{ id: number }>(
+    'SELECT id FROM pages WHERE confluence_id = $1', [confluenceId],
+  );
+  const childId = row?.id ?? (await client.query<{ id: number }>(
+    "SELECT nextval(pg_get_serial_sequence('pages', 'id'))::integer AS id",
+  )).rows[0]!.id;
+  return { kind: 'create', confluenceId, childId, existing: row !== undefined };
+}
+
+export async function planConfluencePublication(
+  client: PoolClient, confluenceId: string, parentIds: readonly number[],
+): Promise<ConfluenceChildPlan> {
+  const binding = await discoverPinnedConfluenceChild(client, confluenceId);
+  await lockPageLifecycle(client, [...parentIds, binding.childId]);
+  return binding;
+}
+
+async function lockPublicationLifecycle(
+  client: PoolClient, pageIds: readonly number[], request?: BindingRequest,
+): Promise<ConfluenceBinding | undefined> {
+  if (request?.kind === 'create') return planConfluencePublication(client, request.confluenceId, pageIds);
+  if (request) await pinConfluenceBinding(client, request.confluenceId);
+  await lockPageLifecycle(client, pageIds);
+  if (request) return { kind: 'relocate', confluenceId: request.confluenceId };
+}
+
+type WriteLockOptions = {
+  intent?: PageWriteIntent;
+  admission?: PageRuntimeAdmission;
+  hierarchyExclusive?: boolean;
+  ownCollabCommit?: OwnCollabCommit;
+};
+
 /**
  * Lock and validate a protected write on the same client that will execute it.
  * The caller must already have opened a transaction and must not acquire any
@@ -978,13 +1303,14 @@ export async function lockPageLifecycle(
 export async function lockPageWrites(
   client: PoolClient,
   pageIds: readonly number[],
-  options: {
-    intent?: PageWriteIntent;
-    admission?: PageRuntimeAdmission;
-    hierarchyExclusive?: boolean;
-    ownCollabCommit?: OwnCollabCommit;
-  } = {},
+  options: WriteLockOptions = {},
 ): Promise<void> {
+  await lockPageWritesAndBinding(client, pageIds, options);
+}
+
+async function lockPageWritesAndBinding(
+  client: PoolClient, pageIds: readonly number[], options: WriteLockOptions, request?: BindingRequest,
+): Promise<ConfluenceBinding | undefined> {
   if (options.intent && options.admission) {
     throw new PageWriteError(400, 'invalid_write_admission', 'A write cannot use two admission tokens');
   }
@@ -1015,7 +1341,7 @@ export async function lockPageWrites(
   if (options.hierarchyExclusive) {
     await client.query('SELECT pg_advisory_xact_lock($1)', [PAGE_HIERARCHY_LOCK_ID]);
   }
-  await lockPageLifecycle(client, ids);
+  const binding = await lockPublicationLifecycle(client, ids, request);
   if (ids.length === 0) {
     if (!options.intent) return;
     // The only token with no page rows is the root create intent (#280,
@@ -1025,7 +1351,7 @@ export async function lockPageWrites(
     if (durable.kind !== 'pages.create.confluence' || !isRootCreateEffect(durable.effect)) {
       throw new PageWriteError(400, 'invalid_page_ids', 'An admission token cannot cover an empty page set');
     }
-    return;
+    return binding;
   }
   if (options.intent) {
     const durable = await loadPendingIntentForUpdate(client, options.intent);
@@ -1047,7 +1373,7 @@ export async function lockPageWrites(
     // Runtime epoch was locked before the page lifecycle lock.
     assertExpectedRevisions(rows, intentFromRow(durable).revisions);
     await assertNoCompetingIntent(client, ids, durable.id);
-    return;
+    return binding;
   }
 
   const rows = await loadPageStates(client, ids);
@@ -1086,20 +1412,43 @@ export async function lockPageWrites(
   await assertNoCompetingIntent(client, ids, undefined, options.ownCollabCommit);
 }
 
+/**
+ * The transaction helpers below take `mayPurgeDerivedAiState` (#2153): the
+ * caller's statement that its callback can reach `purgeDerivedAiState`
+ * (`applyAiPolicyOnClient`, `applyPageLabelsOnClient`,
+ * `publishIngestionPolicyOnClient`). The transaction then takes the
+ * `page_embeddings` guard as its first statement after BEGIN, before the
+ * runtime row and every advisory lock (`ai-policy-purge-guard.ts`). Off by
+ * default: a caller that does not opt in, including the Enterprise cascade on
+ * `withPageHierarchyWriteTransaction`, gets exactly the transaction it had.
+ */
+
 /** Policy-only supersession may obsolete an acknowledged generated label effect.
  * Ordinary writes and unacknowledged remote effects retain their existing fence.
  * Rebase only recovery's row token; the retained AI stage is never rewritten.
+ *
+ * `purgesDerivedAiState` is the caller's statement that this write deletes
+ * the pages' derived AI state (a target policy of `none`, which purges
+ * whenever it commits). It then takes `page_embeddings` and `pages` in ROW
+ * EXCLUSIVE mode as the transaction's first lock (#1981, #2153), before the
+ * runtime row, the lifecycle locks and the AI-policy key: the write waits
+ * for the vectors holding nothing, so it never holds a `pages` lock while
+ * queueing behind the #1116 DDL (40P01), and a running index build does not
+ * make other work on the page wait for it. Other writes skip it, so they
+ * never wait out a `CREATE INDEX` on the vectors.
  */
 export async function withAiPolicyWriteTransaction<T>(
   pageIds: readonly number[], operation: (client: PoolClient) => Promise<T>,
-  replacesPolicyLabelDebt = false,
+  options: { replacesPolicyLabelDebt?: boolean; purgesDerivedAiState?: boolean } = {},
 ): Promise<T> {
+  const { replacesPolicyLabelDebt = false, purgesDerivedAiState = false } = options;
   return withPageWriterOperation(() => inTransaction(async (client) => {
+    if (purgesDerivedAiState) await client.query(PURGE_VECTOR_TABLES_LOCK);
     await lockPageWriterRuntime(client, processRuntimeId);
     await lockPageLifecycle(client, pageIds);
     assertEditable(await loadPageStates(client, pageIds));
     const pending = await client.query<IntentRow>(
-      `SELECT * FROM page_write_intents WHERE status = 'pending' AND page_ids && $1::int[] FOR UPDATE`,
+      `SELECT * FROM page_write_intents WHERE status = 'pending' AND page_ids && $1::int[] ORDER BY id FOR UPDATE`,
       [normalizePageIds(pageIds)],
     );
     const supersedableLabels = (row: IntentRow) => replacesPolicyLabelDebt && row.kind === 'pages.create.labels'
@@ -1142,17 +1491,39 @@ export async function withAiPolicyWriteTransaction<T>(
 export async function withPageWriteTransaction<T>(
   pageIds: readonly number[],
   operation: (client: PoolClient) => Promise<T>,
-  options: { intent?: PageWriteIntent; admission?: PageRuntimeAdmission; ownCollabCommit?: OwnCollabCommit } = {},
+  options: {
+    intent?: PageWriteIntent;
+    admission?: PageRuntimeAdmission;
+    ownCollabCommit?: OwnCollabCommit;
+    mayPurgeDerivedAiState?: boolean;
+  } = {},
 ): Promise<T> {
-  beginLocalOperation(options.intent !== undefined || options.admission !== undefined);
+  const { mayPurgeDerivedAiState = false, ...admission } = options;
+  beginLocalOperation(admission.intent !== undefined || admission.admission !== undefined);
   try {
     return await inTransaction(async (client) => {
-      await lockPageWrites(client, pageIds, options);
+      if (mayPurgeDerivedAiState) await lockDerivedAiPurgeGuard(client);
+      await lockPageWrites(client, pageIds, admission);
       return operation(client);
     });
   } finally {
     finishLocalOperation();
   }
+}
+
+/**
+ * Read under the page lifecycle lock without admitting a write: no runtime,
+ * editability or pending-intent check. For decisions that must be serialized
+ * with every writer of the page but change nothing themselves.
+ */
+export async function withPageLifecycleRead<T>(
+  pageId: number,
+  read: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  return inTransaction(async (client) => {
+    await lockPageLifecycle(client, [pageId]);
+    return read(client);
+  });
 }
 
 /**
@@ -1162,10 +1533,12 @@ export async function withPageWriteTransaction<T>(
  */
 export async function withPageHierarchyWriteTransaction<T>(
   operation: (client: PoolClient) => Promise<T>,
+  options: { mayPurgeDerivedAiState?: boolean } = {},
 ): Promise<T> {
   beginLocalOperation(false);
   try {
     return await inTransaction(async (client) => {
+      if (options.mayPurgeDerivedAiState) await lockDerivedAiPurgeGuard(client);
       await lockPageWriterRuntime(client, processRuntimeId);
       await client.query('SELECT pg_advisory_xact_lock($1)', [PAGE_HIERARCHY_LOCK_ID]);
       return operation(client);
@@ -1215,6 +1588,9 @@ async function reservePageWriteIntentOnClient(
   const rows = rootCreate ? [] : await loadPageStates(client, pageIds);
   if (hierarchyReference) await assertNoCompetingIntent(client, pageIds);
   if (input.expectedRevisions) assertExpectedRevisions(rows, input.expectedRevisions);
+  // Scheduled and bulk observations queue conflicts under the same lifecycle
+  // lock. Check before creating the durable intent or doing provider work.
+  if (confluenceContentPublicationKinds.has(input.kind)) await assertNoPendingSyncConflict(pageIds, client);
   const revisions = revisionsForRows(rows);
   const id = randomUUID();
   await client.query(
@@ -1252,7 +1628,7 @@ export async function reservePageWriteIntentInTransaction(
   beginLocalOperation(false);
   try {
     const intent = await reservePageWriteIntentOnClient(client, input, processRuntimeId);
-    localIntentEffects.set(intent.id, 'reserved_uncommitted');
+    setLocalIntentEffect(intent.id, 'reserved_uncommitted');
     localIntentRecoveryModes.set(
       intent.id,
       INTENT_POLICIES[input.kind as IntentKind].recoveryMode,
@@ -1270,7 +1646,7 @@ export async function reservePageWriteIntent(
   try {
     const runtimeId = await getPageWriterRuntimeId();
     const intent = await inTransaction((client) => reservePageWriteIntentOnClient(client, input, runtimeId));
-    localIntentEffects.set(intent.id, 'reserved');
+    setLocalIntentEffect(intent.id, 'reserved');
     localIntentRecoveryModes.set(
       intent.id,
       INTENT_POLICIES[input.kind as IntentKind].recoveryMode,
@@ -1304,6 +1680,9 @@ async function markPageWriteIntentEffectStarted<T>(
         'No remote phase may start after all declared remote work completed',
       );
     }
+    // A remote phase of a collaborative commit also writes its dispatch lease
+    // (#2132), but never after a loss is recorded. The WHERE is unchanged: a
+    // lost lease refuses no phase start.
     await client.query(
       `UPDATE page_write_intents
           SET effect_started_at = COALESCE(effect_started_at, NOW()),
@@ -1311,9 +1690,14 @@ async function markPageWriteIntentEffectStarted<T>(
               remote_effect_started_at = CASE
                 WHEN $2::boolean THEN COALESCE(remote_effect_started_at, NOW())
                 ELSE remote_effect_started_at
+              END,
+              remote_effect_lease_expires_at = CASE
+                WHEN $2::boolean AND kind = ANY($3::text[]) AND remote_effect_lease_lost_at IS NULL
+                  THEN clock_timestamp() + $4::integer * interval '1 millisecond'
+                ELSE remote_effect_lease_expires_at
               END
         WHERE id = $1 AND status = 'pending'`,
-      [intent.id, phase.kind === 'remote'],
+      [intent.id, phase.kind === 'remote', COLLAB_COMMIT_INTENT_KINDS, collabCommitLeaseTtlMs()],
     );
     return durable;
   });
@@ -1414,7 +1798,7 @@ export async function runPageWriteIntentEffect<T>(
     needsDurableAdoption = state === undefined || state === 'reserved_uncommitted';
     // Registration happens synchronously before the first await. Quiescence
     // therefore sees and drains the start marker and effect together.
-    localIntentEffects.set(intent.id, 'running');
+    setLocalIntentEffect(intent.id, 'running');
   } finally {
     finishLocalOperation();
   }
@@ -1423,22 +1807,28 @@ export async function runPageWriteIntentEffect<T>(
     if (needsDurableAdoption) {
       localIntentRecoveryModes.set(intent.id, durable.recovery_mode);
     }
+    if (phase.kind === 'remote' && COLLAB_COMMIT_INTENT_KINDS.some((kind) => kind === durable.kind)) {
+      startCollabCommitLeaseRenewal(intent);
+    }
     const result = await operation();
     await markPageWriteIntentEffectFinished(intent, phase, result, durable);
-    localIntentEffects.set(intent.id, 'succeeded');
+    if (phase.kind === 'remote' && phase.completesRemoteWork) stopCollabCommitLeaseRenewal(intent.id);
+    setLocalIntentEffect(intent.id, 'succeeded');
     localIntentFailedRemotePhases.delete(intent.id);
     return result;
   } catch (error) {
-    if (phase.kind === 'remote') localIntentFailedRemotePhases.add(intent.id);
+    if (phase.kind === 'remote') {
+      // A failed remote phase is never reissued: its lease is no longer renewed.
+      stopCollabCommitLeaseRenewal(intent.id);
+      localIntentFailedRemotePhases.add(intent.id);
+    }
     if (needsDurableAdoption && localIntentRecoveryModes.get(intent.id) === undefined) {
-      localIntentEffects.delete(intent.id);
+      deleteLocalIntentEffect(intent.id);
       localIntentFailedRemotePhases.delete(intent.id);
     } else {
-      localIntentEffects.set(intent.id, 'failed');
+      setLocalIntentEffect(intent.id, 'failed');
     }
     throw error;
-  } finally {
-    notifyLocalDrainWaiters();
   }
 }
 
@@ -1518,13 +1908,16 @@ export async function acknowledgedGeneratedLabelPrefix(
 
 export async function completePageWriteIntent<T>(
   intent: PageWriteIntent,
-  operation: (client: PoolClient) => Promise<T>,
-  options?: { hierarchyExclusive?: boolean },
+  operation: (client: PoolClient, binding?: ConfluenceChildPlan) => Promise<T>,
+  options?: { hierarchyExclusive?: boolean; mayPurgeDerivedAiState?: boolean;
+    createPublication?: { confluenceId: string; version: number; titleSha256: string; storageSha256: string } },
 ): Promise<T> {
   beginLocalOperation(true);
   try {
     const result = await inTransaction(async (client) => {
-      await lockPageWrites(client, intent.pageIds, { intent, hierarchyExclusive: options?.hierarchyExclusive });
+      if (options?.mayPurgeDerivedAiState) await lockDerivedAiPurgeGuard(client);
+      const binding = await lockPageWritesAndBinding(client, intent.pageIds, { intent, hierarchyExclusive: options?.hierarchyExclusive },
+        options?.createPublication && { kind: 'create', confluenceId: options.createPublication.confluenceId });
       const durable = await loadPendingIntentForUpdate(client, intent);
       const effectClass = durable.effect.effectClass;
       const effectState = localIntentEffects.get(intent.id);
@@ -1541,7 +1934,18 @@ export async function completePageWriteIntent<T>(
           'The owning runtime has not observed durable completion of every required effect',
         );
       }
-      const value = await operation(client);
+      const publication = options?.createPublication;
+      const receipt = durable.remote_terminal_result;
+      if (publication && (durable.kind !== 'pages.create.confluence' || receipt?.accepted !== true
+        || typeof publication.confluenceId !== 'string' || publication.confluenceId.length === 0 || receipt.confluenceId !== publication.confluenceId
+        || !Number.isSafeInteger(publication.version) || publication.version < 1 || receipt.expectedVersion !== publication.version
+        || (receipt.observedConfluenceId !== undefined && receipt.observedConfluenceId !== publication.confluenceId)
+        || (receipt.version !== undefined && receipt.version !== publication.version)
+        || (receipt.titleSha256 !== undefined && receipt.titleSha256 !== publication.titleSha256)
+        || (receipt.storageSha256 !== undefined && receipt.storageSha256 !== publication.storageSha256))) {
+        throw new PageWriteError(409, 'intent_terminal_evidence_mismatch', 'The creation receipt does not match the acknowledged publication');
+      }
+      const value = await operation(client, binding?.kind === 'create' ? binding : undefined);
       const finalRows = await client.query<PageStateRow>(
         `SELECT id, content_revision::text, lifecycle_revision::text, baseline_id
            FROM pages WHERE id = ANY($1::integer[]) ORDER BY id`,
@@ -1572,7 +1976,7 @@ export async function completePageWriteIntent<T>(
         invalidationPending: settled.rows[0]?.cache_invalidation_pending === true,
       };
     });
-    localIntentEffects.delete(intent.id);
+    deleteLocalIntentEffect(intent.id);
     localIntentRecoveryModes.delete(intent.id);
     localIntentFailedRemotePhases.delete(intent.id);
     if (result.invalidationPending) {
@@ -1597,10 +2001,10 @@ export async function completePageWriteIntent<T>(
         [intent.id, intent.runtimeId],
       );
       if (durable.rows[0]?.status === 'pending' && durable.rows[0].generated_terminal) {
-        localIntentEffects.set(intent.id, 'failed');
+        setLocalIntentEffect(intent.id, 'failed');
       }
       if (durable.rows[0]?.status === 'completed') {
-        localIntentEffects.delete(intent.id);
+        deleteLocalIntentEffect(intent.id);
         localIntentRecoveryModes.delete(intent.id);
         localIntentFailedRemotePhases.delete(intent.id);
         if (durable.rows[0].cache_invalidation_pending) {
@@ -1644,12 +2048,31 @@ export async function cancelPageWriteIntentBeforeEffect(intent: PageWriteIntent)
         throw new PageWriteError(409, 'intent_not_pending', 'The write intent was settled concurrently');
       }
     });
-    localIntentEffects.delete(intent.id);
+    deleteLocalIntentEffect(intent.id);
     localIntentRecoveryModes.delete(intent.id);
     localIntentFailedRemotePhases.delete(intent.id);
   } finally {
     finishLocalOperation();
   }
+}
+
+/**
+ * Forget a reservation whose transaction is known to have rolled back (#2146).
+ * The caller reserved with {@link reservePageWriteIntentInTransaction} and its
+ * transaction ended without COMMIT ever being sent, so no intent row exists
+ * and nothing else would remove the process-local entries. Never call this
+ * after a COMMIT that failed: its outcome is unknown and the durable intent
+ * may exist. An intent in any other local state is left alone.
+ */
+export function releaseRolledBackPageWriteIntent(intent: PageWriteIntent): void {
+  if (localIntentEffects.get(intent.id) !== 'reserved_uncommitted') return;
+  deleteLocalIntentEffect(intent.id);
+  localIntentRecoveryModes.delete(intent.id);
+}
+
+/** Tests: the intents this process holds a local entry for. */
+export function _localIntentEntriesForTest(): { effects: Record<string, string>; recoveryModes: string[] } {
+  return { effects: Object.fromEntries(localIntentEffects), recoveryModes: [...localIntentRecoveryModes.keys()] };
 }
 
 /**
@@ -1662,12 +2085,14 @@ export async function cancelPageWriteIntentBeforeEffect(intent: PageWriteIntent)
 export async function advancePageWriteIntentInTransaction<T>(
   client: PoolClient,
   intent: PageWriteIntent,
-  operation: (client: PoolClient) => Promise<T>,
+  operation: (client: PoolClient, binding?: ConfluenceBinding) => Promise<T>,
+  options?: { assignConfluenceId: string | null },
 ): Promise<{ result: T; revisions: Record<number, PageRevision> }> {
-  await lockPageWrites(client, intent.pageIds, { intent });
+  const binding = await lockPageWritesAndBinding(client, intent.pageIds, { intent },
+    options?.assignConfluenceId == null ? undefined : { kind: 'relocate', confluenceId: options.assignConfluenceId });
   await assertRecoveryAdminForIntent(client, intent);
   const durable = await loadPendingIntentForUpdate(client, intent);
-  const result = await operation(client);
+  const result = await operation(client, binding);
   const rows = await loadPageStates(client, intent.pageIds, true);
   assertHierarchyReferenceUnchanged(rows, durable);
   const liveIds = new Set(rows.map((row) => row.id));
@@ -1692,12 +2117,13 @@ export async function advancePageWriteIntentInTransaction<T>(
 /** SQL progress starts owned work; only the enclosing effect gate can certify I/O completion. */
 export async function advancePageWriteIntent<T>(
   intent: PageWriteIntent,
-  operation: (client: PoolClient) => Promise<T>,
+  operation: (client: PoolClient, binding?: ConfluenceBinding) => Promise<T>,
+  options?: { assignConfluenceId: string | null },
 ): Promise<T> {
   beginLocalOperation(true);
   try {
     const committed = await inTransaction((client) =>
-      advancePageWriteIntentInTransaction(client, intent, operation));
+      advancePageWriteIntentInTransaction(client, intent, operation, options));
     intent.revisions = committed.revisions;
     return committed.result;
   } finally {
@@ -1705,11 +2131,21 @@ export async function advancePageWriteIntent<T>(
   }
 }
 
+export type PageRuntimeAdmissionOptions = {
+  /**
+   * Runs inside the admission transaction, after its locks and before the
+   * admission row is inserted. A throw rolls the admission back, so no
+   * admission exists afterwards.
+   */
+  precondition?: (client: PoolClient) => Promise<void>;
+};
+
 export async function admitPageRuntime(
   pageId: number,
   actorId: string,
   purpose: PageRuntimeAdmissionPurpose,
   runtimeId?: string,
+  options: PageRuntimeAdmissionOptions = {},
 ): Promise<PageRuntimeAdmission> {
   beginLocalOperation(false);
   try {
@@ -1721,6 +2157,7 @@ export async function admitPageRuntime(
       // a request admission (another Save) does (#1763).
       await lockPageWrites(client, [pageId], purpose === 'collab_room' ? { ownCollabCommit: 'proceed' } : {});
       const rows = await loadPageStates(client, [pageId]);
+      await options.precondition?.(client);
       const admissionId = randomUUID();
       const lifecycleRevision = String(rows[0]!.lifecycle_revision);
       await client.query(
@@ -1732,6 +2169,7 @@ export async function admitPageRuntime(
       return { id: admissionId, runtimeId: id, pageId, lifecycleRevision, purpose };
     });
     localAdmissions.add(admission.id);
+    localBlockersChanged();
     return admission;
   } finally {
     finishLocalOperation();
@@ -1739,10 +2177,43 @@ export async function admitPageRuntime(
 }
 
 export async function releasePageRuntime(admission: PageRuntimeAdmission): Promise<void> {
+  await releaseRuntimeAdmission(admission);
+}
+
+/**
+ * Release a room admission whose page was hard-deleted (#1922). Its last
+ * flush has no row to write, so `releasePageRuntime`'s successful-flush
+ * precondition can never hold. Only the server's own proof counts: the page
+ * row is re-read inside the release transaction, after the runtime and
+ * lifecycle locks. Resolves `false`, releasing nothing, when the row exists;
+ * a failed proof rejects. Never call this on a caller's claim of deletion.
+ */
+export async function releasePageRuntimeForDeletedPage(admission: PageRuntimeAdmission): Promise<boolean> {
+  if (admission.purpose !== 'collab_room') {
+    throw new PageWriteError(
+      400, 'invalid_admission_purpose', 'Only a collaboration room admission is released for a deleted page',
+    );
+  }
+  return releaseRuntimeAdmission(admission, async (client) => {
+    const page = await client.query('SELECT 1 FROM pages WHERE id = $1', [admission.pageId]);
+    return page.rowCount === 0;
+  });
+}
+
+/**
+ * Shared release transaction. `releasable`, when given, runs after the token
+ * checks under the same locks; `false` keeps the admission and resolves
+ * `false`.
+ */
+async function releaseRuntimeAdmission(
+  admission: PageRuntimeAdmission,
+  releasable?: (client: PoolClient) => Promise<boolean>,
+): Promise<boolean> {
   beginLocalOperation(true);
   try {
+    let released: boolean;
     try {
-      await inTransaction(async (client) => {
+      released = await inTransaction(async (client) => {
         await assertRuntimeActive(client, admission.runtimeId);
         await lockPageLifecycle(client, [admission.pageId]);
         const result = await client.query<AdmissionRow>(
@@ -1762,7 +2233,8 @@ export async function releasePageRuntime(admission: PageRuntimeAdmission): Promi
         ) {
           throw new PageWriteError(409, 'admission_token_mismatch', 'The writable room admission token is stale');
         }
-        if (stored.released_at) return;
+        if (releasable && !(await releasable(client))) return false;
+        if (stored.released_at) return true;
         // Runtime epoch was locked before the page lifecycle lock.
         await client.query(
           `UPDATE page_runtime_admissions
@@ -1770,6 +2242,7 @@ export async function releasePageRuntime(admission: PageRuntimeAdmission): Promi
             WHERE id = $1 AND released_at IS NULL`,
           [admission.id],
         );
+        return true;
       });
     } catch (error) {
       // COMMIT may have landed even when its response did not. Only this exact
@@ -1781,8 +2254,10 @@ export async function releasePageRuntime(admission: PageRuntimeAdmission): Promi
         [admission.id, admission.runtimeId, admission.pageId, admission.lifecycleRevision, admission.purpose],
       ).then((result) => result.rowCount === 1).catch(() => false);
       if (!confirmed) throw error;
+      released = true;
     }
-    localAdmissions.delete(admission.id);
+    if (released && localAdmissions.delete(admission.id)) localBlockersChanged();
+    return released;
   } finally {
     finishLocalOperation();
   }
@@ -1817,6 +2292,934 @@ export function deferPageRequestAdmissionRelease(admission: PageRuntimeAdmission
   deferredRequestReleaseTimer.unref();
 }
 
+/*
+ * A collaborative Save whose remote phase ended after dispatch without a
+ * terminal result (#2035), or whose owner stopped renewing its dispatch lease
+ * (#2132). Its intent stays pending and only reconciliation can settle it;
+ * until then the page's room accepts no writable frame and no writable join.
+ * Everything in this section only removes write authority: the marker, the
+ * latches, the cue, the lease and its loss never settle, cancel or release
+ * anything.
+ */
+
+const COLLAB_COMMIT_MARKER_ATTEMPTS = 3;
+const COLLAB_COMMIT_LATCH_READ_MS = 250;
+/**
+ * Extra rounds one fence may spend between its transactions, each a Redis
+ * latch lookup or a loss decision, for intents that keep changing meanwhile.
+ */
+const COLLAB_COMMIT_LATCH_LOOKUPS = 3;
+/** Members of a page's latch set one prune looks at; the rest wait for the next prune. */
+const COLLAB_COMMIT_LATCH_PRUNE_MEMBERS = 32;
+const INTENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Deadline of one marker transaction, of its proof read, of each Redis latch
+ * write, of each cue publication and of each loss decision (#2132). The
+ * marker transaction and its proof read each have their own, so the three
+ * immediate attempts can take up to six deadlines before the Redis latch is
+ * written.
+ */
+export function collabCommitDeadlineMs(): number {
+  return vitestIntOr('COLLAB_COMMIT_MARKER_DEADLINE_MS', 5_000);
+}
+
+/*
+ * The dispatch lease (#2132), on the PostgreSQL clock. T: every lease write
+ * sets `clock_timestamp() + T`. R: the delay from the end of one renewal
+ * attempt to the start of the next. D: the deadline of one renewal attempt.
+ * D < R and R + D ≤ T / 3 is a margin of the schedule, not a promise that the
+ * owner's timers run. Read per call; production always gets the fallback.
+ */
+export function collabCommitLeaseTtlMs(): number {
+  return vitestIntOr('COLLAB_COMMIT_LEASE_TTL_MS', 30_000);
+}
+
+export function collabCommitLeaseRenewMs(): number {
+  return vitestIntOr('COLLAB_COMMIT_LEASE_RENEW_MS', 5_000);
+}
+
+export function collabCommitLeaseRenewDeadlineMs(): number {
+  return vitestIntOr('COLLAB_COMMIT_LEASE_RENEW_DEADLINE_MS', 2_000);
+}
+
+/**
+ * Delay before background marker retry `attempt` (from 0): 1 s
+ * (`COLLAB_COMMIT_MARKER_RETRY_MS`, read per call so a test can change it),
+ * doubling, capped at 30 s.
+ */
+function collabCommitMarkerRetryDelayMs(attempt: number): number {
+  return Math.min(vitestIntOr('COLLAB_COMMIT_MARKER_RETRY_MS', 1_000) * 2 ** attempt, 30_000);
+}
+
+/**
+ * Redis set of the intents of a page whose commit failed after dispatch while
+ * their durable marker is not recorded. A set, not a value: a late write for
+ * an earlier intent can only add its own member, never replace a later one's.
+ */
+export function collabCommitUnknownKey(pageId: number): string {
+  return `collab:commit-unknown:${pageId}`;
+}
+
+export type CollabCommitState =
+  | { state: 'none' }
+  | { state: 'in_flight' | 'lease_expired' | 'unknown'; intentId: string };
+
+/**
+ * Durable state of a page's own collaborative commit, in one read. The intent
+ * in question is the pending `collab.commit.confluence[.media]` of exactly this
+ * page whose remote effect started and has no terminal result, or has one
+ * recorded after the loss of its dispatch lease (#2132): a receipt that
+ * arrives after a recorded loss does not re-open writing (P3). `none`: there
+ * is no such intent. `unknown`: its owner marked the remote phase failed, a
+ * recovery claimed it, the loss of its lease is recorded, or its owning
+ * runtime is fenced or quiesced. `lease_expired`: none of these, and its
+ * lease is at or before `clock_timestamp()`; this alone refuses nothing, the
+ * caller decides the loss first. `in_flight` otherwise, also for a lease that
+ * a process without #2132 left NULL: a healthy Save looks exactly like this.
+ *
+ * A caller that decides on the answer holds the page lifecycle lock on
+ * `client`: the marker, the loss decision, every settlement and every join's
+ * final step take it.
+ */
+export async function readCollabCommitState(client: PoolClient, pageId: number): Promise<CollabCommitState> {
+  const result = await client.query<{ id: string; unknown: boolean; lease_expired: boolean }>(
+    `SELECT i.id::text,
+            (i.remote_effect_failed_at IS NOT NULL
+              OR i.recovery_started_at IS NOT NULL
+              OR i.remote_effect_lease_lost_at IS NOT NULL
+              OR r.fenced_at IS NOT NULL
+              OR r.quiesced_at IS NOT NULL) AS unknown,
+            COALESCE(i.remote_effect_lease_expires_at <= clock_timestamp(), FALSE) AS lease_expired
+       FROM page_write_intents i
+       JOIN page_writer_runtimes r ON r.runtime_id = i.runtime_id
+      WHERE i.status = 'pending'
+        AND i.kind = ANY($2::text[])
+        AND i.page_ids = ARRAY[$1]::integer[]
+        AND i.remote_effect_started_at IS NOT NULL
+        AND (i.remote_terminal_result IS NULL OR i.remote_effect_lease_lost_at IS NOT NULL)
+      ORDER BY i.created_at, i.id
+      LIMIT 1`,
+    [pageId, COLLAB_COMMIT_INTENT_KINDS],
+  );
+  const row = result.rows[0];
+  if (!row) return { state: 'none' };
+  if (row.unknown) return { state: 'unknown', intentId: row.id };
+  return { state: row.lease_expired ? 'lease_expired' : 'in_flight', intentId: row.id };
+}
+
+/** The page's own collaborative commit is unknown: nothing is applied and no join is admitted writable. */
+export class CollabCommitUnknownError extends PageWriteError {
+  readonly intentId: string;
+  /** This very call recorded the loss of the intent's dispatch lease (#2132): it publishes the cue. */
+  readonly leaseLossRecorded: boolean;
+
+  constructor(intentId: string, leaseLossRecorded = false) {
+    super(409, 'collab_commit_unknown', "The page's own collaborative Save has an unknown outcome");
+    this.intentId = intentId;
+    this.leaseLossRecorded = leaseLossRecorded;
+  }
+}
+
+export function isCollabCommitUnknown(error: unknown): error is CollabCommitUnknownError {
+  return error instanceof CollabCommitUnknownError;
+}
+
+/** Ends a fenced transaction so the Redis latch can be read outside every lock. */
+class CollabCommitLatchLookupDue extends Error {
+  readonly intentId: string;
+
+  constructor(intentId: string) {
+    super('The shared latch of a collaborative commit in flight must be read outside the transaction');
+    this.intentId = intentId;
+  }
+}
+
+/** Ends a fenced transaction without effect so the loss of an expired dispatch lease can be decided (#2132). */
+class CollabCommitLeaseLossDue extends Error {
+  readonly intentId: string;
+
+  constructor(intentId: string) {
+    super('The expired dispatch lease of a collaborative commit must be decided outside the transaction');
+    this.intentId = intentId;
+  }
+}
+
+/** The intents whose outcome this process declared unknown and has not yet proven durable. */
+const localUnknownCollabCommits = new Set<string>();
+
+/**
+ * The latches that raise `in_flight` to `unknown` on one process while the
+ * durable marker is missing. A latch names one intent and is ignored for any
+ * other, so it can never outlive the commit it was set for.
+ */
+export type CollabCommitLatches = {
+  /** This process declared the intent's outcome unknown (the owner's process-local set). */
+  locallyUnknown: (intentId: string) => boolean;
+  /**
+   * Whether `collab:commit-unknown:<pageId>` names the intent. Absent,
+   * unreadable and timed out are all `false`.
+   */
+  sharedLatchNames: (pageId: number, intentId: string) => Promise<boolean>;
+};
+
+/** What a room keeps of a cue or of a positive shared-latch read. */
+export type CollabCommitRoomLatch = { unknownCommitIntentId: string | null };
+
+/**
+ * One Redis command with a real deadline. At the deadline the await is
+ * abandoned and the command is aborted: one still queued in the client (a
+ * connection that is down or reconnecting) is removed and never sent later.
+ * One already written to the socket cannot be recalled, so every command sent
+ * through here must be safe to arrive late.
+ */
+export async function withRedisCommandDeadline<T>(
+  redis: RedisClientType,
+  deadlineMs: number,
+  command: (redis: RedisClientType) => Promise<T>,
+): Promise<T> {
+  const abort = new AbortController();
+  const answer = command(redis.withAbortSignal(abort.signal) as RedisClientType);
+  answer.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  const expiry = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      abort.abort();
+      reject(new Error('Redis did not answer in time'));
+    }, deadlineMs);
+    timer.unref();
+  });
+  try {
+    return await Promise.race([answer, expiry]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sharedCollabCommitLatchNames(pageId: number, intentId: string): Promise<boolean> {
+  const redis = getRedisClient();
+  if (!redis) return false;
+  try {
+    return Number(await withRedisCommandDeadline(
+      redis,
+      COLLAB_COMMIT_LATCH_READ_MS,
+      (client) => client.sIsMember(collabCommitUnknownKey(pageId), intentId),
+    )) === 1;
+  } catch {
+    return false;
+  }
+}
+
+export const processCollabCommitLatches: CollabCommitLatches = {
+  locallyUnknown: (intentId) => localUnknownCollabCommits.has(intentId),
+  sharedLatchNames: sharedCollabCommitLatchNames,
+};
+
+/**
+ * Run `transaction` so that it decides on the effective state of the page's
+ * own collaborative commit. `transaction` must call `assertKnown` on its
+ * client while that client holds the page lifecycle lock and before it applies
+ * or admits anything; it runs again after a shared-latch read or a loss
+ * decision, so nothing before that call may have an effect.
+ *
+ * Effective state = durable state, raised from `in_flight` to `unknown` when
+ * the process-local set, the room latch or the Redis key names the same
+ * intent. The Redis key is read outside any transaction, bounded, and only
+ * when the durable read answered `in_flight` and no other latch matched: the
+ * transaction ends without an effect, the key is read, and the transaction
+ * runs again. That sample, positive or negative, is bound to the intent it was
+ * read for; a different intent in the next transaction starts over. A positive
+ * sample stays as the room latch until the durable read shows another intent
+ * or none.
+ *
+ * An expired dispatch lease (`lease_expired`, #2132) refuses nothing by
+ * itself, and the process and room latches still refuse first. The
+ * transaction ends without an effect, the serialized loss decision runs, and
+ * the transaction runs again: it reads a recorded loss as `unknown`, or the
+ * outcome that won against it (a receipt or settlement: `none`; a renewal or
+ * later phase start: `in_flight`). A loss decision that cannot complete fails
+ * the call as 503 `collab_state_unavailable`: neither a grant nor a latch.
+ * Every extra round, lookup or loss decision, counts against
+ * `COLLAB_COMMIT_LATCH_LOOKUPS`.
+ *
+ * Throws `CollabCommitUnknownError` when the effective state is `unknown`;
+ * its `leaseLossRecorded` is true only when this call recorded the loss of
+ * that intent.
+ */
+export async function withCollabCommitKnown<T>(
+  pageId: number,
+  room: CollabCommitRoomLatch,
+  transaction: (assertKnown: (client: PoolClient) => Promise<void>) => Promise<T>,
+  latches: CollabCommitLatches = processCollabCommitLatches,
+): Promise<T> {
+  const stateUnavailable = (): PageWriteError => new PageWriteError(
+    503,
+    'collab_state_unavailable',
+    "The state of the page's own collaborative Save kept changing and could not be confirmed",
+  );
+  let sample: { intentId: string; latched: boolean } | null = null;
+  let lossRecordedFor: string | null = null;
+  for (let lookups = 0; ; lookups += 1) {
+    const bound = sample;
+    const assertKnown = async (client: PoolClient): Promise<void> => {
+      const durable = await readCollabCommitState(client, pageId);
+      if (durable.state === 'none') {
+        room.unknownCommitIntentId = null;
+        return;
+      }
+      if (room.unknownCommitIntentId !== null && room.unknownCommitIntentId !== durable.intentId) {
+        room.unknownCommitIntentId = null;
+      }
+      if (
+        durable.state === 'unknown'
+        || latches.locallyUnknown(durable.intentId)
+        || room.unknownCommitIntentId === durable.intentId
+      ) throw new CollabCommitUnknownError(durable.intentId, lossRecordedFor === durable.intentId);
+      if (durable.state === 'lease_expired') throw new CollabCommitLeaseLossDue(durable.intentId);
+      if (bound?.intentId !== durable.intentId) throw new CollabCommitLatchLookupDue(durable.intentId);
+      if (!bound.latched) return;
+      room.unknownCommitIntentId = durable.intentId;
+      throw new CollabCommitUnknownError(durable.intentId);
+    };
+    try {
+      return await transaction(assertKnown);
+    } catch (error) {
+      if (error instanceof CollabCommitLeaseLossDue) {
+        if (lookups >= COLLAB_COMMIT_LATCH_LOOKUPS) throw stateUnavailable();
+        try {
+          if (await decideCollabCommitLeaseLoss(pageId, error.intentId)) lossRecordedFor = error.intentId;
+        } catch (cause) {
+          logger.warn({ err: cause, pageId, intentId: error.intentId }, 'collab.commit_lease_decision_failed');
+          throw stateUnavailable();
+        }
+        continue;
+      }
+      if (!(error instanceof CollabCommitLatchLookupDue)) throw error;
+      if (lookups >= COLLAB_COMMIT_LATCH_LOOKUPS) throw stateUnavailable();
+      sample = {
+        intentId: error.intentId,
+        latched: await latches.sharedLatchNames(pageId, error.intentId),
+      };
+    }
+  }
+}
+
+/** What a bounded transaction rejects with when it did not answer before its deadline. */
+type BoundedTransactionUnavailable = { reason: string; message: string };
+
+const MARKER_UNAVAILABLE: BoundedTransactionUnavailable = {
+  reason: 'collab_commit_marker_unavailable',
+  message: 'The collaborative commit marker was not answered before its deadline',
+};
+
+/** Internal to the renewal and the loss decision: logged, or mapped to `collab_state_unavailable`. */
+const LEASE_UNAVAILABLE: BoundedTransactionUnavailable = {
+  reason: 'collab_commit_lease_unavailable',
+  message: 'The dispatch lease of the collaborative Save was not answered before its deadline',
+};
+
+/**
+ * One transaction with a deadline that covers pool checkout, every lock wait
+ * and COMMIT. An attempt that has not answered by then is abandoned, never
+ * awaited: its connection is destroyed, so PostgreSQL rolls back what had not
+ * committed. A COMMIT whose answer was lost is found by the caller's next read.
+ *
+ * READ COMMITTED whatever the database default (#2132): each statement reads
+ * after the lock it waited for. The server also ends the session once it sat
+ * idle in the open transaction for the deadline, which frees its row and
+ * advisory locks when the client vanished without the server noticing; a
+ * statement in progress is bounded by the lock and statement timeouts, and a
+ * COMMIT the server received commits whatever happens to its answer.
+ */
+async function inBoundedTransaction<T>(
+  deadlineMs: number,
+  operation: (client: PoolClient) => Promise<T>,
+  unavailable: BoundedTransactionUnavailable = MARKER_UNAVAILABLE,
+): Promise<T> {
+  let client: PoolClient | undefined;
+  let abandoned = false;
+  let released = false;
+  let timer: NodeJS.Timeout | undefined;
+  const expiry = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      abandoned = true;
+      if (client && !released) {
+        released = true;
+        client.release(true);
+      }
+      reject(new PageWriteError(503, unavailable.reason, unavailable.message));
+    }, deadlineMs);
+    timer.unref();
+  });
+  const attempt = (async (): Promise<T> => {
+    const checkedOut = await getPool().connect();
+    // A destroyed or broken connection also emits `error` on its client.
+    const ignoreConnectionError = (): void => undefined;
+    checkedOut.on('error', ignoreConnectionError);
+    client = checkedOut;
+    let broken = false;
+    try {
+      if (abandoned) throw new Error('The bounded transaction was abandoned before it began');
+      await checkedOut.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      // The server gives up a lock wait, a statement and an idle open
+      // transaction at the same deadline.
+      await checkedOut.query(`SET LOCAL lock_timeout = '${Number(deadlineMs)}ms'`);
+      await checkedOut.query(`SET LOCAL statement_timeout = '${Number(deadlineMs)}ms'`);
+      await checkedOut.query(`SET LOCAL idle_in_transaction_session_timeout = '${Number(deadlineMs)}ms'`);
+      const result = await operation(checkedOut);
+      await checkedOut.query('COMMIT');
+      return result;
+    } catch (error) {
+      if (!released) {
+        try {
+          await checkedOut.query('ROLLBACK');
+        } catch {
+          broken = true;
+        }
+      }
+      throw error;
+    } finally {
+      if (!released) {
+        released = true;
+        checkedOut.off('error', ignoreConnectionError);
+        checkedOut.release(broken ? true : undefined);
+      }
+    }
+  })();
+  attempt.catch(() => undefined);
+  try {
+    return await Promise.race([attempt, expiry]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * The serialized loss decision of an expired dispatch lease (#2132). True
+ * when this call recorded the loss; false when the intent no longer matched
+ * (a renewal or later phase start revived the lease, a receipt or settlement
+ * won, or another decision recorded the loss first); the caller's next read
+ * tells which. Throws when it could not complete.
+ *
+ * Lock order: the deciding runtime's row (share, which must be neither fenced
+ * nor quiesced), hierarchy share, the page lifecycle lock, then the intent
+ * row, which the UPDATE locks and re-checks on its newest version. The owner's
+ * runtime is not read: the lease is no fence of the owner. Not a local
+ * operation: the runtime row lock already orders a loss before or after a
+ * quiescence acknowledgement or fence of the deciding epoch, and a loss
+ * settles nothing that a drain would wait for.
+ */
+async function decideCollabCommitLeaseLoss(pageId: number, intentId: string): Promise<boolean> {
+  const decided = await inBoundedTransaction(collabCommitDeadlineMs(), async (client) => {
+    await lockPageWriterRuntime(client, processRuntimeId);
+    await lockPageLifecycle(client, [pageId]);
+    return client.query<{ lease_expires_at: Date; lost_at: Date }>(
+      `UPDATE page_write_intents
+          SET remote_effect_lease_lost_at = clock_timestamp()
+        WHERE id = $1
+          AND page_ids = ARRAY[$2]::integer[]
+          AND kind = ANY($3::text[])
+          AND status = 'pending'
+          AND remote_effect_started_at IS NOT NULL
+          AND remote_terminal_result IS NULL
+          AND remote_effect_lease_lost_at IS NULL
+          AND remote_effect_lease_expires_at <= clock_timestamp()
+        RETURNING remote_effect_lease_expires_at AS lease_expires_at, remote_effect_lease_lost_at AS lost_at`,
+      [intentId, pageId, COLLAB_COMMIT_INTENT_KINDS],
+    );
+  }, LEASE_UNAVAILABLE);
+  const lost = decided.rows[0];
+  if (!lost) return false;
+  logger.warn(
+    { pageId, intentId, leaseExpiresAt: lost.lease_expires_at, lostAt: lost.lost_at },
+    'collab.commit_lease_lost',
+  );
+  return true;
+}
+
+/*
+ * The owner's renewal of a dispatch lease (#2132). A chain of attempts per
+ * intent, each started R after the previous one ended, so attempts never
+ * overlap. It is not a local operation and is never awaited by the Save: it
+ * holds no drain, takes no page lock, and nothing of the Save waits for it.
+ */
+type CollabCommitLease = {
+  intent: PageWriteIntent;
+  timer: NodeJS.Timeout | null;
+  stopped: boolean;
+};
+
+const collabCommitLeases = new Map<string, CollabCommitLease>();
+/** Renewal attempts in flight. Tracked apart from the leases: a stop deletes the lease, not its attempt. */
+const collabCommitLeaseAttempts = new Set<Promise<void>>();
+
+/**
+ * One renewal: a single-row UPDATE that takes only that row's lock and fires
+ * no trigger. No unexpired requirement: an expired lease without a recorded
+ * loss may still be renewed, because no refusal rests on it.
+ */
+function collabCommitLeaseRenewal(intent: PageWriteIntent): { text: string; values: unknown[] } {
+  return {
+    text: `UPDATE page_write_intents
+          SET remote_effect_lease_expires_at = clock_timestamp() + $3::integer * interval '1 millisecond'
+        WHERE id = $1
+          AND runtime_id = $2
+          AND status = 'pending'
+          AND kind = ANY($4::text[])
+          AND remote_effect_started_at IS NOT NULL
+          AND remote_terminal_result IS NULL
+          AND remote_effect_failed_at IS NULL
+          AND recovery_started_at IS NULL
+          AND remote_effect_lease_lost_at IS NULL`,
+    values: [intent.id, intent.runtimeId, collabCommitLeaseTtlMs(), COLLAB_COMMIT_INTENT_KINDS],
+  };
+}
+
+/** Idempotent while a chain runs, so a later media phase keeps it. After a stop, a later phase starts a new chain. */
+function startCollabCommitLeaseRenewal(intent: PageWriteIntent): void {
+  if (collabCommitLeases.has(intent.id)) return;
+  const lease: CollabCommitLease = { intent, timer: null, stopped: false };
+  collabCommitLeases.set(intent.id, lease);
+  scheduleCollabCommitLeaseRenewal(lease);
+}
+
+function scheduleCollabCommitLeaseRenewal(lease: CollabCommitLease): void {
+  if (lease.stopped) return;
+  lease.timer = setTimeout(() => {
+    lease.timer = null;
+    const attempt = renewCollabCommitLease(lease);
+    collabCommitLeaseAttempts.add(attempt);
+    void attempt.finally(() => collabCommitLeaseAttempts.delete(attempt));
+  }, collabCommitLeaseRenewMs());
+  lease.timer.unref();
+}
+
+/** Synchronous: an attempt in flight finishes and schedules nothing more. */
+function stopCollabCommitLease(lease: CollabCommitLease): void {
+  lease.stopped = true;
+  clearTimeout(lease.timer ?? undefined);
+  lease.timer = null;
+  if (collabCommitLeases.get(lease.intent.id) === lease) collabCommitLeases.delete(lease.intent.id);
+}
+
+function stopCollabCommitLeaseRenewal(intentId: string): void {
+  const lease = collabCommitLeases.get(intentId);
+  if (lease) stopCollabCommitLease(lease);
+}
+
+async function renewCollabCommitLease(lease: CollabCommitLease): Promise<void> {
+  if (lease.stopped) return;
+  const { intent } = lease;
+  const pageId = intent.pageIds[0];
+  try {
+    const statement = collabCommitLeaseRenewal(intent);
+    const renewed = await inBoundedTransaction(
+      collabCommitLeaseRenewDeadlineMs(),
+      (client) => client.query(statement.text, statement.values),
+      LEASE_UNAVAILABLE,
+    );
+    if (renewed.rowCount === 1) {
+      scheduleCollabCommitLeaseRenewal(lease);
+      return;
+    }
+  } catch (error) {
+    // Deadline, connection, lock or statement timeout: the Save is not touched.
+    logger.warn({ err: error, intentId: intent.id, pageId }, 'collab.commit_lease_renewal_failed');
+    scheduleCollabCommitLeaseRenewal(lease);
+    return;
+  }
+  // The intent no longer has a lease to renew. One read, for the log only.
+  stopCollabCommitLease(lease);
+  try {
+    const row = await inBoundedTransaction(collabCommitLeaseRenewDeadlineMs(), (client) => client.query<{
+      status: string;
+      lost_at: Date | null;
+    }>(
+      'SELECT status, remote_effect_lease_lost_at AS lost_at FROM page_write_intents WHERE id = $1',
+      [intent.id],
+    ), LEASE_UNAVAILABLE);
+    const current = row.rows[0];
+    if (current?.status === 'pending' && current.lost_at) {
+      logger.warn({ intentId: intent.id, pageId, lostAt: current.lost_at }, 'collab.commit_lease_renewal_refused');
+      return;
+    }
+    logger.debug({ intentId: intent.id, pageId, status: current?.status ?? null }, 'collab.commit_lease_renewal_ended');
+  } catch (error) {
+    logger.debug({ err: error, intentId: intent.id, pageId }, 'collab.commit_lease_renewal_ended');
+  }
+}
+
+/** The intents whose lease renewal chain runs, and the renewal attempts in flight. */
+export function _collabCommitLeaseRenewalsForTest(): { running: string[]; inFlight: number } {
+  return { running: [...collabCommitLeases.keys()], inFlight: collabCommitLeaseAttempts.size };
+}
+
+/** The exact renewal statement for `intent`, so a test can run it in a transaction it controls. */
+export function _collabCommitLeaseRenewalStatementForTest(intent: PageWriteIntent): { text: string; values: unknown[] } {
+  return collabCommitLeaseRenewal(intent);
+}
+
+type CollabCommitMarkerOutcome =
+  /** The committed row carries the marker. */
+  | 'marked'
+  /** The intent settled or is not, or no longer, this runtime's dispatched commit without a terminal result. */
+  | 'obsolete';
+
+/**
+ * One marker attempt and its proof. Lock order: runtime epoch, page lifecycle,
+ * then the intent row; the runtime row is never locked after the lifecycle.
+ * The UPDATE matches the exact intent in the exact state the marker describes,
+ * so a repeat changes nothing, and the outcome is taken from a fresh read of
+ * the committed row, never from the transaction's own answer: that covers a
+ * COMMIT whose acknowledgment was lost. Rejects while the marker is neither
+ * proven nor moot.
+ */
+async function attemptCollabCommitMarker(intent: PageWriteIntent): Promise<CollabCommitMarkerOutcome> {
+  const deadlineMs = collabCommitDeadlineMs();
+  beginLocalOperation(true);
+  try {
+    let failure: unknown = null;
+    try {
+      await inBoundedTransaction(deadlineMs, async (client) => {
+        const runtime = await client.query<{ fenced_at: Date | null; quiesced_at: Date | null }>(
+          `SELECT fenced_at, quiesced_at
+             FROM page_writer_runtimes
+            WHERE runtime_id = $1
+            FOR SHARE`,
+          [intent.runtimeId],
+        );
+        // A fenced or quiesced epoch writes nothing more. Its row already
+        // makes every reader see this commit as unknown.
+        if (!runtime.rows[0] || runtime.rows[0].fenced_at || runtime.rows[0].quiesced_at) return;
+        await lockPageLifecycle(client, intent.pageIds);
+        await client.query(
+          `UPDATE page_write_intents
+              SET remote_effect_failed_at = NOW()
+            WHERE id = $1
+              AND runtime_id = $2
+              AND kind = ANY($3::text[])
+              AND page_ids = $4::integer[]
+              AND status = 'pending'
+              AND remote_effect_started_at IS NOT NULL
+              AND remote_terminal_result IS NULL
+              AND remote_effect_failed_at IS NULL`,
+          [intent.id, intent.runtimeId, COLLAB_COMMIT_INTENT_KINDS, intent.pageIds],
+        );
+      });
+    } catch (error) {
+      failure = error;
+    }
+    const proof = await inBoundedTransaction(deadlineMs, (client) => client.query<{
+      status: string;
+      runtime_id: string;
+      own_commit: boolean;
+      started: boolean;
+      terminal: boolean;
+      marked: boolean;
+      retired: boolean;
+    }>(
+      `SELECT i.status, i.runtime_id,
+              (i.kind = ANY($2::text[]) AND i.page_ids = $3::integer[]) AS own_commit,
+              i.remote_effect_started_at IS NOT NULL AS started,
+              i.remote_terminal_result IS NOT NULL AS terminal,
+              i.remote_effect_failed_at IS NOT NULL AS marked,
+              (r.fenced_at IS NOT NULL OR r.quiesced_at IS NOT NULL) AS retired
+         FROM page_write_intents i
+         JOIN page_writer_runtimes r ON r.runtime_id = i.runtime_id
+        WHERE i.id = $1`,
+      [intent.id, COLLAB_COMMIT_INTENT_KINDS, intent.pageIds],
+    ));
+    const row = proof.rows[0];
+    // Identity first: the row must still be this runtime's commit of this page.
+    if (
+      !row || row.status !== 'pending' || !row.own_commit || row.runtime_id !== intent.runtimeId
+    ) return 'obsolete';
+    if (row.marked) return 'marked';
+    if (!row.started || row.terminal || row.retired) return 'obsolete';
+    throw failure ?? new PageWriteError(
+      409,
+      'collab_commit_marker_unavailable',
+      'The collaborative commit marker was not recorded',
+    );
+  } finally {
+    finishLocalOperation();
+  }
+}
+
+type UnknownCollabCommit = {
+  intent: PageWriteIntent;
+  publishCue: () => void;
+  /** `pending` until the marker is proven or has nothing left to describe. */
+  outcome: 'pending' | CollabCommitMarkerOutcome;
+  /** A write of the Redis latch was attempted; it may have landed without an answer. */
+  sharedLatchAttempted: boolean;
+  sharedLatchConfirmed: boolean;
+  retryAttempt: number;
+  retryTimer: NodeJS.Timeout | null;
+  /**
+   * The Save route attempted the release of its request admission, whether
+   * that succeeded or was deferred. No cue is published before, also not by a
+   * background retry.
+   */
+  cueGateOpen: boolean;
+  /** The declaration was withdrawn; whatever it still has in flight does nothing more. */
+  cancelled: boolean;
+};
+
+/** Declarations whose marker is not settled yet; the background retry keeps them for the life of the process. */
+const unknownCollabCommits = new Map<string, UnknownCollabCommit>();
+/** Marker work in flight (immediate attempts or one background retry), by declaration. */
+const unknownCollabCommitRuns = new Map<Promise<void>, UnknownCollabCommit>();
+
+function isWithdrawn(owner: UnknownCollabCommit): boolean {
+  return owner.cancelled || unknownCollabCommits.get(owner.intent.id) !== owner;
+}
+
+function trackUnknownCollabCommitRun(owner: UnknownCollabCommit, run: Promise<void>): Promise<void> {
+  unknownCollabCommitRuns.set(run, owner);
+  void run.finally(() => unknownCollabCommitRuns.delete(run)).catch(() => undefined);
+  return run;
+}
+
+function cueUnknownCollabCommit(owner: UnknownCollabCommit): void {
+  if (owner.cancelled || !owner.cueGateOpen) return;
+  try {
+    owner.publishCue();
+  } catch (error) {
+    logger.warn({ err: error, intentId: owner.intent.id }, 'collab.commit_unknown_cue_failed');
+  }
+}
+
+/**
+ * Best effort: without the marker, this member is how another process learns
+ * of the failed commit. It is added to a set, so a write that arrives late,
+ * after a later Save of the page latched its own intent, replaces nothing.
+ */
+async function writeSharedCollabCommitLatch(owner: UnknownCollabCommit): Promise<void> {
+  owner.sharedLatchAttempted = true;
+  try {
+    const redis = getRedisClient();
+    if (!redis) throw new Error('Redis is not available');
+    await withRedisCommandDeadline(
+      redis,
+      collabCommitDeadlineMs(),
+      (client) => client.sAdd(collabCommitUnknownKey(owner.intent.pageIds[0]!), owner.intent.id),
+    );
+    owner.sharedLatchConfirmed = true;
+  } catch (error) {
+    logger.warn({ err: error, intentId: owner.intent.id }, 'collab.commit_unknown_latch_failed');
+  }
+}
+
+/** Removes this intent's member only: a later intent's latch under the same key is never touched. */
+async function releaseSharedCollabCommitLatch(owner: UnknownCollabCommit): Promise<void> {
+  if (!owner.sharedLatchAttempted) return;
+  try {
+    const redis = getRedisClient();
+    if (!redis) throw new Error('Redis is not available');
+    await withRedisCommandDeadline(
+      redis,
+      collabCommitDeadlineMs(),
+      (client) => client.sRem(collabCommitUnknownKey(owner.intent.pageIds[0]!), owner.intent.id),
+    );
+  } catch (error) {
+    // A leftover member names a marked or settled intent and is ignored by every reader.
+    logger.debug({ err: error, intentId: owner.intent.id }, 'collab.commit_unknown_latch_release_failed');
+  }
+}
+
+/**
+ * Reclaims members of a page's latch set that the durable state proves
+ * obsolete: their intent is settled, or no such intent exists. Each owner
+ * removes only its own member, so a member whose owner stopped after the
+ * write, or whose write landed after the owner's cleanup, would otherwise
+ * stay for good. An intent never returns to `pending`, so a member removed
+ * here can never be the current one again. The member of a pending intent
+ * stays, however long its marker is delayed.
+ *
+ * Runs where an owner has just read the committed intent row, so PostgreSQL
+ * answers. Best effort and bounded: one sample of the set, one read, one
+ * removal.
+ */
+async function pruneSharedCollabCommitLatches(pageId: number): Promise<void> {
+  try {
+    const redis = getRedisClient();
+    if (!redis) return;
+    const key = collabCommitUnknownKey(pageId);
+    const members = await withRedisCommandDeadline(
+      redis,
+      COLLAB_COMMIT_LATCH_READ_MS,
+      (client) => client.sRandMemberCount(key, COLLAB_COMMIT_LATCH_PRUNE_MEMBERS),
+    );
+    if (members.length === 0) return;
+    const intentIds = members.filter((member) => INTENT_ID_PATTERN.test(member));
+    const pending = new Set<string>();
+    if (intentIds.length > 0) {
+      const rows = await inBoundedTransaction(collabCommitDeadlineMs(), (client) => client.query<{ id: string }>(
+        `SELECT id FROM page_write_intents WHERE id = ANY($1::uuid[]) AND status = 'pending'`,
+        [intentIds],
+      ));
+      for (const row of rows.rows) pending.add(row.id);
+    }
+    const obsolete = members.filter((member) => !pending.has(member.toLowerCase()));
+    if (obsolete.length === 0) return;
+    await withRedisCommandDeadline(redis, collabCommitDeadlineMs(), (client) => client.sRem(key, obsolete));
+  } catch (error) {
+    // Nothing was reclaimed. A stale member is ignored by every reader.
+    logger.debug({ err: error, pageId }, 'collab.commit_unknown_latch_prune_failed');
+  }
+}
+
+/** One marker attempt; true once nothing is left to record. */
+async function settleUnknownCollabCommitMarker(owner: UnknownCollabCommit): Promise<boolean> {
+  let outcome: CollabCommitMarkerOutcome;
+  try {
+    outcome = await attemptCollabCommitMarker(owner.intent);
+  } catch (error) {
+    logger.warn({ err: error, intentId: owner.intent.id }, 'collab.commit_unknown_marker_failed');
+    return false;
+  }
+  if (owner.cancelled) return true;
+  owner.outcome = outcome;
+  if (outcome === 'marked' && localIntentEffects.get(owner.intent.id) === 'succeeded') {
+    // A finished upload phase whose next phase can no longer run. With the
+    // marker proven, the original runtime neither reissues it nor keeps its
+    // drain gate closed for it. The intent stays pending; a `running` effect
+    // is never touched.
+    localIntentFailedRemotePhases.add(owner.intent.id);
+    setLocalIntentEffect(owner.intent.id, 'failed');
+  }
+  // The committed row now answers for itself. The Redis member goes first and
+  // the process latch last, so this process is never the one without a latch.
+  await releaseSharedCollabCommitLatch(owner);
+  if (owner.cancelled) return true;
+  unknownCollabCommits.delete(owner.intent.id);
+  localUnknownCollabCommits.delete(owner.intent.id);
+  logger.info({ intentId: owner.intent.id, pageId: owner.intent.pageIds[0], outcome }, 'collab.commit_unknown_marker');
+  // Leftovers of earlier Saves of this page, whose owners could not remove
+  // them. Not awaited by the caller: the Save's answer and a late cue do not
+  // wait for it. A reset does.
+  void trackUnknownCollabCommitRun(owner, pruneSharedCollabCommitLatches(owner.intent.pageIds[0]!));
+  return true;
+}
+
+function scheduleUnknownCollabCommitRetry(owner: UnknownCollabCommit): void {
+  const delayMs = collabCommitMarkerRetryDelayMs(owner.retryAttempt);
+  owner.retryAttempt += 1;
+  owner.retryTimer = setTimeout(() => {
+    owner.retryTimer = null;
+    void trackUnknownCollabCommitRun(owner, retryUnknownCollabCommitMarker(owner));
+  }, delayMs);
+  owner.retryTimer.unref();
+}
+
+async function retryUnknownCollabCommitMarker(owner: UnknownCollabCommit): Promise<void> {
+  if (isWithdrawn(owner)) return;
+  // Without the marker the cue is the only prompt another process gets.
+  cueUnknownCollabCommit(owner);
+  if (await settleUnknownCollabCommitMarker(owner)) {
+    if (owner.outcome === 'marked') cueUnknownCollabCommit(owner);
+    return;
+  }
+  if (isWithdrawn(owner)) return;
+  if (!owner.sharedLatchConfirmed) await writeSharedCollabCommitLatch(owner);
+  if (isWithdrawn(owner)) return;
+  scheduleUnknownCollabCommitRetry(owner);
+}
+
+async function recordUnknownCollabCommitMarker(owner: UnknownCollabCommit): Promise<void> {
+  for (let attempt = 0; attempt < COLLAB_COMMIT_MARKER_ATTEMPTS; attempt += 1) {
+    if (await settleUnknownCollabCommitMarker(owner)) return;
+    if (isWithdrawn(owner)) return;
+  }
+  await writeSharedCollabCommitLatch(owner);
+  if (!isWithdrawn(owner)) scheduleUnknownCollabCommitRetry(owner);
+}
+
+export type CollabCommitUnknownDeclaration = {
+  /**
+   * Record the durable marker: up to three immediate attempts, each with its
+   * own deadline. Without a proven marker the Redis latch is written and the
+   * attempts continue in the background, with capped backoff, for the life of
+   * the process. Never rejects.
+   */
+  record: () => Promise<void>;
+  /**
+   * Open the cue gate and publish the cue. The Save route calls this once its
+   * request-admission release was attempted, whether that succeeded or was
+   * deferred. Until then nothing is published, also not by a background
+   * retry; a marker that was proven meanwhile is announced here.
+   */
+  announce: () => void;
+};
+
+/**
+ * The owning runtime's own remote phase of a collaborative commit ended
+ * without a terminal result. Synchronously, before the first await of the
+ * caller, every fence of this process treats `intent` as unknown, and the
+ * intent's dispatch lease is no longer renewed (#2132), also for an orphaned
+ * upload continuation.
+ *
+ * `publishCue` must not block: once `announce` opened the gate it is repeated
+ * on every background retry and once more after a late marker success.
+ */
+export function declareCollabCommitUnknown(
+  intent: PageWriteIntent,
+  publishCue: () => void,
+): CollabCommitUnknownDeclaration {
+  localUnknownCollabCommits.add(intent.id);
+  stopCollabCommitLeaseRenewal(intent.id);
+  const owner: UnknownCollabCommit = unknownCollabCommits.get(intent.id) ?? {
+    intent,
+    publishCue,
+    outcome: 'pending',
+    sharedLatchAttempted: false,
+    sharedLatchConfirmed: false,
+    retryAttempt: 0,
+    retryTimer: null,
+    cueGateOpen: false,
+    cancelled: false,
+  };
+  unknownCollabCommits.set(intent.id, owner);
+  return {
+    record: async () => {
+      if (owner.outcome !== 'pending' || owner.retryTimer) return;
+      await trackUnknownCollabCommitRun(owner, recordUnknownCollabCommitMarker(owner));
+    },
+    announce: () => {
+      owner.cueGateOpen = true;
+      if (owner.outcome !== 'obsolete') cueUnknownCollabCommit(owner);
+    },
+  };
+}
+
+/**
+ * Whether this runtime's drain gate still waits for the intent's own effect:
+ * one that is running, or a finished phase whose continuation it still owns.
+ */
+export function pageWriteIntentHoldsDrain(intentId: string): boolean {
+  const state = localIntentEffects.get(intentId);
+  return state === 'running' || state === 'succeeded';
+}
+
+/**
+ * Withdraw every declaration and stop every lease renewal, and wait for the
+ * marker work and renewal attempts that were in flight: afterwards nothing of
+ * an earlier test publishes a cue, schedules a retry or a renewal, or writes
+ * to PostgreSQL or Redis.
+ */
+export async function _resetCollabCommitUnknownForTest(): Promise<void> {
+  for (const owner of [...unknownCollabCommits.values(), ...unknownCollabCommitRuns.values()]) {
+    owner.cancelled = true;
+    clearTimeout(owner.retryTimer ?? undefined);
+    owner.retryTimer = null;
+  }
+  unknownCollabCommits.clear();
+  localUnknownCollabCommits.clear();
+  for (const lease of [...collabCommitLeases.values()]) stopCollabCommitLease(lease);
+  await Promise.allSettled([...unknownCollabCommitRuns.keys(), ...collabCommitLeaseAttempts]);
+}
+
 export async function getPageWriterRuntimeId(): Promise<string> {
   if (!processRuntimeRegistration) {
     processRuntimeRegistration = registerRuntime(processRuntimeId)
@@ -1848,7 +3251,7 @@ export async function quiescePageWriterRuntime(
   const runtimeId = await getPageWriterRuntimeId();
 
   // Refuse an epoch this process must not drain before closing the local gate:
-  // closing it is irreversible, and `waitForLocalRuntimeDrain` can never finish
+  // closing it is irreversible, and `waitForQuiescentRuntime` can never finish
   // once an upgrade-retired epoch's admissions can no longer be released. The
   // transaction below re-reads this state under the runtime row lock.
   const durableState = await getPool().query<{
@@ -1894,7 +3297,7 @@ export async function quiescePageWriterRuntime(
   });
 
   processAcceptingEffects = false;
-  await waitForLocalRuntimeDrain();
+  await waitForQuiescentRuntime(runtimeId, authorization.actorId);
 
   const acknowledgmentId = await inTransaction(async (client) => {
     const current = await client.query<{
@@ -2300,6 +3703,10 @@ export async function reconcilePageWriteIntent(
       assertExpectedRevisions(rows, intentFromRow(durable).revisions);
       await assertNoCompetingIntent(client, durable.page_ids, durable.id);
       await assertActiveRecoveryAdmin(client, authorization.actorId);
+      // Every fence and authorization check above has passed and nothing is
+      // written yet: a runtime that cannot verify this intent must not become
+      // its owner, or the one that can would first need this epoch fenced.
+      intentPreflights.get(durable.kind as IntentKind)?.(recoveryIntentFromRow(durable));
       // Commit the acting administrator before trusted verification or repair
       // can mutate external state. The current segment stays bounded for token
       // readers; a rollover archives the complete prior segment in this same
@@ -2388,14 +3795,36 @@ export async function reconcilePageWriteIntent(
     // verifier publishes files. Original phase markers remain evidence, not
     // invented starts; recovery_started_at independently prevents a no-start fence.
     const verifyAndSettle = (attemptToken: PageWriteIntent) => inTransaction(async (client) => {
+      if (purgingIntentReconcilers.has(recoveryToken.kind as IntentKind)) await lockDerivedAiPurgeGuard(client);
       await lockPageWriterRuntime(client, currentRuntimeId);
       if (policyForIntent(recoveryToken.kind, recoveryToken.effect).recoveryHierarchy === 'exclusive') {
         // Recovery re-derives the complete affected component. Its topology
         // must stay fixed before any member's lifecycle lock is acquired.
         await client.query('SELECT pg_advisory_xact_lock($1)', [PAGE_HIERARCHY_LOCK_ID]);
       }
-      await lockPageLifecycle(client, attemptToken.pageIds);
+      let request: BindingRequest | undefined;
+      if (recoveryToken.kind === 'pages.create.confluence' && recoveryToken.remoteEffectsCompletedAt !== null
+        && typeof recoveryToken.remoteTerminalResult?.confluenceId === 'string') {
+        request = { kind: 'create', confluenceId: recoveryToken.remoteTerminalResult.confluenceId };
+      } else if (recoveryToken.kind === 'page.relocate') {
+        // Unlocked hints only. The verifier checks the preparation, receipt and
+        // exact pinned key again before either assignment.
+        const { rows: [prep] } = await client.query<{ raw: string | null }>(
+          `SELECT CASE WHEN direction = 'to_local' THEN original_confluence_id ELSE created_confluence_id END AS raw
+             FROM page_relocation_preparations WHERE intent_id = $1
+              AND ((direction = 'to_local' AND $2) OR (direction = 'to_confluence' AND $3))`,
+          [recoveryToken.id, recoveryToken.remoteEffectStartedAt === null || recoveryToken.remoteTerminalResult?.outcome === 'live',
+            recoveryToken.remoteTerminalResult?.outcome === 'committed'],
+        );
+        if (prep?.raw != null) request = { kind: 'relocate', confluenceId: prep.raw };
+      }
+      const binding = await lockPublicationLifecycle(client, attemptToken.pageIds, request);
       const durable = await loadPendingIntentForUpdate(client, attemptToken);
+      if (binding && (binding.kind === 'create'
+        ? durable.kind !== 'pages.create.confluence' || durable.remote_terminal_result?.confluenceId !== binding.confluenceId
+        : durable.kind !== 'page.relocate')) {
+        throw new PageWriteError(409, 'intent_terminal_evidence_mismatch', 'The recovery intent does not match the pinned binding');
+      }
       const rows = await loadPageStates(client, durable.page_ids, true, isRootCreateIntent(durable));
       const liveIds = new Set(rows.map((row) => row.id));
       const missingIds = durable.page_ids
@@ -2417,7 +3846,7 @@ export async function reconcilePageWriteIntent(
       await assertNoCompetingIntent(client, durable.page_ids, durable.id);
       await assertActiveRecoveryAdmin(client, authorization.actorId);
   
-      const reconciled = await verifier(client, recoveryIntentFromRow(durable));
+      const reconciled = await verifier(client, recoveryIntentFromRow(durable), binding);
       if (policyForIntent(durable.kind, durable.effect).targetMode === 'hierarchy_reference') {
         assertHierarchyReferenceUnchanged(
           await loadPageStates(client, durable.page_ids, true, isRootCreateIntent(durable)),
@@ -2611,7 +4040,7 @@ export async function reconcilePageWriteIntent(
       // `inTransaction` has resolved: the settlement is COMMITTED. Only now
       // may the verifier's deferred side effect run.
       await runAfterSettlement(recoveryToken.id, inspected.afterCommit);
-      localIntentEffects.delete(recoveryToken.id);
+      deleteLocalIntentEffect(recoveryToken.id);
       localIntentRecoveryModes.delete(recoveryToken.id);
       localIntentFailedRemotePhases.delete(recoveryToken.id);
       if (inspected.invalidationPending) {
@@ -2637,7 +4066,7 @@ export async function reconcilePageWriteIntent(
   
     // Verification completed inside this admitted recovery. Its local repair
     // is a continuation, so an intervening quiesce waits rather than aborting it.
-    localIntentEffects.set(recoveryToken.id, 'succeeded');
+    setLocalIntentEffect(recoveryToken.id, 'succeeded');
     localIntentRecoveryModes.set(recoveryToken.id, 'local_verified');
     await runPageWriteIntentEffect(recoveryToken, { kind: 'local' }, () => repairer(recoveryToken));
     const repaired = await verifyAndSettle(recoveryToken);
@@ -2649,7 +4078,7 @@ export async function reconcilePageWriteIntent(
       );
     }
     await runAfterSettlement(recoveryToken.id, repaired.afterCommit);
-    localIntentEffects.delete(recoveryToken.id);
+    deleteLocalIntentEffect(recoveryToken.id);
     localIntentRecoveryModes.delete(recoveryToken.id);
     localIntentFailedRemotePhases.delete(recoveryToken.id);
     if (repaired.invalidationPending) {
@@ -2657,7 +4086,7 @@ export async function reconcilePageWriteIntent(
     }
     return repaired.result;
   } catch (error) {
-    if (recoveryClaimed && localIntentEffects.has(intentId)) localIntentEffects.set(intentId, 'failed');
+    if (recoveryClaimed && localIntentEffects.has(intentId)) setLocalIntentEffect(intentId, 'failed');
     if (recoveryClaimed || previousRecoveryState === 'failed') localRecoveries.set(intentId, 'failed');
     else localRecoveries.delete(intentId);
     throw error;

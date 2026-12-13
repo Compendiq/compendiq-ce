@@ -103,6 +103,27 @@ function mockFetch(opts: MockOptions = {}) {
     });
 }
 
+/**
+ * The tab container is rendered one commit before the form shows the loaded
+ * policy (the form state is copied from the query data in an effect), so its
+ * presence is not a hydration signal. Wait for state only `samplePolicy`
+ * produces before reading or interacting with the form (#2054).
+ */
+async function waitForHydratedForm() {
+  await waitFor(() => {
+    expect(
+      (screen.getByTestId('ai-review-policy-enabled-toggle') as HTMLInputElement).checked,
+    ).toBe(true);
+    expect(
+      (
+        screen.getByTestId(
+          'ai-review-policy-default-mode-radio-review-required',
+        ) as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+  });
+}
+
 describe('AiReviewPolicyTab', () => {
   beforeEach(() => {
     useAuthStore.getState().setAuth('test-token', {
@@ -144,11 +165,7 @@ describe('AiReviewPolicyTab', () => {
     const Wrapper = createWrapper();
     render(<AiReviewPolicyTab />, { wrapper: Wrapper });
 
-    await waitFor(() => {
-      expect(
-        screen.getByTestId('ai-review-policy-tab'),
-      ).toBeInTheDocument();
-    });
+    await waitForHydratedForm();
 
     const enabledToggle = screen.getByTestId(
       'ai-review-policy-enabled-toggle',
@@ -201,11 +218,7 @@ describe('AiReviewPolicyTab', () => {
     const Wrapper = createWrapper();
     render(<AiReviewPolicyTab />, { wrapper: Wrapper });
 
-    await waitFor(() => {
-      expect(
-        screen.getByTestId('ai-review-policy-tab'),
-      ).toBeInTheDocument();
-    });
+    await waitForHydratedForm();
 
     const saveBtn = screen.getByTestId(
       'ai-review-policy-save-btn',
@@ -244,11 +257,7 @@ describe('AiReviewPolicyTab', () => {
     const Wrapper = createWrapper();
     render(<AiReviewPolicyTab />, { wrapper: Wrapper });
 
-    await waitFor(() => {
-      expect(
-        screen.getByTestId('ai-review-policy-override-row-improve'),
-      ).toBeInTheDocument();
-    });
+    await waitForHydratedForm();
 
     const select = screen.getByTestId(
       'ai-review-policy-override-select-improve',
@@ -275,13 +284,7 @@ describe('AiReviewPolicyTab', () => {
     const Wrapper = createWrapper();
     render(<AiReviewPolicyTab />, { wrapper: Wrapper });
 
-    await waitFor(() => {
-      expect(
-        screen.getByTestId(
-          'ai-review-policy-override-select-auto_tag',
-        ),
-      ).toBeInTheDocument();
-    });
+    await waitForHydratedForm();
 
     const select = screen.getByTestId(
       'ai-review-policy-override-select-auto_tag',
@@ -306,11 +309,7 @@ describe('AiReviewPolicyTab', () => {
     const Wrapper = createWrapper();
     render(<AiReviewPolicyTab />, { wrapper: Wrapper });
 
-    await waitFor(() => {
-      expect(
-        screen.getByTestId('ai-review-policy-expire-days-input'),
-      ).toBeInTheDocument();
-    });
+    await waitForHydratedForm();
 
     const input = screen.getByTestId(
       'ai-review-policy-expire-days-input',

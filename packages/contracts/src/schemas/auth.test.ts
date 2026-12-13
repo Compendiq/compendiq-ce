@@ -3,8 +3,29 @@ import {
   LoginPageConfigResponseSchema,
   LoginPageConfigSchema,
   LoginPageVariantSchema,
+  LogoutRequestSchema,
   RegistrationPolicySchema,
 } from './auth.js';
+
+describe('LogoutRequestSchema (#2179)', () => {
+  const userId = '3f2c1c2e-6f0a-4d0e-9a55-0c2f6b1f9a10';
+
+  it('accepts a named account', () => {
+    expect(LogoutRequestSchema.parse({ expectedUserId: userId })).toEqual({ expectedUserId: userId });
+  });
+
+  it('accepts an object without the field as an unbound request', () => {
+    expect(LogoutRequestSchema.parse({})).toEqual({});
+  });
+
+  it.each([['not-a-uuid'], [42], [null], [''], [`${userId} `]])('rejects expectedUserId %j', (expectedUserId) => {
+    expect(LogoutRequestSchema.safeParse({ expectedUserId }).success).toBe(false);
+  });
+
+  it.each([[null], ['text'], [[]], [7]])('rejects a body that is not an object: %j', (body) => {
+    expect(LogoutRequestSchema.safeParse(body).success).toBe(false);
+  });
+});
 
 describe('RegistrationPolicySchema (issue #1051)', () => {
   it('accepts { allowRegistration: true }', () => {

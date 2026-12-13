@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -19,6 +19,7 @@ import {
 import { isRedisAvailable } from '../../test-redis-helper.js';
 import { getPool, query } from '../../core/db/postgres.js';
 import { setRedisClient } from '../../core/services/redis-cache.js';
+import { STORAGE_DERIVATION_BASE_CORPUS } from '../../core/services/__fixtures__/storage-derivation-base-corpus.js';
 import { setPageBaselineReadinessProvider } from '../../core/services/page-baseline-governance.js';
 import {
   freezePage,
@@ -27,6 +28,9 @@ import {
 } from '../../core/services/page-baseline-service.js';
 import { lockPageLifecycle } from '../../core/services/page-write-admission.js';
 import { encryptPat } from '../../core/utils/crypto.js';
+import { oracleUrlLinks } from '../../core/services/__fixtures__/storage-oracle.js';
+import { htmlToText } from '../../core/services/content-converter.js';
+import { LEGACY_CARRIER_FIXTURES } from '../../core/services/__fixtures__/confluence-carrier-legacy.js';
 import {
   buildKnowledgeTestApp,
   insertLocalSpace,
@@ -55,6 +59,7 @@ let attachmentsDir: string;
 let originalAttachmentsDir: string | undefined;
 let confluenceRequests: ConfluenceRequest[] = [];
 let remoteVersion = 4;
+let strictProviderVersion: number | null = null;
 let compactPutReply = false;
 let readbackCount = 0;
 let publishedPage: (ConfluencePayload & { id: string }) | null = null;
@@ -219,6 +224,10 @@ describe.skipIf(!dbAvailable || !redisAvailable)('Draft-while-published routes â
       }
       const body = await readRequestBody(request);
       confluenceRequests.push({ url: request.url, body });
+      if (strictProviderVersion !== null && body.version.number !== strictProviderVersion + 1) {
+        response.writeHead(409).end(JSON.stringify({ message: 'Confluence requires its next version' }));
+        return;
+      }
       publishedPage = {
         id: 'conf-123',
         title: body.title,
@@ -264,6 +273,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('Draft-while-published routes â
     await redis.flushDb();
     confluenceRequests = [];
     remoteVersion = 4;
+    strictProviderVersion = null;
     compactPutReply = false;
     readbackCount = 0;
     publishedPage = null;
@@ -411,26 +421,51 @@ describe.skipIf(!dbAvailable || !redisAvailable)('Draft-while-published routes â
       });
     });
 
-    it('publishes a Confluence draft over real HTTP using the previous live version and persists the returned version', async () => {
+    it.each([false, true])('publishes a draft with divergent counters: %s', async (diverged) => {
       const pageId = await seedConfluencePage();
 
+      const localVersion = diverged ? 6 : 3;
+      const providerVersion = diverged ? 5 : 3;
+      remoteVersion = providerVersion + 1;
+      strictProviderVersion = providerVersion;
+      await query('UPDATE pages SET version = $2, remote_version = $3 WHERE id = $1', [pageId, localVersion, providerVersion]);
       const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
 
       expect(response.statusCode, response.body).toBe(200);
-      expect(response.json()).toMatchObject({ id: pageId, version: 4, published: true });
+      expect(response.json()).toMatchObject({ id: pageId, version: localVersion + 1, published: true });
       expect(confluenceRequests).toHaveLength(1);
       expect(confluenceRequests[0]!.body).toMatchObject({
         title: 'Confluence Article',
-        version: { number: 4 },
+        version: { number: providerVersion + 1 },
       });
       expect(confluenceRequests[0]!.body.body.storage.value).toContain('draft');
       expect(await storedPage(pageId)).toMatchObject({
         body_html: '<p>draft</p>',
         body_storage: expect.stringContaining('draft'),
-        version: 4,
+        version: localVersion + 1,
         draft_body_html: null,
         local_modified_by: null,
       });
+      expect((await query('SELECT remote_version FROM pages WHERE id = $1', [pageId])).rows)
+        .toEqual([{ remote_version: providerVersion + 1 }]);
+      expect((await query('SELECT source, version_number FROM page_versions WHERE page_id = $1', [pageId])).rows)
+        .toEqual([{ source: diverged ? 'local' : 'confluence', version_number: localVersion }]);
+      expect((await query('SELECT status FROM page_write_intents WHERE page_ids = ARRAY[$1]::int[]', [pageId])).rows)
+        .toEqual([{ status: 'completed' }]);
+    });
+
+    it('blocks provider draft publication while manual review is pending without consuming the draft', async () => {
+      const pageId = await seedConfluencePage();
+      await query('UPDATE pages SET conflict_pending = TRUE WHERE id = $1', [pageId]);
+      const before = await storedPage(pageId);
+      const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json()).toMatchObject({ reason: 'sync_conflict_pending' });
+      expect(await storedPage(pageId)).toEqual(before);
+      expect(confluenceRequests).toEqual([]);
+      expect((await query(
+        'SELECT id FROM page_write_intents WHERE page_ids = ARRAY[$1]::int[] AND status = $2', [pageId, 'pending'],
+      )).rows).toEqual([]);
     });
 
     it('publishes a Confluence draft\'s tasks with the ids Confluence has, and the live body keeps them (#1751)', async () => {
@@ -456,6 +491,253 @@ describe.skipIf(!dbAvailable || !redisAvailable)('Draft-while-published routes â
       // Publication keeps the draft's HTML as the live body: with the ids it was published with.
       const stored = await storedPage(pageId);
       expect([...stored.body_html.matchAll(/data-task-id="([^"]*)"/g)].map((match) => match[1])).toEqual(['7', '8']);
+    });
+
+    describe('carriers of a page synced before v0.10.0 (#1953)', () => {
+      const LEGACY = LEGACY_CARRIER_FIXTURES.attachmentOwnedLabelInText;
+      const DRAFT = LEGACY.legacyHtml.replace('<p>See a.pdf.</p>', '<p>See the file.</p>');
+
+      async function seedLegacyDraft(): Promise<number> {
+        const pageId = await seedConfluencePage();
+        await query(
+          `UPDATE pages SET body_storage = $2, body_html = $3, draft_body_html = $4, draft_body_text = $5 WHERE id = $1`,
+          [pageId, LEGACY.storage, LEGACY.legacyHtml, DRAFT, 'File Other here See the file.'],
+        );
+        return pageId;
+      }
+
+      it('publishes a recovered page-owned attachment link with its changed label from one derivation; the live body and text agree', async () => {
+        const pageId = await seedLegacyDraft();
+
+        const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+
+        expect(response.statusCode, response.body).toBe(200);
+        const sent = confluenceRequests[0]!.body.body.storage.value;
+        expect(sent).toBe('<p>File <ac:link><ri:attachment ri:filename="a.pdf"><ri:page ri:content-title="Other"></ri:page>'
+          + '</ri:attachment></ac:link> here</p><p>See the file.</p>');
+        const stored = await storedPage(pageId);
+        expect(stored.body_html).toBe('<p>File <a href="#confluence-attachment:a.pdf?page.ri:content-title=Other" data-confluence-link="attachment">'
+          + 'a.pdf</a> here</p><p>See the file.</p>');
+        expect(stored.body_text).toBe(htmlToText(stored.body_html));
+        expect(stored.body_text).toContain('a.pdf');
+        expect(stored.draft_body_html).toBeNull();
+      });
+
+      it('keeps draft_body_text when nothing was recovered', async () => {
+        const pageId = await seedLegacyDraft();
+        await query('UPDATE pages SET local_modified_at = NOW() WHERE id = $1', [pageId]);
+
+        const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+
+        expect(response.statusCode, response.body).toBe(200);
+        expect(confluenceRequests[0]!.body.body.storage.value).toContain('<ri:page ri:content-title="Other"></ri:page></ac:link>');
+        expect(await storedPage(pageId)).toMatchObject({ body_html: DRAFT, body_text: 'File Other here See the file.' });
+      });
+
+      it('Y7: prepare â†’ seed â†’ reserve leaves the draft a draft and the new lineage in place', async () => {
+        const pageId = await seedLegacyDraft();
+        const before = await storedPage(pageId);
+        const blocker = await getPool().connect();
+        try {
+          await blocker.query('BEGIN');
+          await lockPageLifecycle(blocker, [pageId]);
+          const pending = app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+          await waitForBlockedLifecycleLock();
+          await blocker.query(
+            `INSERT INTO page_collaborative_docs (page_id, doc_state, state_vector, version, updated_at)
+             VALUES ($1, $2, $3, 1, NOW())`,
+            [pageId, Buffer.from(encodeStateAsUpdate(new Doc())), Buffer.from([0])],
+          );
+          await blocker.query('COMMIT');
+          const response = await pending;
+          expect(response.statusCode, response.body).toBe(409);
+          expect(response.json()).toMatchObject({ reason: 'stale_content_revision' });
+        } finally {
+          await blocker.query('ROLLBACK').catch(() => undefined);
+          blocker.release();
+        }
+        expect(confluenceRequests).toEqual([]);
+        expect(await storedPage(pageId)).toEqual(before);
+        expect((await query('SELECT 1 FROM page_collaborative_docs WHERE page_id = $1', [pageId])).rowCount).toBe(1);
+        expect((await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::integer[]', [pageId])).rowCount).toBe(0);
+      });
+    });
+
+    describe('ri:url links of a published draft (#1955)', () => {
+      const STORED_LINK = '<ac:link><ri:url ri:value="/docs/guide" />'
+        + '<ac:plain-text-link-body><![CDATA[the guide]]></ac:plain-text-link-body></ac:link>';
+      const STORAGE = `<p>See ${STORED_LINK} first.</p>`;
+      const CARRIER = '<a href="#confluence-url:%2Fdocs%2Fguide?body=plain">the guide</a>';
+
+      it('publishes the stored link and writes a link the stored page does not hold as its text', async () => {
+        const pageId = await seedConfluencePage();
+        const draft = `<p>See ${CARRIER} first.</p><p>New <a href="#confluence-url:javascript%3Aalert%281%29?body=plain">click me</a>.</p>`;
+        await query('UPDATE pages SET body_storage = $2, draft_body_html = $3 WHERE id = $1', [pageId, STORAGE, draft]);
+
+        const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+
+        expect(response.statusCode, response.body).toBe(200);
+        expect(confluenceRequests).toHaveLength(1);
+        const sent = confluenceRequests[0]!.body.body.storage.value;
+        expect(oracleUrlLinks(sent)).toEqual([
+          { value: '/docs/guide', link: {}, resource: {}, body: 'plain:the guide', text: 'the guide' },
+        ]);
+        expect(sent).toBe(
+          '<p>See <ac:link><ri:url ri:value="/docs/guide"></ri:url><ac:plain-text-link-body><![CDATA[the guide]]></ac:plain-text-link-body></ac:link> first.</p>'
+          + '<p>New click me.</p>',
+        );
+        // Publication keeps the draft's HTML: the declined carrier stays an inert fragment there.
+        expect((await storedPage(pageId)).body_html).toBe(draft);
+      });
+
+      it('refuses a draft that would carry a link past the check and leaves it a draft (W3)', async () => {
+        const pageId = await seedConfluencePage();
+        await query('UPDATE pages SET body_storage = $2, draft_body_html = $3 WHERE id = $1', [
+          pageId,
+          STORAGE,
+          '<p>draft</p><style><ac:link><ri:url ri:value="javascript:alert(1)"></ri:url></ac:link></style>',
+        ]);
+        const before = await storedPage(pageId);
+        const versionsBefore = await query('SELECT COUNT(*)::int AS count FROM page_versions WHERE page_id = $1', [pageId]);
+
+        const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+
+        expect(response.statusCode, response.body).toBe(422);
+        expect(response.json()).toEqual({ error: 'ConfluenceStorageRefusedError', reason: 'unapproved-link' });
+        // Nothing was published, snapshotted, reserved or sent.
+        expect(await storedPage(pageId)).toEqual(before);
+        expect((await query('SELECT COUNT(*)::int AS count FROM page_versions WHERE page_id = $1', [pageId])).rows)
+          .toEqual(versionsBefore.rows);
+        expect((await query('SELECT 1 FROM page_write_intents')).rowCount).toBe(0);
+        expect(confluenceRequests).toEqual([]);
+      });
+
+      // Owner decision D19 (review r5, R24): a draft that would publish a stored #1955 link with another target.
+      // #2147 r3: a draft edited from body_html a pre-#2147 reading wrote carries the cut target, of any link kind.
+      // The drafts are what confluenceToHtml wrote at 9bb4b1d9 for the stored storage.
+      it.each([
+        [
+          'a stored blog link\'s section (D19)',
+          '<p>see <ac:link ac:anchor="See /> here"><ri:blog-post ri:content-title="Authors" ri:space-key="OPS" /></ac:link> now</p>',
+          '<p>see <a href="#confluence-blog-post:Authors?ac:anchor=See%20%3E%3C%2Fac%3Alink%3E%20here&amp;ri:space-key=OPS" data-confluence-link="blog-post">Authors</a> now</p>',
+        ],
+        [
+          'a stored anchor cut at a raw `/>` (#2147)',
+          '<p>Jump <ac:link ac:anchor="See /> here"><ac:plain-text-link-body><![CDATA[there]]></ac:plain-text-link-body></ac:link> now.</p>',
+          '<p>Jump <a href="#confluence-anchor:See%20%3E%3C%2Fac%3Alink%3E%20here" data-confluence-link="anchor">there</a> now.</p>',
+        ],
+      ])('refuses a draft that would change %s and leaves it a draft, twice', async (_name, stored, draft) => {
+        const pageId = await seedConfluencePage();
+        await query('UPDATE pages SET body_storage = $2, draft_body_html = $3 WHERE id = $1', [pageId, stored, `${draft}<p>edit</p>`]);
+        const before = await storedPage(pageId);
+        for (let publish = 0; publish < 2; publish += 1) {
+          const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+          expect(response.statusCode, response.body).toBe(422);
+          expect(response.json()).toEqual({ error: 'ConfluenceStorageRefusedError', reason: 'changed-link-target' });
+        }
+        expect(await storedPage(pageId)).toEqual(before);
+        expect((await query('SELECT 1 FROM page_write_intents')).rowCount).toBe(0);
+        expect(confluenceRequests).toEqual([]);
+      });
+
+      // Review r1, R4: the draft is someone else's stored content for a member the page ACE denies.
+      it('answers a space member the page ACE denies as not authorized, before the draft is read for publication (R4)', async () => {
+        const pageId = await seedConfluencePage();
+        await query('UPDATE pages SET body_storage = $2, draft_body_html = $3, inherit_perms = FALSE WHERE id = $1', [
+          pageId,
+          STORAGE,
+          '<p>draft</p><style><ac:link><ri:url ri:value="javascript:alert(1)"></ri:url></ac:link></style>',
+        ]);
+        const before = await storedPage(pageId);
+
+        const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+
+        expect(response.statusCode, response.body).toBe(403);
+        expect(response.json()).toMatchObject({ reason: 'not_authorized' });
+        expect(response.body).not.toMatch(/ConfluenceStorageRefusedError|unapproved-link/);
+        expect(await storedPage(pageId)).toEqual(before);
+        expect((await query('SELECT 1 FROM page_versions WHERE page_id = $1', [pageId])).rowCount).toBe(0);
+        expect((await query('SELECT 1 FROM page_write_intents')).rowCount).toBe(0);
+        expect(confluenceRequests).toEqual([]);
+
+        // With an entry for them the same draft is refused for what it holds.
+        await query(
+          `INSERT INTO access_control_entries (resource_type, resource_id, principal_type, principal_id, permission)
+           VALUES ('page', $1, 'user', $2, 'edit')`,
+          [pageId, ownerId],
+        );
+        const allowed = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+        expect(allowed.statusCode, allowed.body).toBe(422);
+        expect(allowed.json()).toEqual({ error: 'ConfluenceStorageRefusedError', reason: 'unapproved-link' });
+      });
+
+      it('never judges a publication that stays local', async () => {
+        const pageId = await seedConfluencePage();
+        const draft = '<p>draft</p><style><ac:link><ri:url ri:value="javascript:alert(1)"></ri:url></ac:link></style>';
+        await query('UPDATE pages SET body_storage = $2, draft_body_html = $3 WHERE id = $1', [pageId, STORAGE, draft]);
+        await query('UPDATE user_settings SET confluence_enabled = FALSE WHERE user_id = $1', [ownerId]);
+
+        const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+
+        expect(response.statusCode, response.body).toBe(200);
+        expect(await storedPage(pageId)).toMatchObject({ body_html: draft, draft_body_html: null });
+        expect(confluenceRequests).toEqual([]);
+      });
+    });
+
+    // Review r2 B2: with stored tasks whose ids the two profiles give out
+    // differently (the restore corpus entry `tasks-list-before-own-body`) and a
+    // 33-level chain, draft publish must send what the pre-#1957 writer sent.
+    // Ids and wire bytes captured at bff6d4ec (`$EPIC/evidence/1957/capture-r2.mts.txt`).
+    it('publishes a corpus page with a 33-level chain with the task ids and bytes of before #1957 (#1957)', async () => {
+      const entry = STORAGE_DERIVATION_BASE_CORPUS.find((candidate) => candidate.name === 'tasks-list-before-own-body')!;
+      let chain = '';
+      for (let level = 33; level >= 1; level -= 1) {
+        chain = `<ul data-type="taskList"><li data-type="taskItem" data-checked="false" data-task-id="${100 + level}">`
+          + `<p>t${level}</p>${chain}</li></ul>`;
+      }
+      const pageId = await seedConfluencePage();
+      await query('UPDATE pages SET body_storage = $2, body_html = $3, draft_body_html = $4 WHERE id = $1', [
+        pageId, entry.previousStorage, entry.storedBodyHtml, `${entry.targetHtml}${chain}`,
+      ]);
+
+      const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+
+      expect(response.statusCode, response.body).toBe(200);
+      const baseIds = ['1', '134', ...Array.from({ length: 33 }, (_, index) => String(101 + index))];
+      const sent = confluenceRequests[0]!.body.body.storage.value;
+      expect([...sent.matchAll(/<ac:task-id>([^<]*)<\/ac:task-id>/g)].map((match) => match[1])).toEqual(baseIds);
+      expect(createHash('sha256').update(sent).digest('hex'))
+        .toBe('5a68727a9b4e101795eecc0b0a722cea2f1ff4bc56a97ee32d3e597375023982');
+      const stored = await storedPage(pageId);
+      expect([...stored.body_html.matchAll(/data-task-id="([^"]*)"/g)].map((match) => match[1])).toEqual(baseIds);
+    });
+
+    it('publishes a draft whose tasks nest one level deeper than the 32-level limit as before #1957 (#1957)', async () => {
+      const pageId = await seedConfluencePage();
+      let storage = '';
+      let draft = '';
+      for (let level = 33; level >= 1; level -= 1) {
+        storage = `<ac:task-list><ac:task><ac:task-id>${level}</ac:task-id><ac:task-status>incomplete</ac:task-status>`
+          + `<ac:task-body>t${level}${storage}</ac:task-body></ac:task></ac:task-list>`;
+        draft = `<ul data-type="taskList"><li data-checked="false" data-task-id="${level}" data-type="taskItem">`
+          + `<label><input type="checkbox"><span></span></label><div><p>t${level}</p>${draft}</div></li></ul>`;
+      }
+      await query('UPDATE pages SET body_storage = $2, draft_body_html = $3 WHERE id = $1', [
+        pageId, `<p>live storage</p>${storage}`, `<p>draft</p>${draft}`,
+      ]);
+
+      const response = await app.inject({ method: 'POST', url: `/api/pages/${pageId}/draft/publish` });
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(confluenceRequests).toHaveLength(1);
+      const sent = confluenceRequests[0]!.body.body.storage.value;
+      expect([...sent.matchAll(/<ac:task-id>([^<]*)<\/ac:task-id>/g)].map((match) => match[1]))
+        .toEqual(Array.from({ length: 33 }, (_, index) => String(index + 1)));
+      expect(sent.match(/<ac:task-list>/g)).toHaveLength(33);
+      const stored = await storedPage(pageId);
+      expect(stored.draft_body_html).toBeNull();
+      expect([...stored.body_html.matchAll(/data-task-id="([^"]*)"/g)]).toHaveLength(33);
     });
 
     describe('the order pairing of a page synced before ids were carried (#1751)', () => {

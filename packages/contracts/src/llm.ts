@@ -165,6 +165,24 @@ export const UsecaseDefaultSchema = z.object({
 export type UsecaseDefault = z.infer<typeof UsecaseDefaultSchema>;
 
 /**
+ * #2133 — what `GET /llm/usecase-default?usecase=…&unassigned=empty` answers
+ * with 200 when nothing is assigned: the same key set, every value `null`.
+ * Strict, so a half-resolved tuple can never pass as "unassigned".
+ */
+export const UsecaseUnassignedSchema = z.object({
+  usecase: LlmUsecaseSchema,
+  providerId: z.null(),
+  providerName: z.null(),
+  model: z.null(),
+  vision: z.null(),
+}).strict();
+export type UsecaseUnassigned = z.infer<typeof UsecaseUnassignedSchema>;
+
+/** Resolved tuple or fully null tuple; never a mix. */
+export const UsecaseDefaultResponseSchema = z.union([UsecaseDefaultSchema, UsecaseUnassignedSchema]);
+export type UsecaseDefaultResponse = z.infer<typeof UsecaseDefaultResponseSchema>;
+
+/**
  * #283 — `GET /llm/usecase-locality?usecase=…`: the DECLARED locality of the
  * provider a use case resolves to, so a `local_only` article surface can say
  * whether THIS use case's destination is admitted without inferring it from

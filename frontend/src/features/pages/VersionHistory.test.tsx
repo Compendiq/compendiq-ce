@@ -3,7 +3,10 @@ import { render, screen, fireEvent, waitFor, act, within } from '@testing-librar
 import { MemoryRouter } from 'react-router-dom';
 import { LazyMotion, domAnimation } from 'framer-motion';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { toast } from 'sonner';
+import type { RestoreCarrierWarning } from '@compendiq/contracts';
 import { VersionHistory } from './VersionHistory';
+import { restoreCarrierWarningText } from './restore-carrier-warning';
 import { useAuthStore } from '../../stores/auth-store';
 
 // #1623: the panel reads `confluenceEnabled` off the ['settings'] query, so the
@@ -39,6 +42,7 @@ function mockVersionsResponse() {
       versions: [
         {
           versionNumber: 3,
+          source: 'local',
           title: 'Page v3',
           editedAt: '2026-03-05T10:00:00Z',
           syncedAt: '2026-03-05T10:00:00Z',
@@ -48,6 +52,7 @@ function mockVersionsResponse() {
         },
         {
           versionNumber: 2,
+          source: 'local',
           title: 'Page v2',
           editedAt: '2026-03-04T10:00:00Z',
           syncedAt: '2026-03-04T10:00:00Z',
@@ -57,6 +62,7 @@ function mockVersionsResponse() {
         },
         {
           versionNumber: 1,
+          source: 'local',
           title: 'Page v1',
           editedAt: null,
           syncedAt: '2026-03-03T10:00:00Z',
@@ -524,7 +530,7 @@ describe('VersionHistory', () => {
     // ConfirmDialog replaces native confirm(). The copy must reflect the
     // backend reality (pages-versions.ts): Confluence-style non-destructive
     // restore — current content is replaced but stays in version history.
-    expect(await screen.findByText('Restore v2?')).toBeInTheDocument();
+    expect(await screen.findByText('Restore v2 (Local)?')).toBeInTheDocument();
     expect(screen.getByText(/saved as a new version/i)).toBeInTheDocument();
     expect(screen.getByText(/stays in version history/i)).toBeInTheDocument();
 
@@ -536,7 +542,7 @@ describe('VersionHistory', () => {
       );
       expect(restoreCall).toBeDefined();
       const [url, options] = restoreCall as [string, RequestInit];
-      expect(url).toContain('/pages/page-1/versions/2/restore');
+      expect(url).toContain('/pages/page-1/versions/2/restore?source=local');
       expect(options.method).toBe('POST');
       // Optimistic guard: the current live version (3) is sent.
       expect(JSON.parse(options.body as string)).toEqual({ version: 3 });
@@ -571,6 +577,60 @@ describe('VersionHistory', () => {
     expect(restoreCall).toBeUndefined();
   });
 
+  it('keeps same-number Local and Confluence entries distinct in preview, diff, and restore', async () => {
+    const entry = { versionNumber: 6, editedAt: null, syncedAt: null, author: null, message: null };
+    const list = [
+      { ...entry, source: 'local', title: 'Local edit', isCurrent: true },
+      { ...entry, source: 'confluence', title: 'Confluence version', isCurrent: false },
+    ];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      let body: unknown = { versions: list, pageId: 'page-1' };
+      if (url.includes('/versions/6?')) {
+        const version = url.endsWith('=local') ? list[0] : list[1];
+        body = { ...version, confluenceId: 'page-1', bodyHtml: `<p>${version!.title} body</p>`, bodyText: `${version!.title} body` };
+      }
+      if (url.includes('/semantic-diff')) body = { diff: 'Version comparison' };
+      if (url.includes('/restore')) body = { id: 1, title: 'Confluence version', version: 7, restoredFrom: 6, pushedToConfluence: true };
+      return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
+    });
+
+    render(<VersionHistory pageId="page-1" />, { wrapper: createWrapper() });
+    fireEvent.click(screen.getByText('History'));
+    expect(await screen.findByText('Confluence')).toBeInTheDocument();
+    expect(screen.getByText('Local')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Preview version 6 (Local)' }));
+    await screen.findByText('Version 6 Preview · Local');
+    fireEvent.click(screen.getByRole('button', { name: 'Preview version 6 (Confluence)' }));
+    await screen.findByText('Version 6 Preview · Confluence');
+
+    expect(screen.getByRole('button', { name: 'Compare version 6 (Local) with version 6 (Confluence)' }))
+      .toHaveAttribute('title', 'Compare with version 6 (Confluence)');
+    const semanticDiff = screen.getByRole('button', { name: 'AI semantic diff for version 6 (Local) and version 6 (Confluence)' });
+    expect(semanticDiff).toHaveAttribute('title', 'AI semantic diff with version 6 (Confluence)');
+    fireEvent.click(semanticDiff);
+    await screen.findByText('Version comparison');
+    const request = fetchSpy.mock.calls.find(([url]) => String(url).includes('/semantic-diff'));
+    expect(JSON.parse(String(request?.[1]?.body))).toEqual({
+      v1: { versionNumber: 6, source: 'confluence' },
+      v2: { versionNumber: 6, source: 'local' },
+    });
+    const urls = fetchSpy.mock.calls.map(([url]) => String(url));
+    expect(urls).toEqual(expect.arrayContaining([
+      expect.stringContaining('/versions/6?source=local'),
+      expect.stringContaining('/versions/6?source=confluence'),
+    ]));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Restore version 6 (Confluence)' }));
+    await screen.findByText('Restore v6 (Confluence)?');
+    fireEvent.click(screen.getByTestId('confirm-dialog-confirm'));
+    await waitFor(() => {
+      const restore = fetchSpy.mock.calls.find(([url]) => String(url).includes('/restore'));
+      expect(String(restore?.[0])).toContain('/versions/6/restore?source=confluence');
+      expect(JSON.parse(String(restore?.[1]?.body))).toEqual({ version: 6 });
+    });
+  });
+
   it('requests a semantic diff without a model prop (server resolves the use-case)', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -595,7 +655,7 @@ describe('VersionHistory', () => {
     await waitFor(() => expect(screen.getByText('v2')).toBeInTheDocument());
 
     // Sparkles = AI semantic diff (present on non-oldest versions).
-    fireEvent.click(screen.getAllByTitle('AI semantic diff with previous version')[0]!);
+    fireEvent.click(screen.getByTitle('AI semantic diff with version 2 (Local)'));
 
     await waitFor(() => {
       const diffCall = fetchSpy.mock.calls.find(
@@ -607,8 +667,8 @@ describe('VersionHistory', () => {
       const body = JSON.parse(options.body as string);
       // v1/v2 are sent; model is undefined (omitted from JSON) so the backend
       // resolves the chat use-case instead of forcing a hardcoded model.
-      expect(body.v1).toBeGreaterThan(0);
-      expect(body.v2).toBeGreaterThan(0);
+      expect(body.v1).toEqual({ versionNumber: 2, source: 'local' });
+      expect(body.v2).toEqual({ versionNumber: 3, source: 'local' });
       expect(body.model).toBeUndefined();
     });
   });
@@ -623,6 +683,7 @@ describe('VersionHistory', () => {
         JSON.stringify({
           confluenceId: null,
           versionNumber,
+          source: 'local',
           title: `Page v${versionNumber}`,
           bodyHtml: `<p>${bodyText}</p>`,
           bodyText,
@@ -633,9 +694,9 @@ describe('VersionHistory', () => {
 
     vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
-      // Version detail endpoints end in /versions/<number>.
-      if (/\/versions\/3$/.test(url)) return Promise.resolve(detail(3, 'The happy cat'));
-      if (/\/versions\/2$/.test(url)) return Promise.resolve(detail(2, 'The cat'));
+      // Version detail endpoints include the source query parameter.
+      if (/\/versions\/3\?source=local$/.test(url)) return Promise.resolve(detail(3, 'The happy cat'));
+      if (/\/versions\/2\?source=local$/.test(url)) return Promise.resolve(detail(2, 'The cat'));
       return Promise.resolve(mockVersionsResponse());
     });
 
@@ -648,7 +709,7 @@ describe('VersionHistory', () => {
     await waitFor(() => expect(screen.getByText('v3')).toBeInTheDocument());
 
     // First compare button = compare current (v3) with previous (v2).
-    fireEvent.click(screen.getAllByTitle('Compare with previous version')[0]!);
+    fireEvent.click(screen.getByTitle('Compare with version 2 (Local)'));
 
     // Wait for the unified diff (both version details resolved).
     const unified = await screen.findByTestId('unified-diff');
@@ -672,6 +733,7 @@ describe('VersionHistory', () => {
         JSON.stringify({
           confluenceId: null,
           versionNumber,
+          source: 'local',
           title: `Page v${versionNumber}`,
           bodyHtml: `<p>${bodyText}</p>`,
           bodyText,
@@ -682,8 +744,8 @@ describe('VersionHistory', () => {
 
     vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (/\/versions\/3$/.test(url)) return Promise.resolve(detail(3, 'The happy cat'));
-      if (/\/versions\/2$/.test(url)) return Promise.resolve(detail(2, 'The cat'));
+      if (/\/versions\/3\?source=local$/.test(url)) return Promise.resolve(detail(3, 'The happy cat'));
+      if (/\/versions\/2\?source=local$/.test(url)) return Promise.resolve(detail(2, 'The cat'));
       return Promise.resolve(mockVersionsResponse());
     });
 
@@ -695,7 +757,7 @@ describe('VersionHistory', () => {
     fireEvent.click(screen.getByText('History'));
     await waitFor(() => expect(screen.getByText('v3')).toBeInTheDocument());
 
-    fireEvent.click(screen.getAllByTitle('Compare with previous version')[0]!);
+    fireEvent.click(screen.getByTitle('Compare with version 2 (Local)'));
     await screen.findByTestId('unified-diff');
 
     expect(screen.getByRole('button', { name: 'Close comparison' })).toBeInTheDocument();
@@ -794,6 +856,7 @@ describe('VersionHistory', () => {
       JSON.stringify({
         confluenceId: 'conf-123',
         versionNumber: 2,
+        source: 'local',
         title: 'Page v2',
         bodyHtml: '<h2>System Architecture</h2><p>Overview of the <strong>services</strong>.</p>',
         bodyText: 'System Architecture\nOverview of the services.',
@@ -823,7 +886,7 @@ describe('VersionHistory', () => {
     fireEvent.click(previewButtons[1]!); // row for v2
 
     await waitFor(() => {
-      expect(screen.getByText('Version 2 Preview')).toBeInTheDocument();
+      expect(screen.getByText('Version 2 Preview · Local')).toBeInTheDocument();
       expect(screen.getByText('by alice')).toBeInTheDocument();
       expect(screen.getByText('“Updated architecture”')).toBeInTheDocument();
     });
@@ -843,6 +906,7 @@ describe('VersionHistory', () => {
       JSON.stringify({
         confluenceId: 'conf-123',
         versionNumber: 2,
+        source: 'local',
         title: 'Page v2',
         bodyHtml: '<h3>Database Schema</h3><p>PostgreSQL 16 with pgvector.</p>',
         bodyText: 'Database Schema\nPostgreSQL 16 with pgvector.',
@@ -891,6 +955,7 @@ describe('VersionHistory', () => {
       JSON.stringify({
         confluenceId: null,
         versionNumber,
+        source: 'local',
         title: `Page v${versionNumber}`,
         bodyHtml,
         bodyText,
@@ -939,6 +1004,7 @@ describe('VersionHistory', () => {
       JSON.stringify({
         confluenceId: null,
         versionNumber: 1,
+        source: 'local',
         title: 'Page v1',
         bodyHtml: '<p>First version.</p>',
         bodyText: 'First version.',
@@ -965,6 +1031,7 @@ describe('VersionHistory', () => {
       JSON.stringify({
         confluenceId: null,
         versionNumber: 1,
+        source: 'local',
         title: 'Page v1',
         bodyHtml: null,
         bodyText: 'Plain text historical body without HTML.',
@@ -990,7 +1057,7 @@ describe('VersionHistory', () => {
     fireEvent.click(screen.getAllByTitle('Preview version')[2]!);
 
     await waitFor(() => {
-      expect(screen.getByText('Version 1 Preview')).toBeInTheDocument();
+      expect(screen.getByText('Version 1 Preview · Local')).toBeInTheDocument();
       expect(screen.getByText(/Plain text historical body without HTML\./)).toBeInTheDocument();
     });
   });
@@ -1000,6 +1067,7 @@ describe('VersionHistory', () => {
       JSON.stringify({
         confluenceId: null,
         versionNumber: 1,
+        source: 'local',
         title: 'Page v1',
         bodyHtml: null,
         bodyText: null,
@@ -1062,6 +1130,7 @@ describe('VersionHistory', () => {
           JSON.stringify({
             confluenceId: null,
             versionNumber: 2,
+            source: 'local',
             title: 'Page v2',
             bodyHtml: '<p>Loaded content</p>',
             bodyText: 'Loaded content',
@@ -1074,7 +1143,7 @@ describe('VersionHistory', () => {
 
     await waitFor(() => {
       expect(screen.queryByText('Loading version preview...')).not.toBeInTheDocument();
-      expect(screen.getByText('Version 2 Preview')).toBeInTheDocument();
+      expect(screen.getByText('Version 2 Preview · Local')).toBeInTheDocument();
     });
   });
 
@@ -1083,6 +1152,7 @@ describe('VersionHistory', () => {
       JSON.stringify({
         confluenceId: null,
         versionNumber: 2,
+        source: 'local',
         title: 'Page v2',
         bodyHtml: '<p>V2 body</p>',
         bodyText: 'V2 body',
@@ -1121,18 +1191,18 @@ describe('VersionHistory', () => {
     await waitFor(() => expect(screen.getByText('v2')).toBeInTheDocument());
 
     fireEvent.click(screen.getAllByTitle('Preview version')[1]!);
-    await screen.findByText('Version 2 Preview');
+    await screen.findByText('Version 2 Preview · Local');
 
     // Click "Restore this version" inside the preview header
     const restoreInPreview = screen.getByText('Restore this version');
     fireEvent.click(restoreInPreview);
 
     // ConfirmDialog opens
-    expect(await screen.findByText('Restore v2?')).toBeInTheDocument();
+    expect(await screen.findByText('Restore v2 (Local)?')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('confirm-dialog-confirm'));
 
     await waitFor(() => {
-      expect(screen.queryByText('Version 2 Preview')).not.toBeInTheDocument();
+      expect(screen.queryByText('Version 2 Preview · Local')).not.toBeInTheDocument();
     });
   });
 
@@ -1141,6 +1211,7 @@ describe('VersionHistory', () => {
       JSON.stringify({
         confluenceId: null,
         versionNumber: 2,
+        source: 'local',
         title: 'Page v2',
         bodyHtml: '<p>V2 body</p>',
         bodyText: 'V2 body',
@@ -1167,10 +1238,161 @@ describe('VersionHistory', () => {
 
     // Select version 2 to preview
     fireEvent.click(screen.getAllByTitle('Preview version')[1]!);
-    await screen.findByText('Version 2 Preview');
+    await screen.findByText('Version 2 Preview · Local');
 
     // Timeline should now have max-h-48 class
     expect(document.querySelector('.max-h-48')).toBeInTheDocument();
     expect(document.querySelector('.max-h-72')).not.toBeInTheDocument();
+  });
+
+  it('hides Restore in both the list and the version preview header when the article is frozen', async () => {
+    const detailV2 = new Response(
+      JSON.stringify({
+        confluenceId: null,
+        versionNumber: 2,
+        source: 'local',
+        title: 'Page v2',
+        bodyHtml: '<p>V2 body</p>',
+        bodyText: 'V2 body',
+        isCurrent: false,
+      }),
+      { headers: { 'Content-Type': 'application/json' } },
+    );
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/versions/2')) return Promise.resolve(detailV2);
+      return Promise.resolve(mockVersionsResponse());
+    });
+
+    render(
+      <VersionHistory pageId="page-1" model="qwen3.5" restoreAllowed={false} />,
+      { wrapper: createWrapper() },
+    );
+
+    fireEvent.click(screen.getByText('History'));
+    await waitFor(() => expect(screen.getByText('v2')).toBeInTheDocument());
+    expect(screen.queryByTitle('Restore this version')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByTitle('Preview version')[1]!);
+    await screen.findByText('Version 2 Preview · Local');
+    expect(screen.queryByTitle('Restore this version')).not.toBeInTheDocument();
+  });
+});
+
+// #2146: a restore sent to Confluence may be missing details Confluence held for that version.
+describe('VersionHistory restore warning (#2146)', () => {
+  beforeEach(() => {
+    settingsRef.current = { confluenceUrl: 'https://confluence.example.com', confluenceEnabled: true };
+    useAuthStore.getState().setAuth('test-token', { id: '1', username: 'testuser', role: 'user' });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    useAuthStore.getState().clearAuth();
+  });
+
+  async function restoreWith(carrierWarning: unknown) {
+    const success = vi.spyOn(toast, 'success').mockImplementation(() => 'toast');
+    const warning = vi.spyOn(toast, 'warning').mockImplementation(() => 'toast');
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (!url.includes('/restore')) return Promise.resolve(mockVersionsResponse());
+      return Promise.resolve(new Response(
+        JSON.stringify({
+          id: 1, title: 'Page v2', version: 4, restoredFrom: 2, source: 'confluence', pushedToConfluence: true,
+          ...(carrierWarning === undefined ? {} : { carrierWarning }),
+        }),
+        { headers: { 'Content-Type': 'application/json' } },
+      ));
+    });
+    render(<VersionHistory pageId="page-1" model="qwen3.5" />, { wrapper: createWrapper() });
+    fireEvent.click(screen.getByText('History'));
+    await waitFor(() => expect(screen.getByText('v2')).toBeInTheDocument());
+    fireEvent.click(screen.getAllByTitle('Restore this version')[0]!);
+    fireEvent.click(await screen.findByTestId('confirm-dialog-confirm'));
+    await waitFor(() => expect(success.mock.calls.length + warning.mock.calls.length).toBe(1));
+    return { success, warning };
+  }
+
+  const HEADLINE = 'Restored v2 as v4 (pushed to Confluence).';
+
+  it('keeps the plain success toast when the reply carries no warning', async () => {
+    const { success, warning } = await restoreWith(undefined);
+    expect(success.mock.calls).toEqual([[HEADLINE]]);
+    expect(warning).not.toHaveBeenCalled();
+  });
+
+  it('shows one warning toast that still states the restore result, and names what was left out with its count', async () => {
+    const { success, warning } = await restoreWith({
+      status: 'partial', reason: 'unmatched', details: [{ kind: 'link', count: 2 }, { kind: 'macro.code', count: 1 }],
+    });
+    expect(success).not.toHaveBeenCalled();
+    expect(warning.mock.calls).toEqual([[HEADLINE, {
+      description: 'Some details Confluence holds for this version could not be matched to it and were left as saved: '
+        + 'link targets (2), code block titles and options (1). Check them in Confluence.',
+      duration: 20_000,
+      closeButton: true,
+      // Both lines in body ink; the icon keeps the warning hue.
+      classNames: { title: 'text-foreground!', description: 'text-foreground!' },
+    }]]);
+  });
+
+  it('claims no kind and no count when the version could not be checked', async () => {
+    const { success, warning } = await restoreWith({ status: 'unverified', reason: 'no_provenance', details: [] });
+    expect(success).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledTimes(1);
+    const [headline, options] = warning.mock.calls[0]!;
+    expect(headline).toBe(HEADLINE);
+    const description = String((options as { description: string }).description);
+    expect(description).toBe(
+      'This version was saved without a record of its Confluence source, so it could not be checked. '
+      + 'It was restored exactly as saved. If an older sync did not store some details of this version, '
+      + 'they are not in it; compare the page in Confluence.',
+    );
+    expect(description).not.toMatch(/\d/);
+  });
+
+  it('still shows one honest toast for a reason or a kind a newer backend sends', async () => {
+    const unknownReason = await restoreWith({ status: 'unverified', reason: 'checked_elsewhere', details: [] });
+    expect(String((unknownReason.warning.mock.calls[0]![1] as { description: string }).description))
+      .toMatch(/^This version could not be checked against Confluence\. It was restored exactly as saved\./);
+  });
+});
+
+describe('restoreCarrierWarningText (#2146)', () => {
+  it.each([
+    ['no_provenance', 'saved without a record of its Confluence source'],
+    ['provenance_mismatch', 'differs from what Confluence holds for it'],
+    ['evidence_unavailable', 'could not be read'],
+    ['evidence_unreadable', 'could not be used to check it'],
+    ['too_large', 'too large to check'],
+    ['unsupported_content', 'draw.io diagram'],
+  ] as const)('gives %s its own first sentence and the same consequence, naming no kind and no number', (reason, phrase) => {
+    const text = restoreCarrierWarningText({ status: 'unverified', reason, details: [] });
+    expect(text).toContain(phrase);
+    expect(text).toContain('It was restored exactly as saved.');
+    expect(text).not.toMatch(/\d/);
+    // Nothing is known about what an unchecked version lacks (journey D2).
+    expect(text).not.toMatch(/macro|option|emoticon|link|code block|status|table of contents/i);
+  });
+
+  it('names every kind in the user’s words, in the order given', () => {
+    const warning: RestoreCarrierWarning = {
+      status: 'partial',
+      reason: 'unmatched',
+      details: [
+        { kind: 'macro.code', count: 1 }, { kind: 'macro.status', count: 2 }, { kind: 'macro.toc', count: 3 },
+        { kind: 'link', count: 4 }, { kind: 'emoticon', count: 5 },
+      ],
+    };
+    expect(restoreCarrierWarningText(warning)).toContain(
+      'code block titles and options (1), status options (2), table of contents options (3), link targets (4), emoticons (5).',
+    );
+  });
+
+  it('counts a kind it does not know under a plain name instead of dropping it', () => {
+    const warning = { status: 'partial', reason: 'unmatched', details: [{ kind: 'macro.panel', count: 2 }] } as unknown as RestoreCarrierWarning;
+    expect(restoreCarrierWarningText(warning)).toContain('other details (2)');
   });
 });

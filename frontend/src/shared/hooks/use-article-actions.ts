@@ -1,7 +1,9 @@
 import { useCallback, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { apiFetch } from '../lib/api';
+import type { UsecaseDefault } from '@compendiq/contracts';
+import { fetchUsecaseDefault } from '../lib/usecase-default';
+import { downloadArticlePdf } from '../lib/article-pdf-download';
 import { usePermission } from './use-permission';
 import { useResyncPage } from './use-pages';
 import { useExportPdf } from './use-standalone';
@@ -15,9 +17,9 @@ export function useArticleActions(id: string | undefined, pageTitle?: string | n
   const [confirmResyncOpen, setConfirmResyncOpen] = useState(false);
 
   // Optimistic visibility while the query loads so Auto-tag never flickers out.
-  const autoTagDefaultQuery = useQuery<{ model?: string | null }>({
+  const autoTagDefaultQuery = useQuery<UsecaseDefault | null>({
     queryKey: ['llm', 'usecase-default', 'auto_tag'],
-    queryFn: () => apiFetch('/llm/usecase-default?usecase=auto_tag'),
+    queryFn: () => fetchUsecaseDefault('auto_tag'),
     retry: false,
     staleTime: 30_000,
   });
@@ -27,14 +29,7 @@ export function useArticleActions(id: string | undefined, pageTitle?: string | n
   const handleExportPdf = useCallback(async () => {
     if (!id) return;
     try {
-      const blob = await exportPdf.mutateAsync(parseInt(id, 10));
-      if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${pageTitle?.replace(/[^a-zA-Z0-9-_ ]/g, '').replace(/\s+/g, '-').toLowerCase() ?? 'page'}.pdf`;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadArticlePdf(await exportPdf.mutateAsync(parseInt(id, 10)), pageTitle);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'PDF export failed';
       toast.error(msg.includes('Chromium') ? 'PDF generation unavailable — Chromium not installed on the server' : msg);

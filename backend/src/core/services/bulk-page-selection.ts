@@ -115,7 +115,19 @@ interface BulkSelectionResolutionError {
   actual?: number;
 }
 
+/**
+ * One requested id (as submitted) that resolved to a live page. Ids mode only.
+ * `pageId` is the physical row (`pages.id`) the string named, so two textual
+ * aliases of one row (`'7'`, `'007'`, or a page's PK and its own Confluence
+ * id) are two entries with the same `pageId`.
+ */
+export interface BulkResolvedRequest {
+  requestedId: string;
+  pageId: number;
+}
+
 export interface ResolveBulkSelectionResult {
+  /** Physical target rows, one per page however many ids named it. */
   rows: ResolvedBulkRow[];
   /** IDs supplied by the caller that did not resolve to any page (only for ids-mode). */
   notFoundIds: string[];
@@ -126,6 +138,54 @@ export interface ResolveBulkSelectionResult {
    * `numeric-only` mode and in filter mode.
    */
   ambiguousIds: string[];
+  /**
+   * Ids mode only (absent in filter mode): one entry per submitted id that
+   * resolved, repeated and aliased ids included. Together with `notFoundIds`
+   * and `ambiguousIds` it partitions the submitted `ids`, which is what lets
+   * `projectBulkOutcomes` account for every requested id. Routes that count
+   * unique physical targets keep reading `rows` and ignore this.
+   */
+  requests?: BulkResolvedRequest[];
+}
+
+/**
+ * Projects per-physical-row outcomes back onto the counting unit of a bulk
+ * route, for the routes whose contract is `succeeded + failed` equals the
+ * number of requested ids (quality, sync; #1984).
+ *
+ * Ids mode: every submitted id yields exactly one outcome, so a repeated id or
+ * two aliases of one row each count, and `succeeded + failed === ids.length`.
+ * Filter mode: there are no requested ids, so the unit is the resolved row.
+ * `outcomes` has one entry per `resolution.rows` row: `null` for success, or
+ * the failure line. A row that fails once is reported once per occurrence.
+ * Resolution failures (not found, ambiguous) come first, as in
+ * `bulkResolutionFailures`.
+ */
+export function projectBulkOutcomes(
+  resolution: ResolveBulkSelectionResult,
+  outcomes: ReadonlyMap<number, string | null>,
+): { succeeded: number; failed: number; errors: string[] } {
+  const { errors, failed: resolutionFailed } = bulkResolutionFailures(resolution);
+  let succeeded = 0;
+  let failed = resolutionFailed;
+  const record = (pageId: number): void => {
+    const outcome = outcomes.get(pageId);
+    if (outcome === undefined) {
+      throw new Error(`No outcome recorded for resolved page ${pageId}`);
+    }
+    if (outcome === null) {
+      succeeded++;
+    } else {
+      failed++;
+      errors.push(outcome);
+    }
+  };
+  if (resolution.requests) {
+    for (const request of resolution.requests) record(request.pageId);
+  } else {
+    for (const row of resolution.rows) record(row.id);
+  }
+  return { succeeded, failed, errors };
 }
 
 /**
@@ -355,6 +415,7 @@ export async function resolveBulkSelection(
     const selected = new Map<number, (typeof result.rows)[number]>();
     const notFoundIds: string[] = [];
     const ambiguousIds: string[] = [];
+    const requests: BulkResolvedRequest[] = [];
 
     for (const id of ids) {
       const pkHit = /^\d+$/.test(id) ? byPk.get(toPageIdText(id)) : undefined;
@@ -397,6 +458,7 @@ export async function resolveBulkSelection(
         continue;
       }
       selected.set(hit.id, hit);
+      requests.push({ requestedId: id, pageId: hit.id });
     }
 
     const rows: ResolvedBulkRow[] = [...selected.values()].map((r) => ({
@@ -410,7 +472,7 @@ export async function resolveBulkSelection(
       lifecycleRevision: r.lifecycle_revision,
     }));
 
-    return { rows, notFoundIds, ambiguousIds };
+    return { rows, notFoundIds, ambiguousIds, requests };
   }
 
   // -- filter mode --

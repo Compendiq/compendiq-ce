@@ -4,11 +4,10 @@ import type { EnterpriseContextValue } from './types';
 /**
  * React context for enterprise state.
  *
- * Default values represent community mode: no enterprise UI,
+ * Default values represent community mode:
  * no license, all features disabled.
  */
 export const EnterpriseContext = createContext<EnterpriseContextValue>({
-  ui: null,
   license: null,
   isEnterprise: false,
   hasFeature: () => false,

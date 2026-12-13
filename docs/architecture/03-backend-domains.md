@@ -10,7 +10,7 @@ imports enforced by `eslint-plugin-boundaries` (see
 flowchart LR
     subgraph routes["routes/ (HTTP entry points)"]
         direction TB
-        rF["foundation<br/>health, auth, settings,<br/>admin, page-write recovery,<br/>admin-embedding-locks,<br/>ai-policy-activation (#1881),<br/>backup admin + public download,<br/>rbac, notifications, setup"]
+        rF["foundation<br/>health, auth, settings,<br/>admin, page-write recovery,<br/>admin-embedding-locks,<br/>admin-body-text-backfill (#2115),<br/>ai-policy-activation (#1881),<br/>backup admin + public download,<br/>rbac, notifications, setup"]
         rC["confluence<br/>spaces, sync, attachments"]
         rL["llm<br/>llm-ask (SSE), improve, generate,<br/>summarize, diagram, conversations,<br/>inline-completion, embeddings,<br/>embedding-shadow, models,<br/>admin, pdf, prepare-image"]
         rK["knowledge<br/>pages CRUD, baselines, relocate,<br/>versions, tags, embeddings,<br/>duplicates, pinned, templates,<br/>comments, search, analytics,<br/>export/import, notion connection,<br/>tree/import, pages-collab (WS gateway)"]
@@ -118,18 +118,30 @@ runs on the transaction it already holds:
   to `initialPolicy` through `applyAiPolicyOnClient` (attributed to the
   creator, with the canonical label stored and the derived purge/re-queue
   in the same transaction). Events (`policy_changed`) are returned as `changes` and
-  emitted only after COMMIT; the remote-delete reconciler returns an `afterCommit`
-  side effect to close collaborative rooms.
+  emitted only after COMMIT; the delete reconcilers (remote and local) return an
+  `afterCommit` side effect to close collaborative rooms.
 - **Lock order**: runtime epoch → hierarchy → per-page lifecycle →
   `lockAiPolicyForPages` (advisory `AI_POLICY_LOCK_NAMESPACE`, ids ascending)
   → `pages` row `FOR UPDATE`. Callers that lock the row themselves
-  (`loadAuthorizedContentWriteState`) take the policy lock first.
+  (`loadAuthorizedContentWriteState`) take the policy lock first. A
+  transaction that can purge derived AI state locks `page_embeddings` as its
+  first statement, before the runtime epoch, every advisory lock and every
+  read: the #1116 DDL order (#1981, #2153). `updatePageAiPolicies` to `none`
+  takes `LOCK TABLE page_embeddings, pages IN ROW EXCLUSIVE MODE`; the other
+  owners (label writers, ingestion and sync, create publication, purging
+  recovery reconcilers, deferred reconciliation, a page save requesting
+  `none`) take `LOCK TABLE page_embeddings IN ACCESS SHARE MODE` through
+  `mayPurgeDerivedAiState` on the BEGIN-owning helper or
+  `lockDerivedAiPurgeGuard`, and the purge's `DELETE` takes ROW EXCLUSIVE.
+  Non-purging policy writes and ordinary saves take no `page_embeddings`
+  lock; the Enterprise cascade keeps its order until it opts in.
 - **Events** (`policy_changed`) are returned as `changes` and emitted only
   after COMMIT. A reconciler's applied/not-applied result may carry an
   `afterCommit` side effect; `reconcilePageWriteIntent` awaits it strictly
   after its settlement transaction resolves, never on rollback, and logs a
-  failure instead of failing the already-settled recovery (the remote-delete
-  reconciler closes collaborative rooms this way). An explicit
+  failure instead of failing the already-settled recovery (the remote and
+  local delete reconcilers close collaborative rooms this way, the page ids
+  independently and concurrently via `Promise.allSettled`). An explicit
   re-assertion of the same `all`/`local_only`
   policy bumps the revision and emits, but re-queues no derived work; only
   a real move re-queues, and `none` always purges.
@@ -522,7 +534,12 @@ The lock order is runtime epoch row, sorted lifecycle locks, subsystem locks,
 then page rows. Multi-page discovery is retried with the complete sorted set.
 SQL-only writers hold the process epoch through their commit, not just external
 writers. Freeze and thaw acquire it too and refuse a closed local admission gate.
-They cannot commit after that epoch's durable quiescence or retirement.
+They cannot commit after that epoch's durable quiescence or retirement. A freeze
+additionally refuses (`409 freeze_busy`) while any page in its lock set has a
+pending write intent or an unreleased runtime admission: a writable
+collaborative room admission is a protected writer, so the freeze waits for the
+editor to save and close instead of committing over them. Read-only viewers
+hold no admission and do not block.
 SQL-only writers check editability and mutate on the locking transaction.
 Final freeze holds a shared space-policy fence after its page locks; policy
 changes take the same fence exclusively and never acquire page locks. The
@@ -551,6 +568,18 @@ await. Before any verifier runs, it transfers durable ownership and stamps
 local repair, settlement and publication all remain owned; a quiesced/fenced
 process cannot begin recovery, and a crash requires fencing the new owner.
 A fully failed attempt may retry on the same active process, never concurrently.
+
+Confluence publishers use the provider counter `pages.remote_version` for
+dispatch and record the local `pages.version` as the optimistic fence. Sync
+and relocation update each counter according to its source. Bulk Re-sync
+and scheduled version jumps use the shared core snapshot helper to preserve
+overwritten edits as Local history in the same transaction as replacement.
+An inbound replacement with a snapshot advances the live revision past the
+saved one, even when the provider counter is lower.
+
+Version History resolves each target by source and number. The semantic diff
+passes historical row identities and digests to article admission. A live
+input uses the fenced page content directly.
 
 `domains/confluence/services/page-put-intent-reconciler.ts` owns one transactional
 publisher for normal and recovered conditional page PUTs. Exact E+1 evidence
@@ -624,7 +653,7 @@ or safely transferred intent state is eligible for guarded cleanup.
 
 Publication atomically changes the prepared row to `published`, links the live
 page, advances its lifecycle revision, reconciles (never overwrites) the
-same-version `page_versions` snapshot, appends freeze history/audit, and enqueues
+same-version `page_versions` snapshot in the `local` namespace, appends freeze history/audit, and enqueues
 the lifecycle event. Thaw clears only live freeze fields and appends history
 against the original baseline/version/digest; the baseline and retained bytes
 remain. Current-page reads apply current visibility/RBAC and chronological

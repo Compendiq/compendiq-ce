@@ -65,10 +65,9 @@ compendiq/                           # PUBLIC REPO (existing)
 │   └── app.ts                       # Calls enterprise loader during bootstrap
 ├── frontend/src/
 │   ├── shared/
-│   │   ├── enterprise/              # NEW: Frontend plugin loader
+│   │   ├── enterprise/              # License state
 │   │   │   ├── context.tsx          # EnterpriseContext provider
-│   │   │   ├── types.ts             # EnterpriseUI interface
-│   │   │   └── loader.ts            # Dynamic import of frontend components
+│   │   │   └── types.ts             # License and context types
 │   │   └── ...
 │   └── ...
 ├── packages/contracts/src/
@@ -94,11 +93,6 @@ compendiq-enterprise/                # PRIVATE REPO (new)
 │   │   └── seat-check.ts            # Seat count enforcement (future)
 │   ├── routes/
 │   │   └── license-routes.ts        # GET /api/admin/license implementation
-│   ├── frontend/
-│   │   ├── index.ts                 # Exports EnterpriseUI implementation
-│   │   ├── LicenseStatusCard.tsx    # Admin UI: license info display
-│   │   ├── EnterpriseBanner.tsx     # "Enterprise required" banner component
-│   │   └── EnterpriseGate.tsx       # Wrapper: renders children only if licensed
 │   └── peer-types.d.ts             # Type-only imports from @compendiq/contracts
 ├── scripts/
 │   ├── generate-keypair.ts          # One-time: generates Ed25519 key pair
@@ -145,10 +139,6 @@ This is the same pattern used by GitLab (OIDC code is open-source, but EE licens
     ".": {
       "import": "./dist/index.js",
       "types": "./dist/index.d.ts"
-    },
-    "./frontend": {
-      "import": "./dist/frontend/index.js",
-      "types": "./dist/frontend/index.d.ts"
     }
   },
   "peerDependencies": {
@@ -180,25 +170,6 @@ export interface EnterprisePlugin {
   registerRoutes(fastify: FastifyInstance, license: LicenseInfo | null): Promise<void>;
 
   /** Version of the enterprise package. */
-  version: string;
-}
-
-// @compendiq/enterprise/frontend
-export interface EnterpriseUI {
-  /** License status card for the admin panel (self-fetching, zero props). */
-  LicenseStatusCard: React.ComponentType;
-
-  /** Banner shown when an enterprise feature is required. */
-  EnterpriseBanner: React.ComponentType<{ feature: string }>;
-
-  /** Gate component: renders children only if feature is licensed. */
-  EnterpriseGate: React.ComponentType<{
-    feature: string;
-    fallback?: React.ReactNode;
-    children: React.ReactNode;
-  }>;
-
-  /** Version of the enterprise frontend package. */
   version: string;
 }
 ```
@@ -385,6 +356,12 @@ export async function buildApp() {
   const app = Fastify({ ... });
 
   // ... existing plugin registration ...
+
+  // ── Error handler ────────────────────────────────────────────
+  // Before the enterprise bootstrap: a route takes the error handler that
+  // exists when Fastify processes its registration, so the plugin's routes
+  // must be registered after it (Compendiq/compendiq-ee#379).
+  app.setErrorHandler(...);
 
   // ── Enterprise Plugin Bootstrap ──────────────────────────────
   const enterprise = await loadEnterprisePlugin();
@@ -752,203 +729,16 @@ export function isFeatureAvailable(
 
 ## 7. Frontend Integration
 
-### 7.1 Frontend Plugin Loader
+Both editions ship the same frontend. License management and OIDC are built into it.
+The backend plugin supplies data and enforces permissions, not JavaScript.
 
-The EE overlay bundle is served at `/api/enterprise/frontend.js` by the EE backend.
-On CE backends the bundle URL is **never requested at all**: `EnterpriseProvider` fetches
-`/api/admin/license` first and only calls `loadEnterpriseUI()` when the response marks the
-backend as EE (`canUpdate: true`; the CE noop omits it) — zero extra requests, zero console
-noise in community deployments. As defense-in-depth for EE backends that lack the bundle
-route, the loader HEAD-probes the URL before injecting the `<script>` tag; on 404 or a
-non-JavaScript content type it resolves `ui = null`. Note browsers still log a single
-network-level 404 line for a fetched 404 (there is no fully silent way to request a missing
-URL) — the probe only avoids the additional MIME-type refusal and script error that a failed
-`<script src>` would produce.
-Both CE and EE deployments use the same CE frontend image; no separate EE frontend image is needed.
+`EnterpriseProvider` derives Enterprise status from a valid non-community license
+returned by `/api/admin/license`. The public login configuration lets community
+guests and non-admins skip that admin-only request. License state is scoped to
+the user and role; a transient error can retain it only for that principal.
 
-**Why IIFE, not an ES module**: ES modules with bare-specifier externals (e.g. `import React from 'react'`)
-require an import map declared before any `<script type="module">` in `index.html`. Since the CE frontend
-image is not modified for EE, we can't patch `index.html`. IIFE format reads externals from `window` globals
-instead — no import map, no patched HTML.
-
-**Shared module instances**: React, react-query, and framer-motion contexts must be the same objects in both
-the CE SPA and the EE overlay. Before loading the script, the loader populates `window.__COMPENDIQ_DEPS__`
-by merging the CE SPA's already-imported module namespaces. The IIFE's Rollup globals map all external IDs
-to this single object.
-
-```typescript
-// frontend/src/shared/enterprise/loader.ts (simplified)
-const ENTERPRISE_BUNDLE_URL = '/api/enterprise/frontend.js';
-const EE_UI_GLOBAL = '__COMPENDIQ_UI__';
-const DEPS_GLOBAL = '__COMPENDIQ_DEPS__';
-
-export async function loadEnterpriseUI(): Promise<EnterpriseUI | null> {
-  if (loaded) return cached;
-
-  try {
-    // Expose CE SPA's live module instances so the IIFE's externals resolve correctly
-    const [React, jsxRuntime, ReactQuery, FramerMotion] = await Promise.all([
-      import('react'), import('react/jsx-runtime'),
-      import('@tanstack/react-query'), import('framer-motion'),
-    ]);
-    (window as any)[DEPS_GLOBAL] = {
-      ...(React as any), default: (React as any).default ?? React,
-      ...(jsxRuntime as any), ...(ReactQuery as any), ...(FramerMotion as any),
-    };
-
-    // HEAD-probe (defense-in-depth; only ever runs against EE backends),
-    // then inject <script> tag; IIFE runs and registers window.__COMPENDIQ_UI__
-    await probeAndInjectScript(ENTERPRISE_BUNDLE_URL);
-
-    const ui = (window as any)[EE_UI_GLOBAL];
-    if (ui && typeof ui.LicenseStatusCard === 'function') {
-      cached = ui as EnterpriseUI;
-    }
-  } catch {
-    cached = null; // CE mode or script unavailable
-  }
-
-  loaded = true;
-  return cached;
-}
-```
-
-### 7.2 Enterprise Context
-
-Key design decisions:
-- **`isEnterprise` from backend, not from whether the overlay loaded**: `license.edition !== 'community' && license.valid === true`. This means even without the overlay bundle, the CE can correctly report its tier.
-- **Always fetch `/admin/license`**: CE returns `{ edition:'community', valid:true, features:[] }`. The fetch is silently swallowed for unauthenticated users.
-- **License response gates the bundle load**: the provider fetches the license first and only calls `loadEnterpriseUI()` when the response carries `canUpdate: true` (EE backend marker). CE backends therefore generate no bundle traffic. The UI stays non-blocking — every consumer handles `ui === null`.
-- **`LicenseStatusCard` is self-fetching** (zero props): it calls the license API internally. The `license` state in context is for routing/gating decisions only.
-
-```typescript
-// frontend/src/shared/enterprise/context.tsx
-import { useState, useEffect, type ReactNode } from 'react';
-import type { EnterpriseUI, LicenseInfo } from './types';
-import { EnterpriseContext } from './enterprise-context';
-import { loadEnterpriseUI } from './loader';
-import { apiFetch } from '../lib/api';
-
-export function EnterpriseProvider({ children }: { children: ReactNode }) {
-  const [ui, setUi] = useState<EnterpriseUI | null>(null);
-  const [license, setLicense] = useState<LicenseInfo | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function init() {
-      // License first — CE returns edition:'community', EE returns actual tier.
-      // Silently swallowed for unauthenticated/non-admin users.
-      let info: LicenseInfo | null = null;
-      try {
-        info = await apiFetch<LicenseInfo>('/admin/license');
-      } catch {
-        // Not admin or endpoint not available — license stays null
-      }
-      if (cancelled) return;
-      if (info) setLicense(info);
-
-      // Only an EE backend (marked by canUpdate: true) can serve the overlay
-      // bundle — CE never requests the bundle URL at all.
-      if (info?.canUpdate === true) {
-        const enterpriseUi = await loadEnterpriseUI();
-        if (cancelled) return;
-        setUi(enterpriseUi);
-      }
-
-      setIsLoading(false);
-    }
-
-    init();
-    return () => { cancelled = true; };
-  }, []);
-
-  const hasFeature = (feature: string): boolean => {
-    if (!license || !license.valid) return false;
-    return (license.features ?? []).includes(feature);
-  };
-
-  return (
-    <EnterpriseContext.Provider value={{
-      ui,
-      license,
-      // isEnterprise is derived from the license API response, not from whether
-      // the overlay bundle loaded successfully.
-      isEnterprise: license?.edition !== 'community' && license?.valid === true,
-      hasFeature,
-      isLoading,
-    }}>
-      {children}
-    </EnterpriseContext.Provider>
-  );
-}
-```
-
-### 7.3 Conditional UI Rendering
-
-The frontend uses the context to conditionally render enterprise UI:
-
-```tsx
-// In App.tsx - OIDC settings route
-import { useEnterprise } from './shared/enterprise/context';
-
-// Inside the router:
-const { hasFeature } = useEnterprise();
-
-// Only show OIDC settings if feature is enabled
-{hasFeature('oidc_sso') && (
-  <Route
-    path="/settings/oidc"
-    element={<AdminRoute><OidcSettingsPage /></AdminRoute>}
-  />
-)}
-```
-
-```tsx
-// In the admin settings sidebar navigation
-function AdminNav() {
-  const { hasFeature, ui } = useEnterprise();
-
-  return (
-    <nav>
-      <NavLink to="/settings">General</NavLink>
-      {hasFeature('oidc_sso') && (
-        <NavLink to="/settings/oidc">SSO / OIDC</NavLink>
-      )}
-      {/* License status card in admin panel (self-fetching, zero props) */}
-      {ui?.LicenseStatusCard && (
-        <ui.LicenseStatusCard />
-      )}
-    </nav>
-  );
-}
-```
-
-### 7.4 Enterprise Gate Component (provided by enterprise package)
-
-```tsx
-// Usage in the open repo:
-import { useEnterprise } from './shared/enterprise/context';
-
-function SomeAdminPage() {
-  const { ui } = useEnterprise();
-  const Gate = ui?.EnterpriseGate;
-
-  return (
-    <div>
-      <h1>Admin Settings</h1>
-      {Gate ? (
-        <Gate feature="audit_log_export" fallback={null}>
-          <AuditLogExportButton />
-        </Gate>
-      ) : null}
-    </div>
-  );
-}
-```
-
----
+`canUpdate: true` enables the license key form even without an active license.
+Use `hasFeature` for licensed features, never the ability to edit a key.
 
 ## 8. Build and Deploy
 
@@ -1085,7 +875,7 @@ This is a 6-phase migration executed over approximately 1-2 sprints.
 4. Discard from PR #549:
    - `backend/src/enterprise/license-service.ts` (HMAC logic -- replaced by Ed25519 in private repo)
    - `backend/src/enterprise/license-middleware.ts` (replaced by plugin pattern)
-   - `frontend/src/features/admin/LicenseStatusCard.tsx` (moves to private repo)
+   - Keep `LicenseStatusCard.tsx` in the shared frontend.
    - `frontend/src/shared/hooks/use-license-status.ts` (replaced by EnterpriseContext)
 5. Close PR #549 with a comment explaining the architectural pivot.
 6. If PR #553 has no enterprise dependencies beyond types, it can likely proceed independently after minor adjustments.
@@ -1099,8 +889,7 @@ This is a 6-phase migration executed over approximately 1-2 sprints.
    - `loader.ts` -- Dynamic import loader with caching
    - `noop.ts` -- Community-mode stub
 2. Create `frontend/src/shared/enterprise/` directory with:
-   - `types.ts` -- EnterpriseUI interface, LicenseInfo
-   - `loader.ts` -- Dynamic import loader
+   - `types.ts` -- EnterpriseContextValue, LicenseInfo
    - `context.tsx` -- EnterpriseContext provider
 3. Add `packages/contracts/src/schemas/enterprise.ts` with shared Zod schemas for the license API response.
 4. Modify `backend/src/app.ts`:
@@ -1146,13 +935,7 @@ This is a 6-phase migration executed over approximately 1-2 sprints.
 
 **Goal**: Enterprise UI components in the private repo.
 
-1. Add frontend components to `compendiq-enterprise`:
-   - `src/frontend/LicenseStatusCard.tsx`
-   - `src/frontend/EnterpriseBanner.tsx`
-   - `src/frontend/EnterpriseGate.tsx`
-   - `src/frontend/index.ts` (exports EnterpriseUI implementation)
-2. Configure the build to produce both backend and frontend bundles.
-3. Publish `@compendiq/enterprise@1.0.0-alpha.2`.
+Keep license and OIDC components in the shared frontend (see section 7).
 
 ### Phase 5: Integration Testing (Day 4-5)
 
@@ -1241,6 +1024,35 @@ Even if the license check were somehow bypassed:
 - Admin endpoints require admin role authentication.
 - Database-level RBAC still applies.
 - The license is a commercial gate, not a security gate.
+
+### 10.6 OIDC Logout and Account-Bound Sign-Out (#2179, compendiq-ee#377)
+
+**Status: implemented in the Enterprise overlay (compendiq-ee#377).**
+
+- Since #2179, `POST /api/auth/logout` accepts an optional
+  `{ "expectedUserId": "<uuid>" }` body and refuses with `409`
+  `logout_account_mismatch`, before any database access and with no session,
+  audit or cookie effect, when a presented, verified bearer token or refresh
+  cookie names another account (see `docs/API.md`, *Logout request body*).
+  The CE web app signs every session out through that route, OIDC sessions
+  included; it never calls `POST /api/auth/oidc/logout`. OIDC sessions
+  therefore get the binding, once the web app names the account in that
+  request, with no Enterprise change.
+- The Enterprise route `POST /api/auth/oidc/logout`
+  (`Compendiq/compendiq-ee`, `overlay/backend/src/routes/foundation/oidc.ts`)
+  requires a valid bearer, revokes nothing and clears the presented refresh
+  cookie. Before compendiq-ee#377 it cleared whichever cookie was presented:
+  with a bearer of account A and the cookie of account B it dropped B's
+  cookie.
+- **Rule:** the route refuses with `409` `logout_account_mismatch`, before
+  provider discovery and without clearing the cookie, when the presented
+  cookie's signed subject differs from the bearer's. It reads the cookie with
+  the exported database-free decoder `decodeRefreshToken`
+  (`backend/src/core/plugins/auth.ts`), so there is no JTI lookup and no
+  reuse-driven family revocation. A cookie that fails verification names
+  nobody and is cleared as before; so is a request without a cookie or with
+  a cookie of the same account. Any other decoder fault is a `500` with no
+  cookie effect.
 
 ---
 
@@ -1461,8 +1273,7 @@ Use a private GitHub repository that publishes `@compendiq/enterprise` to GitHub
 | `backend/src/core/enterprise/noop.ts` | Community-mode noop stub |
 | `backend/src/core/enterprise/loader.test.ts` | Tests for the loader |
 | `backend/src/domains/llm/services/llm-audit-hook.ts` | LLM audit extension point: `LlmAuditEntry` interface, `emitLlmAudit()` fire-and-forget no-op, `setLlmAuditHook()` for EE registration |
-| `frontend/src/shared/enterprise/types.ts` | EnterpriseUI interface |
-| `frontend/src/shared/enterprise/loader.ts` | Frontend dynamic import loader |
+| `frontend/src/shared/enterprise/types.ts` | License and context types |
 | `frontend/src/shared/enterprise/context.tsx` | EnterpriseContext provider + hook |
 | `packages/contracts/src/schemas/enterprise.ts` | Shared Zod schemas for license API |
 
@@ -1498,10 +1309,6 @@ Use a private GitHub repository that publishes `@compendiq/enterprise` to GitHub
 | `src/license/keys/public.ts` | Embedded Ed25519 public key |
 | `src/middleware/license-gate.ts` | Fastify preHandler for route-level gating |
 | `src/routes/license-routes.ts` | GET /api/admin/license with full info |
-| `src/frontend/index.ts` | EnterpriseUI implementation |
-| `src/frontend/LicenseStatusCard.tsx` | License status admin card |
-| `src/frontend/EnterpriseBanner.tsx` | "Enterprise required" banner |
-| `src/frontend/EnterpriseGate.tsx` | Conditional rendering gate |
 | `scripts/generate-keypair.ts` | Ed25519 key pair generation |
 | `scripts/create-license.ts` | License creation CLI |
 | `scripts/verify-license.ts` | License verification CLI (testing) |

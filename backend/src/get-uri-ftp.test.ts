@@ -6,8 +6,7 @@ import { FIXTURE_MODIFIED, mlsdFileLine, startFtpFixture, type FtpFixture, type 
 /**
  * Drives the installed `get-uri` FTP path — what `@lhci/cli` → `proxy-agent` →
  * `pac-proxy-agent` calls to fetch a `pac+ftp://` PAC file — against a loopback
- * fixture. get-uri 6 pins `basic-ftp ^5`; the root `overrides` entry
- * `get-uri → basic-ftp 6.2.6` (GHSA-5pm8-86m8-9m6r) makes it run on 6.x.
+ * fixture. Exercise the installed dependency chain, not a standalone FTP client.
  * Bounded timeouts, loopback only, no external network.
  */
 const BODY = 'function FindProxyForURL() { return "DIRECT"; }\n';
@@ -35,7 +34,7 @@ async function read(stream: Readable): Promise<string> {
  */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
 
-describe('get-uri FTP path on the overridden basic-ftp', () => {
+describe('get-uri FTP path', () => {
   process.on('unhandledRejection', onUnhandled);
 
   afterEach(async () => {

@@ -22,7 +22,7 @@ import {
   PANEL_COLLAPSE_TRANSITION,
   usePanelCollapseInitial,
 } from '../../hooks/use-panel-collapse-motion';
-import { MainNavStripExpanded, MainNavStripCollapsed } from './MainNavStrip';
+import { MainNavStripExpanded, MainNavStripCollapsed, currentDestinationTitle } from './MainNavStrip';
 
 import { usePageTree, usePinnedPages } from '../../hooks/use-pages';
 import { useSpaces } from '../../hooks/use-spaces';
@@ -32,6 +32,7 @@ import { useSettings } from '../../hooks/use-settings';
 import { COLLAPSED_TREE_SIDEBAR_WIDTH, useUiStore } from '../../../stores/ui-store';
 import { cn } from '../../lib/cn';
 import { Button, IconButton } from '../Button';
+import { ShortcutHint } from '../ShortcutHint';
 import { PageIcon } from '../page-icon/PageIcon';
 import type { PageTreeItem } from '../../hooks/use-pages';
 import type { TreeNode } from './sidebar-types';
@@ -575,9 +576,17 @@ export function SidebarTreeView({
     }
   }, [spaceDropdownOpen, showSpaceFilter]);
 
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    resizeCleanupRef.current?.();
+    resizeCleanupRef.current = null;
+  }, []);
+
   const handleResizeStart = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
+      resizeCleanupRef.current?.();
       setIsResizing(true);
       const startX = e.clientX;
       const startWidth = treeSidebarWidth;
@@ -587,14 +596,18 @@ export function SidebarTreeView({
         setTreeSidebarWidth(newWidth);
       }
 
-      function onMouseUp() {
+      function cleanup() {
         setIsResizing(false);
         document.removeEventListener('mousemove', onMouseMove);
-        document.removeEventListener('mouseup', onMouseUp);
+        document.removeEventListener('mouseup', cleanup);
+        if (resizeCleanupRef.current === cleanup) {
+          resizeCleanupRef.current = null;
+        }
       }
 
+      resizeCleanupRef.current = cleanup;
       document.addEventListener('mousemove', onMouseMove);
-      document.addEventListener('mouseup', onMouseUp);
+      document.addEventListener('mouseup', cleanup);
     },
     [treeSidebarWidth, setTreeSidebarWidth],
   );
@@ -754,6 +767,10 @@ export function SidebarTreeView({
     selectedSpaceOption?.source === 'local'
       ? getSpaceIcon(selectedSpaceOption.icon)
       : Globe;
+  // The band's title is the destination's own page title (`Library`, `AI`,
+  // `Graph`). It is text, never a link: the destinations are the chassis
+  // rail's icons / the mobile drawer's pills.
+  const destinationTitle = currentDestinationTitle(location.pathname);
   // Collapsed rail -- nav icons + expand toggle
   const collapsed = treeSidebarCollapsed || forceCollapsed;
   const { collapsedInitial, expandedInitial } = usePanelCollapseInitial(
@@ -780,11 +797,45 @@ export function SidebarTreeView({
           transition={reduceEffects ? { duration: 0 } : PANEL_COLLAPSE_TRANSITION}
           className="app-sidebar relative flex flex-col items-center overflow-hidden"
         >
-          {/* Keep the collapsed spacer at the same 48px chrome height as the
-              expanded toolbar, so both panes start their content on one baseline. */}
-          <div className="panel-toolbar flex h-12 w-full shrink-0 items-center justify-center" aria-hidden="true" />
+          {/* The toggle's band, identical to the expanded pane's: same 48px
+              height (matching the article toolbar and inspector tab row), same
+              8px inset, same hairline. The toggle must not move when the panel
+              closes. */}
+          <div className="flex h-12 w-full shrink-0 items-center border-b border-border px-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (forceCollapsed && !treeSidebarCollapsed) {
+                  onForceExpand?.();
+                } else {
+                  toggleTreeSidebar();
+                }
+              }}
+              className="flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--glass-pill-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-label="Expand sidebar"
+              title="Expand sidebar (,)"
+            >
+              <PanelLeft size={15} aria-hidden="true" />
+            </button>
+          </div>
 
           {embedMainNav && <MainNavStripCollapsed onNavigate={onNavigate} />}
+
+          {/* Primary creation action stays reachable when the rail is collapsed,
+              mirroring AiConversationsSidebar's collapsed New chat glyph. */}
+          <button
+            type="button"
+            onClick={() => {
+              navigate('/pages/new');
+              onNavigate?.();
+            }}
+            data-testid="sidebar-new-page-btn"
+            className="mt-2 flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--glass-pill-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label="New Page"
+            title="New Page (Alt+N)"
+          >
+            <Plus size={15} aria-hidden="true" />
+          </button>
 
           <IconButton
             onClick={() => {
@@ -801,22 +852,6 @@ export function SidebarTreeView({
             testid="sidebar-trash-collapsed"
             icon={<Trash2 size={15} aria-hidden="true" />}
           />
-
-          <button
-            type="button"
-            onClick={() => {
-              if (forceCollapsed && !treeSidebarCollapsed) {
-                onForceExpand?.();
-              } else {
-                toggleTreeSidebar();
-              }
-            }}
-            className="mb-1.5 ml-1.5 flex size-7 shrink-0 items-center justify-center self-start rounded-lg text-muted-foreground transition-colors hover:bg-[var(--glass-pill-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            aria-label="Expand sidebar"
-            title="Expand sidebar (,)"
-          >
-            <PanelLeft size={15} aria-hidden="true" />
-          </button>
 
           <span
             data-rail-hairline
@@ -866,12 +901,47 @@ export function SidebarTreeView({
       </div>
       )}
 
-      {/* Space selector + collapse sit in the 48px chrome row the article
-          strip and the inspector tab row also hold. The row draws no line:
-          the selector carries a Workspace fill instead, so the one operable
-          thing in the row is what you see rather than a rule under it.
-          Scope lives on the chip; source/key stay in the title. New Space
-          stays at the foot of the dropdown. */}
+      {/* Panel toggle band, above the space selector (owner, 2026-11-19).
+          The collapse control used to sit in the footer beside the page count;
+          it now lives at the top where the pane's own edge is, and the band
+          carries the same thin hairline the article toolbar draws below its
+          chrome. It is deliberately NOT a `panel-toolbar` row: that band owns
+          the pane's 48px seam and is unlined by ADR-010 v1.1, while this row
+          states its own boundary and sits above the seam.
+
+          The page's title sits to the toggle's right, so where you are is
+          legible without the outer rail's icons and the destination pages no
+          longer need a title row saying it again. It is a LABEL, not a menu:
+          the three destinations stay on the chassis rail (and the mobile
+          drawer's pill strip, which already carries their names, so the band
+          shows the title only when it is not embedded). */}
+      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-2">
+        <button
+          type="button"
+          onClick={toggleTreeSidebar}
+          data-testid="sidebar-collapse"
+          className="flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--glass-pill-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          aria-label="Collapse sidebar"
+          title="Collapse sidebar (,)"
+        >
+          <PanelLeftClose size={15} aria-hidden="true" />
+        </button>
+        {!embedMainNav && destinationTitle && (
+          <span
+            className="min-w-0 truncate text-xs font-semibold text-foreground"
+            data-testid="sidebar-destination-title"
+          >
+            {destinationTitle}
+          </span>
+        )}
+      </div>
+
+      {/* Space selector sits in the 48px chrome row the article strip and the
+          inspector tab row also hold. The row draws no line: the selector
+          carries a Workspace fill instead, so the one operable thing in the
+          row is what you see rather than a rule under it. Scope lives on the
+          chip; source/key stay in the title. New Space stays at the foot of
+          the dropdown. */}
       <div className="panel-toolbar flex h-12 shrink-0 items-center gap-1 px-2">
         <div ref={spaceDropdownRef} className="relative min-w-0 flex-1">
           <button
@@ -932,7 +1002,7 @@ export function SidebarTreeView({
                       if (e.key === 'Escape') {
                         e.stopPropagation();
                         if (spaceFilter) setSpaceFilter('');
-                        else setSpaceDropdownOpen(false);
+                        else closeSpaceDropdown();
                       }
                     }}
                     placeholder="Filter spaces"
@@ -947,7 +1017,7 @@ export function SidebarTreeView({
                 onClick={() => {
                   hasAutoSelectedSpaceRef.current = true;
                   setTreeSidebarSpaceKey(undefined);
-                  setSpaceDropdownOpen(false);
+                  closeSpaceDropdown();
                 }}
                 className={cn(
                   'flex w-full items-center rounded-lg px-2.5 py-1.5 text-xs transition-all duration-200',
@@ -969,7 +1039,7 @@ export function SidebarTreeView({
                       onClick={() => {
                         hasAutoSelectedSpaceRef.current = true;
                         setTreeSidebarSpaceKey(space.key);
-                        setSpaceDropdownOpen(false);
+                        closeSpaceDropdown();
                       }}
                       className={cn(
                         'flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-all duration-200',
@@ -1008,7 +1078,7 @@ export function SidebarTreeView({
                         onClick={() => {
                           hasAutoSelectedSpaceRef.current = true;
                           setTreeSidebarSpaceKey(space.key);
-                          setSpaceDropdownOpen(false);
+                          closeSpaceDropdown();
                         }}
                         className={cn(
                           'flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-all duration-200',
@@ -1044,7 +1114,7 @@ export function SidebarTreeView({
               {isLocalSpace && treeSidebarSpaceKey && (
                 <button
                   onClick={() => {
-                    setSpaceDropdownOpen(false);
+                    closeSpaceDropdown();
                     navigate(`/spaces/${treeSidebarSpaceKey}/settings`);
                   }}
                   data-testid="space-settings-link"
@@ -1058,7 +1128,7 @@ export function SidebarTreeView({
               {/* Create new space link */}
               <button
                 onClick={() => {
-                  setSpaceDropdownOpen(false);
+                  closeSpaceDropdown();
                   navigate('/spaces/new');
                 }}
                 className="flex w-full items-center gap-1.5 border-t border-border/60 mt-1 pt-1 rounded-lg px-2.5 py-1.5 text-xs text-action hover:bg-[var(--glass-pill-hover)] transition-colors"
@@ -1069,6 +1139,30 @@ export function SidebarTreeView({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Primary creation action — owned by the Pages rail in both expanded and
+          collapsed states, matching AiConversationsSidebar's New chat row so
+          PagesPage does not carry a lonely right-aligned button row above search. */}
+      <div className="flex shrink-0 items-center px-2 pb-2">
+        <button
+          type="button"
+          onClick={() => {
+            navigate('/pages/new');
+            onNavigate?.();
+          }}
+          aria-label="New Page"
+          title="New Page (Alt+N)"
+          data-testid="sidebar-new-page-btn"
+          className="nm-button-primary h-8 min-w-0 flex-1 justify-start gap-2 px-2.5 text-xs"
+        >
+          <Plus size={14} aria-hidden="true" />
+          <span>New Page</span>
+          <ShortcutHint
+            shortcutId="new-page"
+            className="ml-auto border-current bg-transparent text-primary-foreground"
+          />
+        </button>
       </div>
 
       {/* A compact navigation shortcut; the Pages dashboard remains the rich
@@ -1146,23 +1240,10 @@ export function SidebarTreeView({
         </section>
       )}
 
-      {/* Section label with New Page action — no extra hairline. The space-selector row
-          already draws the 1px rule that meets the article toolbar. */}
-      <div className="flex h-7 shrink-0 items-center justify-between px-3">
+      {/* Section label — no extra hairline. New Page lives in its own full-width
+          action row above so it is not duplicated down here. */}
+      <div className="flex h-7 shrink-0 items-center px-3">
         <span className={SECTION_LABEL}>Pages</span>
-        <button
-          type="button"
-          onClick={() => {
-            navigate('/pages/new');
-            onNavigate?.();
-          }}
-          className="flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-[var(--glass-pill-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          aria-label="New Page"
-          title="New Page (Alt+N)"
-          data-testid="sidebar-new-page-btn"
-        >
-          <Plus size={13} aria-hidden="true" />
-        </button>
       </div>
 
       {/* A refresh failed but the cached tree is still usable. Say so without
@@ -1201,7 +1282,7 @@ export function SidebarTreeView({
               <div
                 key={i}
                 className="h-7 animate-pulse rounded-lg bg-foreground/5"
-                style={{ width: `${60 + Math.random() * 30}%`, marginLeft: `${(i % 3) * 16}px` }}
+                style={{ width: `${62 + ((i * 17) % 28)}%`, marginLeft: `${(i % 3) * 16}px` }}
               />
             ))}
           </div>
@@ -1322,15 +1403,6 @@ export function SidebarTreeView({
           so both stay visible under a long tree. Trash belongs with the page
           corpus, but not beside the Library's primary New Page action. */}
       <div className="panel-toolbar flex shrink-0 items-center gap-2 border-t border-[var(--rail-divider)] py-1.5 pl-1.5 pr-2">
-        <button
-          type="button"
-          onClick={toggleTreeSidebar}
-          className="flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--glass-pill-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          aria-label="Collapse sidebar"
-          title="Collapse sidebar (,)"
-        >
-          <PanelLeftClose size={15} aria-hidden="true" />
-        </button>
         <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
           {treeData
             ? `${treeData.total} ${treeData.total === 1 ? 'page' : 'pages'}${treeSidebarSpaceKey ? ` in ${treeSidebarSpaceKey}` : ''}`

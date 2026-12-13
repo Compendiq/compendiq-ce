@@ -14,13 +14,14 @@
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { createClient, type RedisClientType } from 'redis';
-import { isRedisAvailable } from '../../test-redis-helper.js';
+import { isRedisAvailable, refusedRedisEndpoint } from '../../test-redis-helper.js';
 import { setRedisClient } from './redis-cache.js';
 import { prefixedRedisChannel } from '../utils/prefixed-redis-channel.js';
 import {
   startBulkJob,
   publishProgress,
   cancelBulkJob,
+  isBulkJobCancelled,
   streamBulkProgress,
   newJobId,
   type BulkProgressEvent,
@@ -37,12 +38,12 @@ let main: RedisClientType | null = null;
 const jobIds: string[] = [];
 const controllers: AbortController[] = [];
 
-function newJob(): { jobId: string; signal: AbortSignal } {
+function newJob() {
   const jobId = newJobId();
   jobIds.push(jobId);
   const controller = new AbortController();
   controllers.push(controller);
-  return { jobId, signal: controller.signal };
+  return { jobId, controller, signal: controller.signal };
 }
 
 async function within<T>(promise: Promise<T>, label: string): Promise<T> {
@@ -99,6 +100,115 @@ describe.skipIf(!redisAvailable)('streamBulkProgress (real Redis) — replay/sub
     setRedisClient(null);
     await main?.quit();
     main = null;
+  });
+
+  it('memory fallback does not replay buffered progress to a disconnected observer', async () => {
+    const jobId = newJobId();
+    setRedisClient(null);
+    try {
+      await startBulkJob(jobId, 2, 'user-1', 'tag');
+      await publishProgress(jobId, { completed: 1 });
+      const controller = new AbortController();
+      const gen = streamBulkProgress(jobId, controller.signal);
+      expect((await gen.next()).value).toMatchObject({ completed: 0 });
+      controller.abort();
+      expect((await gen.next()).done).toBe(true);
+      expect((await streamBulkProgress(jobId, controller.signal).next()).done).toBe(true);
+    } finally {
+      setRedisClient(main);
+    }
+  });
+
+  it('rejects a refused first connection without interrupting a concurrent observer', async () => {
+    const { jobId, controller } = newJob();
+    await startBulkJob(jobId, 2, 'user', 'tag');
+    const peer = streamBulkProgress(jobId, controller.signal);
+    const observer = new AbortController();
+    const gen = streamBulkProgress(jobId, observer.signal);
+    try {
+      expect(await nextEvent(peer, 'connected peer')).toMatchObject({ completed: 0 });
+      const target = await refusedRedisEndpoint();
+      const duplicate = main!.duplicate.bind(main!);
+      // The inherited URL would otherwise overwrite the duplicate's target.
+      const redirect = vi.spyOn(main!, 'duplicate').mockImplementationOnce((opts) =>
+        duplicate({ ...opts, url: undefined, socket: { ...opts?.socket, ...target } }));
+      await expect(within(gen.next(), 'refused first connection')).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+      expect(redirect.mock.results[0]!.value.isOpen).toBe(false);
+      expect(await main!.ping()).toBe('PONG');
+      expect(await isBulkJobCancelled(jobId)).toBe(false);
+      await publishProgress(jobId, { completed: 2, done: true });
+      expect(await nextEvent(peer, 'peer terminal')).toMatchObject({ completed: 2, done: true, cancelled: false });
+      await expectEnd(peer, 'normal peer end');
+    } finally {
+      observer.abort(); // Cleanup only, after the bounded assertion has settled.
+      controller.abort();
+      await gen.return(undefined);
+      await peer.return(undefined);
+    }
+  });
+
+  it.each(['before connect', 'during connect', 'while waiting'])('aborts %s without a cancel publication or heartbeat', async (when) => {
+    const { jobId, controller, signal } = newJob();
+    if (when === 'before connect') controller.abort();
+    const gen = streamBulkProgress(jobId, signal);
+    const first = gen.next();
+    try {
+      if (when === 'while waiting') {
+        await vi.waitFor(async () => expect((await main!.pubSubNumSub(channelKey(jobId)))[channelKey(jobId)]).toBe(1));
+      }
+      controller.abort();
+      expect((await within(first, when)).done).toBe(true);
+      await vi.waitFor(async () => expect((await main!.pubSubNumSub(channelKey(jobId)))[channelKey(jobId)] ?? 0).toBe(0));
+    } finally {
+      // Free a regressed iterator that missed the abort and is still waiting.
+      await publishProgress(jobId, { done: true });
+      await gen.return(undefined);
+    }
+  });
+
+  it.each([false, true])('loss during the history read wakes the iterator (simultaneous abort: %s)', async (abort) => {
+    const { jobId, controller, signal } = newJob();
+    await startBulkJob(jobId, 1, 'user', 'tag');
+    const duplicate = vi.spyOn(main!, 'duplicate');
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const read = main!.lRange.bind(main!);
+    vi.spyOn(main!, 'lRange').mockImplementationOnce(async (...args) => {
+      const rows = await read(...args);
+      entered.resolve();
+      await release.promise;
+      return rows;
+    });
+    const gen = streamBulkProgress(jobId, signal);
+    const first = gen.next();
+    try {
+      await within(entered.promise, 'subscribed; replay held');
+      duplicate.mock.results[0]!.value.destroy(); // External end, not iterator teardown.
+      if (abort) {
+        controller.abort(); // Both signals arrived before the iterator resumed.
+        expect((await within(first, 'aborted replay')).done).toBe(true);
+      } else {
+        await expect(within(first, 'interrupted replay')).rejects.toThrow('Bulk progress subscription interrupted');
+      }
+      await vi.waitFor(async () => expect((await main!.pubSubNumSub(channelKey(jobId)))[channelKey(jobId)] ?? 0).toBe(0));
+    } finally {
+      controller.abort();
+      release.resolve();
+      await gen.return(undefined);
+    }
+  });
+
+  it('does not yield even a buffered replay terminal after a reconnect notification', async () => {
+    const { jobId, signal } = newJob();
+    await startBulkJob(jobId, 1, 'user', 'tag');
+    await publishProgress(jobId, { done: true, completed: 1 });
+    const duplicate = vi.spyOn(main!, 'duplicate');
+    const gen = streamBulkProgress(jobId, signal);
+    expect(await nextEvent(gen, 'first replayed event')).toMatchObject({ done: false });
+    const sub = duplicate.mock.results[0]!.value;
+    sub.emit('reconnecting'); // Isolate this notification from the preceding socket error.
+    await expect(within(gen.next(), 'gap before next replayed event')).rejects.toThrow('Bulk progress subscription interrupted');
+    expect(sub.isOpen).toBe(false);
   });
 
   it('terminal event published between history read and subscribe still terminates the stream (issue repro)', async () => {

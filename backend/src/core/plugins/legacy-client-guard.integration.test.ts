@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { once } from 'node:events';
+import { createServer, type AddressInfo } from 'node:net';
 import Fastify, { type FastifyInstance, type LightMyRequestResponse } from 'fastify';
 import sensible from '@fastify/sensible';
 import cookie from '@fastify/cookie';
@@ -6,7 +8,7 @@ import bcrypt from 'bcrypt';
 import { z, ZodError } from 'zod';
 import { AI_POLICY_CLIENT_PROTOCOL_HEADER, CLIENT_RELOAD_REQUIRED } from '@compendiq/contracts';
 import { isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '../../test-db-helper.js';
-import { query } from '../db/postgres.js';
+import { closePool, query } from '../db/postgres.js';
 import {
   cleanupExpiredTokens,
   generateAccessToken,
@@ -431,6 +433,49 @@ describe.skipIf(!dbAvailable)('legacy-client guard (#1881 G2)', () => {
         await query('ALTER TABLE ai_policy_activation_state_hidden RENAME TO ai_policy_activation_state');
       }
       expect((await login('alice', LEGACY)).statusCode).toBe(409);
+    });
+
+    // #2154 (design 1.1): a real outage, the pool pointing at a closed port.
+    // A legacy client's exchange is refused by the guard's own switch read
+    // before the handler can consume its code; a current client skips that
+    // read and reaches the handler. Unlike EE's handler (Redis only), this
+    // stub reads PostgreSQL after consuming the code, so its own answer here
+    // is not asserted.
+    it('during a database outage: a legacy exchange gets the fixed 503 before the handler, a current one reaches it', async () => {
+      const aliceId = await createUser('alice');
+      exchangeCodes.set('code-legacy', aliceId);
+      exchangeCodes.set('code-current', aliceId);
+      const directUrl = process.env.POSTGRES_URL!;
+      const probe = createServer().listen(0, '127.0.0.1');
+      await once(probe, 'listening');
+      const refused = new URL(directUrl);
+      refused.hostname = '127.0.0.1';
+      refused.port = String((probe.address() as AddressInfo).port);
+      probe.close();
+      await once(probe, 'close');
+
+      let legacy!: LightMyRequestResponse;
+      let handlerCallsAfterLegacy = -1;
+      await closePool();
+      process.env.POSTGRES_URL = refused.toString();
+      try {
+        legacy = await exchange('code-legacy', LEGACY);
+        handlerCallsAfterLegacy = exchangeHandlerCalls;
+        await exchange('code-current', MARKED);
+      } finally {
+        await closePool();
+        process.env.POSTGRES_URL = directUrl;
+      }
+
+      expect(legacy.statusCode).toBe(503);
+      expect(legacy.json()).toEqual({
+        error: 'ai_policy_unavailable',
+        message: 'The server could not verify this client version. Try again shortly.',
+      });
+      expect(handlerCallsAfterLegacy).toBe(0);
+      expect(exchangeCodes.has('code-legacy')).toBe(true);
+      expect(exchangeHandlerCalls).toBe(1);
+      expect(exchangeCodes.has('code-current')).toBe(false);
     });
   });
 

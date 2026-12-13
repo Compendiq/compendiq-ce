@@ -1,0 +1,232 @@
+{
+  "issue": "https://github.com/Compendiq/compendiq-ce/issues/2057",
+  "decision": "The vendored corpus stays canonical. These exact committed -> upstream pairs were observed on 2026-12-01 by pinned rebuilds on macOS arm64 (Python 3.15.2) and Linux arm64 (Python 3.11.5), both Pillow 13.0.0, reviewed, and NOT absorbed: a pinned run keeps the committed file for an exact pair and fails on any other digest.",
+  "pages": [
+    {
+      "file": "photovoltaik.md",
+      "committedTextSha256": "1de153300b7fd0331d515aad1c8da08e8f89a8b7b4ec67ff5dd834efd676305f",
+      "upstreamTextSha256": "32bc85ed8d9727d4b77a4dbe408e80ee60a2d82a0e6a786d94757ea1982be9de",
+      "cause": "Vorlage:Wechselkursdaten (USD->EUR rate) updated 2026-10-25; seven {{Wechselkurs|USD|EUR}} conversions re-render: 4,3->4,6 and 2,6->2,8 Euro-Cent/kWh (twice each), 1,17->1,24 ct/kWh (twice), 2,52->2,67 ct/kWh. Moves again on every rate update."
+    }
+  ],
+  "sources": [
+    {
+      "sourceTitle": "File:Linear visible spectrum.svg",
+      "committedSha1": "04b42f0f1124d028704825398c78db433738aac8",
+      "upstreamSha1": "8b9b54d967814ce884bd8970ea7368a1f464ec51",
+      "cause": "Re-uploaded 2026-11-08 (svgtranslate: Tajik translation added); the de thumbnail renders pixel-identical."
+    },
+    {
+      "sourceTitle": "File:Periodensystem Einfach.svg",
+      "committedSha1": "325163d2f9927a42000cde7ede97d5d1d598eb9f",
+      "upstreamSha1": "4f23aa6a7114e0bff57f63e1e15fb2bc4e05e74d",
+      "cause": "Re-uploaded at least four times 2026-10-01..2026-11-27 (language, Tc/Pm marking, \"Atomgewicht\" -> \"rel. Atommasse\", stroke width); content of periodensystem__1 differs, see images."
+    }
+  ],
+  "images": [
+    {
+      "file": "images/bahnstrom__2.png",
+      "committedPixelSha256": "b19802a4dcec485581c14b806278b7ec8ae181c99335013cfc1b5ab2f1995355",
+      "upstreamPixelSha256": "e7aa57ae573a163b8f2aeb4d4a3d7587e3621da6f17a7a9d333b930f43acb99b",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-02; 8019 of 198656 pixels differ (max channel delta 67)."
+    },
+    {
+      "file": "images/blutkreislauf__1.png",
+      "committedPixelSha256": "8e33bb582b3b58e22b8ae17b6c93b920121312e9bf081c7cf847e1715bf25291",
+      "upstreamPixelSha256": "eaf6e07c9f33ec4bc109be72a3b6066ae18b3937539f5231002b50ab909c6bdf",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-21; 2262 of 167424 pixels differ (max channel delta 60)."
+    },
+    {
+      "file": "images/blutkreislauf__3.png",
+      "committedPixelSha256": "df8e03501b18071b879ce56f9e8bbd2d25ecab677617500ffc74953eecd05ca7",
+      "upstreamPixelSha256": "f96cfc30e11c6b0e8a81453026cb3f8a3fad4a3a93cf873e3dda198af637f441",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-18; 47141 of 181248 pixels differ (max channel delta 126)."
+    },
+    {
+      "file": "images/business-process-model-and-notation__2.png",
+      "committedPixelSha256": "7707009a409b9e63827360ee023c747f8573dbd88b3488cb441a85358817da6b",
+      "upstreamPixelSha256": "1241548a37c4734b7caeba285eb59909edf9e613e2a8f3a8dc2b0dd7efc744a6",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-10-05; 1950 of 70144 pixels differ (max channel delta 12)."
+    },
+    {
+      "file": "images/desoxyribonukleinsaeure__1.png",
+      "committedPixelSha256": "d94e5fd2587724445ae7eab511792cb429206802a4b769d5f0b45c82ca165c24",
+      "upstreamPixelSha256": "d4041aa4ba7d8e68d2a5a41b99e5f7cb986993ad58e523eff7020c3088d5ad2f",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-15; 13916 of 224256 pixels differ (max channel delta 54)."
+    },
+    {
+      "file": "images/desoxyribonukleinsaeure__2.png",
+      "committedPixelSha256": "04f011a7b7e553165b8644c9a198601086cda00044373ba144faa549e29b1134",
+      "upstreamPixelSha256": "661886f0a4559ef159caf8f55dcc8ed3ae0007327c153a4b263139df0cb75204",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-29; 153 of 205312 pixels differ (max channel delta 12)."
+    },
+    {
+      "file": "images/erdatmosphaere__3.png",
+      "committedPixelSha256": "ba1fd4607fe78a3daef0f5e5244ff4bda5fe96e46ee63040b149579d3d4175b6",
+      "upstreamPixelSha256": "8bc402b48c4c9775d87f524288ae5edc958a886d424939ca3c262c12d50587cc",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-12; 3063 of 187392 pixels differ (max channel delta 25)."
+    },
+    {
+      "file": "images/kohlenstoffkreislauf__1.png",
+      "committedPixelSha256": "e6cf0bd1a27cc53e0ca1e2565ac66525deb1b607c049207d54878539f5c181d2",
+      "upstreamPixelSha256": "4e1f80548a6d0488d6e7a00b35eb44a396bd0da695e941051f3116e3e697db30",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-27; 1 of 202752 pixels differ (max channel delta 22)."
+    },
+    {
+      "file": "images/kohlenstoffkreislauf__2.png",
+      "committedPixelSha256": "1863e9308ba3c0f735ceefdba587902f8afe6c27f2b8404c671b5ee131a0eef5",
+      "upstreamPixelSha256": "29812ca488f7344acaff007647ea36fa9a7410f8f87ce9dc57c6d38f7423ffdf",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-08-21; 25255 of 203264 pixels differ (max channel delta 255)."
+    },
+    {
+      "file": "images/mitose__1.png",
+      "committedPixelSha256": "bf16aeec6a8d0964c95233fa707fcdcffd0c8a2a330aa920c5380932f32cff5e",
+      "upstreamPixelSha256": "e66d074f428b763cde6b945512d1cf8c10d56d276102465278d409a387e655b7",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-08-20; 5870 of 227840 pixels differ (max channel delta 26)."
+    },
+    {
+      "file": "images/nervenzelle__2.png",
+      "committedPixelSha256": "7053d2a258fb95271d2c520cb5d6745de127a6c8cb491722305dcbf542d3fad6",
+      "upstreamPixelSha256": "bd09adb9897e487f2b635481216c8287939462505650f03009fe7bbcd100eb6d",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-08-30; 1 of 207872 pixels differ (max channel delta 24)."
+    },
+    {
+      "file": "images/oekosystem__2.png",
+      "committedPixelSha256": "7e062e63fd1fbda6345e0cecc50e0064673314b7e8584f04ddf14c6112976acc",
+      "upstreamPixelSha256": "81b008f8fcde3340e7cb9a63e9990772ef8b02f4ca0055c6cac68665d0af2e08",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-08-20; 356 of 119808 pixels differ (max channel delta 8)."
+    },
+    {
+      "file": "images/oekosystem__3.png",
+      "committedPixelSha256": "0fcf4926247110380584b2714e3f0390f37b42bd8a2f14bd1692f45a0b3c5275",
+      "upstreamPixelSha256": "62050a14c38caca145b0964b9c7a6067f2cccd9592e5fe7132c015bb4f3bf88b",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-10-29; 9273 of 125440 pixels differ (max channel delta 35)."
+    },
+    {
+      "file": "images/organigramm__1.png",
+      "committedPixelSha256": "fdab121c0b8a15c576c69bcb91589ad4e72b79b5d821edaa3ce2aa699a6e18cd",
+      "upstreamPixelSha256": "75753b6e3b6cea5fe719e5bccb502036285666a7f1cebb1d981fa83adc473e53",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-26; 2586 of 173056 pixels differ (max channel delta 10)."
+    },
+    {
+      "file": "images/osi-modell__2.png",
+      "committedPixelSha256": "ccc2225067494220429e633be904006e775f5fdae7614cd2ddbfdff053152baa",
+      "upstreamPixelSha256": "81d04e18235e6e94473a2224c435c2c59d8eba8135d3868cf9df8126f3783384",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-10-02; 2562 of 169984 pixels differ (max channel delta 81)."
+    },
+    {
+      "file": "images/periodensystem__1.png",
+      "committedPixelSha256": "2ccb43332929dc997088d1b89044ff10a000220f9bf19a92792b3773cdf90b0b",
+      "upstreamPixelSha256": "12baeff4622eb82c32d22b9e8a902e496d8696fa6b40a3cd1852cb5dd0d9997f",
+      "cause": "Source re-uploaded (see sources); thumbnail regenerated 2026-11-27; 40289 of 140800 pixels differ (max channel delta 144)."
+    },
+    {
+      "file": "images/periodensystem__2.png",
+      "committedPixelSha256": "d62638054af3c5407e49effcae7d6d315fd3bbe097c097f25217a9ec252ccceb",
+      "upstreamPixelSha256": "f784140282a8c07a3398dc648bf4708d5475e528908b14ec50e767080b14c248",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-08-19; 8011 of 153088 pixels differ (max channel delta 77)."
+    },
+    {
+      "file": "images/periodensystem__3.png",
+      "committedPixelSha256": "234ac99596fccbb7059129c09745a8489b557a6dc52e6137cdc95ddaab7cafa7",
+      "upstreamPixelSha256": "1b3d547e364b0990860718091013800a07569e5cc45c290b3d6127076cef0015",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-10-01; 20657 of 240640 pixels differ (max channel delta 204)."
+    },
+    {
+      "file": "images/photosynthese__1.png",
+      "committedPixelSha256": "38c8160a0385a076843c4a1fe3babd011b62cd3534d55257a9fbfd156d96994e",
+      "upstreamPixelSha256": "d29d32205a7afcceafcac0a2f0bee6f9db6f7f9f475669d7aeabe2352986885c",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-10-08; 27493 of 226816 pixels differ (max channel delta 57)."
+    },
+    {
+      "file": "images/porsche-911__1.jpg",
+      "committedPixelSha256": "8d2fce2ba850daca392bedfc96a17d895c6cea35bb7cff64c3a3b4a1d5591317",
+      "upstreamPixelSha256": "d1578e05ece59fdc2652ba6123ccf38523974c80cbf399ff45f3f180cbf244e8",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-10-07; 39210 of 174592 pixels differ (max channel delta 20)."
+    },
+    {
+      "file": "images/porsche-911__3.jpg",
+      "committedPixelSha256": "d28efeeabebac627ee61eef241e78a33c4e1f6812c29ba9bd838e22f24ba3d3c",
+      "upstreamPixelSha256": "8083f3a9419a7f28925e0c8cef280720ab2d4212869cd084929ac2dec275a55c",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-06; 88094 of 163840 pixels differ (max channel delta 22)."
+    },
+    {
+      "file": "images/programmablaufplan__1.png",
+      "committedPixelSha256": "8b5b6f7ce883f854fcb72d588e2f300c8fbee9d723ec358b148b3f69fe3919c1",
+      "upstreamPixelSha256": "337451b825f65c3730f10673b7fc41ce91edbfe4008521f34459a74444042dbf",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-08-20; 7572 of 149504 pixels differ (max channel delta 229)."
+    },
+    {
+      "file": "images/scrum__2.png",
+      "committedPixelSha256": "b5d117700e0689257bce4d96bf59e0672a751580d2fdb51bc0124e52d11aa5fd",
+      "upstreamPixelSha256": "436f4e65c1dc1b2587f49a3c0d2d6d2536e53c5dbdc48badffc5f51fc106afe9",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-08-26; 72 of 131072 pixels differ (max channel delta 12)."
+    },
+    {
+      "file": "images/sonnensystem__2.png",
+      "committedPixelSha256": "f668f4416cbd89859c9e310a6021d3057a23158c20895ca6aa9ebc11a53bc572",
+      "upstreamPixelSha256": "12597233e2879b8c60be2b5d12140d8a1a6d96dc175499e3629ad762f758fa4f",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-15; 5 of 262144 pixels differ (max channel delta 75)."
+    },
+    {
+      "file": "images/supply-chain-management__2.png",
+      "committedPixelSha256": "ef33528bd3a6cf1f1d3670ea122bd09000701b98890e363be5d190aa4562bbdd",
+      "upstreamPixelSha256": "0c4806bf3e49448898edf83a5be052477a75a02f732c360e68d312c10f98b458",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-25; 2292 of 196608 pixels differ (max channel delta 15)."
+    },
+    {
+      "file": "images/transmission-control-protocol__2.png",
+      "committedPixelSha256": "646e115ed9f88b5469bf6ddb774b31f3611fbce2c6c0f22c25d0e3e2c435330a",
+      "upstreamPixelSha256": "0f534af07fafa52794cab4224c129fbdb2dc87ed3ec12558966b1118daeb378e",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-10-07; 3941 of 225792 pixels differ (max channel delta 66)."
+    },
+    {
+      "file": "images/unified-modeling-language__2.png",
+      "committedPixelSha256": "961ae09e931ce938b669eb4f9a13d3bff9b003122ea481fc8e83492e9e56296f",
+      "upstreamPixelSha256": "665ecb040a15ddce8e2fb2d664a5e214426d704d4e5f064ac360b7f7aef7482e",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-01; 6589 of 212992 pixels differ (max channel delta 22)."
+    },
+    {
+      "file": "images/unified-modeling-language__3.png",
+      "committedPixelSha256": "64bfe7f7c22495519121dd5650c5d20b015a1442ddd3165f29815d9bd1f07439",
+      "upstreamPixelSha256": "eb4c043801e57b5051aab0e02e5e0c32bcde7f1fcb0bee439e60f2861c01a7d0",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-25; 738 of 96256 pixels differ (max channel delta 3)."
+    },
+    {
+      "file": "images/v-modell__1.png",
+      "committedPixelSha256": "d460099a746e932b1acc3c29bd50f28a8a7a85ef24ed0cf4cda8e99fd89cee96",
+      "upstreamPixelSha256": "c2f8bc1becf16068d2f295264dd1bcf3bc23815d4567aaabc7c8ce922676d185",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-08-30; 32348 of 141824 pixels differ (max channel delta 6)."
+    },
+    {
+      "file": "images/vulkan__2.png",
+      "committedPixelSha256": "0897e698a8a67d511e797af23cffe29997824490653feeaf5e78f1fbf7f0b361",
+      "upstreamPixelSha256": "fdbcf374b2331eb159c802cbed213c8503ee6b8d41e6f0be015764da16aa104e",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-10-02; 86097 of 179200 pixels differ (max channel delta 116). Continents are no longer filled in the new rendering."
+    },
+    {
+      "file": "images/vulkan__3.png",
+      "committedPixelSha256": "970d0306c332ac2f87f26e6f4a6b557abb95ee53482e50d999fe28881c8bf11c",
+      "upstreamPixelSha256": "8c950ade87c2ed6349d2443e86df7c26eae4e37131ad17e4970eae79dafdeea2",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-08-28; 2265 of 174592 pixels differ (max channel delta 57)."
+    },
+    {
+      "file": "images/zahnrad__2.png",
+      "committedPixelSha256": "80aa274842645565d845246de819cdcc1f73ae60592aa284313a37c4f5b37fba",
+      "upstreamPixelSha256": "bbad30261d94ca2a5c16bedd8f907fce8ea762b87233557fcef94f62ca2064c1",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-08-28; 14454 of 201728 pixels differ (max channel delta 47)."
+    },
+    {
+      "file": "images/zellkern__2.png",
+      "committedPixelSha256": "14782c63a903686d70ac714b2fbfc718c4d1d33f9f2153c69f2b4783975a8769",
+      "upstreamPixelSha256": "d8b396d61c11e3258bf6cd941f1a593b5a8f76d299c433d282b0c308ec394184",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-09-27; 2 of 214528 pixels differ (max channel delta 8)."
+    },
+    {
+      "file": "images/zellkern__3.png",
+      "committedPixelSha256": "036d4ab640e6e7bb58daa5761e6c5836a9f3283608fd1e475c93e0919a4a4b2c",
+      "upstreamPixelSha256": "f67cc9b64949f5faac21877fe8cef25da06076b79110e5d9af9ccb50ed36c713",
+      "cause": "Unchanged source sha1; Commons regenerated the thumbnail 2026-10-12; 39417 of 221184 pixels differ (max channel delta 128)."
+    }
+  ]
+}

@@ -1430,12 +1430,13 @@ load-bearing and were left alone:
   contrast, measured from the token file, and the only boundary that survives
   `forced-colors: active`.
 
-Two lines are kept for a mechanical reason rather than a compositional one, and
-both are **sticky headers over their own scroller**: `SettingsLayout`'s title
-strip and `Editor`'s fallback toolbar. Content passes *under* those, and both
-sides of the boundary are `bg-card`, so removing the line would let paragraphs
-slide into the chrome. `SettingsLayout` is why one `min-h-[calc(3rem-1px)]`
-remains in the codebase. The sidebar and conversation-pane **footers** keep their
+One line is kept for a mechanical reason rather than a compositional one, and
+it is **a sticky header over its own scroller**: `Editor`'s fallback toolbar.
+Content passes *under* it, and both sides of the boundary are `bg-card`, so
+removing the line would let paragraphs slide into the chrome. (`SettingsLayout`'s
+title strip was the second until 2026-11-19, when the settings page title moved
+into the left rail's panel band and the strip — and its `min-h-[calc(3rem-1px)]`
+— went with it.) The sidebar and conversation-pane **footers** keep their
 `border-t` for the same reason in the other direction: a scrolling list ends
 against them.
 
@@ -2877,19 +2878,25 @@ Confluence DC semantics (per Atlassian's official documentation, not the issue b
 - If the page has its own non-empty `read` restriction: its user + group lists are the effective set. Ancestors are NOT consulted (own overrides inherited — matches Confluence's own precedence).
 - If the page has no own `read` restriction: walk `getPageAncestors(pageId)` immediate-parent-first; the first ancestor with a non-empty `read` restriction contributes its list as the effective set. Cache ancestor restrictions within the sync run to avoid refetching a shared ancestor across sibling pages.
 - Persist the effective set as `(resource_type='page', principal_type='user'|'group', permission='read', source='confluence', synced_at=<run start>)` rows. UPSERT on the existing uniqueness constraint so re-syncs refresh `synced_at`.
-- After all pages are processed, sweep: `DELETE FROM access_control_entries WHERE source='confluence' AND synced_at < <run start>`. Rows that were not refreshed are gone (restriction removed in Confluence, or a specific user was de-listed). `source='local'` rows are never touched.
+- At the end of the run, sweep Confluence ACEs omitted by a confirmed restriction mirror. Local ACEs are outside the sweep.
 - A Confluence `userKey` that has no matching Compendiq user (no OIDC login yet) is skipped with an `ACE_SYNC_SKIPPED_UNMAPPED_USER` audit event. Safe default: implicit deny — the ACE never materialises, so `userCanAccessPage` will not grant read.
 
-> **Amended (#859, #1771):** the sweep is scoped to the spaces the run
-> synced (#859) and, within them, to pages whose restrictions the run
-> re-read — `pages.restrictions_synced_at >= <run start>`, stamped by the
-> write that mirrors the page. An incremental run walks only modified pages,
-> so the unscoped sweep deleted every unmodified restricted page's entries
-> (#1771). Rows on pages a run does not re-read keep their last mirror; a
-> de-listed principal is removed on the next run that re-reads the page —
-> the sweep also runs when the run's walk throws, so only a process crash,
-> or a failure of the sweep itself, between the re-read and the sweep defers
-> it to the next re-read.
+> **Amended (#859, #1771):** the sweep is scoped to the run's spaces, and
+> keeps ACEs from each page's last confirmed mirror. An incremental content
+> walk visits only modified pages, so using the run start to age out ACEs
+> indiscriminately deleted the grants on unchanged restricted pages. The
+> sweep still runs when a space walk throws.
+
+> **Amended (#1919):** each flagged sync selects at most 100 overdue, live
+> Confluence pages already marked restricted across its successfully walked
+> spaces. The periodic pass bypasses the audit fast path and requires a
+> successful restriction response, including for ancestors. Migration 156
+> records retry delays by sync user and page. A failed read preserves the
+> mirror and defers that user's next attempt. The sweep compares Confluence
+> ACEs against each page's last confirmed mirror within the run's spaces.
+> A later sweep can finish an incomplete one without another restriction
+> fetch. An audit skip or a failed read only touches confirmed ACEs, leaving
+> any omitted entries eligible for cleanup.
 
 **Query-time contract (`backend/src/domains/llm/services/rag-service.ts`):**
 - Overfetch compensation: when the flag is on, both the vector-search and keyword-search stages pull `ceil(topK * 1.5)` candidates instead of `topK`. The post-filter needs headroom because any given page can be filtered out.
@@ -2958,7 +2965,7 @@ Confluence DC semantics (per Atlassian's official documentation, not the issue b
 **Consequences:**
 - EE deployments with the flag on: sync runs take longer (proportional to restricted-page count), and RAG respects Confluence's per-page visibility.
 - CE deployments and EE without the flag: zero behaviour change. The Confluence client methods, the post-filter branch, and the 1.5x overfetch bump are all gated by `isFeatureEnabled('rag_permission_enforcement')`.
-- A Confluence admin removing a restriction or adding a user to an existing one takes effect when a Compendiq sync next re-reads the page (not instant). *(Amended #1771.)* Incremental runs (`SYNC_INTERVAL_MIN`, default 15 min) re-read only pages edited inside their modified-pages window, and a full walk runs only on a space's first sync or after it went ≥24 h without a successful sync — so a restriction-only change on an unedited page, a de-listing included, waits for the next full walk or edit; on a healthy schedule that means until the page is edited. A run that fails partway still sweeps the pages it re-read. Documented in the ADMIN-GUIDE.
+- Changes on already restricted pages propagate on the next successful mirror and sweep, including when the page is unedited. *(Amended #1919.)* With readable restrictions and enough capacity under the cap, the bound is `RESTRICTION_REFRESH_INTERVAL_HOURS` (default 24 h) plus `SYNC_INTERVAL_MIN` (default 15 min). If the mirror succeeds and the sweep fails, the next successful sweep for the space completes cleanup. New restrictions on previously unrestricted pages still depend on the normal content walk. See the ADMIN-GUIDE for backlog and fetch-failure behavior.
 - Integration tests in `backend/src/domains/confluence/services/sync-service.integration.test.ts`, `backend/src/domains/confluence/services/sync-service-incremental-ace-sweep.integration.test.ts` + `backend/src/domains/llm/services/rag-service.integration.test.ts` are the regression guard.
 
 ---
@@ -3046,6 +3053,8 @@ Each step is isolated in its own try/catch (a failing step — e.g. a Redis
 Postgres pools still close), a re-entrancy guard makes a second SIGTERM/SIGINT
 during an in-flight shutdown a no-op instead of a parallel teardown, and the
 process always reaches `process.exit` (issue #745).
+
+**What `app.close()` ends and what it drains (#2134).** `app.close()` waits for every open response, and the HTTP server is closed with `closeIdleConnections` semantics only, never `forceCloseConnections`. Two kinds of stream have no lifetime of their own and would hold that wait until the deadline fired (exit 1, pool and telemetry steps skipped): the presence SSE (`GET /api/pages/:id/presence`) and the bulk-progress SSE (`GET /api/pages/bulk/:jobId/progress`). Each registers an `end` closure with the per-app registry `app.shutdownStreams` (`core/services/shutdown-streams.ts`, decorated in `buildApp()`); a Fastify `preClose` hook calls `endAll()` before the server closes. The response is ended normally (never destroyed), so an observer sees a clean end of stream and reconnects; registering on a registry that is already closing ends the stream synchronously. A bulk-progress stream ended this way is a server-ended stream: it does not cancel the job, which runs in another request and possibly another process, and a new GET replays the stored progress (#2020). Request-owned streams — LLM SSE, embedding process / retry / force-tree, backup download — never register and keep draining as described below: a blanket `forceCloseConnections` would cut exactly those.
 
 **Why workers-first, not the BullMQ-docs HTTP-first?** Two distinct kinds of "in-flight work" need to drain before HTTP closes:
 
@@ -4406,7 +4415,7 @@ neither alternative can do without a second per-chunk structure anyway. So:
 
 - Migration 116 (#1616) adds `page_embeddings.chunk_tsv tsvector NOT NULL`,
   maintained by a `BEFORE INSERT OR UPDATE OF chunk_text` trigger that reads
-  `admin_settings.fts_language` exactly as `pages_tsv_update()` does, with a
+  `admin_settings.fts_language` as migration 049 did, with a
   GIN index. It is populated for **every** chunk, authored and derived — the
   authored ones are what chunk resolution needs.
 - The admin FTS-language change (`routes/foundation/admin.ts`, the
@@ -4414,9 +4423,8 @@ neither alternative can do without a second per-chunk structure anyway. So:
   transaction) gains `UPDATE page_embeddings SET chunk_tsv = to_tsvector($1::regconfig, chunk_text)`
   in the **same transaction**, or a language switch leaves derived text
   indexed under the previous configuration.
-- `pages.tsv` is **not** changed. Authored page ranking in the lexical leg is
-  bit-identical to today's, which is what lets arm C's lexical numbers stand
-  beside the historical ones.
+- The image work itself leaves `pages.tsv` and authored ranking unchanged.
+  See the later #2183 addendum below for the separate page-index change.
 - Query-time combination (the keyword leg and the exact-identifier pin share
   it): the page candidate set is the union of pages whose `tsv` matches and
   pages with a **derived** chunk whose `chunk_tsv` matches; a page's lexical
@@ -4453,6 +4461,19 @@ neither alternative can do without a second per-chunk structure anyway. So:
   invisible in the default keyword search box. It is stated in
   `docs/runbooks/retrieval-eval.md` beside what #1619 measures, and no
   follow-up issue is opened.
+- *D10 addendum (#2183, migration 169).* Literal tag examples are authored
+  content. Include their words in `pages.tsv` independently of text repair,
+  not in `page_embeddings.chunk_tsv`. Append only stripped lexemes to the
+  ordinary vector: `br` can find `alpha <br>` and `alpha -br` excludes it
+  from page FTS, without inventing phrase positions in or into tags or
+  changing existing distances. Bound the extra parse and fall back to the
+  ordinary vector as a whole on enrichment limits or denied access to
+  optional indexing, without elevating the writer's privileges (diagram 09). Both
+  language rebuilds and eval certification use the database derivation;
+  page assignment now invokes the trigger even on `SET tsv = tsv`.
+  Chunk ranking and resolution rules above still apply, so a tag-only page
+  match need not have a matching chunk. Historical scores are not a
+  guarantee across this change; see the retrieval eval runbook.
 
 **D11 — Retrieval and answer rules for derived chunks (#1617).** A derived
 chunk is an ordinary `SearchResult` with `chunkIndex` set and a `derived`
@@ -5661,8 +5682,8 @@ itself is genuinely outside the dump set, and so is the capability verdict in
   by one named person (O12); the report carries that as a stated limitation
   beside the result rather than a κ it cannot compute.
 - **The lexical leg gains a per-chunk index.** `chunk_tsv` plus its GIN index
-  is the price of returning the matching chunk; `pages.tsv` and every
-  authored ranking stay as they were.
+  is the price of returning the matching chunk; it does not alter the
+  authored index (see D10 addendum for #2183).
 - **Prompt injection rendered as pixels is now text in the index.** It was
   unmitigated before (ADR-025 Consequences); it is now reachable through
   every retrieval path, bounded by the same sanitization and prompt
@@ -5961,3 +5982,53 @@ broken** — it simply keeps reasoning, and the operator sees the same
 loaded-context and reasoning notes as the diagnosis. Suppression is not part
 of D5's identity or cache key: it changes what a NEW analysis may say, not
 what an existing row means, exactly like the ceiling (D8).
+
+---
+
+## ADR-028: Complex text in PDF exports
+
+**Status: Accepted.** The [maintainer’s decision on 2026-11-21](https://github.com/Compendiq/compendiq-ce/pull/2099#issuecomment-7067411302) accepts this design for [#2033](https://github.com/Compendiq/compendiq-ce/issues/2033) at `85d929d557`. It authorizes the five article-only implementation issues under [#2028](https://github.com/Compendiq/compendiq-ce/issues/2028), not a production cutover or an analytics renderer change.
+
+### Context
+
+A PDF needs **two orders**: positioned glyphs on the page and the original, logical text when a reader copies or searches it. They need not have the same length. In our fonts, `ffi` shapes to one glyph; Tamil `கொ` (two scalars) shapes to three. Drawing each code point in a covering font cannot solve either reordering or mark placement. `tools/pdf-fonts/prepare.py` deliberately strips GSUB, GPOS and GDEF for the current one-code-point width model. Do not feed those prepared faces to a shaper and call the result language support.
+
+Arabic and Hebrew require paragraph-level bidi; Arabic also needs joining. Devanagari, Bengali and Tamil require syllable shaping and reordering; Thai requires mark placement and word breaking. NFC does not place the two marks on `x̣́`. Emoji presentation belongs to the whole sequence, not its first scalar. #1970's non-shaping faces and #2032's WinAnsi/Noto analytics path solve different problems.
+
+### Options and measurement appendix
+
+[Fixed corpus, raster comparison, extraction results, reproducible protocol and raw timings](assets/adr-028-measurements.md). Measurements below are on the same guarded arm64 backend, not extrapolations from a byte limit.
+
+| Candidate | What the experiment decides |
+|---|---|
+| Keep [pdf-lib 1.17.1](https://github.com/Hopding/pdf-lib) (MIT, 2021 release), `@pdf-lib/fontkit` 1.1.1 and existing fonts | Known pagination, good extraction for supported text, no growth. The saved article prints diamonds for the target scripts; its NFD test extracts in NFC. This is the rollback, not a shaping engine. |
+| [HarfBuzz WASM 1.6.4](https://github.com/harfbuzz/harfbuzzjs) + [bidi-js 1.1.0](https://github.com/lojjic/bidi-js) + pdf-lib | Both JS packages MIT, HarfBuzz core under its permissive notice; releases in Oct/Sep 2026 respectively. The WASM **does** produce GIDs, cluster indices, advances and offsets. pdf-lib's public `drawText`/`encodeText` accepts a string, reshapes it with its own fontkit, assigns private subset CIDs and drops the offsets. Source GID 1656 encoded as CID 1. Passing HarfBuzz GIDs to `Tj` would draw other glyphs. Raw PDF operators *can* express positions, e.g. `Tm` per offset glyph, but an application-owned Type 0/CID font writer, CID-to-subset-GID table, widths, cluster-aware ToUnicode and logical marked content would be needed. A CID-to-first-scalar map fails both example clusters. Eliminate this **as an adapter** before export benchmarking; writing and maintaining a font embedder is a different option. |
+| [PDFKit 0.21.0](https://github.com/foliojs/pdfkit), fontkit 3.0.0, bidi-js 1.1.0 | All MIT. PDFKit and fontkit released Nov 2026. The drawing path positions glyphs, embeds a subset and emits ToUnicode. The spike printed joined Arabic, conjuncts and Thai marks. Reversed table brackets in the historical raster came from a **harness error**: the call to bidi-js supplied no usable levels for mirroring. Correcting that call fixed the bracket shapes, but copied text still had wrong word order, misplaced vowels and inserted control characters despite per-line `/ActualText`. **Preferred development target, not fit to ship as tested.** |
+| Isolated [Chromium](https://chromium.googlesource.com/chromium/src/+/HEAD/LICENSE) print worker, Alpine `158.0.8127.36-r0` | Actively patched browser, BSD-style Chromium licence plus its third-party licences. Blink/ICU/HarfBuzz supply shaping, bidi, grapheme/line breaks and print CSS. In a separate, offline, non-root container with CE's dropped capabilities and `no-new-privileges`, even `about:blank` failed before page creation: namespace operation not permitted; the setuid sandbox cannot acquire privileges. The image grew **1,211,816,356 bytes** before adding our fonts. Reject before export timing: changing host/seccomp policy or shipping a privileged browser service is a new deployment contract. Never disable the engine sandbox to get a benchmark. |
+
+**Supply chain and isolation.** Lock JS tarballs including transitives by integrity, pin WASM, font inputs/outputs and notices by SHA-256; pin OCI manifest digests and the signed APK set for a browser, not `latest`. Shaping faces must retain the layout tables and belong to the GID space the writer embeds. Verify assets in CI and package them; no CDN, system-font fallback, browser downloads or runtime network. Upgrade Unicode tables, bidi, shaping, fontkit and font pins as a tested unit. A recent package release is not evidence of current Unicode conformance (the bidi-js README claims UAX #9 for Unicode **13**). Treat source text and fonts as untrusted inputs; parse only the authorized document projection, never execute its scripts, load URLs/paths from its HTML, or pass credentials to a renderer.
+
+### Decision
+
+**Use PDFKit for the gated article-only implementation. Keep pdf-lib in production until drawn output *and* logical extraction pass.** Its measured image increment was 15,878,870 bytes, not a new service. It already positions and subsets the actual glyphs. Its unsolved problem is narrower than owning HarfBuzz *and* a PDF writer: generate correct logical spans/CIDs and ordering while preserving today's pagination. Do not adopt the proof of concept's per-line `ActualText` shortcut. If this cannot pass in multiple readers using supported APIs or a maintained upstream fix, stop the rollout; do not create an in-house PDFKit fork by default.
+
+The alternative of **no future implementation** would leave article U+FFFD and analytics `?` permanent. It costs nothing but discards searchable words even on this small corpus. We reject it for articles: useful shaping was demonstrated within the existing deployment boundary. No decision to migrate the analytics renderer: although PDFKit can run in a browser, this spike did not establish lazy font cost or compatibility with the fast Helvetica path, original-row hash or EE overlay. Keep #2032's separate fallback.
+
+**Emoji:** prefer a searchable **monochrome outline** for complete supported clusters; defer colour. The measured outline PDF was 3,982 bytes versus 12,806 for a small PNG example, and the bitmap lost four of five sequences in PDF.js extraction. Neither result licenses turning on emoji now: outline extraction confused VS15 and VS16 and monochrome cannot communicate skin colour by hue. Preserve the original sequence including modifier and selectors, and validate its visual distinction where meaningful. `♥︎` requests text, `♥️` emoji; neither selector alone is a missing visible glyph. Prefer a visible U+FFFD for an unsupported *whole* cluster over orphaned modifiers, half a flag or a silently dropped character. Do not replace already-supported text symbols such as a plain heart.
+
+**Layout contract for the successor.** Keep logical scalar ranges through normalization and itemization. Segment extended graphemes (UAX #29); resolve UAX #9 levels for the paragraph and each cell independently, then reorder *per broken line*, mirror exactly once. Itemize by script, style and covering face without bisecting a cluster or Arabic joining context. `measureText` must use the exact shaped advances later used by `drawText`, including offsets and contextual reshaping at a break. `wrapText` needs UAX #14 opportunities (PDFKit has `linebreak`, not a guarantee of grapheme safety), Thai dictionary boundaries and a grapheme-safe emergency break. Never start a row with the second half of a ZWJ sequence or split an Indic conjunct. Fit headers, captions, clipped `colspan` pieces and repeated cells with the same prepared lines as drawing; align RTL text to the cell's start edge without reversing the table grid. Keep the #1962 source-row reservation **before** building runs and charge every wrapped code continuation before storing it, shared across authorized batch members.
+
+### Consequences, rollout and rollback
+
+* No storage, API, CSS, UI, font, engine or dependency change in this ADR. Today unsupported visible article characters intentionally print U+FFFD; uncovered analytics characters print `?`. Invisible controls are not visible text; do not generalize their deletion to visible unsupported characters. With either engine an unavailable, corrupt or mismatched **required** asset fails the entire export, never an apparently successful fallback or partial batch.
+* The five implementation issues below are children of [#2028](https://github.com/Compendiq/compendiq-ce/issues/2028). Acceptance authorizes this work; each release gate still applies.
+
+  | Follow-up | Estimate | Release gate |
+  |---|---|---|
+  | [#2100 Article writer integration and semantic text](https://github.com/Compendiq/compendiq-ce/issues/2100) | L | Load verified assets locally; correct cluster-to-CID/ToUnicode and logical selection in PDF.js and MuPDF. Prove existing tables, captions, code, batch authorization/bounds and missing-asset failure. |
+  | [#2101 Paragraph/cell bidi and Arabic/Hebrew](https://github.com/Compendiq/compendiq-ce/issues/2101) | L | Isolates, mixed numbers, paired punctuation, joining across spans and logical order round-trip; test both cell directions. |
+  | [#2102 Indic and Thai shaping fonts](https://github.com/Compendiq/compendiq-ce/issues/2102) | M | Retain GSUB/GPOS/GDEF, check OFLs, marks, split vowels and conjuncts against shaped references and copy/paste. |
+  | [#2103 Line breaking and graphemes](https://github.com/Compendiq/compendiq-ce/issues/2103) | L | UAX #14/#29, Thai dictionary, emergency breaks and no cluster loss; rerun wrapped-row budget and carried header geometry. |
+  | [#2104 Monochrome emoji](https://github.com/Compendiq/compendiq-ce/issues/2104) | M | Whole-sequence fallback, flag/modifier/ZWJ/VS15/VS16 drawing **and extraction**; pass size/latency gates with the pinned face. |
+
+* Run both writers on **synthetic** golden articles first. Require the appendix oracle, full existing article geometry/extraction regressions, at-limit/mixed-face batch and production-heap 413/recovery measurements before enabling the successor. Review actual amd64/arm64 image and concurrency costs; a 455-byte article is not a service SLO. Deploy a versioned backend release only after these gates. Roll back to the preceding image/writer (no migration or stored PDF rewrite); never silently retry a failed request with the old writer. If the gates cannot be met, the documented fallbacks remain.

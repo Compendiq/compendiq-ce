@@ -526,6 +526,40 @@ describe('WorkersTab', () => {
     expect(toastMocks.success).not.toHaveBeenCalled();
   });
 
+  it('shows the terminal error event of a backed-off embedding run as an error toast (#2039)', async () => {
+    fetchSpy.mockRestore();
+    const message = 'Another embedding lease is active. This request did not start a scan. Try again later.';
+    const events = [
+      'data: {"type":"started","message":"Embedding processing started"}',
+      `data: ${JSON.stringify({ type: 'error', error: message, alreadyProcessing: true, done: true })}`,
+      '',
+    ].join('\n\n');
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const path = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
+      if (path.includes('/api/llm/quality-status')) {
+        return new Response(JSON.stringify(qualityStatus), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path.includes('/api/llm/summary-status')) {
+        return new Response(JSON.stringify(summaryStatus), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path.includes('/api/llm/embedding-status')) {
+        return new Response(JSON.stringify(embeddingStatus), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path.includes('/api/embeddings/process')) {
+        return new Response(events, { headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return new Response(JSON.stringify({ message: 'OK' }), { headers: { 'Content-Type': 'application/json' } });
+    });
+
+    render(<WorkersTab />, { wrapper: createWrapper() });
+    fireEvent.click(await screen.findByTestId('embedding-run-now'));
+
+    await waitFor(() => expect(toastMocks.error).toHaveBeenCalledWith(message));
+    expect(toastMocks.info).not.toHaveBeenCalled();
+    expect(toastMocks.success).not.toHaveBeenCalled();
+  });
+
   it('does not show interval for embedding (on-demand worker)', async () => {
     render(<WorkersTab />, { wrapper: createWrapper() });
 

@@ -1846,6 +1846,22 @@ html[data-dyslexia-spacing="true"] :where(.prose) :where(pre, code) {
   &:focus-visible {
     outline-color: var(--color-ring);
   }
+
+  /* In Windows High Contrast / forced colors the UA paints a transparent
+     outline in a system colour, so the resting `2px solid transparent` above
+     draws a permanent box around every target — including non-interactive
+     programmatic focus targets such as the article title and section regions
+     (#2047). Drop the resting outline there, and paint the real ring only for
+     keyboard focus, using the system colour that tracks the forced palette. */
+  @media (forced-colors: active) {
+    &:not(:focus-visible) {
+      outline: none;
+    }
+
+    &:focus-visible {
+      outline: 2px solid CanvasText;
+    }
+  }
 }
 
 @utility nm-icon-button {
@@ -3759,6 +3775,21 @@ span[data-comment-id][data-comment-resolved="true"] {
   background: oklch(from var(--color-muted) l c h / 0.4);
   font-weight: 500;
   color: var(--color-muted-foreground);
+}
+
+/* Table cell alignment (#1956). The schema renders the deprecated `align` attribute, which a
+   browser applies as a presentational hint, and `.prose :where(th)` (text-align: left) beats any
+   hint, so a header cell needs an explicit rule. (0,2,1) specificity, no !important. */
+.tiptap :is(th, td)[align="left"] {
+  text-align: left;
+}
+
+.tiptap :is(th, td)[align="center"] {
+  text-align: center;
+}
+
+.tiptap :is(th, td)[align="right"] {
+  text-align: right;
 }
 
 /* ProseMirror multi-cell selection highlight (#1179) — Notion-style perimeter border */

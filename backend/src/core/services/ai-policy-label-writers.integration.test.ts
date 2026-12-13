@@ -6,7 +6,7 @@
  * to the real CE sink so the emission path itself is exercised).
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { afterEach, afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PoolClient } from 'pg';
 import { isDbAvailable, setupTestDb, teardownTestDb, truncateAllTables } from '../../test-db-helper.js';
 import { getPool, query } from '../db/postgres.js';
@@ -22,16 +22,21 @@ import { PAGE_WRITER_ENFORCEMENT_VERSION } from './page-baseline-governance.js';
 import {
   PageWriteError,
   fencePageWriterRuntime,
+  planConfluencePublication,
   reconcilePageWriteIntent,
 } from './page-write-admission.js';
 import { applyLabelChanges } from '../../domains/knowledge/services/auto-tagger.js';
 import {
   initialPolicyFromEffect,
-  publishCreatedConfluencePage,
+  publishCreatedConfluencePage as publishPlannedPage,
+  type CreatedConfluencePagePublication,
   registerOrdinaryPageWriteReconcilers,
   sameLabelSet,
 } from '../../domains/confluence/services/ordinary-page-write-reconciler.js';
 
+async function publishCreatedConfluencePage(client: PoolClient, publication: CreatedConfluencePagePublication) {
+  return publishPlannedPage(client, publication, await planConfluencePublication(client, publication.confluenceId, []));
+}
 // External seams only: the Confluence HTTP client the recovery reconcilers
 // read from, and the enterprise event sink. PostgreSQL is real.
 const seams = vi.hoisted(() => ({
@@ -248,14 +253,29 @@ async function advisoryWaiter(classid: number, objid: number): Promise<boolean> 
 describe.skipIf(!dbAvailable)('label writers → applyPageLabelsOnClient (#281)', () => {
   beforeAll(async () => {
     await setupTestDb();
+    await query('DROP TRIGGER IF EXISTS lw_settlement_hook ON page_write_intents');
+    await query('DROP FUNCTION IF EXISTS lw_hold_settlement()');
+    await query('DROP FUNCTION IF EXISTS lw_refuse_settlement()');
+    await query('DROP TABLE IF EXISTS lw_typed_evidence');
     await truncateAllTables();
     await query('CREATE TABLE lw_typed_evidence (payload jsonb NOT NULL)');
     registerOrdinaryPageWriteReconcilers();
   });
   afterAll(async () => {
-    await teardownTestDb();
+    try {
+      await query('DROP TRIGGER IF EXISTS lw_settlement_hook ON page_write_intents');
+      await query('DROP FUNCTION IF EXISTS lw_hold_settlement()');
+      await query('DROP FUNCTION IF EXISTS lw_refuse_settlement()');
+      await query('DROP TABLE IF EXISTS lw_typed_evidence');
+    } finally {
+      await teardownTestDb();
+    }
   });
-  afterEach(async () => {
+  // Reset where each test STARTS, not in afterEach (#2056): when a nested
+  // afterEach (the COMMIT-boundary trigger teardown) fails or times out,
+  // Vitest skips every outer afterEach of that test, and a cleanup living
+  // there would leak this test's evidence into the next one.
+  beforeEach(async () => {
     await query('DELETE FROM lw_typed_evidence');
     seams.events.length = 0;
     seams.remoteLabels = [];
@@ -506,11 +526,12 @@ describe.skipIf(!dbAvailable)('label writers → applyPageLabelsOnClient (#281)'
         actor: owner, admin, pageId: id, confluenceId, priorLabels: ['one'], targetLabels: ['one', 'no-ai'],
       });
       await query(`CREATE FUNCTION lw_refuse_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN RAISE EXCEPTION 'settlement refused by test'; END $$`);
+        BEGIN RAISE EXCEPTION 'settlement refused by test' USING CONSTRAINT = 'lw_refuse_settlement'; END $$`);
       await query(`CREATE TRIGGER lw_settlement_hook BEFORE UPDATE ON page_write_intents
         FOR EACH ROW WHEN (NEW.status = 'reconciled_applied') EXECUTE FUNCTION lw_refuse_settlement()`);
       await expect(reconcilePageWriteIntent(intentId, { actorId: admin, reason: 'Recover into a refused settlement' }))
-        .rejects.toThrow(/settlement refused by test/);
+        // The injected refusal, by the identifiers a page-write transaction keeps of a database error (#2146).
+        .rejects.toMatchObject({ name: 'SanitizedDatabaseError', code: 'P0001', constraint: 'lw_refuse_settlement' });
       // Policy, purge, labels and typed evidence all roll back together.
       expect((await query('SELECT payload FROM lw_typed_evidence')).rows).toEqual([]);
       expect(await state(id)).toMatchObject({ labels: ['one'], ai_policy: 'all', ai_policy_revision: '0', embedding_status: 'embedded' });

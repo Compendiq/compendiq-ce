@@ -1,11 +1,13 @@
+import { createHash } from 'node:crypto';
 import { request } from 'undici';
 import { createWriteStream } from 'fs';
 import { pipeline } from 'stream/promises';
 import { unlink } from 'fs/promises';
-import { validateUrl, addAllowedBaseUrl, resolveConfluenceUrl } from '../../../core/utils/ssrf-guard.js';
+import { validateUrl, addAllowedBaseUrl, resolveConfluenceUrl, SsrfError } from '../../../core/utils/ssrf-guard.js';
 import { logger } from '../../../core/utils/logger.js';
 import { confluenceDispatcher } from '../../../core/utils/tls-config.js';
-import { acquireToken } from './confluence-rate-limiter.js';
+import { acquireToken, tryAcquireToken } from './confluence-rate-limiter.js';
+import { ConfluenceRedirectError, withoutDriverText } from './confluence-withheld-error.js';
 
 interface ConfluenceSpace {
   key: string;
@@ -109,22 +111,182 @@ interface RetryOptions {
 interface ConfluenceClientOptions {
   /** Retry configuration for transient errors. */
   retry?: RetryOptions;
+  /** See {@link ConfluenceClient.withResponseTextWithheld}. */
+  withholdResponseText?: boolean;
+}
+
+/**
+ * What a request with its response text withheld says in place of Confluence's
+ * own reason (#2146): one fixed sentence per status class. The status itself
+ * is in the message and on the error.
+ */
+function withheldResponseReason(statusCode: number): string {
+  return statusCode >= 500
+    ? 'Confluence could not process the request; what it answered is not shown for this operation.'
+    : 'Confluence refused the request; what it answered is not shown for this operation.';
+}
+
+/**
+ * The rejection handler of one attempt on a connection whose response text is
+ * withheld (#2146). Three errors leave as they are: a `ConfluenceError` and a
+ * `ConfluenceRedirectError`, which that path builds from a status and a fixed
+ * sentence only, and an `SsrfError`, which is raised before a request exists
+ * and names the connection URL at most. Everything else is what the driver or
+ * the runtime raised for the request or for reading its body, and leaves
+ * rebuilt ({@link withoutDriverText}): a parser error keeps the bytes it could
+ * not parse, and they would reach the log as a property of `err`.
+ */
+function rethrowWithoutDriverText(error: unknown): never {
+  throw error instanceof ConfluenceError || error instanceof ConfluenceRedirectError || error instanceof SsrfError
+    ? error
+    : withoutDriverText(error);
+}
+
+/**
+ * The request option that keeps `confluenceDispatcher` from following a
+ * redirect (#2146, review C20). The dispatcher is an Agent composed with
+ * undici's redirect interceptor, which reads `maxRedirections` from each
+ * dispatch and passes the request through untouched for `0`
+ * (`undici/lib/interceptor/redirect.js`); the core request accepts that value
+ * and no other (`undici/lib/core/request.js`). A 3xx then arrives as the
+ * answer. The tests that count the requests a redirect target receives fail
+ * if a later undici follows the redirect anyway.
+ */
+const NO_REDIRECTS = { maxRedirections: 0 } as const;
+
+/**
+ * Attachment transfers have their own requests and report response excerpts
+ * of their own. No caller of a withheld connection transfers attachments, so
+ * the connection does not offer them.
+ */
+const WITHHELD_TRANSFER_REFUSAL =
+  'Attachment transfers are not available on a Confluence connection whose response text is withheld';
+
+/**
+ * How one storage evidence read ended (#2146). Fixed classes: the answer of a
+ * read never carries a response body, a header or an error message.
+ * `redirect` is a 3xx: the read follows none, and its caller refuses the
+ * restore instead of sending anything to an address that redirects.
+ */
+export type StorageEvidenceClass =
+  | 'ok'
+  | 'quota_exhausted'
+  | 'unauthorized'
+  | 'forbidden'
+  | 'not_found'
+  | 'redirect'
+  | 'http_error'
+  | 'timeout'
+  | 'transport'
+  | 'too_large'
+  | 'malformed'
+  | 'identity_mismatch';
+
+export type StorageEvidence =
+  | { class: 'ok'; storage: string }
+  | { class: Exclude<StorageEvidenceClass, 'ok'> };
+
+export interface StorageEvidenceOptions {
+  /** The version is the one Confluence currently serves, which Data Center does not answer as `historical`. */
+  current: boolean;
+  /** The longest storage the caller can use, in UTF-16 code units. */
+  maxStorageUnits: number;
+  /** One deadline for the whole read, from entry. */
+  deadlineMs?: number;
+  /** The most response bytes read before the read is abandoned. */
+  maxResponseBytes?: number;
+}
+
+export const STORAGE_EVIDENCE_DEADLINE_MS = 10_000;
+export const STORAGE_EVIDENCE_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The REST resource a destination identity is derived over (#2146). A pending
+ * restore intent stores the identity, so this literal, the JSON array of the
+ * two routes (stored, then effective) and its UTF-8 sha256 are frozen: another
+ * form would refuse the recovery of every outstanding intent.
+ */
+const DESTINATION_IDENTITY_RESOURCE = '/rest/api/content/42';
+
+/**
+ * Where a request for the fixed resource goes for one base, built as the
+ * client builds every request: trailing slashes trimmed from the raw base,
+ * the resource appended, then parsed. Origin and whole path, so `/wiki` and
+ * `/wiki//.` stay apart. Null for a base that carries a query, a fragment or
+ * userinfo, is not http(s) or does not parse.
+ */
+function destinationRoute(rawBase: string): string | null {
+  if (rawBase.includes('?') || rawBase.includes('#')) return null;
+  let url: URL;
+  try {
+    url = new URL(`${rawBase.replace(/\/+$/, '')}${DESTINATION_IDENTITY_RESOURCE}`);
+  } catch {
+    return null;
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username !== '' || url.password !== '') return null;
+  return `${url.origin}${url.pathname}`;
+}
+
+/**
+ * The identity of a Confluence destination (#2146): the stored connection URL
+ * and the base requests are actually sent to. No credential is an input. It is
+ * name-level: a DNS change behind the same name is not detected.
+ */
+export function confluenceDestinationId(storedUrl: string, effectiveBase: string): string | null {
+  const stored = destinationRoute(storedUrl);
+  const effective = destinationRoute(effectiveBase);
+  if (stored === null || effective === null) return null;
+  return createHash('sha256').update(JSON.stringify([stored, effective]), 'utf8').digest('hex');
 }
 
 export class ConfluenceClient {
   private baseUrl: string;
+  /** The connection URL as it was given, before the Docker rewrite: the input of {@link destinationId}. */
+  private readonly configuredUrl: string;
   private pat: string;
   private retryOpts: RetryOptions;
+  private readonly responseTextWithheld: boolean;
+  /**
+   * {@link confluenceDestinationId} of this client; null when the connection
+   * URL has no identity. Not a secret, but never logged or returned to a user.
+   */
+  readonly destinationId: string | null;
 
   constructor(baseUrl: string, pat: string, options?: ConfluenceClientOptions) {
     // Remove trailing slash; rewrite localhost for Docker networking
+    this.configuredUrl = baseUrl;
     this.baseUrl = resolveConfluenceUrl(baseUrl).replace(/\/+$/, '');
     this.pat = pat;
     this.retryOpts = options?.retry ?? {};
+    this.responseTextWithheld = options?.withholdResponseText === true;
+    this.destinationId = confluenceDestinationId(baseUrl, this.baseUrl);
 
     // Register the base URL so the SSRF guard allows requests to this
     // Confluence instance even when it lives on a private network (#480).
     addAllowedBaseUrl(this.baseUrl);
+  }
+
+  /**
+   * This connection for requests whose answer may quote protected content
+   * (#2146): the provider calls of a version restore, where Confluence can
+   * answer with what was recovered from the evidence. Same destination,
+   * credentials, rate limit and retry rules. A refused request and a 2xx
+   * that is not JSON are reported with the status and the class the evidence
+   * read uses (`http_error`, `malformed`), never with an excerpt of the
+   * response: not in the error's message, not in a log line, and so not in
+   * the retry line either. The 401, 403 and 404 messages were already fixed.
+   * A request the driver ended (a reply that is not HTTP, a body that is cut
+   * off, a dropped connection, a timeout) rejects with a rebuilt error that
+   * keeps its name, code and nesting and nothing else, so the retry decision
+   * and every other reader classify it as before. No redirect is followed:
+   * the destination was checked for this connection's own URL, and a 3xx
+   * names another receiver. It rejects with the status only, once, and
+   * neither `Location` nor the body is read. Attachment transfers are refused
+   * on this connection.
+   */
+  withResponseTextWithheld(): ConfluenceClient {
+    if (this.responseTextWithheld) return this;
+    return new ConfluenceClient(this.configuredUrl, this.pat, { retry: this.retryOpts, withholdResponseText: true });
   }
 
   /**
@@ -159,9 +321,18 @@ export class ConfluenceClient {
       body: body ? JSON.stringify(body) : undefined,
       signal: signal ?? AbortSignal.timeout(30_000),
       dispatcher: confluenceDispatcher,
+      ...(this.responseTextWithheld ? NO_REDIRECTS : {}),
     };
 
     const { statusCode, headers: responseHeaders, body: responseBody } = await request(url, opts as Parameters<typeof request>[1]);
+
+    if (this.responseTextWithheld && statusCode >= 300 && statusCode < 400) {
+      // Not an answer of the destination: nothing of it is read. An abandoned body reports an error of its own.
+      responseBody.on('error', () => undefined);
+      responseBody.destroy();
+      logger.error({ statusCode, url, responseClass: 'redirect' }, 'Confluence API error');
+      throw new ConfluenceRedirectError(statusCode);
+    }
 
     const text = await responseBody.text();
 
@@ -175,18 +346,24 @@ export class ConfluenceClient {
       throw new ConfluenceError('Resource not found', 404);
     }
     if (statusCode >= 400) {
-      logger.error({ statusCode, url, body: text.slice(0, 500) }, 'Confluence API error');
-      // Extract Confluence error message from response for actionable diagnostics
-      let detail: string;
-      try {
-        const parsed = JSON.parse(text);
-        detail = parsed.message || parsed.reason || '';
-      } catch {
-        // Response may not be JSON; use raw excerpt
-        detail = text.slice(0, 200);
+      let error: ConfluenceError;
+      if (this.responseTextWithheld) {
+        logger.error({ statusCode, url, responseClass: 'http_error' satisfies StorageEvidenceClass }, 'Confluence API error');
+        error = new ConfluenceError(`Confluence API error: HTTP ${statusCode}. ${withheldResponseReason(statusCode)}`, statusCode);
+      } else {
+        logger.error({ statusCode, url, body: text.slice(0, 500) }, 'Confluence API error');
+        // Extract Confluence error message from response for actionable diagnostics
+        let detail: string;
+        try {
+          const parsed = JSON.parse(text);
+          detail = parsed.message || parsed.reason || '';
+        } catch {
+          // Response may not be JSON; use raw excerpt
+          detail = text.slice(0, 200);
+        }
+        const suffix = detail ? `: ${detail}` : '';
+        error = new ConfluenceError(`Confluence API error: HTTP ${statusCode}${suffix}`, statusCode);
       }
-      const suffix = detail ? `: ${detail}` : '';
-      const error = new ConfluenceError(`Confluence API error: HTTP ${statusCode}${suffix}`, statusCode);
 
       // Attach Retry-After delay for 429 responses so the retry wrapper can honour it
       if (statusCode === 429) {
@@ -210,6 +387,13 @@ export class ConfluenceClient {
     try {
       return JSON.parse(text) as T;
     } catch {
+      if (this.responseTextWithheld) {
+        logger.error({ statusCode, url, responseClass: 'malformed' satisfies StorageEvidenceClass }, 'Confluence API returned non-JSON response');
+        throw new ConfluenceError(
+          `Confluence API returned non-JSON response (HTTP ${statusCode}); what it answered is not shown for this operation.`,
+          statusCode,
+        );
+      }
       // A NON-empty 2xx response whose body isn't JSON (e.g. a reverse proxy or
       // SSO portal answering 200 with an HTML login page) must surface as a typed
       // ConfluenceError with a body excerpt — not a raw SyntaxError whose opaque
@@ -232,7 +416,12 @@ export class ConfluenceClient {
     body?: unknown;
     signal?: AbortSignal;
   } = {}): Promise<T> {
-    return withRetry(() => this.fetchOnce<T>(path, options), this.retryOpts, options.method);
+    const attempt = (): Promise<T> => this.fetchOnce<T>(path, options);
+    return withRetry(
+      this.responseTextWithheld ? () => attempt().catch(rethrowWithoutDriverText) : attempt,
+      this.retryOpts,
+      options.method,
+    );
   }
 
   async getSpaces(start = 0, limit = 100): Promise<PaginatedResponse<ConfluenceSpace>> {
@@ -352,14 +541,19 @@ export class ConfluenceClient {
    * `404` on either path is treated as "no restrictions configured" and returns an
    * empty array — it is NOT an error. The caller (sync-service in Phase C) uses
    * the empty result to mean the page is not restricted and may fall back to
-   * ancestor-inherited restrictions.
+   * ancestor-inherited restrictions. A restriction-only refresh of an already
+   * restricted page requires a successful response because an HTTP 404 may
+   * also mean that the sync identity lost access.
    *
    * Returns a normalised list of `ConfluenceRestriction` entries (one per operation).
    * Handles the DC quirk where `restrictions.user` or `restrictions.group` may be
    * omitted entirely when empty, as well as the more common case where they are
    * present but with `results: []`.
    */
-  async getPageRestrictions(pageId: string): Promise<ConfluenceRestriction[]> {
+  async getPageRestrictions(
+    pageId: string,
+    { requireSuccessfulResponse = false }: { requireSuccessfulResponse?: boolean } = {},
+  ): Promise<ConfluenceRestriction[]> {
     const encodedId = encodeURIComponent(pageId);
     const primaryPath = `/rest/api/content/${encodedId}/restriction?expand=restrictions.user,restrictions.group`;
     const fallbackPath = `/rest/experimental/content/${encodedId}/restriction?expand=restrictions.user,restrictions.group`;
@@ -369,7 +563,7 @@ export class ConfluenceClient {
       const body = await this.fetch<PaginatedResponse<RawConfluenceRestriction>>(primaryPath);
       return parseRestrictionResponse(body);
     } catch (err) {
-      if (err instanceof ConfluenceError && err.statusCode === 404) {
+      if (!requireSuccessfulResponse && err instanceof ConfluenceError && err.statusCode === 404) {
         // Page exists but has no restrictions configured — not an error.
         return [];
       }
@@ -385,7 +579,7 @@ export class ConfluenceClient {
         const body = await this.fetch<PaginatedResponse<RawConfluenceRestriction>>(fallbackPath);
         return parseRestrictionResponse(body);
       } catch (fallbackErr) {
-        if (fallbackErr instanceof ConfluenceError && fallbackErr.statusCode === 404) {
+        if (!requireSuccessfulResponse && fallbackErr instanceof ConfluenceError && fallbackErr.statusCode === 404) {
           // Older DC without either path — treat as "no restrictions".
           return [];
         }
@@ -445,6 +639,7 @@ export class ConfluenceClient {
   }
 
   async downloadAttachment(downloadPath: string): Promise<Buffer> {
+    if (this.responseTextWithheld) throw new Error(WITHHELD_TRANSFER_REFUSAL);
     return withRetry(() => this.downloadAttachmentOnce(downloadPath), this.retryOpts);
   }
 
@@ -531,6 +726,7 @@ export class ConfluenceClient {
     outputPath: string,
     maxSizeBytes = 50 * 1024 * 1024,
   ): Promise<void> {
+    if (this.responseTextWithheld) throw new Error(WITHHELD_TRANSFER_REFUSAL);
     const urls = buildDownloadUrlCandidates(downloadPath, this.baseUrl);
 
     let lastError: Error | undefined;
@@ -750,6 +946,7 @@ export class ConfluenceClient {
     data: Buffer,
     mimeType: string,
   ): Promise<ConfluenceAttachment> {
+    if (this.responseTextWithheld) throw new Error(WITHHELD_TRANSFER_REFUSAL);
     const url = `${this.baseUrl}/rest/api/content/${encodeURIComponent(pageId)}/child/attachment`;
 
     validateUrl(url);
@@ -834,12 +1031,12 @@ export class ConfluenceClient {
     );
   }
 
-  async getAllChildPages(parentId: string): Promise<ConfluencePage[]> {
+  async getAllChildPages(parentId: string, shouldStop?: () => boolean): Promise<ConfluencePage[]> {
     const pages: ConfluencePage[] = [];
     let start = 0;
     const limit = 50;
 
-    while (true) {
+    while (!shouldStop?.()) {
       const response = await this.getChildPages(parentId, start, limit);
       pages.push(...response.results);
       // See getAllSpaces: follow `_links.next` rather than `size < limit` (#903).
@@ -856,17 +1053,18 @@ export class ConfluenceClient {
    * @param maxPages - Maximum number of descendant pages to return (default 200).
    *                   Prevents runaway traversal on large page trees.
    */
-  async getDescendantPages(parentId: string, maxPages = 200): Promise<ConfluencePage[]> {
+  async getDescendantPages(parentId: string, maxPages = 200, shouldStop?: () => boolean): Promise<ConfluencePage[]> {
     const allDescendants: ConfluencePage[] = [];
     const queue: string[] = [parentId];
 
-    while (queue.length > 0) {
+    while (queue.length > 0 && !shouldStop?.()) {
       if (allDescendants.length >= maxPages) {
         logger.warn({ parentId, maxPages, collected: allDescendants.length }, 'getDescendantPages hit maxPages limit');
         break;
       }
       const currentId = queue.shift()!;
-      const children = await this.getAllChildPages(currentId);
+      const children = await this.getAllChildPages(currentId, shouldStop);
+      if (shouldStop?.()) break;
       for (const child of children) {
         allDescendants.push(child);
         if (allDescendants.length >= maxPages) {
@@ -1012,6 +1210,130 @@ export class ConfluenceClient {
       `/rest/api/content/${encodeURIComponent(pageId)}?status=historical&version=${version}&expand=body.storage,version`,
       { method: 'GET' },
     );
+  }
+
+  /**
+   * Whether the destination answers a request for the page's own resource
+   * with a redirect (#2146): the question a restore asks before it reserves
+   * anything when no other request of it has been answered yet. One GET of
+   * the resource the PUT goes to, without an expansion, never retried and
+   * never followed. It waits for a rate-limit token as every request does,
+   * and that wait has no bound of its own; `deadlineMs` bounds the network
+   * I/O after the token, not the whole call.
+   * Only the status is looked at: the body is abandoned unread and
+   * nothing of the answer is kept, logged or returned. Every answer that is
+   * not a 3xx, and every failure to get one, answers `false`: the restore
+   * then meets it on its own requests, as before. Never throws.
+   */
+  async answersWithRedirect(pageId: string, deadlineMs = STORAGE_EVIDENCE_DEADLINE_MS): Promise<boolean> {
+    await acquireToken();
+    try {
+      const url = `${this.baseUrl}/rest/api/content/${encodeURIComponent(pageId)}`;
+      validateUrl(url);
+      const { statusCode, body } = await request(url, {
+        method: 'GET',
+        headers: { 'Authorization': `Bearer ${this.pat}`, 'Accept': 'application/json' },
+        signal: AbortSignal.timeout(deadlineMs),
+        dispatcher: confluenceDispatcher,
+        ...NO_REDIRECTS,
+      } as Parameters<typeof request>[1]);
+      // An abandoned body reports an error of its own.
+      body.on('error', () => undefined);
+      body.destroy();
+      return statusCode >= 300 && statusCode < 400;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Read the storage of one exact version as restore evidence (#2146). One
+   * request under one deadline from entry: no retry, and no wait for a rate
+   * limit token (none free answers `quota_exhausted` without a request). The
+   * response is read up to a cap and admitted only for the requested id and
+   * version. Never throws and never logs: the generic request path writes a
+   * response excerpt into its errors and log lines, and this one must not.
+   */
+  async readStorageEvidence(
+    pageId: string,
+    version: number,
+    options: StorageEvidenceOptions,
+  ): Promise<StorageEvidence> {
+    if (!tryAcquireToken()) return { class: 'quota_exhausted' };
+    const maxBytes = options.maxResponseBytes ?? STORAGE_EVIDENCE_MAX_RESPONSE_BYTES;
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), options.deadlineMs ?? STORAGE_EVIDENCE_DEADLINE_MS);
+    let responseBody: { destroy(): unknown } | undefined;
+    // The deadline also covers a body that stalls after the headers. undici
+    // ends such a body on the signal itself; destroying it here keeps the
+    // deadline from depending on a dispatcher watching the signal that long.
+    const abandonBody = (): void => { responseBody?.destroy(); };
+    deadline.signal.addEventListener('abort', abandonBody, { once: true });
+    try {
+      const url = `${this.baseUrl}/rest/api/content/${encodeURIComponent(pageId)}`
+        + `?${options.current ? '' : `status=historical&version=${version}&`}expand=body.storage,version`;
+      validateUrl(url);
+      const { statusCode, headers, body } = await request(url, {
+        method: 'GET',
+        headers: { 'Authorization': `Bearer ${this.pat}`, 'Accept': 'application/json' },
+        signal: deadline.signal,
+        dispatcher: confluenceDispatcher,
+        // The evidence is what the checked destination stores: a redirect is answered `redirect`, not followed.
+        ...NO_REDIRECTS,
+      } as Parameters<typeof request>[1]);
+      responseBody = body;
+      // A body destroyed before its end emits an error; unheard, it would be an
+      // uncaught exception. The read loop below sees it through its own iterator.
+      body.on('error', () => undefined);
+      if (deadline.signal.aborted) {
+        body.destroy();
+        return { class: 'timeout' };
+      }
+      if (statusCode !== 200) {
+        body.destroy();
+        return {
+          class: statusCode === 401 ? 'unauthorized'
+            : statusCode === 403 ? 'forbidden'
+              : statusCode === 404 ? 'not_found'
+                : statusCode >= 300 && statusCode < 400 ? 'redirect'
+                  : 'http_error',
+        };
+      }
+      const declared = headers['content-length'];
+      if (typeof declared === 'string' && Number(declared) > maxBytes) {
+        body.destroy();
+        return { class: 'too_large' };
+      }
+      const chunks: Buffer[] = [];
+      let received = 0;
+      for await (const chunk of body as AsyncIterable<Buffer>) {
+        received += chunk.length;
+        if (received > maxBytes) {
+          body.destroy();
+          return { class: 'too_large' };
+        }
+        chunks.push(chunk);
+      }
+      if (deadline.signal.aborted) return { class: 'timeout' };
+      let page: { id?: unknown; version?: { number?: unknown }; body?: { storage?: { value?: unknown } } } | null;
+      try {
+        page = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof page;
+      } catch {
+        return { class: 'malformed' };
+      }
+      if (page === null || typeof page !== 'object') return { class: 'malformed' };
+      if (page.id !== pageId || page.version?.number !== version) return { class: 'identity_mismatch' };
+      const storage = page.body?.storage?.value;
+      // PostgreSQL text cannot hold U+0000, so such a storage could not be pinned.
+      if (typeof storage !== 'string' || storage.includes('\u0000')) return { class: 'malformed' };
+      if (storage.length > options.maxStorageUnits) return { class: 'too_large' };
+      return { class: 'ok', storage };
+    } catch {
+      return { class: deadline.signal.aborted ? 'timeout' : 'transport' };
+    } finally {
+      clearTimeout(timer);
+      deadline.signal.removeEventListener('abort', abandonBody);
+    }
   }
 
   /** #722: fetch a historical version's storage-format body (read-only). */
@@ -1234,13 +1556,25 @@ const TRANSIENT_STATUS_CODES = new Set([429, 502, 503, 504]);
  */
 const SAFE_METHODS = new Set(['GET', 'HEAD']);
 
+const TRANSIENT_TRANSPORT_CODES = new Set([
+  'ECONNRESET', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'ECONNREFUSED',
+]);
+
+function hasTransientTransportCode(error: unknown, seen = new Set<object>()): boolean {
+  if (typeof error !== 'object' || error === null || seen.has(error)) return false;
+  seen.add(error);
+  if ('code' in error && typeof error.code === 'string' && TRANSIENT_TRANSPORT_CODES.has(error.code)) return true;
+  if ('cause' in error && hasTransientTransportCode(error.cause, seen)) return true;
+  return error instanceof AggregateError && error.errors.some((child) => hasTransientTransportCode(child, seen));
+}
+
 /**
  * Determines whether an error is transient and the request should be retried.
  * Returns true for:
  *  - ConfluenceError with status 429, whatever the method: the request was
  *    refused before processing, so re-sending it is safe
  *  - ConfluenceError with status 502, 503, or 504, and network-level errors
- *    (ECONNRESET, ETIMEDOUT, UND_ERR_CONNECT_TIMEOUT), for GET/HEAD only; any
+ *    with known transport codes, for GET/HEAD only; any
  *    other method gets one attempt and its caller sees this original error
  * Returns false for client errors (400, 401, 403, 404) and other non-transient failures.
  * `method` is the request's HTTP method; like `fetchOnce`, it defaults to GET.
@@ -1251,6 +1585,7 @@ export function isTransientError(err: unknown, method = 'GET'): boolean {
   if (err instanceof ConfluenceError) {
     return TRANSIENT_STATUS_CODES.has(err.statusCode);
   }
+  if (hasTransientTransportCode(err)) return true;
   if (err instanceof Error) {
     const msg = err.message;
     return (

@@ -129,6 +129,7 @@ async function rowExists(confluenceId: string): Promise<boolean> {
 // ── Tests ───────────────────────────────────────────────────────────────
 
 describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () => {
+  let actor: string;
   beforeAll(async () => {
     await setupTestDb();
   });
@@ -137,6 +138,8 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
   });
   beforeEach(async () => {
     await truncateAllTables();
+    actor = (await query<{ id: string }>(`INSERT INTO users (username,password_hash,role)
+      VALUES ('reconcile-reader','unused','user') RETURNING id`)).rows[0]!.id;
   });
 
   it('soft-deletes a page confirmed gone in Confluence (404) and keeps live pages', async () => {
@@ -149,7 +152,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
 
     expect(await getDeletedAt('gone-1')).not.toBeNull();
     expect(await getDeletedAt('keep-1')).toBeNull();
@@ -172,7 +175,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
 
     expect(await getDeletedAt('trashed-1')).not.toBeNull();
     expect(await getDeletedAt('keep-2')).toBeNull();
@@ -191,7 +194,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'SHARED', counts);
+    await detectDeletedPages(client as never, actor, 'SHARED', counts);
 
     expect(await getDeletedAt('restricted-1')).toBeNull();
     expect(counts.pagesDeleted).toBe(0);
@@ -207,7 +210,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'SHARED', counts);
+    await detectDeletedPages(client as never, actor, 'SHARED', counts);
 
     expect(await getDeletedAt('forbidden-1')).toBeNull();
     expect(counts.pagesDeleted).toBe(0);
@@ -219,7 +222,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     const client = makeClient({ liveIds: [], failListing: true });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
 
     expect(await getDeletedAt('orphan-1')).toBeNull();
     expect(counts.pagesDeleted).toBe(0);
@@ -234,7 +237,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     const client = makeClient({ liveIds: [], goneForGetPage: ['already-gone'] });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
 
     // The row was already soft-deleted; it is not a candidate, so no confirmation
     // fetch is issued and the counter does not move.
@@ -255,7 +258,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     const client = makeClient({ liveIds: [], goneForGetPage: ['shared-gone'] });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'SHARED', counts);
+    await detectDeletedPages(client as never, actor, 'SHARED', counts);
 
     expect(await getDeletedAt('shared-gone')).not.toBeNull();
     expect(counts.pagesDeleted).toBe(1);
@@ -273,7 +276,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     const client = makeClient({ liveIds: [], goneForGetPage: ids });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
 
     expect(client.getPageCalls).toHaveLength(200);
     expect(counts.pagesDeleted).toBe(200);
@@ -299,11 +302,11 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
     expect(client.getPageCalls).toEqual(survivingIds);
     expect(counts.pagesDeleted).toBe(0);
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
     const secondCycleCalls = client.getPageCalls.slice(200);
     expect(secondCycleCalls).toHaveLength(200);
     expect(secondCycleCalls[0]).toBe('gone-after-cap');
@@ -320,7 +323,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     const client = makeClient({ liveIds: [], goneForGetPage: ids });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
 
     expect(client.getPageCalls).toHaveLength(200);
     expect(counts.pagesDeleted).toBe(200);
@@ -342,7 +345,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
 
     // The standalone row has no upstream — it must never be a deletion candidate.
     expect(client.getPageCalls).toEqual([]); // no bogus getPage(null)
@@ -367,7 +370,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     const client = makeClient({ liveIds: ['restored-1'] });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
 
     expect(await getDeletedAt('restored-1')).toBeNull();
     // A revived page is in the live listing, so it is never a deletion candidate.
@@ -387,7 +390,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     const client = makeClient({ liveIds: ['mid-delete'] }); // upstream delete not landed yet
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
 
     // Still hidden: the in-flight delete proceeds undisturbed.
     expect(await getDeletedAt('mid-delete')).not.toBeNull();
@@ -402,7 +405,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     const client = makeClient({ liveIds: [] });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
 
     expect(await getDeletedAt('still-gone')).not.toBeNull();
     expect(client.getPageCalls).toEqual([]);
@@ -415,7 +418,7 @@ describe.skipIf(!dbAvailable)('sync-service deletion reconciliation (#706)', () 
     const client = makeClient({ liveIds: ['other-space'] });
     const counts = { pagesCreated: 0, pagesUpdated: 0, pagesDeleted: 0 };
 
-    await detectDeletedPages(client as never, 'DEV', counts);
+    await detectDeletedPages(client as never, actor, 'DEV', counts);
 
     expect(await getDeletedAt('other-space')).not.toBeNull();
   });

@@ -10,7 +10,12 @@ vi.mock('../lib/downscale-image', () => ({
 }));
 
 const mockRefresh = vi.fn();
-vi.mock('../lib/api', () => ({ refreshAccessTokenOnce: () => mockRefresh() }));
+vi.mock('../lib/api', () => ({
+  refreshAccessTokenOnce: () => mockRefresh(),
+  // The #2179 generation guard; no foreign-session end happens here.
+  captureRefreshGeneration: () => ({}),
+  assertRefreshGeneration: () => undefined,
+}));
 
 vi.mock('../../stores/auth-store', () => ({
   useAuthStore: { getState: () => ({ accessToken: 'tok', clearAuth: vi.fn() }) },

@@ -152,9 +152,21 @@ see "Image corpus axis" below.
 
 Retrieval has two legs, and `--fts-language` names the lexical one: the
 PostgreSQL text-search configuration that both builds `pages.tsv` at seed time
-(migration 049's `BEFORE INSERT` trigger reads `admin_settings.fts_language`
+(migration 169's `BEFORE INSERT` trigger reads `admin_settings.fts_language`
 per row) and parses the query at search time (`getFtsLanguage()` in
 `keywordSearch`).
+
+**Comparing across #2183.** Migration 169 adds positionless tag words to
+page vectors, not chunk vectors. `assertSeededFtsLanguage` calls
+`page_search_vector` directly: missing `EXECUTE` on the helper fails the
+check, but missing optional privileges can make both seed and check use
+only the ordinary vector. Verify [indexing permissions](../ADMIN-GUIDE.md#keyword-index-language-fts_language)
+before seeding and comparing runs. The investigation reported changed match
+sets for 2 of 197 labelled English queries and none in German; these were
+not measurements of a score change or a guarantee for this implementation.
+Record the revision and reseed both arms on the same index version to
+isolate other retrieval changes. `ftsLanguage` alone cannot detect this
+difference in historical reports.
 
 ```bash
 npx tsx scripts/run-retrieval-eval.ts --lang de --fts-language german --out /tmp/de-german.json
@@ -613,7 +625,9 @@ photographs. It exists because #1115's image retrieval leg cannot be measured on
 a corpus with no pictures. Built by `tools/eval-corpus-images/build.py` from
 `articles.yaml`, at revisions pinned in the corpus's own `MANIFEST.json`; a
 plain re-run checks for drift against the committed bytes, while `--update`
-moves to current revisions and obliges a re-label. Read its `README.md` first.
+moves to current revisions and obliges a re-label. Every build, pinned or not,
+fetches from Wikipedia and Wikimedia Commons; only the builder's tests are
+offline. Read its `README.md` first.
 
 **A revision id is the pin the five checks sit on, not one of them, and not the
 whole of reproducibility.**
@@ -622,12 +636,22 @@ template set and parser, so a template edit or a MediaWiki release moves the
 prose of a page nobody edited — the builder already carries a branch for one such
 change. A plain re-run checks five things and exits non-zero on any failure:
 the page text against `textSha256`, each source image against its Commons
-`sha1`, encoded images against SHA-256 snapshots of the committed files, the
-inventory against the manifest, and the total image budget. Encoded-byte checks
-catch thumbnail-renderer and Pillow changes even when the source hash and file
-size do not move. Drifted output is still written for inspection; the run stops
-claiming to have reproduced the corpus. `--update` skips all four drift checks,
-not the budget.
+`sha1`, the decoded pixels of each regenerated image whose bytes differ from the
+committed file (byte-identical files need no decoding), the inventory against
+the manifest, and the total image budget. Pixel checks catch
+thumbnail-renderer and Pillow changes even when the source hash and file size
+do not move; a byte difference alone is not a mismatch, because Pillow's
+bundled zlib differs between macOS and Linux. A pinned run refuses an uncommitted or
+inconsistent corpus before fetching and never writes the corpus: a failed run
+leaves its output in `corpus-de-images.staging/` for `git diff --no-index`, and
+re-running fails the same way. Reviewed upstream drift the corpus deliberately
+keeps is listed as exact pairs in `tools/eval-corpus-images/accepted-drift.json`
+(#2057). `--update` skips all four drift checks, not the budget, and checks the
+budget after promotion: an over-budget refresh is already in place and the run
+exits 1. When it replaced a corpus, the old one is in
+`corpus-de-images.previous/`; restore it only after checking that backup
+exists (the tool README gives the guarded commands). An over-budget first build
+has nothing to restore.
 
 An encoder-only dependency upgrade must use the controlled refresh procedure in
 `tools/eval-corpus-images/README.md`, not silently absorb unrelated live upstream
@@ -1172,8 +1196,8 @@ matching CHUNK instead of `substring(body_text, 1, 500)`. That reaches
 AUTHORED keyword hits too — it moves the reranker's input and the
 `/api/search?mode=hybrid` snippet for all of them — which is exactly why B − A
 is the whole product change and why a legacy-revision C is worth capturing as
-its regression control. `pages.tsv` itself is untouched, so an authored-only
-page's lexical `ts_rank` is bit-identical to the historical runs'.
+its regression control. #1617 itself left `pages.tsv` untouched; that
+comparison does not extend across the later #2183 index change.
 
 **Recorded asymmetry (ADR-027 erratum #1617/Q2).**
 `/api/search?mode=keyword` is a separate SQL path — its own `ts_rank`,

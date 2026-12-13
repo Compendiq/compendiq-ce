@@ -22,6 +22,10 @@ import { useAuthStore } from '../../stores/auth-store';
  *   window can survive, but only under the signed-out user's own scope.
  * - Any other session loss (refresh failure, expiry → `clearAuth`) keeps the
  *   user's drafts, so the same user can restore them after signing back in.
+ * - A sign-out that ended only this tab's session because another account
+ *   holds the browser's session (`signed_out_locally`, #2179) discards
+ *   nothing and advances no epoch: the drafts stay in the user's own scope
+ *   and a pending edit may still be written there.
  * - Legacy `draft:<key>` entries written before drafts were scoped are never
  *   read; `purgeLegacyDrafts` deletes them at app start.
  */
@@ -32,7 +36,27 @@ const SCOPED_PREFIX = 'draft:u:';
 // pending autosaves of the others before their logout broadcast arrives.
 // Written ONLY by an explicit sign-out (`discardDraftsOnSignOut`); the auth
 // store also treats a change to it as the cross-build sign-out signal (#1881).
+// An updated sender names the signing-out account in the value,
+// `v2:<userId>:<nonce>` (#2179); a value without a known user, and every
+// older bundle's, is a bare nonce. Autosave compares the whole string.
 export const SIGN_OUT_EPOCH_KEY = 'compendiq-draft-signout-epoch';
+const QUALIFIED_EPOCH = /^v2:([^:]+):(.+)$/;
+
+/**
+ * The account a sign-out epoch value names, or null for a legacy or
+ * unqualified value (which names nobody and stays a sign-out command for
+ * every tab).
+ */
+export function signOutEpochAccount(value: string): string | null {
+  const match = QUALIFIED_EPOCH.exec(value);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]!);
+  } catch {
+    return null;
+  }
+}
+
 // Per-user marker, also shared by every tab: a tab that has not yet processed
 // the logout still believes the user is signed in, and an edit it starts in
 // that window captures the NEW epoch — the marker is what refuses it.
@@ -171,7 +195,8 @@ export function persistDraft(pending: PendingDraft, serialize: () => string | nu
 export function discardDraftsOnSignOut(userId: string | null): void {
   signOutEpochInMemory += 1;
   try {
-    localStorage.setItem(SIGN_OUT_EPOCH_KEY, `${Date.now()}.${Math.random()}`);
+    const nonce = `${Date.now()}.${Math.random()}`;
+    localStorage.setItem(SIGN_OUT_EPOCH_KEY, userId ? `v2:${encodeURIComponent(userId)}:${nonce}` : nonce);
     if (userId) localStorage.setItem(signedOutMarkerKey(userId), '1');
   } catch { /* the in-memory epoch still fences this tab */ }
   const prefix = userId ? userPrefix(userId) : null;

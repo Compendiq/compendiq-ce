@@ -11,11 +11,13 @@ import * as Y from 'yjs';
 import {
   COLLAB_UPGRADE_WINDOW_SEC,
   COLLAB_WS_PROTOCOL,
+  CollabJoinDeclarationSchema,
   CollabCommitResponseSchema,
   CollabCommitSchema,
   CollabConfigSchema,
   PagePrimaryKeySchema,
   type CollabCommit,
+  type CollabCommitConflictSaveOutcome,
 } from '@compendiq/contracts';
 import { query } from '../../core/db/postgres.js';
 import { logger } from '../../core/utils/logger.js';
@@ -28,9 +30,11 @@ import {
   COLLAB_PING_INTERVAL_MS,
   getDefaultCollabRuntime,
   refreshCollabActiveTtl,
+  type CollabDocEpochDeclaration,
   type CollabRuntime,
 } from '../../core/services/collab-room-service.js';
 import { assignTaskIds, htmlToConfluence, htmlToText } from '../../core/services/content-converter.js';
+import { logCollabCarriersUnproven } from '../../core/services/confluence-carrier-recovery.js';
 import type { CollabTaskItem } from '../../core/services/collab-schema.js';
 import { RedisCache } from '../../core/services/redis-cache.js';
 import { logAuditEvent } from '../../core/services/audit-service.js';
@@ -49,13 +53,16 @@ import {
 import { pageWriteStaysLocal } from '../../domains/confluence/services/standalone-mode.js';
 import {
   completePageWriteIntent,
+  assertNoPendingSyncConflict,
   cancelPageWriteIntentBeforeEffect,
+  declareCollabCommitUnknown,
   deferPageRequestAdmissionRelease,
   PageWriteError,
   releasePageRuntime,
   reservePageWriteIntentInTransaction,
   runPageWriteIntentEffect,
   withPageWriteTransaction,
+  type CollabCommitUnknownDeclaration,
   type PageRuntimeAdmission,
 } from '../../core/services/page-write-admission.js';
 import {
@@ -75,22 +82,38 @@ const UPGRADE_LIMIT_PER_MIN = 20;
 const PRELIVE_FRAME_LIMIT = 64;
 const PRELIVE_BYTE_LIMIT = 1024 * 1024;
 
+// After dispatch the Save's own outcome is unknown and the room stops accepting
+// edits (#2035), so that answer promises neither an open session nor an
+// untouched page. `saveOutcome` tells the editor which of the two it got.
+const CONFLUENCE_MODIFIED_MESSAGE: Record<CollabCommitConflictSaveOutcome, string> = {
+  not_dispatched:
+    'This page was modified in Confluence. Your collaborative session is still open — nobody\'s edits were overwritten.',
+  unknown:
+    'Confluence reported a newer version of this page while it was being saved. The result of this save is unknown.',
+};
+
 function throwConfluenceModified(
   fastify: FastifyInstance,
   remoteVersion: number,
   localVersion: number,
+  saveOutcome: CollabCommitConflictSaveOutcome,
 ): never {
   throw Object.assign(
-    fastify.httpErrors.conflict(
-      'This page was modified in Confluence. Your collaborative session is still open — nobody\'s edits were overwritten.',
-    ),
-    { code: 'confluence_modified', remoteVersion, localVersion },
+    fastify.httpErrors.conflict(CONFLUENCE_MODIFIED_MESSAGE[saveOutcome]),
+    { code: 'confluence_modified', remoteVersion, localVersion, saveOutcome },
   );
 }
+
+/** What a Confluence commit left behind for the route's cleanup. */
+type CollabCommitOutcome = {
+  /** Set when this request's own remote phase ended without a terminal result (#2035). */
+  unknown: CollabCommitUnknownDeclaration | null;
+};
 
 type CollabCommitPage = {
   id: number;
   version: number;
+  remote_version: number | null;
   source: string;
   visibility: string;
   confluence_id: string | null;
@@ -107,13 +130,14 @@ async function assertCurrentCollabMutationAuthority(
 ): Promise<void> {
   const state = await client.query<{
     version: number;
+    remote_version: number | null;
     source: string;
     confluence_id: string | null;
     lifecycle_revision: string;
     baseline_id: string | null;
     deleted_at: Date | null;
   }>(
-    `SELECT version, source, confluence_id, lifecycle_revision::text,
+    `SELECT version, remote_version, source, confluence_id, lifecycle_revision::text,
             baseline_id, deleted_at
        FROM pages
       WHERE id = $1`,
@@ -126,7 +150,10 @@ async function assertCurrentCollabMutationAuthority(
     || current.source !== expected.source
     || current.confluence_id !== expected.confluence_id
     || current.lifecycle_revision !== expected.lifecycle_revision
-    || (expected.source === 'confluence' && current.version !== expected.version)
+    || (expected.source === 'confluence' && (
+      current.version !== expected.version
+      || (current.remote_version ?? current.version) !== (expected.remote_version ?? expected.version)
+    ))
   ) {
     throw new PageWriteError(
       409,
@@ -160,6 +187,7 @@ async function currentConfluenceCommitClient(
   userId: string,
 ): Promise<ConfluenceClient> {
   await assertCurrentCollabMutationAuthority(dbClient, expected, userId);
+  await assertNoPendingSyncConflict([expected.id], dbClient);
   const client = await getClientForUser(userId, dbClient);
   if (!client) {
     throw new PageWriteError(
@@ -181,10 +209,17 @@ async function commitConfluencePage(args: {
   html: string;
   taskItems: CollabTaskItem[];
   taskIdsCarried: boolean;
+  carrierKinds: ReadonlySet<string>;
+  docEpoch: string;
   runtime: CollabRuntime;
   admission: PageRuntimeAdmission;
+  outcome: CollabCommitOutcome;
 }) {
-  const { fastify, request, pageId, userId, existing, body, html, taskItems, taskIdsCarried, runtime, admission } = args;
+  const {
+    fastify, request, pageId, userId, existing, body, html, taskItems, taskIdsCarried, carrierKinds, docEpoch, runtime,
+    admission,
+    outcome,
+  } = args;
   if (!existing.confluence_id) {
     throw fastify.httpErrors.badRequest('Confluence page is missing a remote id');
   }
@@ -199,7 +234,13 @@ async function commitConfluencePage(args: {
     previousStorage: existing.body_storage,
     legacyTasks: !taskIdsCarried,
   });
-  const storageBody = htmlToConfluence(assigned.html);
+  // #1955: the stored storage is the evidence for the room's ri:url links; a
+  // body the write-back refuses throws here, before the intent is reserved.
+  const storageBody = htmlToConfluence(assigned.html, { linkOrigin: existing.body_storage });
+  // #1953 (D9 R2): a collaborative Save does not reconcile. A room whose seed did not fully evaluate a kind the
+  // storage may carry (every lineage that predates the release, a seed without lockstep evidence, a kind it skipped)
+  // saves as today; the line names those kinds, nothing else.
+  logCollabCarriersUnproven(pageId, existing.body_storage, carrierKinds);
   const taskIdMarkers = assigned.taskIds.length === taskItems.length
     ? taskItems.flatMap((item, index) => {
       const taskId = assigned.taskIds[index]!;
@@ -228,8 +269,9 @@ async function commitConfluencePage(args: {
   }
   const remote = await readClient.getPage(existing.confluence_id);
   const remoteVersion = remote.version.number;
-  if (remoteVersion !== existing.version) {
-    throwConfluenceModified(fastify, remoteVersion, existing.version);
+  const expectedRemoteVersion = existing.remote_version ?? existing.version;
+  if (remoteVersion !== expectedRemoteVersion) {
+    throwConfluenceModified(fastify, remoteVersion, expectedRemoteVersion, 'not_dispatched');
   }
 
   const publication = describeCollabCommit({
@@ -238,7 +280,8 @@ async function commitConfluencePage(args: {
     confluenceId: existing.confluence_id,
     title: body.title,
     bodyStorage: storageBody,
-    expectedRemoteVersion: existing.version,
+    expectedRemoteVersion,
+    expectedLocalVersion: existing.version,
     expectedLifecycleRevision: existing.lifecycle_revision,
     images: imagePlan.images.map((image) => ({
       filename: image.filename,
@@ -273,51 +316,59 @@ async function commitConfluencePage(args: {
     throw error;
   }
 
+  // From the first remote phase on, an exit without a terminal result leaves
+  // this intent pending with its remote effect started: only reconciliation
+  // can tell whether Confluence applied it (#2035).
+  let remotePhaseEntered = false;
+  let publishing = false;
   const attachmentReceipts: PastedImageUploadReceipt[] = [];
-  for (const image of preparedImages) {
-    let attachmentClient: ConfluenceClient;
+  const { updateClient, remotePublication } = await (async () => {
     try {
-      attachmentClient = await withPageWriteTransaction(
-        [pageId],
-        (dbClient) => currentConfluenceCommitClient(dbClient, existing, userId),
-        { intent },
-      );
-    } catch (error) {
-      if (attachmentReceipts.length === 0) {
-        await cancelPageWriteIntentBeforeEffect(intent);
+      for (const image of preparedImages) {
+        let attachmentClient: ConfluenceClient;
+        try {
+          attachmentClient = await withPageWriteTransaction(
+            [pageId],
+            (dbClient) => currentConfluenceCommitClient(dbClient, existing, userId),
+            { intent },
+          );
+        } catch (error) {
+          if (attachmentReceipts.length === 0) {
+            await cancelPageWriteIntentBeforeEffect(intent);
+          }
+          throw error;
+        }
+        remotePhaseEntered = true;
+        const receipt = await runPageWriteIntentEffect(
+          intent,
+          { kind: 'remote', completesRemoteWork: false },
+          () => uploadPreparedPastedImage(
+            image,
+            existing.confluence_id!,
+            attachmentClient,
+            request.log,
+          ),
+        );
+        attachmentReceipts.push(receipt);
       }
-      throw error;
-    }
-    const receipt = await runPageWriteIntentEffect(
-      intent,
-      { kind: 'remote', completesRemoteWork: false },
-      () => uploadPreparedPastedImage(
-        image,
-        existing.confluence_id!,
-        attachmentClient,
-        request.log,
-      ),
-    );
-    attachmentReceipts.push(receipt);
-  }
 
-  let updateClient: ConfluenceClient;
-  try {
-    updateClient = await withPageWriteTransaction(
-      [pageId],
-      (dbClient) => currentConfluenceCommitClient(dbClient, existing, userId),
-      { intent },
-    );
-  } catch (error) {
-    if (attachmentReceipts.length === 0) {
-      await cancelPageWriteIntentBeforeEffect(intent);
-    }
-    throw error;
-  }
+      let publishClient: ConfluenceClient;
+      try {
+        publishClient = await withPageWriteTransaction(
+          [pageId],
+          (dbClient) => currentConfluenceCommitClient(dbClient, existing, userId),
+          { intent },
+        );
+      } catch (error) {
+        if (attachmentReceipts.length === 0) {
+          await cancelPageWriteIntentBeforeEffect(intent);
+        }
+        throw error;
+      }
 
-  const remotePublication = await (async () => {
-    try {
-      return await runPageWriteIntentEffect(
+      remotePhaseEntered = true;
+      publishing = true;
+      const published = await runPageWriteIntentEffect(
         intent,
         {
           kind: 'remote',
@@ -328,33 +379,46 @@ async function commitConfluencePage(args: {
           }),
         },
         async () => {
-          const confPage = await updateClient.updatePage(
+          const confPage = await publishClient.updatePage(
             existing.confluence_id!,
             body.title,
             storageBody,
-            existing.version,
+            expectedRemoteVersion,
           );
           return {
             confPage,
             receipt: pagePublicationReceipt(
               existing.confluence_id!,
-              existing.version + 1,
+              expectedRemoteVersion + 1,
               confPage,
             ),
           };
         },
       );
-    } catch (err) {
-      if (err instanceof ConfluenceError && err.statusCode === 409) {
-        let observedVersion = existing.version + 1;
+      return { updateClient: publishClient, remotePublication: published };
+    } catch (error) {
+      if (!remotePhaseEntered) throw error;
+      // Synchronously, before the first await: from here every fence of this
+      // process treats the intent as unknown. The durable marker follows; it
+      // matches only an intent whose remote effect started and has no terminal
+      // result, so a failure before dispatch records nothing. Nothing is
+      // cancelled or settled from the HTTP status.
+      const declaration = declareCollabCommitUnknown(
+        intent,
+        () => runtime.announceCommitUnknown(pageId, intent.id),
+      );
+      outcome.unknown = declaration;
+      await declaration.record();
+      if (publishing && error instanceof ConfluenceError && error.statusCode === 409) {
+        let observedVersion = expectedRemoteVersion + 1;
         try {
           observedVersion = (await readClient.getPage(existing.confluence_id!)).version.number;
         } catch {
           // The durable intent remains pending for exact reconciliation.
         }
-        throwConfluenceModified(fastify, observedVersion, existing.version);
+        throwConfluenceModified(fastify, observedVersion, expectedRemoteVersion, 'unknown');
       }
-      throw err;
+      throw error;
     }
   })();
   const confPage = await confirmPagePublication(
@@ -373,11 +437,13 @@ async function commitConfluencePage(args: {
   // uploaded; the room must carry them too, or its next persist drops them and
   // the next Save uploads every image again. After settlement and before the
   // `pages_version` control, so the flush that control starts keeps them (#1764).
-  await runtime.markUploadedImages(pageId, admission, imagePlan.markers);
+  // Both marks carry the epoch of the snapshot this Save published, so they
+  // are never written into a document of another lineage (#2034).
+  await runtime.markUploadedImages(pageId, admission, imagePlan.markers, docEpoch);
   // The room also records that its tasks carry ids, when it has not yet: also
   // after a Save in which every task already carried its id (#1751).
   if (taskIdMarkers.length > 0 || (!taskIdsCarried && assigned.taskIds.length > 0)) {
-    await runtime.markWrittenTaskIds(pageId, admission, taskIdMarkers);
+    await runtime.markWrittenTaskIds(pageId, admission, taskIdMarkers, docEpoch);
   }
   runtime.broadcastControl(pageId, { type: 'pages_version', version: result.newVersion });
   logger.info({ pageId, version: result.newVersion, confluence: true }, 'collab.commit');
@@ -534,6 +600,7 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
     const page = await query<{
       id: number;
       version: number;
+      remote_version: number | null;
       source: string;
       visibility: string;
       deleted_at: Date | null;
@@ -544,7 +611,7 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
       baseline_id: string | null;
       body_storage: string | null;
     }>(
-      `SELECT id, version, source, visibility, deleted_at, page_type,
+      `SELECT id, version, remote_version, source, visibility, deleted_at, page_type,
               confluence_id, space_key,
               lifecycle_revision::text, baseline_id, body_storage
          FROM pages
@@ -574,6 +641,7 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
 
     const runtime = getDefaultCollabRuntime();
     let admission: PageRuntimeAdmission | null = null;
+    const outcome: CollabCommitOutcome = { unknown: null };
     try {
       if (!runtime) {
         throw new PageWriteError(
@@ -606,8 +674,11 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
           html,
           taskItems: snapshot.taskItems,
           taskIdsCarried: snapshot.taskIdsCarried,
+          carrierKinds: snapshot.carrierKinds,
+          docEpoch: snapshot.docEpoch,
           runtime,
           admission,
+          outcome,
         });
       }
 
@@ -688,6 +759,9 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
           logger.warn({ err: error, pageId, admissionId: admission.id }, 'collab: request cleanup deferred; durable admission retained');
         }
       }
+      // After the release attempt, whether it succeeded or was deferred: the
+      // cue prompts every room of the page to stop accepting edits (#2035).
+      outcome.unknown?.announce();
     }
   });
 
@@ -707,24 +781,106 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
     let connId: string | null = null;
     const runtime = getDefaultCollabRuntime();
     let frameChain = Promise.resolve();
+    // The handoff of a writable join (#1928): the room called `goLive` inside
+    // its final step, so frames already go to the chain, which waits until
+    // `attachSocket` has returned. `dropped` when the join failed or the
+    // socket closed, or had started closing, before that: the chain then
+    // skips every frame.
+    let handoff = 'none' as 'none' | 'gated' | 'open' | 'dropped';
+    let releaseHandoff: () => void = () => undefined;
 
-    const pingTimer = setInterval(() => {
-      if (socket.readyState === 1) {
-        try { socket.ping(); } catch { /* */ }
-        if (pageId !== null) void refreshCollabActiveTtl(pageId);
+    const dropGatedFrames = (): void => {
+      if (handoff !== 'gated') return;
+      handoff = 'dropped';
+      releaseHandoff();
+    };
+
+    // A pong proves responsiveness, not that the pending write finished.
+    let pendingWriteIntervals = 0;
+    let unansweredPings = 0;
+    let probe: 'idle' | 'sending' | 'answered' = 'idle';
+    const pingSent = (error?: Error): void => {
+      if (closed || socket.readyState !== 1) return;
+      if (error) {
+        socket.terminate(); // Transport loss; the close handler owns detach.
+        return;
       }
+      if (probe === 'sending') unansweredPings++;
+      pendingWriteIntervals = 0;
+      // A timely write gets a full reply interval, even if it completed late.
+      pingTimer.refresh();
+      probe = 'idle';
+    };
+    const pingTimer = setInterval(() => {
+      if (closed || socket.readyState !== 1) return;
+      if (probe !== 'idle') pendingWriteIntervals++;
+      if (pendingWriteIntervals >= 2 || unansweredPings >= 2) {
+        socket.terminate();
+        return;
+      }
+      if (!live || handoff === 'gated') {
+        try { socket.ping(); } catch { /* Don't time out a join. */ }
+      } else if (probe === 'idle') {
+        probe = 'sending';
+        try {
+          socket.ping(undefined, undefined, pingSent);
+        } catch {
+          socket.terminate();
+          return;
+        }
+      }
+      if (pageId !== null && socket.readyState === 1) void refreshCollabActiveTtl(pageId);
     }, COLLAB_PING_INTERVAL_MS);
     if (typeof pingTimer.unref === 'function') pingTimer.unref();
 
     let securityTimer: ReturnType<typeof setInterval> | null = null;
 
     const finish = (code: number, reason: string): void => {
+      dropGatedFrames();
       if (closed) return;
       closed = true;
       pending.length = 0;
       clearInterval(pingTimer);
       clearInterval(securityTimer ?? undefined);
       try { socket.close(code, reason); } catch { /* */ }
+    };
+
+    /** Append one frame to the ordered chain of a live socket. */
+    const chainFrame = (joinedPageId: number, joinedConnId: string, buf: Uint8Array): void => {
+      if (!runtime) return;
+      // A frame queued behind the handoff gate runs only while the transport
+      // is still open. A socket can be CLOSING before its `close` event, and
+      // the room's write fence checks membership, not the transport.
+      const queuedBehindGate = handoff === 'gated';
+      frameChain = frameChain.then(async () => {
+        if (handoff === 'dropped' || (queuedBehindGate && socket.readyState !== 1)) return;
+        const result = await runtime.handleInboundFrame(joinedPageId, joinedConnId, buf);
+        if (result === 'close_4403') finish(4403, 'readonly');
+      }).catch((err) => {
+        logger.warn({ err, pageId: joinedPageId }, 'collab: inbound frame failed');
+        finish(1001, 'internal');
+      });
+    };
+
+    /**
+     * Called by the room inside the fenced final step of a writable join,
+     * before it writes `writable_admission` and its SyncStep1: the reply can
+     * arrive before `attachSocket` returns and can be larger than the pre-live
+     * buffer, so from here on frames skip that buffer. The buffered frames move
+     * once, in arrival order, onto the chain behind a gate that opens when
+     * `attachSocket` has returned; later frames append behind them. Nothing
+     * here awaits, so no frame is processed under the join's lifecycle lock.
+     */
+    const goLive = (): void => {
+      if (live || closed || pageId === null || connId === null) return;
+      live = true;
+      handoff = 'gated';
+      // The lib target predates Promise.withResolvers.
+      const gate = new Promise<void>((resolve) => { releaseHandoff = resolve; });
+      frameChain = frameChain.then(() => gate);
+      const queuedFrames = pending.splice(0);
+      pendingBytes = 0;
+      for (const buf of queuedFrames) chainFrame(pageId, connId, buf);
     };
 
     socket.on('message', (data) => {
@@ -744,22 +900,17 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
         pendingBytes += buf.byteLength;
         return;
       }
-      const joinedPageId = pageId;
-      const joinedConnId = connId;
-      frameChain = frameChain.then(async () => {
-        const result = await runtime.handleInboundFrame(joinedPageId, joinedConnId, buf);
-        if (result === 'close_4403') finish(4403, 'readonly');
-      }).catch((err) => {
-        logger.warn({ err, pageId: joinedPageId }, 'collab: inbound frame failed');
-        finish(1001, 'internal');
-      });
+      chainFrame(pageId, connId, buf);
     });
 
     socket.on('pong', () => {
+      unansweredPings = 0;
+      if (probe === 'sending') probe = 'answered';
       if (pageId !== null) void refreshCollabActiveTtl(pageId);
     });
 
     socket.on('close', () => {
+      dropGatedFrames();
       closed = true;
       clearInterval(pingTimer);
       clearInterval(securityTimer ?? undefined);
@@ -832,6 +983,32 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
         && /^\d+$/.test(rawExpectedLifecycleRevision)
         ? rawExpectedLifecycleRevision
         : null;
+      // The lineage declaration (#2034) is not a credential: it can only end
+      // this join or decide whether the socket is lineage-verified.
+      // `expectedDocEpoch` names the epoch of the client's document;
+      // `expectedDocEmpty` says the client holds no document, a claim the
+      // server cannot check. `docReplaySafe` (#1928) says the client never
+      // replays bytes it received before a first sync; it only decides
+      // whether a verified writer is sent the server SyncStep1. Anything else
+      // that is present (an empty or other value, a repeated parameter, both
+      // document parameters) is malformed, never absent.
+      const declarationQuery = request.query as {
+        expectedDocEpoch?: unknown;
+        expectedDocEmpty?: unknown;
+        docReplaySafe?: unknown;
+      };
+      const parsedDeclaration = CollabJoinDeclarationSchema.safeParse({
+        expectedDocEpoch: declarationQuery.expectedDocEpoch,
+        expectedDocEmpty: declarationQuery.expectedDocEmpty,
+        docReplaySafe: declarationQuery.docReplaySafe,
+      });
+      let expectedDocEpoch: CollabDocEpochDeclaration;
+      if (!parsedDeclaration.success) expectedDocEpoch = { kind: 'malformed' };
+      else if (parsedDeclaration.data.expectedDocEpoch !== undefined) {
+        expectedDocEpoch = { kind: 'declared', epoch: parsedDeclaration.data.expectedDocEpoch };
+      } else if (parsedDeclaration.data.expectedDocEmpty !== undefined) expectedDocEpoch = { kind: 'empty' };
+      else expectedDocEpoch = { kind: 'absent' };
+      const docReplaySafe = parsedDeclaration.success && parsedDeclaration.data.docReplaySafe !== undefined;
       const requestedWritable = await userCanEditPage(auth.userId, pageId);
       const meta = await fetchUserMeta(auth.userId);
       connId = randomUUID();
@@ -841,6 +1018,9 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
         userId: auth.userId,
         writable: requestedWritable,
         expectedLifecycleRevision,
+        expectedDocEpoch,
+        docReplaySafe,
+        goLive,
         identity: {
           id: auth.userId,
           name: meta.name,
@@ -852,6 +1032,7 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
           pageId,
           userId: auth.userId,
           writable: attached.writable,
+          lineageVerified: attached.lineageVerified,
           connId,
           name: meta.name,
           color: awarenessColor(auth.userId),
@@ -860,9 +1041,26 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
         'collab.identity',
       );
 
+      if (attached.joinRefused) {
+        // The room told this socket `doc_reset`, closed it 1001 and attached
+        // nothing: no frame is handled and nothing is detached later.
+        finish(1001, attached.joinRefused);
+        return;
+      }
       if (closed) {
         await runtime.detachSocket(pageId, connId);
         return;
+      }
+      if (handoff === 'gated') {
+        if (socket.readyState !== 1) {
+          // The socket started closing while the join finished: its `close`
+          // event (and the detach) is still to come. Nothing queued runs.
+          dropGatedFrames();
+          return;
+        }
+        // `attachSocket` has returned: the frames that arrived since `goLive` run now.
+        handoff = 'open';
+        releaseHandoff();
       }
       const securityPageId = pageId;
       const securityConnId = connId;
@@ -890,6 +1088,7 @@ export async function pagesCollabRoutes(fastify: FastifyInstance) {
         ));
       }, 60_000);
       if (typeof securityTimer.unref === 'function') securityTimer.unref();
+      if (live) return;
       live = true;
       const queuedFrames = pending.splice(0);
       for (const buf of queuedFrames) {

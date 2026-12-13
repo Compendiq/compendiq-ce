@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createClient, type RedisClientType } from 'redis';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import {
   isDbAvailable,
@@ -17,15 +17,22 @@ import {
 import { isRedisAvailable } from '../../test-redis-helper.js';
 import { getPool, query } from '../../core/db/postgres.js';
 import { setRedisClient } from '../../core/services/redis-cache.js';
+import { STORAGE_DERIVATION_BASE_CORPUS } from '../../core/services/__fixtures__/storage-derivation-base-corpus.js';
 import { setPageBaselineReadinessProvider } from '../../core/services/page-baseline-governance.js';
 import {
   freezePage,
   previewPageBaseline,
   setPageBaselineCreationEnabled,
 } from '../../core/services/page-baseline-service.js';
-import { lockPageLifecycle, reconcilePageWriteIntent } from '../../core/services/page-write-admission.js';
+import { lockPageLifecycle, reconcilePageWriteIntent, withPageWriteTransaction } from '../../core/services/page-write-admission.js';
 import { registerOrdinaryPageWriteReconcilers } from '../../domains/confluence/services/ordinary-page-write-reconciler.js';
+import { recordConfluenceVersionObservation } from '../../domains/confluence/services/sync-service.js';
 import { encryptPat } from '../../core/utils/crypto.js';
+import { confluenceToHtml } from '../../core/services/content-converter.js';
+import { encodeConfluenceLinkValue } from '../../core/services/confluence-link.js';
+import { oracleElements, oracleUrlLinks } from '../../core/services/__fixtures__/storage-oracle.js';
+import { LEGACY_CARRIER_FIXTURES as LEGACY } from '../../core/services/__fixtures__/confluence-carrier-legacy.js';
+import { logger } from '../../core/utils/logger.js';
 import {
   buildKnowledgeTestApp,
   insertLocalSpace,
@@ -57,6 +64,12 @@ let recoveryAdminId: string;
 let attachmentsDir: string;
 let originalAttachmentsDir: string | undefined;
 let remoteVersion = 8;
+let attachmentUploadUrls: string[] = [];
+/** When set, an attachment upload is acknowledged with this filename (#1955 tests); otherwise it is a 404. */
+let acknowledgedAttachment: string | null = null;
+/** Every request the provider saw, in order: `POST attachment` / `PUT page`. */
+let providerCalls: string[] = [];
+let strictProviderVersion: number | null = null;
 let confluenceRequests: ConfluenceRequest[] = [];
 let compactPutReply = false;
 let readbackStatus = 200;
@@ -201,14 +214,29 @@ describe.skipIf(!dbAvailable || !redisAvailable)('PUT /api/pages/:id — real Po
         response.end(JSON.stringify(readbackStatus === 200 ? providerPage : { message: 'Readback denied' }));
         return;
       }
+      if (request.method === 'POST' && request.url?.endsWith('/child/attachment')) {
+        attachmentUploadUrls.push(request.url);
+        providerCalls.push('POST attachment');
+        if (acknowledgedAttachment !== null) {
+          for await (const chunk of request) void chunk;
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ results: [{ id: 'att-1', title: acknowledgedAttachment, version: { number: 1 } }] }));
+          return;
+        }
+      }
       if (request.method !== 'PUT' || !request.url?.startsWith('/rest/api/content/')) {
         response.writeHead(404).end();
         return;
       }
       const body = await readRequestBody(request);
+      providerCalls.push('PUT page');
       confluenceRequests.push({
         method: request.method, url: request.url, body, authorization: request.headers.authorization,
       });
+      if (strictProviderVersion !== null && body.version.number !== strictProviderVersion + 1) {
+        response.writeHead(409).end(JSON.stringify({ message: 'Confluence requires its next version' }));
+        return;
+      }
       providerPage = {
         id: decodeURIComponent(request.url.split('/').at(-1)!),
         status: 'current',
@@ -259,7 +287,11 @@ describe.skipIf(!dbAvailable || !redisAvailable)('PUT /api/pages/:id — real Po
     await truncateAllTables();
     await redis.flushDb();
     confluenceRequests = [];
+    attachmentUploadUrls = [];
+    acknowledgedAttachment = null;
+    providerCalls = [];
     remoteVersion = 8;
+    strictProviderVersion = null;
     compactPutReply = false;
     readbackStatus = 200;
     readbackCalls = 0;
@@ -472,24 +504,31 @@ describe.skipIf(!dbAvailable || !redisAvailable)('PUT /api/pages/:id — real Po
     expect(await pageRow(pageId)).toMatchObject({ title: 'Original', version: 7 });
   });
 
-  it('pushes a Confluence edit over HTTP and persists the remote version and converted body', async () => {
+  it.each([false, true])('publishes through Confluence with divergent counters: %s', async (diverged) => {
     const pageId = await seedConfluencePage(currentUserId);
 
+    const localVersion = diverged ? 6 : 7;
+    const providerVersion = diverged ? 5 : 7;
+    remoteVersion = providerVersion + 1;
+    strictProviderVersion = providerVersion;
+    if (diverged) {
+      await query('UPDATE pages SET version = $2, remote_version = $3 WHERE id = $1', [pageId, localVersion, providerVersion]);
+    }
     const response = await app.inject({
       method: 'PUT',
       url: `/api/pages/${pageId}`,
-      payload: { title: 'Remote title', bodyHtml: '<p>Remote body</p>', version: 7 },
+      payload: { title: 'Remote title', bodyHtml: '<p>Remote body</p>', version: localVersion },
     });
 
     expect(response.statusCode, response.body).toBe(200);
-    expect(response.json()).toMatchObject({ id: pageId, title: 'Remote title', version: 8, source: 'confluence' });
+    expect(response.json()).toMatchObject({ id: pageId, title: 'Remote title', version: localVersion + 1, source: 'confluence' });
     expect(confluenceRequests).toHaveLength(1);
     expect(confluenceRequests[0]).toMatchObject({ method: 'PUT', url: '/rest/api/content/page-1' });
-    expect(confluenceRequests[0]!.body).toMatchObject({ title: 'Remote title', version: { number: 8 } });
+    expect(confluenceRequests[0]!.body).toMatchObject({ title: 'Remote title', version: { number: providerVersion + 1 } });
     const row = await pageRow(pageId);
     expect(row).toMatchObject({
       title: 'Remote title',
-      version: 8,
+      version: localVersion + 1,
       body_storage: expect.stringContaining('Remote body'),
       body_html: expect.stringContaining('Remote body'),
       body_text: 'Remote body',
@@ -500,6 +539,52 @@ describe.skipIf(!dbAvailable || !redisAvailable)('PUT /api/pages/:id — real Po
       local_modified_at: null,
       local_modified_by: null,
     });
+    expect((await query('SELECT remote_version FROM pages WHERE id = $1', [pageId])).rows)
+      .toEqual([{ remote_version: providerVersion + 1 }]);
+    expect((await query('SELECT status FROM page_write_intents WHERE page_ids = ARRAY[$1]::int[]', [pageId])).rows)
+      .toEqual([{ status: 'completed' }]);
+  });
+
+  it('blocks a queued manual-review conflict before provider calls and allows local editing', async () => {
+    const pageId = await seedConfluencePage(currentUserId);
+    await query('UPDATE pages SET conflict_pending = TRUE, remote_version = 6 WHERE id = $1', [pageId]);
+    const put = () => app.inject({
+      method: 'PUT', url: `/api/pages/${pageId}`,
+      payload: { title: 'Local edit', bodyHtml: '<p>Local edit</p>', version: 7 },
+    });
+
+    const refused = await put();
+    expect(refused.statusCode, refused.body).toBe(409);
+    expect(refused.json()).toMatchObject({ reason: 'sync_conflict_pending' });
+    expect((await query(
+      'SELECT id FROM page_write_intents WHERE page_ids = ARRAY[$1]::int[] AND status = $2', [pageId, 'pending'],
+    )).rows).toEqual([]);
+    await query('UPDATE user_settings SET confluence_enabled = FALSE WHERE user_id = $1', [currentUserId]);
+    expect((await put()).statusCode).toBe(200);
+    expect(confluenceRequests).toEqual([]);
+  });
+
+  it.each([false, true])('refuses a stale editor revision (counter-only bump: %s)', async (bump) => {
+    const pageId = await seedConfluencePage(currentUserId);
+    await query('UPDATE pages SET remote_version = 6 WHERE id = $1', [pageId]);
+    const before = await pageRow(pageId);
+    // The same SQL that the sync conflict path runs under its row lock.
+    if (bump) {
+      await withPageWriteTransaction([pageId], async (client) => {
+        await client.query('SELECT 1 FROM pages WHERE id = $1 FOR UPDATE', [pageId]);
+        await recordConfluenceVersionObservation(client, pageId, 8);
+      });
+    }
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/pages/${pageId}`,
+      payload: { title: 'Stale editor', bodyHtml: '<p>Must not land</p>', version: bump ? 7 : 6 },
+    });
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error).toContain('modified since you loaded it');
+    expect(await pageRow(pageId)).toMatchObject({ version: bump ? 8 : 7, title: before.title, body_html: before.body_html });
+    expect(confluenceRequests).toEqual([]);
   });
 
   it('keeps the Confluence ids of tasks synced before ids were carried when the page is saved (#1751)', async () => {
@@ -534,6 +619,65 @@ describe.skipIf(!dbAvailable || !redisAvailable)('PUT /api/pages/:id — real Po
     // The stored body is re-derived from the storage Confluence returned, so it carries them now.
     const row = await pageRow(pageId);
     expect([...row.body_html.matchAll(/data-task-id="([^"]*)"/g)].map((match) => match[1])).toEqual(['794464', '12']);
+  });
+
+  it('saves a page whose tasks nest one level deeper than the 32-level limit as before #1957 (#1957)', async () => {
+    const pageId = await seedConfluencePage(currentUserId);
+    let storage = '';
+    let bodyHtml = '';
+    for (let level = 33; level >= 1; level -= 1) {
+      storage = `<ac:task-list><ac:task><ac:task-id>${level}</ac:task-id><ac:task-status>incomplete</ac:task-status>`
+        + `<ac:task-body>t${level}${storage}</ac:task-body></ac:task></ac:task-list>`;
+      bodyHtml = `<ul data-type="taskList"><li data-checked="false" data-task-id="${level}" data-type="taskItem">`
+        + `<label><input type="checkbox"><span></span></label><div><p>t${level}</p>${bodyHtml}</div></li></ul>`;
+    }
+    await query('UPDATE pages SET body_storage = $2 WHERE id = $1', [pageId, `<p>original</p>${storage}`]);
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/pages/${pageId}`,
+      payload: { title: 'Original', bodyHtml: `<p>original (edited)</p>${bodyHtml}`, version: 7 },
+    });
+
+    expect(response.statusCode, response.body).toBe(200);
+    expect(confluenceRequests).toHaveLength(1);
+    const sent = confluenceRequests[0]!.body.body.storage.value;
+    expect([...sent.matchAll(/<ac:task-id>([^<]*)<\/ac:task-id>/g)].map((match) => match[1]))
+      .toEqual(Array.from({ length: 33 }, (_, index) => String(index + 1)));
+    expect(sent.match(/<ac:task-list>/g)).toHaveLength(33);
+    // The stored body is re-derived from the returned storage the way it was before #1957.
+    const row = await pageRow(pageId);
+    expect(row.version).toBe(8);
+    expect(row.body_html).toContain('<ac:task-list>');
+  });
+
+  // Review r3 B2, decision D13b: the limit counts the task lists the body
+  // holds, a list in a toc placeholder (which write-back drops) included. Past
+  // 32 the save sends exactly what bff6d4ec sent, ids and bytes
+  // (`$EPIC/evidence/1957/capture-r3.mts.txt`).
+  it('saves a corpus page with 32 levels and a task in a toc placeholder exactly as before #1957 (#1957)', async () => {
+    const entry = STORAGE_DERIVATION_BASE_CORPUS.find((candidate) => candidate.name === 'tasks-list-before-own-body')!;
+    let chain = '<div class="confluence-toc"><ul data-type="taskList"><li data-type="taskItem" data-checked="false" data-task-id="133">'
+      + '<p>in toc</p></li></ul></div>';
+    for (let level = 32; level >= 1; level -= 1) {
+      chain = `<ul data-type="taskList"><li data-type="taskItem" data-checked="false" data-task-id="${100 + level}">`
+        + `<p>t${level}</p>${chain}</li></ul>`;
+    }
+    const pageId = await seedConfluencePage(currentUserId);
+    await query('UPDATE pages SET body_storage = $2, body_html = $3 WHERE id = $1', [pageId, entry.previousStorage, entry.storedBodyHtml]);
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/pages/${pageId}`,
+      payload: { title: 'Original', bodyHtml: `${entry.targetHtml}${chain}`, version: 7 },
+    });
+
+    expect(response.statusCode, response.body).toBe(200);
+    expect(confluenceRequests).toHaveLength(1);
+    const sent = confluenceRequests[0]!.body.body.storage.value;
+    expect([...sent.matchAll(/<ac:task-id>([^<]*)<\/ac:task-id>/g)].map((match) => match[1]).slice(0, 2)).toEqual(['1', '134']);
+    expect(createHash('sha256').update(sent).digest('hex'))
+      .toBe('bc932bcd18b3795e5e3e5012bdda7da1ca45a70fd6d3f7b19ceb1347506a5f5f');
   });
 
   describe('the order pairing of a page synced before ids were carried (#1751)', () => {
@@ -575,6 +719,328 @@ describe.skipIf(!dbAvailable || !redisAvailable)('PUT /api/pages/:id — real Po
         + '<li data-type="taskItem" data-checked="false" data-task-id="12">Write docs</li></ul>';
       expect(await sentTaskIds(carriedBody, editorTasks('Alpha', 'Beta'))).toEqual(['794465', '794466']);
     });
+  });
+
+  it('does not upload the cached draw.io preview of a diagram on a Confluence page (#1935)', async () => {
+    const pageId = await seedConfluencePage(currentUserId);
+    await mkdir(join(attachmentsDir, 'page-1'), { recursive: true });
+    await writeFile(join(attachmentsDir, 'page-1', 'Arch.png'), Buffer.from('cached drawio preview'));
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/pages/${pageId}`,
+      payload: {
+        title: 'With diagram',
+        bodyHtml: '<p>text</p><div class="confluence-drawio" data-diagram-name="Arch">'
+          + '<img src="/api/attachments/page-1/Arch.png" alt="Arch"></div>',
+        version: 7,
+      },
+    });
+
+    expect(response.statusCode, response.body).toBe(200);
+    expect(attachmentUploadUrls).toEqual([]);
+    expect(confluenceRequests).toHaveLength(1);
+  });
+
+  describe('ri:url links of the saved body (#1955)', () => {
+    const STORED_LINK = '<ac:link><ri:url ri:value="/docs/guide" />'
+      + '<ac:plain-text-link-body><![CDATA[the guide]]></ac:plain-text-link-body></ac:link>';
+    const STORAGE = `<p>See ${STORED_LINK} first.</p><p>${'Unrelated prose that keeps the two paragraphs apart. '.repeat(3)}</p>`;
+    const carrier = (value: string, text: string): string =>
+      `<a href="#confluence-url:${encodeConfluenceLinkValue(value)}?body=plain">${text}</a>`;
+
+    async function seedLinkedPage(): Promise<number> {
+      const pageId = await seedConfluencePage(currentUserId);
+      await query('UPDATE pages SET body_storage = $2, body_html = $3 WHERE id = $1', [pageId, STORAGE, confluenceToHtml(STORAGE, 'page-1')]);
+      return pageId;
+    }
+
+    async function intentRows(pageId: number): Promise<number> {
+      const rows = await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::int[]', [pageId]);
+      return rows.rowCount ?? 0;
+    }
+
+    it('sends the stored link, and writes a copy, an invented one and raw link markup as their text', async () => {
+      const pageId = await seedLinkedPage();
+      const filler = `<p>${'Unrelated prose that keeps the two paragraphs apart. '.repeat(3)}</p>`;
+      const response = await app.inject({
+        method: 'PUT',
+        url: `/api/pages/${pageId}`,
+        payload: {
+          title: 'Original',
+          version: 7,
+          bodyHtml: `<p>See ${carrier('/docs/guide', 'the guide')} first.</p>${filler}`
+            + `<p>Copy: ${carrier('/docs/guide', 'the guide')}.</p>`
+            + `<p>New: ${carrier('javascript:alert(1)', 'click me')}.</p>`
+            + '<p>Raw: <ac:link><ri:url ri:value="data:text/html,x"></ri:url>'
+            + '<ac:plain-text-link-body>raw text</ac:plain-text-link-body></ac:link>.</p>'
+            + '<p>Web: <a href="https://example.com/" class="#confluence-url:https%3A%2F%2Fexample.com%2F">example</a>.</p>',
+        },
+      });
+
+      expect(response.statusCode, response.body).toBe(200);
+      expect(confluenceRequests).toHaveLength(1);
+      const sent = confluenceRequests[0]!.body.body.storage.value;
+      // The dispatched string, read by the independent oracle: the one stored unsafe link, in its place, and the web link.
+      expect(oracleUrlLinks(sent)).toEqual([
+        { value: '/docs/guide', link: {}, resource: {}, body: 'plain:the guide', text: 'the guide' },
+        { value: 'https://example.com/', link: {}, resource: {}, body: 'plain:example', text: 'example' },
+      ]);
+      expect(sent).toContain('<p>See <ac:link><ri:url ri:value="/docs/guide"></ri:url>');
+      expect(sent).toContain('<p>Copy: the guide.</p><p>New: click me.</p><p>Raw: raw text.</p>');
+      // The page mirrors what Confluence returned: the declined links are text there too.
+      const row = await pageRow(pageId);
+      expect(row.body_storage).toBe(sent);
+      expect(row.body_html).toContain('<p>Copy: the guide.</p><p>New: click me.</p>');
+      expect(row.body_html).not.toContain('javascript');
+    });
+
+    it('refuses a body that would carry a link past the check, before the intent, the upload and the PUT (W3)', async () => {
+      const pageId = await seedLinkedPage();
+      // A pasted image whose name holds a literal percent, as older editors wrote it: planned, never uploaded.
+      await mkdir(join(attachmentsDir, 'page-1'), { recursive: true });
+      await writeFile(join(attachmentsDir, 'page-1', '100%.png'), Buffer.from('pasted image bytes'));
+      acknowledgedAttachment = '100%.png';
+      const before = await pageRow(pageId);
+
+      for (const [body, reason] of [
+        ['<style><ac:link><ri:url ri:value="javascript:alert(1)"></ri:url></ac:link></style>', 'unapproved-link'],
+        ['<p title="a<b">x</p><style><ac:link><ri:url ri:value="/x"></ri:url></ac:link></style>', 'not-well-formed'],
+      ] as const) {
+        const response = await app.inject({
+          method: 'PUT',
+          url: `/api/pages/${pageId}`,
+          payload: { title: 'Changed', version: 7, bodyHtml: `<p>text <img src="/api/attachments/page-1/100%.png"></p>${body}` },
+        });
+        expect(response.statusCode, response.body).toBe(422);
+        // (The suite's own error handler answers; app.test.ts pins the production body.)
+        expect(response.json()).toEqual({ error: 'ConfluenceStorageRefusedError', reason });
+      }
+
+      expect(providerCalls).toEqual([]);
+      expect(attachmentUploadUrls).toEqual([]);
+      expect(await intentRows(pageId)).toBe(0);
+      expect(await pageRow(pageId)).toEqual(before);
+    });
+
+    // Owner decision D19 (review r5, R24): an unchanged Save that would publish a #1955 link with another target
+    // than the stored one is refused before any effect, on this Save and the next; the escaped spelling is written.
+    // #2147: only body_html a pre-#2147 reading wrote still carries the cut section; after a re-sync it saves.
+    it('refuses a Save that would change a stored blog link\'s section, before the intent and the PUT, twice (D19)', async () => {
+      const pageId = await seedConfluencePage(currentUserId);
+      const blog = (anchor: string): string =>
+        `<p>see <ac:link ac:anchor="${anchor}"><ri:blog-post ri:content-title="Authors" ri:space-key="OPS" /></ac:link> now</p>`;
+      const changed = blog('See /> here');
+      // What confluenceToHtml wrote for `changed` at 9bb4b1d9, before #2147.
+      const preFix = '<p>see <a href="#confluence-blog-post:Authors?ac:anchor=See%20%3E%3C%2Fac%3Alink%3E%20here&amp;ri:space-key=OPS" data-confluence-link="blog-post">Authors</a> now</p>';
+      await query('UPDATE pages SET body_storage = $2, body_html = $3 WHERE id = $1', [pageId, changed, preFix]);
+      const before = await pageRow(pageId);
+      for (let save = 0; save < 2; save += 1) {
+        const response = await app.inject({
+          method: 'PUT', url: `/api/pages/${pageId}`, payload: { title: 'Original', version: 7, bodyHtml: before.body_html },
+        });
+        expect(response.statusCode, response.body).toBe(422);
+        expect(response.json()).toEqual({ error: 'ConfluenceStorageRefusedError', reason: 'changed-link-target' });
+      }
+      expect(providerCalls).toEqual([]);
+      expect(await intentRows(pageId)).toBe(0);
+      expect(await pageRow(pageId)).toEqual(before);
+
+      // After a re-sync the forward pass reads the whole section and the Save writes it escaped.
+      await query('UPDATE pages SET body_html = $2 WHERE id = $1', [pageId, confluenceToHtml(changed, 'page-1')]);
+      const response = await app.inject({
+        method: 'PUT', url: `/api/pages/${pageId}`, payload: { title: 'Original', version: 7, bodyHtml: confluenceToHtml(changed, 'page-1') },
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(confluenceRequests.at(-1)!.body.body.storage.value).toContain('ac:anchor="See /&gt; here"');
+    });
+
+    // #2147 r3 (review M8): body_html a pre-#2147 reading wrote over a raw `/>` carries a cut target. An unrelated
+    // edit of it is refused before any effect; once sync has re-derived body_html the same edit writes the stored
+    // target. The pre-fix literals are what confluenceToHtml wrote at 9bb4b1d9.
+    const anchorLink = (value: string): string =>
+      `<p><ac:link ac:anchor="${value}"><ac:plain-text-link-body><![CDATA[jump]]></ac:plain-text-link-body></ac:link></p>`;
+    const anchorHtml = (encoded: string): string => `<p><a href="#confluence-anchor:${encoded}" data-confluence-link="anchor">jump</a></p>`;
+    const editedPut = async (pageId: number, bodyHtml: string) => app.inject({
+      method: 'PUT', url: `/api/pages/${pageId}`, payload: { title: 'Original', version: 7, bodyHtml: `${bodyHtml}<p>unrelated edit</p>` },
+    });
+
+    it.each([
+      [
+        'page',
+        '<p>See <ac:link><ri:page ri:content-title="CI /> CD" ri:space-key="OPS" /><ac:plain-text-link-body><![CDATA[runbook]]></ac:plain-text-link-body></ac:link> now.</p>',
+        '<p>See <a href="#confluence-page:CI%20%3E%3C%2Fri%3Apage%3E%20CD?ri:space-key=OPS" data-confluence-link="page">runbook</a> now.</p>',
+        '<p>See <ac:link><ri:page ri:content-title="CI /&gt; CD" ri:space-key="OPS"></ri:page><ac:plain-text-link-body><![CDATA[runbook]]></ac:plain-text-link-body></ac:link> now.</p>',
+      ],
+      [
+        'attachment',
+        "<p>Get <ac:link><ri:attachment ri:filename='a \"b\" /> c.pdf' /></ac:link> now.</p>",
+        '<p>Get <a href="#confluence-attachment:a%20%22b%22%20%3E%3C%2Fri%3Aattachment%3E%20c.pdf" data-confluence-link="attachment">a "b" &gt;&lt;/ri:attachment&gt; c.pdf</a> now.</p>',
+        '<p>Get <ac:link><ri:attachment ri:filename="a &quot;b&quot; /&gt; c.pdf"></ri:attachment></ac:link> now.</p>',
+      ],
+      [
+        'anchor',
+        '<p>Jump <ac:link ac:anchor="See /> here"><ac:plain-text-link-body><![CDATA[there]]></ac:plain-text-link-body></ac:link> now.</p>',
+        '<p>Jump <a href="#confluence-anchor:See%20%3E%3C%2Fac%3Alink%3E%20here" data-confluence-link="anchor">there</a> now.</p>',
+        '<p>Jump <ac:link ac:anchor="See /&gt; here"><ac:plain-text-link-body><![CDATA[there]]></ac:plain-text-link-body></ac:link> now.</p>',
+      ],
+    ])('refuses an edit of pre-fix body_html of a %s link with a raw `/>`, and writes its target after a re-sync (#2147)', async (_kind, storage, preFix, canonical) => {
+      const pageId = await seedConfluencePage(currentUserId);
+      await query('UPDATE pages SET body_storage = $2, body_html = $3 WHERE id = $1', [pageId, storage, preFix]);
+      const before = await pageRow(pageId);
+
+      const refused = await editedPut(pageId, preFix);
+      expect(refused.statusCode, refused.body).toBe(422);
+      expect(refused.json()).toEqual({ error: 'ConfluenceStorageRefusedError', reason: 'changed-link-target' });
+      expect(providerCalls).toEqual([]);
+      expect(confluenceRequests).toEqual([]);
+      expect(await intentRows(pageId)).toBe(0);
+      expect(await pageRow(pageId)).toEqual(before);
+
+      const resynced = confluenceToHtml(storage, String(pageId));
+      await query('UPDATE pages SET body_html = $2 WHERE id = $1', [pageId, resynced]);
+      const saved = await editedPut(pageId, resynced);
+      expect(saved.statusCode, saved.body).toBe(200);
+      expect(confluenceRequests.at(-1)!.body.body.storage.value).toBe(`${canonical}<p>unrelated edit</p>`);
+    });
+
+    it.each([
+      [
+        'a cut anchor beside a genuine one holding its cut value',
+        `${anchorLink('See /> here')}${anchorLink('See &gt;&lt;/ac:link&gt; here')}`,
+        anchorHtml('See%20%3E%3C%2Fac%3Alink%3E%20here').repeat(2),
+      ],
+      [
+        'the chain, its second paragraph deleted',
+        `${anchorLink('x /> y /> z')}${anchorLink('x &gt;&lt;&#47;ac:link&gt; y /> z')}`,
+        anchorHtml('x%20%3E%3C%2Fac%3Alink%3E%20y%20%2F%3E%20z'),
+      ],
+      [
+        'a cut anchor, an empty toc and a genuine anchor',
+        `${anchorLink('See /> here')}<ac:structured-macro ac:name="toc" />${anchorLink('See &gt;&lt;/ac:link&gt; here')}`,
+        `${anchorHtml('See%20%3E%3C%2Fac%3Alink%3E%20here')}<div class="confluence-toc">[Table of Contents]</div>`,
+      ],
+    ])('refuses an edit of %s before and after a re-sync (#2147)', async (_name, storage, preFix) => {
+      const pageId = await seedConfluencePage(currentUserId);
+      await query('UPDATE pages SET body_storage = $2, body_html = $3 WHERE id = $1', [pageId, storage, preFix]);
+      const before = await pageRow(pageId);
+      for (const bodyHtml of [preFix, confluenceToHtml(storage, String(pageId))]) {
+        const response = await editedPut(pageId, bodyHtml);
+        expect(response.statusCode, response.body).toBe(422);
+        expect(response.json()).toEqual({ error: 'ConfluenceStorageRefusedError', reason: 'changed-link-target' });
+      }
+      expect(providerCalls).toEqual([]);
+      expect(confluenceRequests).toEqual([]);
+      expect(await intentRows(pageId)).toBe(0);
+      expect(await pageRow(pageId)).toEqual(before);
+    });
+
+    // Review r1, R4: membership of the space is not access to a page that does not inherit its permissions.
+    it.each([
+      ['a body the write-back refuses', '<p>x</p><style><ac:link><ri:url ri:value="javascript:alert(1)"></ri:url></ac:link></style>'],
+      ['a pasted image that is gone', '<p><img src="/api/attachments/page-1/missing.png"></p>'],
+    ])('answers a space member the page ACE denies as not authorized for %s: nothing is planned or derived for them (R4)', async (_name, bodyHtml) => {
+      const pageId = await seedLinkedPage();
+      await query('UPDATE pages SET inherit_perms = FALSE WHERE id = $1', [pageId]);
+      const before = await pageRow(pageId);
+
+      const response = await app.inject({ method: 'PUT', url: `/api/pages/${pageId}`, payload: { title: 'Changed', version: 7, bodyHtml } });
+
+      // The denial, not a reason that describes the body or the files it names.
+      expect(response.statusCode, response.body).toBe(403);
+      expect(response.json()).toMatchObject({ reason: 'not_authorized' });
+      expect(response.body).not.toMatch(/ConfluenceStorageRefusedError|unapproved-link|pasted_image/);
+      expect(providerCalls).toEqual([]);
+      expect(attachmentUploadUrls).toEqual([]);
+      expect(await intentRows(pageId)).toBe(0);
+      expect(await pageRow(pageId)).toEqual(before);
+
+      // With an entry for them the same request is answered for what it holds.
+      await query(
+        `INSERT INTO access_control_entries (resource_type, resource_id, principal_type, principal_id, permission)
+         VALUES ('page', $1, 'user', $2, 'edit')`,
+        [pageId, currentUserId],
+      );
+      const allowed = await app.inject({ method: 'PUT', url: `/api/pages/${pageId}`, payload: { title: 'Changed', version: 7, bodyHtml } });
+      expect([409, 422]).toContain(allowed.statusCode);
+    });
+
+    it('uploads the planned image once and then sends exactly the storage it derived from the plan (W3)', async () => {
+      const pageId = await seedLinkedPage();
+      await mkdir(join(attachmentsDir, 'page-1'), { recursive: true });
+      await writeFile(join(attachmentsDir, 'page-1', '100%.png'), Buffer.from('pasted image bytes'));
+      acknowledgedAttachment = '100%.png';
+
+      const response = await app.inject({
+        method: 'PUT',
+        url: `/api/pages/${pageId}`,
+        payload: {
+          title: 'Original',
+          version: 7,
+          bodyHtml: `<p>See ${carrier('/docs/guide', 'the guide')} first.</p><p><img src="/api/attachments/page-1/100%.png"></p>`,
+        },
+      });
+
+      expect(response.statusCode, response.body).toBe(200);
+      // One upload, before the one page PUT.
+      expect(providerCalls).toEqual(['POST attachment', 'PUT page']);
+      const sent = confluenceRequests[0]!.body.body.storage.value;
+      expect(sent).toBe(
+        '<p>See <ac:link><ri:url ri:value="/docs/guide"></ri:url><ac:plain-text-link-body><![CDATA[the guide]]></ac:plain-text-link-body></ac:link> first.</p>'
+        + '<p><ac:image><ri:attachment ri:filename="100%.png"></ri:attachment></ac:image></p>',
+      );
+    });
+
+    it('refuses a pasted image that is gone before reserving anything (W3)', async () => {
+      const pageId = await seedLinkedPage();
+      const response = await app.inject({
+        method: 'PUT',
+        url: `/api/pages/${pageId}`,
+        payload: { title: 'Original', version: 7, bodyHtml: '<p><img src="/api/attachments/page-1/missing.png"></p>' },
+      });
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json()).toMatchObject({ reason: 'pasted_image_unavailable' });
+      expect(providerCalls).toEqual([]);
+      expect(await intentRows(pageId)).toBe(0);
+    });
+
+    it('does not judge a save that stays local: Confluence disabled, the body is stored as written', async () => {
+      const pageId = await seedConfluencePage(currentUserId, { enabled: false });
+      const bodyHtml = '<style><ac:link><ri:url ri:value="/x"></ri:url></ac:link></style><p>local</p>';
+      const response = await app.inject({
+        method: 'PUT',
+        url: `/api/pages/${pageId}`,
+        payload: { title: 'Original', version: 7, bodyHtml },
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(providerCalls).toEqual([]);
+      expect((await pageRow(pageId)).body_html).toBe(bodyHtml);
+    });
+  });
+
+  // #1954 (M9): the HTML an editor holds after a linked image is copied out of read mode and pasted
+  // (pinned by Editor.test.tsx) is sent to Confluence with each image's resource and link intact.
+  it('sends a pasted linked image with its owner page, its external source and its link (#1954)', async () => {
+    const pageId = await seedConfluencePage(currentUserId);
+    const bodyHtml = (await readFile(
+      new URL('../../core/services/__fixtures__/linked-image-copy.html', import.meta.url),
+      'utf8',
+    )).trim();
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/pages/${pageId}`,
+      payload: { title: 'Original', version: 7, bodyHtml },
+    });
+
+    expect(response.statusCode, response.body).toBe(200);
+    expect(confluenceRequests).toHaveLength(1);
+    expect(confluenceRequests[0]!.body.body.storage.value).toBe(
+      '<p>Owner</p><p></p><ac:link><ri:page ri:content-title="Runbook"></ri:page><ac:link-body><ac:image>'
+      + '<ri:attachment ri:filename="o.png"><ri:page ri:content-title="Shared Assets" ri:space-key="ENG"></ri:page>'
+      + '</ri:attachment></ac:image></ac:link-body></ac:link><p>Web</p><p></p><ac:link><ri:url ri:value="https://example.com/doc"></ri:url>'
+      + '<ac:link-body><ac:image><ri:url ri:value="https://cdn.example.com/x.png"></ri:url></ac:image></ac:link-body></ac:link><p></p>',
+    );
   });
 
   it('recovers a compact acknowledged PUT after readback fails without replaying the mutation', async () => {
@@ -768,5 +1234,152 @@ describe.skipIf(!dbAvailable || !redisAvailable)('PUT /api/pages/:id — real Po
       version: before.version,
       content_revision: before.content_revision,
     });
+  });
+
+  describe('carriers of a page synced before v0.10.0 (#1953)', () => {
+    const LOG = 'Confluence carriers reconciled (#1953)';
+    const sent = (): string => confluenceRequests.at(-1)!.body.body.storage.value;
+    const codeParameters = (storage: string): Record<string, string> => Object.fromEntries(
+      [...(oracleElements(storage, 'ac', 'structured-macro').find((macro) => macro.getAttribute('ac:name') === 'code')?.children ?? [])]
+        .filter((child) => child.localName === 'parameter')
+        .map((child) => [child.getAttribute('ac:name') ?? '', child.textContent ?? '']),
+    );
+    const emoticons = (storage: string): string[] => oracleElements(storage, 'ac', 'emoticon').map((el) => el.getAttribute('ac:name') ?? '');
+    const carrierLines = (spy: ReturnType<typeof vi.spyOn>): unknown[] =>
+      spy.mock.calls.filter((call: unknown[]) => call[1] === LOG).map((call: unknown[]) => call[0]);
+
+    async function seedLegacy(fixture: { storage: string; legacyHtml: string } = LEGACY.ac1): Promise<number> {
+      const pageId = await seedConfluencePage(currentUserId);
+      await query('UPDATE pages SET body_storage = $2, body_html = $3 WHERE id = $1', [pageId, fixture.storage, fixture.legacyHtml]);
+      return pageId;
+    }
+
+    async function save(pageId: number, bodyHtml: string, version = 7) {
+      return app.inject({ method: 'PUT', url: `/api/pages/${pageId}`, payload: { title: 'Original', bodyHtml, version } });
+    }
+
+    it('keeps macro parameters, emoticons and link targets of a legacy page on its first save, and logs counts by kind, names only', async () => {
+      const pageId = await seedLegacy();
+      const info = vi.spyOn(logger, 'info');
+      try {
+        const response = await save(pageId, LEGACY.ac1.legacyHtml);
+        expect(response.statusCode, response.body).toBe(200);
+        expect(codeParameters(sent())).toEqual({ language: 'java', title: 'Main', linenumbers: 'true' });
+        expect(emoticons(sent())).toEqual(['tick', 'cross']);
+        expect(sent()).toContain('<ri:page ri:content-title="My Page" ri:space-key="ENG"></ri:page>');
+        expect(sent()).toContain('<ri:attachment ri:filename="a.pdf"><ri:page ri:content-title="Other"></ri:page></ri:attachment>');
+        expect(sent()).toContain('<ac:link ac:anchor="top">');
+        expect(carrierLines(info)).toEqual([{
+          pageId,
+          writer: 'put',
+          outcome: 'recovered',
+          recovered: { emoticon: 2, 'macro.code': 1, 'macro.toc': 1, 'macro.status': 1, link: 3 },
+          skipped: {},
+        }]);
+        expect(JSON.stringify(carrierLines(info))).not.toMatch(/Main|ENG|a\.pdf|tick|My Page|data-cq-/);
+      } finally {
+        info.mockRestore();
+      }
+      expect(sent()).not.toContain('data-cq-');
+      // The page mirrors what Confluence returned; the next save writes the same storage and recovers nothing.
+      const first = sent();
+      const row = await pageRow(pageId);
+      expect(row.body_storage).toBe(first);
+      remoteVersion = 9;
+      const second = await save(pageId, row.body_html, row.version);
+      expect(second.statusCode, second.body).toBe(200);
+      expect(sent()).toBe(first);
+    });
+
+    it('does not resurrect an emoticon in a block the user edited', async () => {
+      const pageId = await seedLegacy();
+      const response = await save(pageId, LEGACY.ac1.legacyHtml.replace('Done  now', 'Done  later'));
+      expect(response.statusCode, response.body).toBe(200);
+      expect(sent()).toContain('<p>Done  later</p>');
+      expect(emoticons(sent())).toEqual(['cross']);
+    });
+
+    it('recovers nothing and logs the excluded reason on a locally modified row, a collaborative document row and a draw.io wrapper', async () => {
+      const drawio = '<div class="confluence-drawio" data-diagram-name="d"></div>';
+      const cases: Array<[string, (pageId: number) => Promise<void>, string]> = [
+        ['local_modified', (pageId) => query('UPDATE pages SET local_modified_at = NOW() WHERE id = $1', [pageId]).then(() => undefined), ''],
+        ['collab_document', (pageId) => query(
+          `INSERT INTO page_collaborative_docs (page_id, doc_state, state_vector, version, updated_at)
+           VALUES ($1, '\\x00'::bytea, '\\x00'::bytea, 1, NOW())`,
+          [pageId],
+        ).then(() => undefined), ''],
+        ['drawio', (pageId) => query('UPDATE pages SET body_html = body_html || $2 WHERE id = $1', [pageId, drawio]).then(() => undefined), drawio],
+      ];
+      for (const [reason, prepare, suffix] of cases) {
+        await truncateAllTables();
+        currentUserId = await insertUser(`page-update-carriers-${randomUUID()}`);
+        confluenceRequests = [];
+        const pageId = await seedLegacy();
+        await prepare(pageId);
+        const info = vi.spyOn(logger, 'info');
+        try {
+          const response = await save(pageId, LEGACY.ac1.legacyHtml + suffix);
+          expect(response.statusCode, `${reason}: ${response.body}`).toBe(200);
+          expect(codeParameters(sent())).toEqual({ language: 'java' });
+          expect(emoticons(sent())).toEqual([]);
+          expect(carrierLines(info)).toEqual([{
+            pageId, writer: 'put', excluded: reason, kinds: ['macro.code', 'macro.status', 'macro.toc', 'link', 'emoticon'],
+          }]);
+        } finally {
+          info.mockRestore();
+        }
+      }
+    });
+
+    it('Z6: an eligible save whose every legacy record is skipped logs evaluated with the skip reason and sends today\'s storage', async () => {
+      const pageId = await seedLegacy(LEGACY.twoLookalikeLinks);
+      const info = vi.spyOn(logger, 'info');
+      try {
+        const response = await save(pageId, LEGACY.twoLookalikeLinks.legacyHtml);
+        expect(response.statusCode, response.body).toBe(200);
+        expect(carrierLines(info)).toEqual([{
+          pageId, writer: 'put', outcome: 'evaluated', recovered: {}, skipped: { link: { ambiguous: 2 } },
+        }]);
+      } finally {
+        info.mockRestore();
+      }
+      expect(oracleElements(sent(), 'ri', 'page').map((page) => page.getAttribute('ri:space-key'))).toEqual([null, null]);
+    });
+
+    for (const [interleaving, change] of [
+      ['a collaborative document seeded', `INSERT INTO page_collaborative_docs (page_id, doc_state, state_vector, version, updated_at)
+         VALUES ($1, '\\x00'::bytea, '\\x00'::bytea, 1, NOW())`],
+      ['local_modified_at set', 'UPDATE pages SET local_modified_at = NOW() WHERE id = $1'],
+    ] as const) {
+      it(`Y7: prepare → ${interleaving} → reserve answers 409, publishes no recovery and logs stale`, async () => {
+        const pageId = await seedLegacy();
+        const info = vi.spyOn(logger, 'info');
+        const blocker = await getPool().connect();
+        try {
+          await blocker.query('BEGIN');
+          await lockPageLifecycle(blocker, [pageId]);
+          const pending = save(pageId, LEGACY.ac1.legacyHtml);
+          await waitForBlockedLifecycleLock();
+          await blocker.query(change, [pageId]);
+          await blocker.query('COMMIT');
+          const response = await pending;
+          expect(response.statusCode, response.body).toBe(409);
+          expect(response.json()).toMatchObject({ reason: 'stale_content_revision' });
+          expect(confluenceRequests).toEqual([]);
+          expect(providerCalls).toEqual([]);
+          expect((await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::integer[]', [pageId])).rowCount).toBe(0);
+          expect(await pageRow(pageId)).toMatchObject({ body_html: LEGACY.ac1.legacyHtml, version: 7 });
+          expect(carrierLines(info)).toEqual([{ pageId, writer: 'put', outcome: 'stale' }]);
+        } finally {
+          info.mockRestore();
+          await blocker.query('ROLLBACK').catch(() => undefined);
+          blocker.release();
+        }
+        // The retry reads a row that is no longer lockstep and writes without recovery.
+        const retry = await save(pageId, LEGACY.ac1.legacyHtml);
+        expect(retry.statusCode, retry.body).toBe(200);
+        expect(emoticons(sent())).toEqual([]);
+      });
+    }
   });
 });

@@ -444,14 +444,18 @@ function decodeXmlEntities(input: string): string {
   );
 }
 
-/** One piece of an XML document as {@link xmlTokens} reads it. */
+/**
+ * One piece of an XML document as {@link xmlTokens} reads it. `at` is the
+ * offset of the token's first character in the input.
+ */
 type XmlToken =
   /** Character data, still entity-encoded. */
-  | { type: 'text'; raw: string }
+  | { type: 'text'; at: number; raw: string }
   /** The content of a CDATA section: literal text. */
-  | { type: 'cdata'; text: string }
-  | { type: 'start'; name: string; attrs: string; selfClosing: boolean }
-  | { type: 'end' };
+  | { type: 'cdata'; at: number; text: string }
+  /** `end` is the offset after the tag's own `>`. */
+  | { type: 'start'; at: number; end: number; name: string; attrs: string; selfClosing: boolean }
+  | { type: 'end'; at: number; name: string };
 
 /**
  * The index of the `>` that closes the tag opened at `lt`, of a `<` showing it
@@ -481,23 +485,64 @@ function tagEnd(xml: string, lt: number): number {
 }
 
 /**
+ * The index of the `>` that ends the declaration opened at `lt` (`<!` that is
+ * no comment or CDATA section), or -1 when the input ends inside it. Nothing
+ * between the two is ever read: a quoted literal (an entity's replacement
+ * text, an attribute default) is passed over whole, and so is a bracketed part
+ * (a DOCTYPE's internal subset) up to its `]`, with the comments and
+ * processing instructions inside it. A `<` does not end a declaration. A
+ * search that fails returns -1, which ends the walk, so the pass stays linear.
+ */
+function declarationEnd(xml: string, lt: number): number {
+  let bracketed = false;
+  for (let i = lt + 2; i < xml.length; i += 1) {
+    const char = xml.charAt(i);
+    if (char === '"' || char === "'") {
+      const close = xml.indexOf(char, i + 1);
+      if (close === -1) return -1;
+      i = close;
+    } else if (!bracketed) {
+      if (char === '>') return i;
+      if (char === '[') bracketed = true;
+    } else if (char === ']') {
+      bracketed = false;
+    } else if (char === '<' && (xml.startsWith('<!--', i) || xml.startsWith('<?', i))) {
+      const comment = xml.charAt(i + 1) === '!';
+      const close = xml.indexOf(comment ? '-->' : '?>', i + (comment ? 4 : 2));
+      if (close === -1) return -1;
+      i = close + (comment ? 2 : 1);
+    }
+  }
+  return -1;
+}
+
+/**
+ * A tag name ends at `/` or at what `\s` matches, except U+1680 and U+FEFF:
+ * XML allows those two inside a name. One negated character class, no
+ * alternation.
+ */
+const XML_TAG_NAME = /^[^\t\n\v\f\r \u00a0\u2000-\u200a\u2028\u2029\u202f\u205f\u3000/]*/;
+
+/**
  * Splits XML into character data and tags in one forward pass, with no regex
  * spanning a tag, so time stays linear and nothing can overflow whatever the
  * input's shape. Comments and processing instructions are skipped. A
- * declaration (`<!DOCTYPE …>`, `<!ENTITY …>`) is passed over as markup that
- * ends where {@link tagEnd} ends any tag, so markup quoted inside it can still
- * be read as markup; nothing it declares is ever expanded, since only
- * {@link decodeXmlEntities}' fixed set is decoded, and no DTD is ever loaded.
- * Input that ends inside a tag, comment, processing instruction or CDATA
- * section ends the walk (unless {@link tagEnd} can still close the tag at a
- * quoted `>`), so a truncated document yields what precedes the cut.
+ * declaration (`<!DOCTYPE …>`, `<!ENTITY …>`) is passed over to its own `>`
+ * ({@link declarationEnd}) and reads as nothing: what it quotes is never read
+ * as markup or text, nothing it declares is ever expanded (only
+ * {@link decodeXmlEntities}' fixed set is decoded) and no DTD is ever loaded.
+ * Input that ends inside a tag, declaration, comment, processing instruction
+ * or CDATA section ends the walk (unless {@link tagEnd} can still close a tag
+ * at a quoted `>`), so a truncated document yields what precedes the cut. An
+ * end token carries its name, read like a start tag's; U+1680 and U+FEFF are
+ * name characters.
  */
 function* xmlTokens(xml: string): Generator<XmlToken> {
   let pos = 0;
   while (pos < xml.length) {
     const lt = xml.indexOf('<', pos);
     const textEnd = lt === -1 ? xml.length : lt;
-    if (textEnd > pos) yield { type: 'text', raw: xml.slice(pos, textEnd) };
+    if (textEnd > pos) yield { type: 'text', at: pos, raw: xml.slice(pos, textEnd) };
     if (lt === -1) return;
 
     if (xml.startsWith('<!--', lt)) {
@@ -515,37 +560,115 @@ function* xmlTokens(xml: string): Generator<XmlToken> {
     if (xml.startsWith('<![CDATA[', lt)) {
       const end = xml.indexOf(']]>', lt + 9);
       if (end === -1) return;
-      yield { type: 'cdata', text: xml.slice(lt + 9, end) };
+      yield { type: 'cdata', at: lt, text: xml.slice(lt + 9, end) };
       pos = end + 3;
+      continue;
+    }
+    if (xml.startsWith('<!', lt)) {
+      // `<!DOCTYPE …>` and every other declaration: never interpreted, and
+      // nothing up to its closing `>` is read as markup or as text.
+      const end = declarationEnd(xml, lt);
+      if (end === -1) return;
+      pos = end + 1;
       continue;
     }
 
     const end = tagEnd(xml, lt);
     if (end === -1) return;
     if (xml.charAt(end) === '<') {
-      // A `<` that opens no tag is text, unless it began a declaration.
-      if (xml.charAt(lt + 1) !== '!') yield { type: 'text', raw: xml.slice(lt, end) };
+      // A `<` that opens no tag is text.
+      yield { type: 'text', at: lt, raw: xml.slice(lt, end) };
       pos = end;
       continue;
     }
     pos = end + 1;
     const tag = xml.slice(lt + 1, end);
     const closing = tag.startsWith('/');
-    const name = /^[^\s/]*/.exec(closing ? tag.slice(1) : tag)?.[0] ?? '';
-    // `<!DOCTYPE …>` and the declarations inside it are never interpreted.
-    if (name === '' || name.startsWith('!')) continue;
+    const name = XML_TAG_NAME.exec(closing ? tag.slice(1) : tag)?.[0] ?? '';
+    if (name === '') continue;
     yield closing
-      ? { type: 'end' }
-      : { type: 'start', name, attrs: tag.slice(name.length), selfClosing: tag.endsWith('/') };
+      ? { type: 'end', at: lt, name }
+      : { type: 'start', at: lt, end: pos, name, attrs: tag.slice(name.length), selfClosing: tag.endsWith('/') };
   }
 }
 
-/** The content of `office:body`, or the whole document when it has none. */
-function odfBody(xml: string): string {
-  const open = xml.indexOf('<office:body');
-  const start = open === -1 ? 0 : xml.indexOf('>', open) + 1;
-  const end = xml.lastIndexOf('</office:body>');
-  return start > 0 && start <= end ? xml.slice(start, end) : xml;
+/** The OpenDocument namespaces the walk reads, by the namespace name. */
+type OdfNamespace = 'office' | 'text';
+
+/** Namespace URI → the namespace the walk reads. A Map: the key is upload text (see RTF_DESTINATIONS). */
+const ODF_NAMESPACES: ReadonlyMap<string, OdfNamespace> = new Map([
+  ['urn:oasis:names:tc:opendocument:xmlns:office:1.0', 'office'],
+  ['urn:oasis:names:tc:opendocument:xmlns:text:1.0', 'text'],
+]);
+
+/**
+ * Most namespace binding changes (a prefix, or the default namespace, starting
+ * or ceasing to mean `office` or `text`) in force at once. Writers produce none
+ * beyond their root's declarations; the bound keeps the scope bookkeeping, and
+ * so the walk's memory, small however a hostile document declares.
+ */
+const ODF_MAX_NAMESPACE_CHANGES = 1024;
+
+/**
+ * What separates names inside a tag: what `\s` matches, as the tag-name and
+ * attribute patterns always used, except U+1680 and U+FEFF, which XML allows
+ * inside a name.
+ */
+function isXmlSpace(code: number): boolean {
+  if (code <= 0x20) return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  if (code < 0xa0) return false;
+  return (
+    code === 0xa0 || (code >= 0x2000 && code <= 0x200a) || code === 0x2028 ||
+    code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000
+  );
+}
+
+/**
+ * Calls `visit(nameStart, nameEnd, valueStart, valueEnd)` for each
+ * `S name S? = S? quoted-value` in a start tag's attribute text, in order,
+ * until it returns true. One forward pass; nothing is allocated here. Where
+ * the shape does not match, scanning resumes at the character where it failed
+ * and waits for the next whitespace; an opening quote with no closing quote is
+ * skipped as one character (one failed search per quote character at most).
+ */
+function scanXmlAttributes(
+  attrs: string,
+  visit: (nameStart: number, nameEnd: number, valueStart: number, valueEnd: number) => boolean,
+): void {
+  const length = attrs.length;
+  let i = 0;
+  while (i < length) {
+    if (!isXmlSpace(attrs.charCodeAt(i))) {
+      i += 1;
+      continue;
+    }
+    while (i < length && isXmlSpace(attrs.charCodeAt(i))) i += 1;
+    const nameStart = i;
+    while (i < length) {
+      const code = attrs.charCodeAt(i);
+      if (code === 0x3d || isXmlSpace(code)) break;
+      i += 1;
+    }
+    const nameEnd = i;
+    if (nameEnd === nameStart) continue;
+    let at = i;
+    while (at < length && isXmlSpace(attrs.charCodeAt(at))) at += 1;
+    if (attrs.charCodeAt(at) !== 0x3d) continue;
+    at += 1;
+    while (at < length && isXmlSpace(attrs.charCodeAt(at))) at += 1;
+    const quote = attrs.charCodeAt(at);
+    if (quote !== 0x22 && quote !== 0x27) {
+      i = at;
+      continue;
+    }
+    const close = attrs.indexOf(quote === 0x22 ? '"' : "'", at + 1);
+    if (close === -1) {
+      i = at + 1;
+      continue;
+    }
+    if (visit(nameStart, nameEnd, at + 1, close)) return;
+    i = close + 1;
+  }
 }
 
 /**
@@ -588,14 +711,66 @@ interface OdfBlock {
  *   after it starts a new line. The outer's marker goes on its first line only.
  * - Comments, forms, binary data and the rendered footnote mark
  *   (`text:note-citation`) are dropped with their content. Character data
- *   outside every block (declarations, metadata) is not text. Text deleted
- *   under change tracking (`text:tracked-changes`) is not filtered out.
+ *   outside every block (declarations, metadata) is not text. So is the
+ *   `text:tracked-changes` subtree: text deleted under change tracking lives
+ *   only there (inside `text:deletion`), while inserted text stays inline in
+ *   the body between empty `text:change-*` markers and is kept. Recording
+ *   switched off (`text:track-changes="false"`) leaves the regions in place,
+ *   so one rule covers both.
+ *
+ * Names are resolved to namespaces, not matched by prefix: each element read
+ * here is the one its `xmlns` declarations in scope say it is, so a document
+ * that binds `office` and `text` to other prefixes, or uses a default
+ * namespace, reads like the conventional one, and `text:tracked-changes` under
+ * any prefix drops its deleted text.
+ *
+ * - Declarations (`xmlns`, `xmlns:P`) apply to the element that carries them,
+ *   wherever they stand in its tag, and to what it holds, and end with it. The
+ *   URI is compared exactly (character and predefined-entity references
+ *   decoded once). `text:c` and `text:outline-level` must be prefixed
+ *   attributes of the text namespace: an unprefixed one is in no namespace.
+ * - `text:` and `office:` that nothing declares read as the ODF namespaces; a
+ *   declaration in scope always wins, `xmlns:text=""` included. Any other
+ *   prefix is unbound until declared. A namespace given only by a DTD
+ *   attribute default is not seen: no DTD is read, and nothing a declaration
+ *   holds is.
+ * - At most {@link ODF_MAX_NAMESPACE_CHANGES} binding changes may be in force
+ *   at once, those standing at the body start tag included; one more is a 422.
+ * - The text is the first `office:body` element that is not self-closing and
+ *   not inside a dropped subtree, from its start tag to the end tag that pairs
+ *   with it by name; a `</office:body>` written in a comment, CDATA section or
+ *   processing instruction ends nothing, and nothing after the end tag is read
+ *   or charged. A body that never ends, or none, reads the whole document. The
+ *   body starts after its start tag's own `>`: a quoted `>` in an attribute
+ *   value does not end the tag (an earlier version cut at the first `>`).
+ * - The expansion budget charges what it always did: for a closed body its
+ *   bytes plus the spaces expanded in it, otherwise the whole document plus
+ *   every expanded space.
  */
 function odfContentToText(xml: string): string {
-  const body = odfBody(xml);
-  // Bound the combined expansion, not just each text:s: a small XML entry can
-  // encode many large runs. Count the walked body as part of the budget.
-  let expandedBytes = Buffer.byteLength(body, 'utf8');
+  const limit = ZIP_LIMITS.maxEntryBytes;
+  const wholeBytes = Buffer.byteLength(xml, 'utf8');
+  /** Prefix ('' is the default namespace) → the ODF namespace it means; absent means neither. */
+  const bindings = new Map<string, OdfNamespace>([['office', 'office'], ['text', 'text']]);
+  /** What each binding change replaced, to put back at the end tag of the element that made it. */
+  const changes: Array<{ depth: number; prefix: string; previous: OdfNamespace | undefined }> = [];
+  /** Changes in force at the body start tag: never undone, still counted. */
+  let inherited = 0;
+  /** Name, as written, of the body start tag; its own end tag carries the same name. */
+  let bodyName: string | undefined;
+  /** Offset after that start tag. */
+  let bodyStart = 0;
+  /** Start tags of that name opened since, not yet closed by an end tag of that name. */
+  let sameNameOpen = 0;
+  /** The body's own end tag was met. */
+  let closed = false;
+  /** Lines gathered before the body start tag. */
+  let linesBeforeBody = 0;
+  /** Spaces expanded before the body start tag, and from it on. */
+  let expandedBefore = 0;
+  let expandedBody = 0;
+  /** A run before the body start tag did not fit the whole document's budget. */
+  let overBudget = false;
   const lines: string[] = [];
   const blocks: OdfBlock[] = [];
   const listItemDepths: number[] = [];
@@ -603,6 +778,9 @@ function odfContentToText(xml: string): string {
   /** Depth of the element being dropped with its content; 0 when none. */
   let skipDepth = 0;
 
+  const refuseExpansion = (): never => {
+    throw new DocumentExtractionError('unprocessable', 'ODT repeated spaces exceed the document limit');
+  };
   const writeLine = (block: OdfBlock): void => {
     const text = block.text.trim();
     block.text = '';
@@ -620,10 +798,88 @@ function odfContentToText(xml: string): string {
     const block = blocks.at(-1);
     if (block) block.text += text;
   };
+  /** Puts back what the declarations of the element at `elementDepth` replaced. */
+  const restoreBindings = (elementDepth: number): void => {
+    while (changes.length > 0 && changes[changes.length - 1]?.depth === elementDepth) {
+      const change = changes.pop();
+      if (change === undefined) break;
+      if (change.previous === undefined) bindings.delete(change.prefix);
+      else bindings.set(change.prefix, change.previous);
+    }
+  };
+  /** Applies the `xmlns` declarations of a start tag, in order, to the element at `elementDepth`. */
+  const declare = (attrs: string, elementDepth: number): void => {
+    if (!attrs.includes('xmlns')) return;
+    scanXmlAttributes(attrs, (nameStart, nameEnd, valueStart, valueEnd) => {
+      if (!attrs.startsWith('xmlns', nameStart)) return false;
+      let prefix = '';
+      if (nameEnd - nameStart > 5) {
+        if (attrs.charCodeAt(nameStart + 5) !== 0x3a) return false;
+        prefix = attrs.slice(nameStart + 6, nameEnd);
+        if (prefix === '' || prefix.includes(':') || prefix === 'xml' || prefix === 'xmlns') return false;
+      }
+      const value = attrs.slice(valueStart, valueEnd);
+      const bound = ODF_NAMESPACES.get(value.includes('&') ? decodeXmlEntities(value) : value);
+      const previous = bindings.get(prefix);
+      if (bound === previous) return false;
+      if (inherited + changes.length >= ODF_MAX_NAMESPACE_CHANGES) {
+        throw new DocumentExtractionError('unprocessable', 'ODT namespace declarations exceed the document limit');
+      }
+      changes.push({ depth: elementDepth, prefix, previous });
+      if (bound === undefined) bindings.delete(prefix);
+      else bindings.set(prefix, bound);
+      return false;
+    });
+  };
+  /** `office:x` / `text:x` for an element in one of those namespaces, else ''. */
+  const odfName = (qname: string): string => {
+    const colon = qname.indexOf(':');
+    if (colon === -1) {
+      const namespace = bindings.get('');
+      return namespace === undefined ? '' : `${namespace}:${qname}`;
+    }
+    if (colon === 0 || colon === qname.length - 1 || qname.indexOf(':', colon + 1) !== -1) return '';
+    const namespace = bindings.get(qname.slice(0, colon));
+    if (namespace === undefined) return '';
+    return qname.startsWith(namespace) && colon === namespace.length ? qname : `${namespace}:${qname.slice(colon + 1)}`;
+  };
+  /** The digits of the first prefixed `text`-namespace attribute `local` whose value is all digits. */
+  const textAttribute = (attrs: string, local: string): string | undefined => {
+    if (!attrs.includes(`:${local}`)) return undefined;
+    let found: string | undefined;
+    scanXmlAttributes(attrs, (nameStart, nameEnd, valueStart, valueEnd) => {
+      const colon = nameEnd - local.length - 1;
+      if (colon <= nameStart || attrs.charCodeAt(colon) !== 0x3a || !attrs.startsWith(local, colon + 1)) return false;
+      const prefix = attrs.slice(nameStart, colon);
+      if (prefix.includes(':') || bindings.get(prefix) !== 'text') return false;
+      const value = attrs.slice(valueStart, valueEnd);
+      if (!/^\d+$/.test(value)) return false;
+      found = value;
+      return true;
+    });
+    return found;
+  };
 
-  for (const token of xmlTokens(body)) {
+  for (const token of xmlTokens(xml)) {
+    if (bodyName !== undefined) {
+      // The body's own end tag, found by name and pairing, wherever the walk is
+      // (also inside a dropped subtree). No string is searched for.
+      if (token.type === 'end' && token.name === bodyName) {
+        if (sameNameOpen === 0) {
+          // Nothing from here on is read; the budget is the body's bytes plus
+          // what it expanded.
+          if (Buffer.byteLength(xml.slice(bodyStart, token.at), 'utf8') + expandedBody > limit) refuseExpansion();
+          closed = true;
+          break;
+        }
+        sameNameOpen -= 1;
+      } else if (token.type === 'start' && !token.selfClosing && token.name === bodyName) {
+        sameNameOpen += 1;
+      }
+    }
     if (token.type === 'end') {
       if (depth === 0) continue;
+      restoreBindings(depth);
       if (skipDepth === depth) {
         skipDepth = 0;
       } else if (skipDepth === 0) {
@@ -646,11 +902,30 @@ function odfContentToText(xml: string): string {
       continue;
     }
 
-    const { name, attrs, selfClosing } = token;
+    const { attrs, selfClosing } = token;
+    declare(attrs, depth + 1);
+    const name = odfName(token.name);
     switch (name) {
-      // Not document text: comments, form controls, embedded binaries and the
-      // rendered footnote mark (the note body itself is kept).
+      case 'office:body': {
+        if (bodyName !== undefined || selfClosing) break;
+        // The body starts here. Whether it ends is known only at its end tag,
+        // so what was gathered so far is kept aside, and the body is read from
+        // depth 0 with the namespaces in scope here and no block left open.
+        while (blocks.length > 0) closeBlock();
+        listItemDepths.length = 0;
+        linesBeforeBody = lines.length;
+        inherited = changes.length;
+        changes.length = 0;
+        depth = 0;
+        bodyName = token.name;
+        bodyStart = token.end;
+        continue;
+      }
+      // Not document text: comments, form controls, embedded binaries, the
+      // rendered footnote mark (the note body itself is kept) and the
+      // change-tracking regions (deleted text lives only there).
       case 'office:annotation':
+      case 'text:tracked-changes':
       case 'office:forms':
       case 'office:binary-data':
       case 'text:note-citation':
@@ -666,7 +941,7 @@ function odfContentToText(xml: string): string {
         }
         let prefix = '';
         if (name === 'text:h') {
-          const level = Number(/(?:^|\s)text:outline-level\s*=\s*(['"])(\d+)\1/.exec(attrs)?.[2] ?? '1');
+          const level = Number(textAttribute(attrs, 'outline-level') ?? '1');
           prefix = `${'#'.repeat(Math.min(Math.max(level, 1), 6))} `;
         } else if (listItemDepths.at(-1) === depth) {
           prefix = '- ';
@@ -685,21 +960,35 @@ function odfContentToText(xml: string): string {
         append('\n');
         break;
       case 'text:s': {
-        const raw = /(?:^|\s)text:c\s*=\s*(['"])(\d+)\1/.exec(attrs)?.[2];
+        const raw = textAttribute(attrs, 'c');
         const count = raw === undefined ? 1 : Number(raw);
-        if (!Number.isSafeInteger(count) || count > ZIP_LIMITS.maxEntryBytes - expandedBytes) {
-          throw new DocumentExtractionError('unprocessable', 'ODT repeated spaces exceed the document limit');
+        const fits = Number.isSafeInteger(count);
+        if (bodyName === undefined) {
+          // Whether the whole document or only the body is charged is known
+          // at the end: a run that fits no whole-document budget is neither
+          // expanded nor charged now.
+          if (!fits || count > limit - wholeBytes - expandedBefore) {
+            overBudget = true;
+            break;
+          }
+          expandedBefore += count;
+        } else {
+          // The characters read since the body start are a lower bound of the
+          // bytes either charge will include.
+          if (!fits || count > limit - expandedBody - (token.at - bodyStart)) refuseExpansion();
+          expandedBody += count;
         }
-        expandedBytes += count;
         append(' '.repeat(count));
         break;
       }
     }
-    if (!selfClosing) depth += 1;
+    if (selfClosing) restoreBindings(depth + 1);
+    else depth += 1;
   }
+  if (!closed && (overBudget || wholeBytes + expandedBefore + expandedBody > limit)) refuseExpansion();
   while (blocks.length > 0) closeBlock();
 
-  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return (closed ? lines.slice(linesBeforeBody) : lines).join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 function extractOdt(buffer: Buffer): ExtractedDocument {
@@ -713,16 +1002,28 @@ function extractOdt(buffer: Buffer): ExtractedDocument {
 
 /**
  * RTF destination groups whose payload is markup, not body text. Each is
- * dropped whole, with everything nested inside it. Names come from the
- * upload, so this and the tables below are a Set or Map rather than object
- * literals: `\constructor` must not find `Object.prototype`.
+ * dropped whole, with everything nested inside it, whether it opens as a plain
+ * group (`{\name`) or an ignorable one (`{\*\name`). `sp` is a shape property
+ * pair (`{\sp{\sn shapeType}{\sv 202}}`), which a kept `shpinst` nests beside
+ * its text box. Names come from the upload, so this and the tables below are a
+ * Set or Map rather than object literals: `\constructor` must not find
+ * `Object.prototype`.
  */
 const RTF_DESTINATIONS: ReadonlySet<string> = new Set([
   'fonttbl', 'colortbl', 'stylesheet', 'info', 'pict', 'object',
   'header', 'headerl', 'headerr', 'headerf', 'footer', 'footerl', 'footerr', 'footerf', 'footnote',
   'xmlnstbl', 'listtable', 'listoverridetable', 'rsidtbl', 'generator', 'datastore', 'themedata',
-  'colorschememapping', 'latentstyles',
+  'colorschememapping', 'latentstyles', 'sp',
 ]);
+
+/**
+ * The ignorable destinations (`{\*\name`) whose text is kept (#1967): a shape
+ * instance and its text box, so text-box text survives. Every other `{\*\name`
+ * group (bookmarks, `\fldinst` field codes, `\expandedcolortbl`, `\panose`,
+ * `\listtext`, unknown names) is dropped whole, as the RTF spec tells a reader
+ * to drop a destination it does not know.
+ */
+const RTF_KEPT_IGNORABLE_DESTINATIONS: ReadonlySet<string> = new Set(['shpinst', 'shptxt']);
 
 /** RTF's `\ansi` code page, read when `\ansicpgN` is absent or not listed below. */
 const RTF_DEFAULT_ENCODING = 'windows-1252';
@@ -770,7 +1071,9 @@ const RTF_LATIN1_DECODER: RtfByteDecoder = {
  * characters after them too. Those syllables are exactly the ones KS X 1001
  * lacks, in code point order, so their table is derived from the strict
  * decoder itself; the euro and registered signs are the two later Windows
- * additions it also lacks. Unmapped pairs follow the WHATWG EUC-KR decoder:
+ * additions it also lacks. Rows C9 and FE (C9A1-C9FE, FEA1-FEFE) are the
+ * user-defined area, which Windows cp949 and this decoder map to the private
+ * use area U+E000-U+E0BB. Unmapped pairs follow the WHATWG EUC-KR decoder:
  * U+FFFD, and an ASCII trail byte is read again.
  */
 function createCp949Decoder(eucKr: TextDecoder): RtfByteDecoder {
@@ -848,16 +1151,14 @@ function createRtfDecoder(encoding: string): RtfByteDecoder {
   }
 }
 
-/** `{\name` or `{\*\name`: a group whose first word may name a destination. */
-const RTF_GROUP_START = /\{\\(?:\*\\)?([a-zA-Z]+)/y;
+/** The control word that names a group: `\name`, read just after `{` or `{\*`. */
+const RTF_GROUP_NAME = /\\([a-zA-Z]+)/y;
 /** A control word, its optional signed parameter and the one space that may end it. */
 const RTF_CONTROL_WORD = /\\([a-zA-Z]+)(-?\d+)? ?/y;
 /** `\'hh`: one byte in the document's code page. */
 const RTF_HEX_BYTE = /\\'[0-9a-fA-F]{2}/y;
 /** Plain text up to the next backslash, brace or source line break. */
 const RTF_TEXT_RUN = /[^\\{}\r\n]+/y;
-/** A run of source line breaks. */
-const RTF_LINE_BREAKS = /[\r\n]+/y;
 /** A raw byte outside ASCII: RTF escapes those, but some writers emit UTF-8. */
 const RTF_RAW_BYTE = /[\x80-\xff]/;
 
@@ -886,10 +1187,68 @@ const RTF_SYMBOL_TEXT: ReadonlyMap<string, string> = new Map([
 ]);
 
 /**
+ * Length of the well-formed UTF-8 scalar sequence (RFC 3629) that starts at
+ * `rtf[i]`, reading no further than `end`: 2 to 4, else 1. An ASCII character,
+ * a stray continuation byte, an overlong or surrogate form, a byte above
+ * F4 and a sequence cut short by `end` are one byte each. O(1).
+ */
+function utf8SequenceLength(rtf: string, i: number, end: number): number {
+  const lead = rtf.charCodeAt(i);
+  if (lead < 0xc2 || lead > 0xf4) return 1;
+  const length = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+  if (i + length > end) return 1;
+  let low = 0x80;
+  let high = 0xbf;
+  if (lead === 0xe0) low = 0xa0;
+  else if (lead === 0xed) high = 0x9f;
+  else if (lead === 0xf0) low = 0x90;
+  else if (lead === 0xf4) high = 0x8f;
+  const second = rtf.charCodeAt(i + 1);
+  if (second < low || second > high) return 1;
+  for (let k = 2; k < length; k += 1) {
+    const next = rtf.charCodeAt(i + k);
+    if (next < 0x80 || next > 0xbf) return 1;
+  }
+  return length;
+}
+
+/** The first index at or after `i` that is not a raw CR or LF. */
+function skipRawLineBreaks(rtf: string, i: number): number {
+  let at = i;
+  while (rtf.charCodeAt(at) === 0x0d || rtf.charCodeAt(at) === 0x0a) at += 1;
+  return at;
+}
+
+/**
+ * Whether the group that opens at `rtf[i]` (a `{`) is dropped whole. The
+ * ignorable form `{\*\name` is dropped unless `name` is in
+ * {@link RTF_KEPT_IGNORABLE_DESTINATIONS}, and also when no name can be read
+ * after `{\*` (fail closed). A plain `{\name` is dropped only when `name` is in
+ * {@link RTF_DESTINATIONS}.
+ *
+ * A reader ignores raw CR and LF, so a writer may wrap its source line right
+ * after the `{` or the `\*`: the header is read past those line breaks (only
+ * those; a space or a `\`+line break still ends it). The line breaks looked at
+ * belong to this header alone, since no `{` can sit inside them, so every one
+ * is looked at by at most one header and the scan stays linear.
+ */
+function isSkippedGroup(rtf: string, i: number): boolean {
+  let at = skipRawLineBreaks(rtf, i + 1);
+  const ignorable = rtf.startsWith('\\*', at);
+  if (ignorable) at = skipRawLineBreaks(rtf, at + 2);
+  RTF_GROUP_NAME.lastIndex = at;
+  const name = RTF_GROUP_NAME.exec(rtf)?.[1];
+  if (ignorable) return name === undefined || !RTF_KEPT_IGNORABLE_DESTINATIONS.has(name);
+  return name !== undefined && RTF_DESTINATIONS.has(name);
+}
+
+/**
  * Reads RTF token by token in one pass (RTF 1.9.1, "Conventions of an RTF
  * Reader") and returns the text it carries, before whitespace clean-up.
  * `rtf` holds the file's bytes, one per character, so `\binN` can skip
- * exactly N of them; raw non-ASCII text is read as UTF-8, as before.
+ * exactly N of them; raw non-ASCII text is read as UTF-8. A control symbol or
+ * a `\ucN` fallback unit covers a whole well-formed UTF-8 sequence (one
+ * character), and any other byte on its own.
  *
  * - `\uN` writes UTF-16 unit N (a negative N counts from 65536) and then
  *   skips its `\ucN` fallback: that many text characters, `\'hh` bytes,
@@ -898,16 +1257,26 @@ const RTF_SYMBOL_TEXT: ReadonlyMap<string, string> = new Map([
  *   word this reader acts on (`\uN`, `\ucN`, `\ansicpgN`, `\par`, `\line`,
  *   `\pard`, `\tab`) can never be a fallback, so it ends the skip instead: a
  *   writer that left the fallback out keeps its next character or break.
+ * - A raw CR or LF (a source line wrap, #2112) writes nothing, in every state:
+ *   outside a skipped group as inside one, in a pending `\'hh` run (which it
+ *   does not flush) and in a `\ucN` fallback (where it is not counted). RTF
+ *   ignores a line break except that it can end a control word; `\par`,
+ *   `\line` and `\` plus a line break still break.
  * - `\'hh` bytes collect into one run, decoded in the `\ansicpgN` code page
  *   once other text is written, so double-byte pages decode. The character
  *   written right after the run joins it, because a trail byte may be written
- *   unescaped, and a source line break inside the run is ignored. Per-font
+ *   unescaped, and a raw line break inside the run is ignored (one instance of
+ *   the rule above). Per-font
  *   charsets (`\fcharsetN`) are not read: bytes in a font whose charset
  *   differs from the document's decode wrongly, and on a double-byte page a
  *   letter after such a byte can be swallowed as its trail byte.
+ * - `\` plus a line break (CR, LF or CRLF as one) is a paragraph break like
+ *   `\par`, and ends a pending `\ucN` fallback the same way. It is silent in a
+ *   skipped group. A `\` at the end of input is dropped.
  * - `\binN` and the N raw bytes after it (one fallback unit) are skipped,
  *   even inside a skipped group, so binary data never reads as markup.
- * - Listed destination groups are skipped whole. Unbalanced braces are
+ * - Destination groups are skipped whole (see {@link isSkippedGroup}),
+ *   including any group nested in a kept one. Unbalanced braces are
  *   tolerated, and nothing recurses or backtracks.
  */
 function scanRtf(rtf: string): string {
@@ -964,9 +1333,7 @@ function scanRtf(rtf: string): string {
       skip = 0;
       if (char === '{') {
         depth += 1;
-        RTF_GROUP_START.lastIndex = i;
-        const name = RTF_GROUP_START.exec(rtf)?.[1];
-        if (skippedDepth === 0 && name !== undefined && RTF_DESTINATIONS.has(name)) skippedDepth = depth;
+        if (skippedDepth === 0 && isSkippedGroup(rtf, i)) skippedDepth = depth;
       } else if (depth > 0) {
         const saved = savedUc.at(-1);
         if (saved?.depth === depth) {
@@ -981,12 +1348,7 @@ function scanRtf(rtf: string): string {
     }
 
     if (char === '\r' || char === '\n') {
-      RTF_LINE_BREAKS.lastIndex = i;
-      RTF_LINE_BREAKS.test(rtf);
-      // Kept as line breaks, except inside a byte run, where a wrapped
-      // source line would split a double-byte character.
-      if (skippedDepth === 0 && bytes.length === 0) write(rtf.slice(i, RTF_LINE_BREAKS.lastIndex));
-      i = RTF_LINE_BREAKS.lastIndex;
+      i = skipRawLineBreaks(rtf, i);
       continue;
     }
 
@@ -995,10 +1357,13 @@ function scanRtf(rtf: string): string {
       RTF_TEXT_RUN.test(rtf);
       const end = RTF_TEXT_RUN.lastIndex;
       if (skippedDepth === 0) {
-        const dropped = Math.min(skip, end - i);
-        skip -= dropped;
-        if (i + dropped < end) {
-          const text = rtf.slice(i + dropped, end);
+        let start = i;
+        while (skip > 0 && start < end) {
+          start += utf8SequenceLength(rtf, start, end);
+          skip -= 1;
+        }
+        if (start < end) {
+          const text = rtf.slice(start, end);
           writeText(RTF_RAW_BYTE.test(text) ? Buffer.from(text, 'latin1').toString('utf8') : text);
         }
       }
@@ -1052,9 +1417,21 @@ function scanRtf(rtf: string): string {
       continue;
     }
 
-    // A control symbol: `\` and one character (none at the end of input).
+    // `\` and a source line break (CR, LF or CRLF as one) is `\par`, which
+    // AppKit writers (TextEdit, `textutil`) use for every paragraph.
+    const next = rtf.charAt(i + 1);
+    if (next === '\r' || next === '\n') {
+      i += next === '\r' && rtf.charAt(i + 2) === '\n' ? 3 : 2;
+      if (skippedDepth > 0) continue;
+      writeText('\n');
+      skip = 0;
+      continue;
+    }
+
+    // A control symbol: `\` and one character (none at the end of input). A raw
+    // non-ASCII character is the whole UTF-8 sequence, not its lead byte alone.
     const symbol = rtf.charAt(i + 1);
-    i += 2;
+    i += 1 + utf8SequenceLength(rtf, i + 1, rtf.length);
     if (skippedDepth > 0) continue;
     if (skip > 0) {
       skip -= 1;
@@ -1072,16 +1449,23 @@ function scanRtf(rtf: string): string {
 /**
  * Flattens RTF markup to text.
  *
- * `rtf` is the file's bytes, one per character (`buffer.toString('latin1')`).
- * One linear pass reads the markup token by token ({@link scanRtf}): listed
- * destination groups are dropped whole, each `\uN` character replaces its
+ * `bytes` is the file's bytes, never decoded text: raw non-ASCII text is read
+ * as UTF-8, so a string that was already decoded would be corrupted. A caller
+ * holding text encodes it first. The bytes are read as a Buffer view over the
+ * supplied byte range (no extra input Buffer is allocated), converted to a
+ * one-character-per-byte Latin-1 string that {@link scanRtf} reads so it can
+ * skip `\binN` data exactly.
+ * One linear pass reads the markup token by token ({@link scanRtf}): markup
+ * destination groups and every ignorable `{\*\…}` group except shape text
+ * are dropped whole, each `\uN` character replaces its
  * `\ucN` fallback, `\'hh` bytes decode in the `\ansicpgN` code page
  * (windows-1252 when absent or unsupported), `\binN` data is skipped, the few
  * control words that mean whitespace become whitespace, and every other
  * control word disappears. Malformed input, unbalanced braces included, never
  * throws.
  */
-export function rtfToText(rtf: string): string {
+export function rtfToText(bytes: Uint8Array): string {
+  const rtf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('latin1');
   return scanRtf(rtf)
     .split('\n')
     .map((line) => line.trim())
@@ -1112,7 +1496,7 @@ export async function extractDocumentText(
     case 'odt':
       return extractOdt(buffer);
     case 'rtf':
-      return { format: 'rtf', text: rtfToText(buffer.toString('latin1')) };
+      return { format: 'rtf', text: rtfToText(buffer) };
     case 'md':
     case 'txt':
     case 'yaml':

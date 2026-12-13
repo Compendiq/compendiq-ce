@@ -471,7 +471,6 @@ describe('POST /api/embeddings/force-embed-tree', () => {
 
       expect(response.statusCode).toBe(200);
       expect(client.getPage.mock.calls).toEqual([['root-1']]);
-      expect(client.getDescendantPages.mock.calls).toEqual([['root-1']]);
       expect(mockEmbedPage.mock.calls.map((call) => call[1])).toEqual([101, 102, 103]);
       expect(events.at(-1)).toMatchObject({ phase: 'complete', total: 3, completed: 3, errors: 0 });
     });

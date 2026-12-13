@@ -28,6 +28,7 @@ import {
   getWebhookDeliveriesRetentionDays,
   getJobHistoryRetentionDays,
   getNotificationsReadRetentionDays,
+  getPageVersionsRetentionDays,
   getWorkerBatchSize,
   getLlmConcurrency,
   getLlmMaxQueueDepth,
@@ -79,6 +80,7 @@ import { sanitizeLlmInput } from '../../core/utils/sanitize-llm-input.js';
 import { getSmtpConfig, updateSmtpConfig, reloadSmtpConfigFromDb, sendTestEmail, stripMaskedSmtpPass } from '../../core/services/email-service.js';
 import { publish } from '../../core/services/redis-cache-bus.js';
 import { isCollabEditingEnabled, refreshCollabFlag } from '../../core/services/collab-flag.js';
+import { getPageVersionsAgeRule } from '../../core/services/data-retention-service.js';
 
 const AuditLogQuerySchema = z.object({
   userId: z.string().optional(),
@@ -456,6 +458,7 @@ export async function adminRoutes(fastify: FastifyInstance) {
       webhookDeliveriesRetentionDays,
       jobHistoryRetentionDays,
       notificationsReadRetentionDays,
+      pageVersionsRetentionDays,
       registrationMode,
       ftsLanguage,
       ragFetchWidth,
@@ -484,6 +487,7 @@ export async function adminRoutes(fastify: FastifyInstance) {
       getWebhookDeliveriesRetentionDays(),
       getJobHistoryRetentionDays(),
       getNotificationsReadRetentionDays(),
+      getPageVersionsRetentionDays(),
       getRegistrationMode(),
       // #1114 — read the keyword-index language through its own reader for
       // the same reason as the nine below: `getFtsLanguage` DISCARDS a value
@@ -608,6 +612,8 @@ export async function adminRoutes(fastify: FastifyInstance) {
       // #1760 — retention for job_history rows and READ notifications (default 90, [7, 3650]).
       jobHistoryRetentionDays,
       notificationsReadRetentionDays,
+      pageVersionsRetentionDays,
+      ...getPageVersionsAgeRule(),
       // AI Safety
       aiGuardrailNoFabrication: guardrails.noFabricationInstruction,
       aiGuardrailNoFabricationEnabled: guardrails.noFabricationEnabled,
@@ -822,6 +828,12 @@ export async function adminRoutes(fastify: FastifyInstance) {
       updates.push({
         key: 'notifications_read_retention_days',
         value: String(body.notificationsReadRetentionDays),
+      });
+    }
+    if (body.pageVersionsRetentionDays !== undefined) {
+      updates.push({
+        key: 'page_versions_retention_days',
+        value: String(body.pageVersionsRetentionDays),
       });
     }
 
@@ -1199,20 +1211,10 @@ export async function adminRoutes(fastify: FastifyInstance) {
            ON CONFLICT (setting_key) DO UPDATE SET setting_value = $1, updated_at = NOW()`,
           [body.ftsLanguage],
         );
-        // No `deleted_at IS NULL` filter (review r2). The maintenance trigger
-        // is `BEFORE INSERT OR UPDATE OF title, body_text`, and the restore
-        // path (`pages-crud.ts`) only clears `deleted_at` — so a page skipped
-        // here comes back out of the trash carrying a `tsv` built with the
-        // PREVIOUS configuration, permanently out of step with the rest of
-        // the corpus and with nothing that ever rebuilds it. Trash is small,
-        // the write is idempotent, and it is what makes "every page" true.
-        await client.query(
-          `UPDATE pages SET tsv = to_tsvector(
-            $1::regconfig,
-            coalesce(title, '') || ' ' || coalesce(body_text, '')
-          )`,
-          [body.ftsLanguage],
-        );
+        // Migration 169 derives the entire vector on assignment to tsv, using
+        // the setting just written above. Include trash: restore clears only
+        // deleted_at, which does not fire the trigger.
+        await client.query('UPDATE pages SET tsv = tsv');
         // ADR-027 D10: the per-chunk lexical document is rebuilt in the SAME
         // transaction, or a language switch leaves derived (and authored) chunk
         // text indexed under the previous configuration with the panel
@@ -1277,11 +1279,15 @@ export async function adminRoutes(fastify: FastifyInstance) {
       return {
         message: 'Admin settings updated, all pages queued for re-embedding',
         ragConfidenceCalibrationWrite,
+        ...(body.pageVersionsRetentionDays !== undefined
+          ? { applied: { pageVersionsRetentionDays: body.pageVersionsRetentionDays } } : {}),
       } satisfies UpdateAdminSettingsResult;
     }
     return {
       message: 'Admin settings updated',
       ragConfidenceCalibrationWrite,
+      ...(body.pageVersionsRetentionDays !== undefined
+        ? { applied: { pageVersionsRetentionDays: body.pageVersionsRetentionDays } } : {}),
     } satisfies UpdateAdminSettingsResult;
   });
 

@@ -1,7 +1,8 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import type { TrashListResponse, RestorePageBody, Template, TemplateSummary, CreateTemplateInput, UpdateTemplateInput } from '@compendiq/contracts';
-import { apiFetch, ApiError, refreshAccessTokenOnce } from '../lib/api';
+import { apiFetch, ApiError, assertRefreshGeneration, captureRefreshGeneration, refreshAccessTokenOnce } from '../lib/api';
 import { useAuthStore } from '../../stores/auth-store';
+import { parseArticlePdfFilename, type ArticlePdfDownload } from '../lib/article-pdf-download';
 
 // ======== Templates ========
 
@@ -217,15 +218,19 @@ export function useTrending() {
  * `apiFetch` because `apiFetch` only handles JSON responses — binary
  * content types like `application/pdf` would return `undefined`.
  */
-async function fetchPdfBlob(url: string, init?: RequestInit): Promise<Blob> {
+async function fetchPdfBlob(url: string, init?: RequestInit): Promise<ArticlePdfDownload> {
   const { accessToken } = useAuthStore.getState();
+  // Checked before a 401 admits a refresh and again before the resend or clear (#2179).
+  const generation = captureRefreshGeneration();
   const headers = new Headers(init?.headers);
   if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
 
   let res = await fetch(url, { ...init, headers, credentials: 'include' });
 
   if (res.status === 401) {
+    assertRefreshGeneration(generation);
     const newToken = await refreshAccessTokenOnce();
+    assertRefreshGeneration(generation);
     if (newToken) {
       headers.set('Authorization', `Bearer ${newToken}`);
       res = await fetch(url, { ...init, headers, credentials: 'include' });
@@ -240,7 +245,7 @@ async function fetchPdfBlob(url: string, init?: RequestInit): Promise<Blob> {
     throw new ApiError(res.status, body.message ?? 'PDF export failed');
   }
 
-  return res.blob();
+  return { blob: await res.blob(), filename: parseArticlePdfFilename(res.headers.get('Content-Disposition')) };
 }
 
 export function useExportPdf() {

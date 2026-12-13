@@ -15,6 +15,7 @@ import { ZodError } from 'zod';
 import { expect, onTestFinished, vi } from 'vitest';
 import { createClient, type RedisClientType } from 'redis';
 import { PageSubtreeFrozenError } from '../../core/services/page-subtree.js';
+import { createShutdownStreamRegistry } from '../../core/services/shutdown-streams.js';
 import { query } from '../../core/db/postgres.js';
 
 // --- Seeders ---
@@ -205,6 +206,11 @@ export async function buildKnowledgeTestApp(
   // Routes under test never touch fastify.redis (the RedisCache boundary is
   // mocked per test file); the decoration only needs to exist.
   app.decorate('redis', {} as RedisClientType);
+  // Observer-stream routes register with the per-app registry (#2134).
+  app.decorate('shutdownStreams', createShutdownStreamRegistry());
+  app.addHook('preClose', async () => {
+    app.shutdownStreams.endAll();
+  });
   await registerRoutes(app);
   await app.ready();
   return app;

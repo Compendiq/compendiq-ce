@@ -21,6 +21,7 @@ import { loginPageConfigRoutes } from './routes/foundation/login-page-config.js'
 import { settingsRoutes } from './routes/foundation/settings.js';
 import { adminRoutes } from './routes/foundation/admin.js';
 import { adminEmbeddingLocksRoutes } from './routes/foundation/admin-embedding-locks.js';
+import { adminBodyTextBackfillRoutes } from './routes/foundation/admin-body-text-backfill.js';
 import { adminIpAllowlistRoutes } from './routes/foundation/admin-ip-allowlist.js';
 import { adminBackupRoutes } from './routes/foundation/admin-backup.js';
 import { backupDownloadRoutes } from './routes/foundation/backup-download.js';
@@ -98,6 +99,7 @@ import { registerCollabCommitIntentReconciler } from './domains/confluence/servi
 import { registerKnowledgeRelationshipProducers } from './domains/knowledge/services/relationship-producers.js';
 import { initSsrfAllowlistBus } from './core/services/ssrf-allowlist-bus.js';
 import { initPresenceBus } from './core/services/presence-service.js';
+import { createShutdownStreamRegistry } from './core/services/shutdown-streams.js';
 import { initCollabBus, initCollabLifecycleBus } from './core/services/collab-room-service.js';
 import { initCollabFlag } from './core/services/collab-flag.js';
 import { initCacheBus, close as closeCacheBus } from './core/services/redis-cache-bus.js';
@@ -111,7 +113,8 @@ import {
 import {
   initPageBaselineOutbox,
 } from './core/services/page-baseline-outbox.js';
-import { getPageWriterRuntimeId, PageWriteError } from './core/services/page-write-admission.js';
+import { getPageWriterRuntimeId, PageWriteError, SYNC_CONFLICT_PENDING_CODE } from './core/services/page-write-admission.js';
+import { ConfluenceStorageRefusedError } from './core/services/confluence-storage-reader.js';
 import { PageSubtreeFrozenError } from './core/services/page-subtree.js';
 import { registerPageBaselineEnforcementReadiness } from './core/services/page-baseline-governance.js';
 import {
@@ -134,7 +137,16 @@ import { initLlmQueueClusterCoordination } from './domains/llm/services/llm-queu
 import { setLlmAuditHook } from './domains/llm/services/llm-audit-hook.js';
 import { defaultLlmAuditWriter } from './domains/llm/services/llm-audit-default-writer.js';
 import { ENTERPRISE_FEATURES } from './core/enterprise/features.js';
-import { COLLAB_WS_PROTOCOL, LOGOUT_BUSY_CODE, REFRESH_BUSY_CODE, type OidcConfig } from '@compendiq/contracts';
+import {
+  COLLAB_WS_PROTOCOL,
+  ClientInferenceOrgPolicySchema,
+  CollabCommitConflictSaveOutcomeSchema,
+  INACTIVE_CLIENT_INFERENCE_ORG_POLICY,
+  LOGOUT_ACCOUNT_MISMATCH_CODE,
+  LOGOUT_BUSY_CODE,
+  REFRESH_BUSY_CODE,
+  type OidcConfig,
+} from '@compendiq/contracts';
 
 export async function buildApp() {
   // v0.4 epic §3.4 — replace the previous blanket `trustProxy: true` with a
@@ -238,6 +250,17 @@ export async function buildApp() {
     timeWindow: '1 minute',
   });
 
+  // ── Shutdown stream registry (#2134) ─────────────────────────────
+  // Observer streams (presence SSE, bulk-progress SSE) register an `end`
+  // here; `preClose` ends them before Fastify waits for open responses, so
+  // `app.close()` is not held by an open browser tab. Request-owned streams
+  // (LLM SSE, embedding runs, backup download) never register and drain as
+  // ADR-024 requires. Decorated before the route plugins so they inherit it.
+  app.decorate('shutdownStreams', createShutdownStreamRegistry());
+  app.addHook('preClose', async () => {
+    app.shutdownStreams.endAll();
+  });
+
   // Only register Swagger/OpenAPI docs in non-production environments.
   // Exposing the full API schema in production is an information disclosure risk.
   if (process.env.NODE_ENV !== 'production') {
@@ -267,6 +290,151 @@ export async function buildApp() {
   // enterprise plugin's routes and before every CE route so EE's OIDC
   // exchange is covered without EE code (the ipAllowlistHook precedent).
   registerLegacyClientGuard(app);
+
+  // ── Error handler ────────────────────────────────────────────────
+  // Installed BEFORE the enterprise plugin registers its routes and before
+  // the CE routes below. A route takes the error handler that exists when
+  // Fastify processes its registration, which happens at the next awaited
+  // `register` (or at `ready()`). A handler set after that does not reach it:
+  // the route answers through Fastify's default handler, which knows none of
+  // the rules below.
+
+  // Known Fastify HTTP error names that are safe to expose to clients.
+  // Anything not in this set could leak internal details (e.g. TypeError, RangeError).
+  const KNOWN_HTTP_ERROR_NAMES = new Set([
+    'BadRequestError',
+    'UnauthorizedError',
+    'ForbiddenError',
+    'NotFoundError',
+    'MethodNotAllowedError',
+    'NotAcceptableError',
+    'ConflictError',
+    'GoneError',
+    'PayloadTooLargeError',
+    'UnsupportedMediaTypeError',
+    'UnprocessableEntityError',
+    'TooManyRequestsError',
+    'ServiceUnavailableError',
+    'GatewayTimeoutError',
+  ]);
+
+  /** Map status code range to a generic error name when the real name is not safe to expose. */
+  function safeErrorName(statusCode: number, errorName?: string): string {
+    if (statusCode === 500) return 'InternalServerError';
+    if (errorName && KNOWN_HTTP_ERROR_NAMES.has(errorName)) return errorName;
+    // Generic fallback based on status code range
+    if (statusCode >= 400 && statusCode < 500) return 'ClientError';
+    return 'InternalServerError';
+  }
+
+  // Error handler
+  app.setErrorHandler((error: Error & { statusCode?: number }, request, reply) => {
+    // Zod validation errors → 400
+    if (error instanceof ZodError) {
+      reply.status(400).send({
+        error: 'ValidationError',
+        message: error.issues.map((e) => `${e.path.join('.')}: ${e.message}`).join('; '),
+        statusCode: 400,
+      });
+      return;
+    }
+
+    // #1881: migration 151's tightening trigger refused a restrictive policy
+    // because a policy-unaware runtime is still active. Recognized by its
+    // constraint name; the same refusal shape every tightening gate answers.
+    if (isAiPolicyRuntimeGuardError(error)) {
+      logger.warn({ err: error }, 'AI policy tightening refused: incompatible runtime active');
+      reply.status(409).send({
+        error: 'ai_policy_enforcement_unavailable',
+        reason: 'incompatible_runtime_active',
+        message: 'Restrictive AI policies are unavailable while a runtime without AI policy enforcement is active; retire it first.',
+        pageIds: [],
+      });
+      return;
+    }
+
+    // #1955: a write to Confluence refused for the storage it would send,
+    // before any effect. The message names no content. The derivation has
+    // logged the refusal with its reason (it also runs outside a request), so
+    // this only answers.
+    if (error instanceof ConfluenceStorageRefusedError) {
+      reply.status(error.statusCode).send({
+        error: error.name,
+        reason: error.reason,
+        message: error.message,
+        statusCode: error.statusCode,
+      });
+      return;
+    }
+
+    if (error instanceof PageBaselineError || error instanceof PageWriteError) {
+      const statusCode = error.statusCode;
+      if (statusCode >= 500) {
+        logger.error({ err: error }, 'Page lifecycle request failed');
+        trackError(error, {
+          userId: request.userId,
+          requestPath: `${request.method} ${request.url}`,
+          correlationId: (request.headers as Record<string, string>)['x-correlation-id'],
+        });
+      } else {
+        logger.warn({ err: error }, 'Page lifecycle request refused');
+      }
+      reply.status(statusCode).send({
+        error: error.name,
+        reason: error.reason,
+        ...(error.reason === SYNC_CONFLICT_PENDING_CODE
+          ? { code: SYNC_CONFLICT_PENDING_CODE, message: error.message }
+          : {}),
+        ...(error instanceof PageSubtreeFrozenError
+          ? { message: error.message, blockedCount: error.blockedCount }
+          : {}),
+        ...(error instanceof PageBaselineError && error.state ? { state: error.state } : {}),
+      });
+      return;
+    }
+
+    const statusCode = error.statusCode ?? 500;
+
+    // Log auth errors at warn level to reduce noise from expected 401/403 responses
+    if (statusCode === 401 || statusCode === 403) {
+      logger.warn({ err: error }, 'Auth error');
+    } else {
+      logger.error({ err: error }, 'Request error');
+    }
+
+    // Auto-track 500 errors in the database
+    if (statusCode === 500) {
+      trackError(error, {
+        userId: request.userId,
+        requestPath: `${request.method} ${request.url}`,
+        correlationId: (request.headers as Record<string, string>)['x-correlation-id'],
+      });
+    }
+
+    const code = (error as { code?: unknown }).code;
+    const publicCodes = new Set<string>([
+      'collab_session_active',
+      'confluence_modified',
+      REFRESH_BUSY_CODE,
+      LOGOUT_BUSY_CODE,
+      LOGOUT_ACCOUNT_MISMATCH_CODE,
+    ]);
+    const remoteVersion = (error as { remoteVersion?: unknown }).remoteVersion;
+    const localVersion = (error as { localVersion?: unknown }).localVersion;
+    // Whether the collaborative Save had been sent when Confluence refused it (#2035).
+    const saveOutcome = CollabCommitConflictSaveOutcomeSchema.safeParse(
+      (error as { saveOutcome?: unknown }).saveOutcome,
+    );
+    reply.status(statusCode).send({
+      error: safeErrorName(statusCode, error.name),
+      message: statusCode === 500 ? 'Internal Server Error' : error.message,
+      statusCode,
+      ...(typeof code === 'string' && publicCodes.has(code) ? { code } : {}),
+      ...(code === 'confluence_modified' && typeof remoteVersion === 'number' ? { remoteVersion } : {}),
+      ...(code === 'confluence_modified' && typeof localVersion === 'number' ? { localVersion } : {}),
+      ...(code === 'confluence_modified' && saveOutcome.success ? { saveOutcome: saveOutcome.data } : {}),
+    });
+  });
 
   // ── Enterprise Plugin Bootstrap ──────────────────────────────────
   const enterprise = await loadEnterprisePlugin();
@@ -445,120 +613,6 @@ export async function buildApp() {
   // Idempotent: safe to call once per process.
   registerKnowledgeRelationshipProducers();
 
-  // Known Fastify HTTP error names that are safe to expose to clients.
-  // Anything not in this set could leak internal details (e.g. TypeError, RangeError).
-  const KNOWN_HTTP_ERROR_NAMES = new Set([
-    'BadRequestError',
-    'UnauthorizedError',
-    'ForbiddenError',
-    'NotFoundError',
-    'MethodNotAllowedError',
-    'NotAcceptableError',
-    'ConflictError',
-    'GoneError',
-    'PayloadTooLargeError',
-    'UnsupportedMediaTypeError',
-    'UnprocessableEntityError',
-    'TooManyRequestsError',
-    'ServiceUnavailableError',
-    'GatewayTimeoutError',
-  ]);
-
-  /** Map status code range to a generic error name when the real name is not safe to expose. */
-  function safeErrorName(statusCode: number, errorName?: string): string {
-    if (statusCode === 500) return 'InternalServerError';
-    if (errorName && KNOWN_HTTP_ERROR_NAMES.has(errorName)) return errorName;
-    // Generic fallback based on status code range
-    if (statusCode >= 400 && statusCode < 500) return 'ClientError';
-    return 'InternalServerError';
-  }
-
-  // Error handler
-  app.setErrorHandler((error: Error & { statusCode?: number }, request, reply) => {
-    // Zod validation errors → 400
-    if (error instanceof ZodError) {
-      reply.status(400).send({
-        error: 'ValidationError',
-        message: error.issues.map((e) => `${e.path.join('.')}: ${e.message}`).join('; '),
-        statusCode: 400,
-      });
-      return;
-    }
-
-    // #1881: migration 151's tightening trigger refused a restrictive policy
-    // because a policy-unaware runtime is still active. Recognized by its
-    // constraint name; the same refusal shape every tightening gate answers.
-    if (isAiPolicyRuntimeGuardError(error)) {
-      logger.warn({ err: error }, 'AI policy tightening refused: incompatible runtime active');
-      reply.status(409).send({
-        error: 'ai_policy_enforcement_unavailable',
-        reason: 'incompatible_runtime_active',
-        message: 'Restrictive AI policies are unavailable while a runtime without AI policy enforcement is active; retire it first.',
-        pageIds: [],
-      });
-      return;
-    }
-
-    if (error instanceof PageBaselineError || error instanceof PageWriteError) {
-      const statusCode = error.statusCode;
-      if (statusCode >= 500) {
-        logger.error({ err: error }, 'Page lifecycle request failed');
-        trackError(error, {
-          userId: request.userId,
-          requestPath: `${request.method} ${request.url}`,
-          correlationId: (request.headers as Record<string, string>)['x-correlation-id'],
-        });
-      } else {
-        logger.warn({ err: error }, 'Page lifecycle request refused');
-      }
-      reply.status(statusCode).send({
-        error: error.name,
-        reason: error.reason,
-        ...(error instanceof PageSubtreeFrozenError
-          ? { message: error.message, blockedCount: error.blockedCount }
-          : {}),
-        ...(error instanceof PageBaselineError && error.state ? { state: error.state } : {}),
-      });
-      return;
-    }
-
-    const statusCode = error.statusCode ?? 500;
-
-    // Log auth errors at warn level to reduce noise from expected 401/403 responses
-    if (statusCode === 401 || statusCode === 403) {
-      logger.warn({ err: error }, 'Auth error');
-    } else {
-      logger.error({ err: error }, 'Request error');
-    }
-
-    // Auto-track 500 errors in the database
-    if (statusCode === 500) {
-      trackError(error, {
-        userId: request.userId,
-        requestPath: `${request.method} ${request.url}`,
-        correlationId: (request.headers as Record<string, string>)['x-correlation-id'],
-      });
-    }
-
-    const code = (error as { code?: unknown }).code;
-    const publicCodes = new Set<string>([
-      'collab_session_active',
-      'confluence_modified',
-      REFRESH_BUSY_CODE,
-      LOGOUT_BUSY_CODE,
-    ]);
-    const remoteVersion = (error as { remoteVersion?: unknown }).remoteVersion;
-    const localVersion = (error as { localVersion?: unknown }).localVersion;
-    reply.status(statusCode).send({
-      error: safeErrorName(statusCode, error.name),
-      message: statusCode === 500 ? 'Internal Server Error' : error.message,
-      statusCode,
-      ...(typeof code === 'string' && publicCodes.has(code) ? { code } : {}),
-      ...(code === 'confluence_modified' && typeof remoteVersion === 'number' ? { remoteVersion } : {}),
-      ...(code === 'confluence_modified' && typeof localVersion === 'number' ? { localVersion } : {}),
-    });
-  });
-
   // Foundation routes
   await app.register(healthRoutes, { prefix: '/api' });
   await app.register(healthApiRoutes, { prefix: '/api' });
@@ -568,6 +622,7 @@ export async function buildApp() {
   await app.register(settingsRoutes, { prefix: '/api' });
   await app.register(adminRoutes, { prefix: '/api' });
   await app.register(adminEmbeddingLocksRoutes, { prefix: '/api' });
+  await app.register(adminBodyTextBackfillRoutes, { prefix: '/api' });
   await app.register(adminIpAllowlistRoutes, { prefix: '/api' });
   await app.register(adminBackupRoutes, { prefix: '/api' });
   await app.register(backupDownloadRoutes, { prefix: '/api' });
@@ -585,6 +640,17 @@ export async function buildApp() {
       valid: true,
       features: [],
     }));
+  }
+
+  // Community-mode client-inference policy fallback (#2133). The EE plugin
+  // registers its own route; CE has no organization policy, so an authenticated
+  // caller gets the inactive one instead of a 404 the browser logs as an error.
+  if (enterprise.version === 'community') {
+    app.get(
+      '/api/client-inference/policy',
+      { onRequest: [app.authenticate] },
+      async () => ClientInferenceOrgPolicySchema.parse(INACTIVE_CLIENT_INFERENCE_ORG_POLICY),
+    );
   }
 
   // Community-mode OIDC config fallback.

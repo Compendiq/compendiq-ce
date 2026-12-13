@@ -140,6 +140,49 @@ describe.skipIf(!canRun)('POST /api/pages/:id/presence/heartbeat', () => {
     });
     expect(r.statusCode).toBe(204);
   });
+
+  describe('limit is per authenticated user (#2133)', () => {
+    const HEARTBEATS_PER_MINUTE = 30;
+
+    async function heartbeat(token: string, pageId: number) {
+      return app.inject({
+        method: 'POST',
+        url: `/api/pages/${pageId}/presence/heartbeat`,
+        headers: { authorization: `Bearer ${token}` },
+        remoteAddress: '203.0.113.7', // every request below shares this one address
+        payload: { isEditing: false },
+      });
+    }
+
+    it('limits one user at 30 a minute without limiting another user on the same address', async () => {
+      const alice = await createUserAndLogin('presence_limit_alice');
+      const bob = await createUserAndLogin('presence_limit_bob');
+      const { id } = await insertPage('LIMIT1', 'cf-limit-1');
+      await grantSpaceRead(alice.userId, 'LIMIT1');
+      await grantSpaceRead(bob.userId, 'LIMIT1');
+
+      for (let i = 0; i < HEARTBEATS_PER_MINUTE; i++) {
+        expect((await heartbeat(alice.token, id)).statusCode).toBe(204);
+      }
+      expect((await heartbeat(alice.token, id)).statusCode).toBe(429);
+
+      // Same source address, other user: own bucket.
+      expect((await heartbeat(bob.token, id)).statusCode).toBe(204);
+    });
+
+    it('shares one bucket across a user\'s pages', async () => {
+      const alice = await createUserAndLogin('presence_limit_pages');
+      const first = await insertPage('LIMIT2', 'cf-limit-2a');
+      const second = await insertPage('LIMIT2', 'cf-limit-2b');
+      await grantSpaceRead(alice.userId, 'LIMIT2');
+
+      for (let i = 0; i < HEARTBEATS_PER_MINUTE; i++) {
+        expect((await heartbeat(alice.token, first.id)).statusCode).toBe(204);
+      }
+
+      expect((await heartbeat(alice.token, second.id)).statusCode).toBe(429);
+    });
+  });
 });
 
 describe.skipIf(!canRun)('GET /api/pages/:id/presence (SSE)', () => {

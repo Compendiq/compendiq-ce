@@ -8,6 +8,7 @@ import {
   teardownTestDb,
   isDbAvailable,
   usecaseCheckMigrations,
+  laterFunctionRedefinitions,
 } from '../../../../test-db-helper.js';
 import { query, runMigrations } from '../../postgres.js';
 
@@ -54,15 +55,27 @@ async function repairSharedSchema(): Promise<void> {
   // regex-based `ai_policy_from_labels` that 136 replaces with the frozen
   // synonym table, so replaying 135 alone would silently revert label
   // semantics for every later suite in this worker (#280 review).
+  // Replaying 135 and 136 also reinstalls their bodies of functions a LATER
+  // migration rewrote (138's `ai_policy_apply_label`, called by product SQL);
+  // those rewriters re-run after them, in order (#2053).
+  const replayed = ['135_article_ai_policy.sql', '136_article_ai_policy_labels.sql'];
   await query(`DELETE FROM _migrations WHERE name = ANY($1::text[])`, [
     [
       '087_llm_model_capabilities.sql',
-      '135_article_ai_policy.sql',
-      '136_article_ai_policy_labels.sql',
+      ...replayed,
+      ...replayed.flatMap((file) => laterFunctionRedefinitions(file)),
       ...usecaseCheckMigrations(),
     ],
   ]);
   await runMigrations();
+  // The CASCADE also drops 115's inline FK on page_image_analyses, and 115's
+  // `CREATE TABLE IF NOT EXISTS` would not restore it even if replayed (#2053).
+  await query(`DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'page_image_analyses_provider_id_fkey') THEN
+      ALTER TABLE page_image_analyses ADD CONSTRAINT page_image_analyses_provider_id_fkey
+        FOREIGN KEY (provider_id) REFERENCES llm_providers(id) ON DELETE SET NULL;
+    END IF;
+  END $$`);
 }
 
 describe.skipIf(!dbAvailable)('Migration 054 — multi LLM providers', () => {
@@ -272,5 +285,22 @@ describe.skipIf(!dbAvailable)('Migration 054 — multi LLM providers', () => {
       `SELECT ai_policy_from_labels(ARRAY['ai-none']) AS fuzzy, ai_policy_from_labels(ARRAY['no-ai']) AS exact`,
     );
     expect(repaired.rows[0]).toEqual({ fuzzy: 'all', exact: 'none' });
+  });
+
+  it('restores 138\'s ai_policy_apply_label and 115\'s provider FK, which the pre-054 cases and the 136 replay remove (#2053)', async () => {
+    const fkDef = `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+                    WHERE conname = 'page_image_analyses_provider_id_fkey'`;
+    const applyAll = `SELECT ai_policy_apply_label(ARRAY['x'], 'all') AS labels`;
+    // The end state of the pre-054 cases: 136's body replayed over 138's, the FK cascaded away.
+    await query(fs.readFileSync(path.join(migrationsDir, '136_article_ai_policy_labels.sql'), 'utf8'));
+    await query(`ALTER TABLE page_image_analyses DROP CONSTRAINT IF EXISTS page_image_analyses_provider_id_fkey`);
+    expect((await query<{ labels: string[] }>(applyAll)).rows[0]!.labels).toEqual(['x']);
+
+    await repairSharedSchema();
+
+    // 138: every policy, `all` included, gets its canonical reserved label.
+    expect((await query<{ labels: string[] }>(applyAll)).rows[0]!.labels).toEqual(['x', 'all-ai']);
+    expect((await query<{ def: string }>(fkDef)).rows.map((r) => r.def))
+      .toEqual(['FOREIGN KEY (provider_id) REFERENCES llm_providers(id) ON DELETE SET NULL']);
   });
 });

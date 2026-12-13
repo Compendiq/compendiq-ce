@@ -118,7 +118,7 @@ describe('auth-store', () => {
     });
   });
 
-  it('broadcasts logout to other tabs on clearAuth', async () => {
+  it('broadcasts logout to other tabs on clearAuth, naming the account read before the clear (#2179)', async () => {
     useAuthStore.getState().setAuth('a-token', {
       id: '1',
       username: 'alice',
@@ -133,9 +133,7 @@ describe('auth-store', () => {
 
     useAuthStore.getState().clearAuth();
 
-    await waitFor(() =>
-      expect(received.some((m) => m?.type === 'logout')).toBe(true),
-    );
+    await waitFor(() => expect(received).toEqual([{ type: 'logout', userId: '1' }]));
   });
 
   it('does NOT broadcast logout when already unauthenticated (no storm)', async () => {
@@ -331,6 +329,164 @@ describe('auth-store', () => {
     expect(stored.state.accessToken).toBeUndefined();
     expect(stored.state.isAuthenticated).toBe(true);
     expect(stored.state.user.username).toBe('alice');
+  });
+});
+
+/**
+ * #2179 F3: the versioned logout message and the draft sign-out epoch name
+ * the account that ended; a tab showing another account ignores them. The
+ * blob event is an ignore heuristic on the overwritten value only.
+ */
+describe('auth-store — a logout names its account (#2179)', () => {
+  const ALICE = { id: '11111111-1111-4111-8111-111111111111', username: 'alice', role: 'user' as const };
+  const BOB = { id: '22222222-2222-4222-8222-222222222222', username: 'bob', role: 'user' as const };
+  const signedIn = (user: typeof ALICE) => JSON.stringify({ state: { user, isAuthenticated: true }, version: 1 });
+  const GUEST = JSON.stringify({ state: { user: null, isAuthenticated: false }, version: 1 });
+  const EPOCH_KEY = 'compendiq-draft-signout-epoch';
+  const peers: BroadcastChannel[] = [];
+
+  beforeEach(() => {
+    localStorage.clear();
+    useAuthStore.setState({ accessToken: null, user: null, isAuthenticated: false });
+  });
+
+  afterEach(() => {
+    while (peers.length) peers.pop()?.close();
+    localStorage.clear();
+    useAuthStore.setState({ accessToken: null, user: null, isAuthenticated: false });
+  });
+
+  /**
+   * Every store transition and every auth-blob write, in order, so an effect
+   * of a message is caught even when a later one overwrites it.
+   */
+  function recordEffects() {
+    const log: string[] = [];
+    const unsubscribe = useAuthStore.subscribe((state) => {
+      log.push(`state:${state.isAuthenticated}:${state.user?.id ?? null}:${state.accessToken}`);
+    });
+    // jsdom's Storage, or the plain stand-in test-setup installs.
+    const owner: Pick<Storage, 'setItem'> = Object.hasOwn(localStorage, 'setItem') ? localStorage : Storage.prototype;
+    const original = owner.setItem;
+    const setItem = vi.spyOn(owner, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      log.push(`write:${key}`);
+      return original.call(this, key, value);
+    });
+    return { log, stop: () => { unsubscribe(); setItem.mockRestore(); } };
+  }
+
+  /**
+   * Delivers `message` on the versioned channel, then a sentinel token for
+   * `sentinelUser` from the same sender; resolves once the sentinel was
+   * applied, so `message` has been handled by then.
+   */
+  async function deliverThenSentinel(message: unknown, sentinelUser: typeof ALICE) {
+    const peer = new BroadcastChannel(AUTH_STORAGE_KEY);
+    peers.push(peer);
+    peer.postMessage(message);
+    peer.postMessage({ type: 'token', accessToken: 'sentinel-token', user: sentinelUser });
+    await waitFor(() => expect(useAuthStore.getState().accessToken).toBe('sentinel-token'));
+  }
+
+  const sentinelEffects = (user: typeof ALICE) => [
+    `state:true:${user.id}:sentinel-token`,
+    `write:${AUTH_STORAGE_KEY}`,
+  ];
+
+  it('ignores a logout naming another account, without any store mutation or write', async () => {
+    useAuthStore.getState().setAuth('alice-token', ALICE);
+    const effects = recordEffects();
+    try {
+      await deliverThenSentinel({ type: 'logout', userId: BOB.id }, ALICE);
+    } finally {
+      effects.stop();
+    }
+    expect(effects.log).toEqual(sentinelEffects(ALICE));
+  });
+
+  it('a guest has nothing to end: a named logout causes no guest-to-guest write', async () => {
+    const effects = recordEffects();
+    try {
+      await deliverThenSentinel({ type: 'logout', userId: BOB.id }, BOB);
+    } finally {
+      effects.stop();
+    }
+    expect(effects.log).toEqual(sentinelEffects(BOB));
+  });
+
+  it.each([
+    ['naming the account it shows', (id: string) => ({ type: 'logout', userId: id })],
+    ['naming no account (an older bundle)', () => ({ type: 'logout' })],
+  ])('applies a logout %s as before', async (_label, message) => {
+    useAuthStore.getState().setAuth('alice-token', ALICE);
+    const peer = new BroadcastChannel(AUTH_STORAGE_KEY);
+    peers.push(peer);
+    const echoed: unknown[] = [];
+    peer.onmessage = (event: MessageEvent) => echoed.push(event.data);
+    peer.postMessage(message(ALICE.id));
+
+    await waitFor(() => expect(useAuthStore.getState().isAuthenticated).toBe(false));
+    expect(useAuthStore.getState()).toMatchObject({ accessToken: null, user: null });
+    expect(localStorage.getItem(AUTH_STORAGE_KEY)).toBe(GUEST);
+    expect(echoed).toEqual([]);
+  });
+
+  it('acts on a named sign-out epoch only in a tab showing that account', () => {
+    useAuthStore.getState().setAuth('alice-token', ALICE);
+    const blob = localStorage.getItem(AUTH_STORAGE_KEY);
+    const effects = recordEffects();
+    try {
+      window.dispatchEvent(new StorageEvent('storage', { key: EPOCH_KEY, newValue: `v2:${BOB.id}:1.5` }));
+    } finally {
+      effects.stop();
+    }
+    expect(effects.log).toEqual([]);
+    expect(localStorage.getItem(AUTH_STORAGE_KEY)).toBe(blob);
+
+    // The epoch is the command; its marker write may have failed (none here).
+    window.dispatchEvent(new StorageEvent('storage', { key: EPOCH_KEY, newValue: `v2:${ALICE.id}:1.6` }));
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: false, accessToken: null });
+  });
+
+  it('a guest ignores a named sign-out epoch without writing', () => {
+    const effects = recordEffects();
+    try {
+      window.dispatchEvent(new StorageEvent('storage', { key: EPOCH_KEY, newValue: `v2:${ALICE.id}:1.5` }));
+    } finally {
+      effects.stop();
+    }
+    expect(effects.log).toEqual([]);
+  });
+
+  it('has no marker listener: a delayed sign-out marker after a same-account sign-in does nothing', () => {
+    useAuthStore.getState().setAuth('alice-token', ALICE);
+    window.dispatchEvent(new StorageEvent('storage', {
+      key: `compendiq-draft-signedout:${ALICE.id}`, newValue: '1',
+    }));
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, accessToken: 'alice-token' });
+  });
+
+  it('ignores a blob event that overwrote another account, cleared or turned guest', () => {
+    useAuthStore.getState().setAuth('alice-token', ALICE);
+    for (const newValue of [null, GUEST]) {
+      window.dispatchEvent(new StorageEvent('storage', { key: AUTH_STORAGE_KEY, oldValue: signedIn(BOB), newValue }));
+    }
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, accessToken: 'alice-token' });
+  });
+
+  it.each([
+    ['the same account', () => signedIn(ALICE)],
+    ['a guest blob', () => GUEST],
+    ['no previous value', () => null],
+    ['a malformed value', () => '{not json'],
+    ['isAuthenticated not exactly true', () => JSON.stringify({ state: { user: BOB, isAuthenticated: 'true' }, version: 1 })],
+    ['an invalid account id', () => signedIn({ ...BOB, id: 'bob' })],
+  ])('applies a blob event whose overwritten value names %s as before', (_label, oldValue) => {
+    for (const newValue of [null, GUEST]) {
+      useAuthStore.getState().setAuth('alice-token', ALICE);
+      window.dispatchEvent(new StorageEvent('storage', { key: AUTH_STORAGE_KEY, oldValue: oldValue(), newValue }));
+      expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: false, accessToken: null });
+    }
   });
 });
 

@@ -1,4 +1,4 @@
-import { ClientModelIdSchema, type ClientAssetManifest, type ClientModelId, type InlineCompletionRequest, type InlineCompletionResponse } from '@compendiq/contracts';
+import { ClientInferenceOrgPolicySchema, ClientModelIdSchema, INACTIVE_CLIENT_INFERENCE_ORG_POLICY, type ClientAssetManifest, type ClientInferenceOrgMode, type ClientInferenceOrgPolicy, type ClientModelId, type InlineCompletionRequest, type InlineCompletionResponse } from '@compendiq/contracts';
 import { apiFetch, apiFetchBlob } from '../api';
 import { useAuthStore } from '../../../stores/auth-store';
 import { probeDeviceGpu, type DeviceGpuProfile } from './device-gpu-profile';
@@ -22,24 +22,9 @@ export type RewriteDecision =
   | { kind: 'local'; text: string }
   | { kind: 'server' };
 
-export type ClientInferenceOrgMode =
-  | 'allowed'
-  | 'mandated_offline_only'
-  | 'disabled_server_only';
+export type { ClientInferenceOrgMode, ClientInferenceOrgPolicy };
 
-export interface ClientInferenceOrgPolicy {
-  active: boolean;
-  mode: ClientInferenceOrgMode;
-  allowedModels: string[];
-  enforceWebGpuOnly: boolean;
-}
-
-const INACTIVE_ORG_POLICY: ClientInferenceOrgPolicy = {
-  active: false,
-  mode: 'allowed',
-  allowedModels: [],
-  enforceWebGpuOnly: false,
-};
+const INACTIVE_ORG_POLICY: ClientInferenceOrgPolicy = INACTIVE_CLIENT_INFERENCE_ORG_POLICY;
 
 const FAIL_CLOSED_ORG_POLICY: ClientInferenceOrgPolicy = {
   active: true,
@@ -429,8 +414,10 @@ export class ClientInferenceManager {
     const fetchPolicy = this.opts.fetchOrgPolicy
       ?? (() => apiFetch<ClientInferenceOrgPolicy>('/client-inference/policy'));
     try {
-      const next = await fetchPolicy();
-      this.orgPolicy = next && typeof next.active === 'boolean' ? next : INACTIVE_ORG_POLICY;
+      // A successful answer must be a whole policy: anything else is not
+      // evidence that the organization allows in-browser inference.
+      const parsed = ClientInferenceOrgPolicySchema.safeParse(await fetchPolicy());
+      this.orgPolicy = parsed.success ? parsed.data : FAIL_CLOSED_ORG_POLICY;
     } catch (err) {
       let status: unknown;
       if (err && typeof err === 'object' && 'statusCode' in err) {

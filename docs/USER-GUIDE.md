@@ -67,12 +67,14 @@ credentials to do it.
 Turning the switch back on restores the credential form with your saved values
 and resumes sync with the space selection you already had; edits you made while
 standalone are reconciled by the normal sync conflict handling, exactly as a
-local edit between two syncs always was. A page's **Re-sync** follows the same
-conflict policy: depending on your administrator's setting it keeps your edit,
-queues the Confluence version for review, or replaces your edit after storing a
-copy of it. That copy appears in **Version history** once the page has a newer
-version than your edit; until then an administrator can retrieve it. Entering
-credentials in the setup wizard turns the integration back on for you.
+local edit between two syncs always was. The scheduled sync and a page's
+**Re-sync** follow the same conflict policy: depending on your administrator's
+setting they keep your edit, queue the Confluence version for review, or
+replace your edit after storing a copy of it. That copy appears immediately as
+**Local** in **Version history**,
+even when Confluence's version number is equal or lower. Restore it locally
+with the integration off, or publish the restore with the integration on.
+Entering credentials in the setup wizard turns the integration back on for you.
 
 ### The Getting Started checklist
 
@@ -216,7 +218,7 @@ Cornell Notes is a built-in shared template: a two-column **Cues | Notes** table
 
 ### Importing from Notion
 
-This is a **one-shot migrate**, not a live sync. Open it from **Library → Import from Notion** or from **New Page → Import from Notion**.
+This is a **one-shot migrate**, not a live sync. Open it from **New Page → Import from Notion**.
 
 1. Paste an **internal integration token**. That is Notion’s **Installation access token** for an **internal connection** — not an OAuth app, and not a personal access token. Create one under **Developer tools → Connections** at [app.notion.com/developers/connections](https://app.notion.com/developers/connections) (workspace owners only), then share the pages you want to import with that connection. Compendiq stores it encrypted and never shows it again.
 2. Pick what to import in the grouped workspace tree. Selecting a parent selects the importable group below it. Importing a page also discovers its actual embedded child pages and database contents, even if those children were not individually selected. Ordinary links do not import the linked pages. To import only part of a page's contents, select the desired children without their parent; set unwanted databases to **Skip**. Databases offer **Table | Pages | Skip**:
@@ -261,14 +263,24 @@ Skipped and unselected Notion items keep their Notion URLs in imported page bodi
 
 Changes to Confluence-synced pages can be pushed back to Confluence.
 
-When collaborative editing is off and someone else saves the page while you
-are editing it, **Save** is refused with *Version conflict detected* instead
-of overwriting their change, and it stays refused until you decide. Choose
+When collaborative editing is off and the page's title or text changes while
+you are editing it — someone else saved it, or a Confluence sync or Re-sync
+brought in a newer Confluence version — **Save** is refused with *Version
+conflict detected* instead of overwriting that change, and it stays refused
+until you decide. Choose
 **Reload** in that message: the current version opens and the text of your
 unsaved draft stays in this browser (title and tag changes are not kept).
 Press **Edit** again and choose **Restore draft** to continue with your text —
 saving it then replaces the newer version — or **Edit published version** to
 start from the current text.
+
+Tag changes you make while editing are applied when you save: only the tags
+you added or removed in that editing session are sent, on top of the tags the
+page has by then. A tag someone else added (or an administrator rename, or a
+Confluence sync) while you were editing stays, and a tag they removed is not put
+back. If you and someone else changed the very same tag, the later change wins.
+Changes to tags that you did not make never count as unsaved edits, so Cancel
+does not ask you to discard them.
 
 ### Page Details
 
@@ -290,10 +302,42 @@ Compendiq tracks version history for all pages:
 3. View diffs between versions.
 4. Restore a previous version if needed.
 
-For a page that came from Confluence, opening the history also imports that
-page's older Confluence versions the first time you look. In standalone mode
-that import is not attempted — you see the versions Compendiq recorded itself,
-and the panel says so instead of asking you to connect Confluence.
+After editing with the integration off, you can publish again once it is on.
+Compendiq keeps the local revision shown in the editor and uses Confluence's
+version for the publish. A re-sync applies your site's conflict policy.
+When **Confluence wins** replaces your edit during **Re-sync** or an upstream
+version jump, look for your saved edit under **Local** in Version history.
+With **Compendiq wins**, the next publish sends the kept local content to
+Confluence and can replace changes made there. With **Manual review**, a queued
+conflict blocks publishing until a reviewer resolves it. You can keep editing
+and saving locally with the integration off.
+
+Each version is marked **Local** or **Confluence**. Two versions can share
+a number. Use the source shown next to the number to choose the right version
+when previewing, comparing, or restoring.
+
+With Confluence enabled, opening **Version History** imports missing
+Confluence versions and preserves the titles and bodies Compendiq has
+already recorded. In standalone mode, the panel shows Compendiq's local
+history.
+
+A restore normally restores both title and body. If the title is exactly
+the version label, such as `v6` on version 6, the restore keeps the page's
+current title and restores the body. This applies in both modes, even if
+the version originally had that exact title.
+
+Versions that Compendiq saved from a sync before v0.10.0 do not hold some
+details Confluence has for them: code block titles and options, status and
+table of contents options, emoticons and some link targets. When you restore
+such a version to Confluence, Compendiq reads that version from Confluence
+and puts back the details it can match with certainty. If it cannot check the
+version, or cannot place some details, the restore still completes and its
+notification says so: either which kinds of detail were left as saved and how
+many, or that the version was restored exactly as saved without a check.
+Versions saved before this release, and Local versions, are always restored
+as saved. To get the missing details back, compare the page in Confluence and
+edit it there, or use **Pull latest from Confluence…** if Confluence still
+holds the content you want.
 
 ### Tagging Pages
 
@@ -304,6 +348,13 @@ Tags help organize and categorize your knowledge base:
 3. Add tags manually or accept AI-suggested tags.
 
 Compendiq can automatically suggest tags based on page content using LLM classification.
+
+While you are editing a page, tag changes are held in the editor and saved with
+the page. Saving applies only your own additions and removals to the page's
+current tags, so tags that other people, an administrator or a sync changed in the
+meantime are kept. If you and another person changed the same tag, whoever saves
+last decides. A reserved AI-policy tag that the server refuses stays in the editor
+with the reason shown in the tag control.
 
 ### Page Comments
 

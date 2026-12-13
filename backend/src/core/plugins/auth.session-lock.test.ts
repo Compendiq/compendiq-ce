@@ -46,7 +46,8 @@ class TerminatedClient extends EventEmitter {
 }
 
 describe('session-lock transaction on a terminated connection', () => {
-  const payload = { sub: 'user-1', username: 'alice', role: 'user' as const };
+  // Refresh tokens carry a users.id (UUID) subject; another shape is refused before SQL (#2154).
+  const payload = { sub: '00000000-0000-4000-8000-000000000001', username: 'alice', role: 'user' as const };
 
   beforeEach(() => {
     connect.mockReset();

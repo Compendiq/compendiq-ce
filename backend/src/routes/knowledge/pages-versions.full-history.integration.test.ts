@@ -24,6 +24,8 @@ import { query } from '../../core/db/postgres.js';
 import { encryptPat } from '../../core/utils/crypto.js';
 import { setRedisClient } from '../../core/services/redis-cache.js';
 import { flushPageWriteInvalidations } from '../../core/services/page-write-invalidation.js';
+import { encodeStorageDerivationFeatures } from '../../core/services/storage-derivation.js';
+import { AS_SAVED_RESTORE_DERIVATION_FEATURES } from '../../domains/confluence/services/page-put-intent-reconciler.js';
 import { pagesVersionRoutes } from './pages-versions.js';
 
 const mockRequest = vi.mocked(request);
@@ -61,7 +63,7 @@ function jsonResponse(data: unknown, statusCode = 200) {
 function versionEntries(from: number, count: number) {
   return Array.from({ length: count }, (_, i) => ({
     number: from - i,
-    when: `2026-01-01T00:00:${String((from - i) % 60).padStart(2, '0')}Z`,
+    when: new Date(Date.UTC(2026, 0, 1, 0, 0, from - i)).toISOString(),
     by: { displayName: `author-${from - i}` },
     message: `edit ${from - i}`,
     minorEdit: false,
@@ -132,8 +134,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page versions against Confluen
 
   async function seedConfluencePage(confluenceId: string, version: number): Promise<number> {
     const res = await query<{ id: number }>(
-      `INSERT INTO pages (confluence_id, space_key, title, body_html, body_text, version, source, last_modified_at, embedding_dirty, embedding_status)
-       VALUES ($1, 'DEV', 'Page 780', '<p>live</p>', 'live', $2, 'confluence', NOW(), FALSE, 'not_embedded')
+      `INSERT INTO pages (confluence_id, space_key, title, body_html, body_text, version, remote_version, source, last_modified_at, embedding_dirty, embedding_status)
+       VALUES ($1, 'DEV', 'Page 780', '<p>live</p>', 'live', $2, $2, 'confluence', NOW(), FALSE, 'not_embedded')
        RETURNING id`,
       [confluenceId, version],
     );
@@ -209,6 +211,49 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page versions against Confluen
     expect(Number(db.rows[0]!.count)).toBe(total);
   });
 
+  it('preserves authored titles and bodies while filling missing metadata on repeated history import', async () => {
+    const pageId = await seedConfluencePage('2038-import', 6);
+    await query(
+      `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text, edited_at, author, message)
+       VALUES ($1, 'confluence', 5, 'Original roadmap', '<p>Original body</p>', 'Original body', NULL, 'Local author', NULL),
+              ($1, 'confluence', 4, 'Earlier roadmap', '<p>Earlier body</p>', 'Earlier body', '2025-01-01T00:00:00Z', NULL, 'Local message')`,
+      [pageId],
+    );
+    mockDataCenter('2038-import', 6);
+    const readImportedRows = async () => (await query(
+      `SELECT version_number, title, body_html, body_text, edited_at, author, message FROM page_versions
+        WHERE page_id = $1 AND version_number IN (3, 4, 5) ORDER BY version_number DESC`,
+      [pageId],
+    )).rows;
+
+    const first = await app.inject({ url: `/api/pages/${pageId}/versions` });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({ backfillStatus: 'ok' });
+    expect(first.json().versions).toContainEqual(expect.objectContaining({
+      versionNumber: 5, title: 'Original roadmap', isCurrent: false,
+    }));
+    const history = await readImportedRows();
+    expect(history).toEqual([
+      {
+        version_number: 5, title: 'Original roadmap', body_html: '<p>Original body</p>', body_text: 'Original body',
+        edited_at: new Date('2026-01-01T00:00:05Z'), author: 'Local author', message: 'edit 5',
+      },
+      {
+        version_number: 4, title: 'Earlier roadmap', body_html: '<p>Earlier body</p>', body_text: 'Earlier body',
+        edited_at: new Date('2025-01-01T00:00:00Z'), author: 'author-4', message: 'Local message',
+      },
+      {
+        version_number: 3, title: 'v3', body_html: null, body_text: null,
+        edited_at: new Date('2026-01-01T00:00:03Z'), author: 'author-3', message: 'edit 3',
+      },
+    ]);
+
+    const second = await app.inject({ url: `/api/pages/${pageId}/versions` });
+    expect(second.statusCode).toBe(200);
+    expect(second.json()).toMatchObject({ backfillStatus: 'ok' });
+    expect(await readImportedRows()).toEqual(history);
+  });
+
   it('confirms a sparse restore response with exact provider readback before publishing', async () => {
     const pageId = await seedConfluencePage('780restore', 5);
     await query(
@@ -222,8 +267,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page versions against Confluen
     );
     await query(
       `INSERT INTO page_versions
-         (page_id, version_number, title, body_html, body_text)
-       VALUES ($1, 2, 'Restored title', '<p>restored</p>', 'restored')`,
+         (page_id, source, version_number, title, body_html, body_text)
+       VALUES ($1, 'confluence', 2, 'Restored title', '<p>restored</p>', 'restored')`,
       [pageId],
     );
     const pageCacheKey = `kb:${userId}:pages:versions-route`;
@@ -283,7 +328,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page versions against Confluen
 
     const response = await app.inject({
       method: 'POST',
-      url: `/api/pages/${pageId}/versions/2/restore`,
+      url: `/api/pages/${pageId}/versions/2/restore?source=confluence`,
       payload: { version: 5 },
     });
 
@@ -345,15 +390,21 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page versions against Confluen
         WHERE kind = 'page.version_restore' AND page_ids = ARRAY[$1]::integer[]`,
       [pageId],
     );
+    // #1953: the restore records the storage-derivation features in force.
+    // #2146: a version sent as saved records every feature but `restore-carriers`.
+    const derivationFeatures = encodeStorageDerivationFeatures(AS_SAVED_RESTORE_DERIVATION_FEATURES);
     expect(intent.rows[0]).toEqual({
       status: 'completed',
       effect: {
         effectClass: 'remote',
         pageId,
         confluenceId: '780restore',
+        expectedLocalVersion: 5,
         expectedRemoteVersion: '5',
         intendedStateDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
         targetVersion: 2,
+        targetSource: 'confluence',
+        ...(derivationFeatures ? { derivationFeatures } : {}),
       },
       remote_effect_started_at: expect.any(Date),
       remote_effects_completed_at: expect.any(Date),
@@ -372,8 +423,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page versions against Confluen
     const pageId = await seedConfluencePage('780detail', 5);
     await query(
       `INSERT INTO page_versions
-         (page_id, version_number, title, body_html, body_text)
-       VALUES ($1, 2, 'Historical detail', NULL, NULL)`,
+         (page_id, source, version_number, title, body_html, body_text)
+       VALUES ($1, 'confluence', 2, 'Historical detail', NULL, NULL)`,
       [pageId],
     );
     mockRequest.mockImplementation(async (rawUrl, options) => {
@@ -396,7 +447,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page versions against Confluen
 
     const response = await app.inject({
       method: 'GET',
-      url: `/api/pages/${pageId}/versions/2`,
+      url: `/api/pages/${pageId}/versions/2?source=confluence`,
     });
 
     expect(response.statusCode, response.body).toBe(200);
@@ -430,8 +481,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page versions against Confluen
     );
     await query(
       `INSERT INTO page_versions
-         (page_id, version_number, title, body_html, body_text)
-       VALUES ($1, 2, 'Unpublished target', '<p>unpublished target</p>', 'unpublished target')`,
+         (page_id, source, version_number, title, body_html, body_text)
+       VALUES ($1, 'confluence', 2, 'Unpublished target', '<p>unpublished target</p>', 'unpublished target')`,
       [pageId],
     );
     mockRequest.mockImplementation(async (rawUrl, options) => {
@@ -444,7 +495,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page versions against Confluen
 
     const response = await app.inject({
       method: 'POST',
-      url: `/api/pages/${pageId}/versions/2/restore`,
+      url: `/api/pages/${pageId}/versions/2/restore?source=confluence`,
       payload: { version: 5 },
     });
 

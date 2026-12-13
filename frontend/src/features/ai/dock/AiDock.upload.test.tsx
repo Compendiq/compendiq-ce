@@ -126,7 +126,7 @@ describe('AiDock — reference document (#1131)', () => {
       if (path === '/pages/page-1') return Promise.resolve(page('page-1', 'Onboarding Guide'));
       if (path === '/pages/page-2') return Promise.resolve(page('page-2', 'Runbook'));
       if (path.startsWith('/ollama/models')) return Promise.resolve([{ name: 'llama3' }]);
-      if (path.startsWith('/llm/usecase-default')) return Promise.resolve({ model: 'llama3' });
+      if (path.startsWith('/llm/usecase-default')) return Promise.resolve({ usecase: 'chat', providerId: '11111111-1111-4111-8111-111111111111', providerName: 'Local', model: 'llama3', vision: null });
       if (path === '/llm/conversations') return Promise.resolve([]);
       if (path === '/embeddings/status') return Promise.resolve({ total: 1, embedded: 1, isProcessing: false });
       return Promise.resolve({});

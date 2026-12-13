@@ -26,7 +26,7 @@ describe('article-bound selection rewrite', () => {
     const requests: Record<string, unknown>[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
       if (String(url).includes('browser-authorization')) return json(authorized);
-      if (String(url).includes('/client-inference/policy')) return json({ active: false, mode: 'allowed' });
+      if (String(url).includes('/client-inference/policy')) return json({ active: false, mode: 'allowed', allowedModels: [], enforceWebGpuOnly: false });
       requests.push(JSON.parse(String(init?.body)));
       return new Response('data: {"content":"Corrected passage","done":true}\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
     });
@@ -50,7 +50,7 @@ describe('article-bound selection rewrite', () => {
   it('keeps incomplete output ineligible for application', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
       if (String(url).includes('browser-authorization')) return json(authorized);
-      if (String(url).includes('/client-inference/policy')) return json({ active: false, mode: 'allowed' });
+      if (String(url).includes('/client-inference/policy')) return json({ active: false, mode: 'allowed', allowedModels: [], enforceWebGpuOnly: false });
       return new Response('data: {"content":"partial"}\n\n');
     });
     const { result } = renderHook(() => useImproveStream(), { wrapper });

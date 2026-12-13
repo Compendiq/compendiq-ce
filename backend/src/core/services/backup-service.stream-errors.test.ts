@@ -28,6 +28,7 @@ import { PassThrough, Readable } from 'node:stream';
 import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
 import { createClient, type RedisClientType } from 'redis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { ATTACHMENT_SNAPSHOT_LOCK_ID } from '../db/advisory-locks.js';
 import { getPool, query } from '../db/postgres.js';
 import { isDbAvailable, setupTestDb, truncateAllTables } from '../../test-db-helper.js';
 import { isRedisAvailable } from '../../test-redis-helper.js';
@@ -79,6 +80,7 @@ import { updateBackupSettings } from './backup-settings.js';
 import { decryptBackupStream, unpackArchive, type BackupSecret } from './backup-stream.js';
 import {
   BACKUP_LOCK_NAME,
+  BackupDumpStartError,
   createEncryptedBackupStream,
   runS3Backup,
   type EncryptedBackupStream,
@@ -248,9 +250,19 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
       const backup = await startBackup(spawnMissingBinary as unknown as SpawnFn);
       const error = await rejectionOf(readAll(backup.stream));
 
+      const startError = await rejectionOf(backup.ready);
+      expect(startError).toBeInstanceOf(BackupDumpStartError);
+      expect(startError.message).toBe('pg_dump could not be started (ENOENT)');
       expect(error.name).toBe('BackupDumpError');
       expect(error.message).toMatch(/^pg_dump failed to start: .*ENOENT/);
       await expectLockReleased();
+      // Snapshot close commits the exporting transaction and drops its session lock.
+      const snapshot = await query(
+        `SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+           AND classid = 0 AND objid = $1 AND objsubid = 1`, [ATTACHMENT_SNAPSHOT_LOCK_ID],
+      );
+      expect(snapshot.rows).toEqual([]);
       expect(childClosed).toBe(true);
       await expectProcessStayedUp();
     });
@@ -298,7 +310,12 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
           spawnFn: spawnWithoutStdio as unknown as SpawnFn,
           attachmentsRoot: attachmentsDir,
           snapshotPool,
-        }).then((backup) => readAll(backup.stream)),
+        }).then(async (backup) => {
+          const startError = await rejectionOf(backup.ready);
+          expect(startError).toBeInstanceOf(BackupDumpStartError);
+          expect(startError.message).toBe('pg_dump could not be started (EMFILE)');
+          return readAll(backup.stream);
+        }),
       );
 
       expect(spawnArgs).toContain(`--dbname=${postgresUrl}`);
@@ -317,7 +334,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
         child.stdout.write(randomBytes(32 * 1024));
       }));
       const result = readAll(backup.stream);
-      await vi.waitFor(() => expect(pgDump.stdout.readableLength).toBe(0));
+      await backup.ready;
 
       pgDump.stderr.write('pg_dump: error: query failed: permission denied for table pages');
       pgDump.exit(1, { endStdout: true });
@@ -339,10 +356,64 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
       }));
 
       const error = await rejectionOf(readAll(backup.stream));
+      const startError = await rejectionOf(backup.ready);
+      expect(startError).toBeInstanceOf(BackupDumpStartError);
+      expect(startError.message).toBe('pg_dump exited with status 1 before producing output');
 
       expect(error.message).toBe('pg_dump exited 1: pg_dump: error: server version mismatch');
       await expectLockReleased();
       expect(pgDump.closed).toBe(true);
+      await expectProcessStayedUp();
+    });
+
+    it('separates stdout diagnostics from its public start failure', async () => {
+      const child = fakePgDump();
+      const backup = await startBackup(spawnReturning(child));
+      child.stdout.destroy(new Error('diagnostic-only'));
+      const [start, stream] = await Promise.all([rejectionOf(backup.ready), rejectionOf(readAll(backup.stream))]);
+      expect(start).toBeInstanceOf(BackupDumpStartError);
+      expect(start.message).toBe('pg_dump output could not be read');
+      expect(stream.message).toBe('pg_dump stdout failed: diagnostic-only');
+      await expectLockReleased();
+    });
+
+    it('distinguishes an external signal before stdout from intentional teardown', async () => {
+      const child = fakePgDump();
+      const backup = await startBackup(spawnReturning(child));
+      child.exit(null, { signal: 'SIGKILL', endStdout: true });
+      const start = await rejectionOf(backup.ready);
+      expect(start).toBeInstanceOf(BackupDumpStartError);
+      expect(start.message).toBe('pg_dump was terminated before producing output');
+      await rejectionOf(readAll(backup.stream));
+      await expectLockReleased();
+    });
+
+    it('settles readiness as cancelled when a silent dump is torn down', async () => {
+      const child = fakePgDump();
+      const backup = await startBackup(spawnReturning(child));
+      backup.stream.destroy();
+      const start = await rejectionOf(backup.ready);
+      expect(start).not.toBeInstanceOf(BackupDumpStartError);
+      expect(start.message).toBe('Backup export cancelled');
+      await expectLockReleased();
+      expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+    });
+
+    it('treats a clean empty dump as normal termination, not proof of integrity', async () => {
+      const child = fakePgDump();
+      const backup = await startBackup(spawnReturning(child));
+      child.exit(0, { endStdout: true });
+      await backup.ready;
+      await readAll(backup.stream);
+      await expectLockReleased();
+    });
+
+    it('contains a start rejection even when only the stream is consumed', async () => {
+      const child = fakePgDump();
+      const backup = await startBackup(spawnReturning(child));
+      child.exit(17, { endStdout: true });
+      expect((await rejectionOf(readAll(backup.stream))).message).toBe('pg_dump exited 17: ');
+      await expectLockReleased();
       await expectProcessStayedUp();
     });
 

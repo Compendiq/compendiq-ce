@@ -86,8 +86,8 @@ export async function ensureVectorDimensions(dims: number): Promise<void> {
 /**
  * Pin the text-search configuration this run measures (#1114).
  *
- * Must be called BEFORE `seedCorpus`, because `pages.tsv` is built by migration
- * 049's BEFORE INSERT trigger, which reads this row per row inserted — a value
+ * Must be called BEFORE `seedCorpus`, because the `pages.tsv` BEFORE INSERT
+ * trigger reads this row per row inserted — a value
  * written afterwards would leave the corpus indexed under whatever was there
  * during the seed while `keywordSearch` queried under the new one. Both halves
  * of the lexical leg read the same row, so writing it once ahead of the seed is
@@ -117,8 +117,8 @@ export async function configureFtsLanguage(language: string): Promise<void> {
  * this module's code, so the alternative is trusting that an INSERT ordering
  * held.
  *
- * Recomputes `to_tsvector(language, title || ' ' || body_text)` per page and
- * counts the rows whose stored vector differs. On a German corpus indexed under
+ * Recomputes the full page vector (including tag words) under the requested
+ * configuration and counts mismatches. On a German corpus indexed under
  * 'simple' every row differs; the failure this catches is precisely the one
  * that produced #1114's published German numbers.
  */
@@ -128,16 +128,14 @@ export async function assertSeededFtsLanguage(language: string): Promise<void> {
       `Unknown FTS configuration "${language}" — allowed: ${[...ALLOWED_FTS_LANGUAGES].join(', ')}`,
     );
   }
-  // The configuration name is interpolated because Postgres does not accept a
-  // parameterised regconfig; the allow-list check above is what makes that safe
-  // and is the same guard `getFtsLanguage()` applies.
   const r = await query<{ total: number; mismatched: number }>(
     `SELECT COUNT(*)::int AS total,
             COUNT(*) FILTER (
               WHERE tsv IS DISTINCT FROM
-                    to_tsvector('${language}', coalesce(title, '') || ' ' || coalesce(body_text, ''))
+                    page_search_vector($1::regconfig, title, body_text)
             )::int AS mismatched
      FROM pages WHERE deleted_at IS NULL`,
+    [language],
   );
   const { total, mismatched } = r.rows[0]!;
   if (total === 0) {
@@ -147,8 +145,8 @@ export async function assertSeededFtsLanguage(language: string): Promise<void> {
     throw new Error(
       `${mismatched}/${total} seeded pages carry a tsvector that was NOT built with the "${language}" ` +
         'configuration — the keyword leg would be scored against one index while the report named another. ' +
-        'admin_settings.fts_language must be written BEFORE the corpus is seeded (migration 049 builds ' +
-        'pages.tsv from a BEFORE INSERT trigger that reads it per row).',
+        'admin_settings.fts_language must be written BEFORE the corpus is seeded (the pages.tsv ' +
+        'trigger reads it per row).',
     );
   }
 }
@@ -307,7 +305,7 @@ export async function seedCorpus(
       limit(async () => {
         const html = await markdownToHtml(page.markdown);
         // body_text must be what the PRODUCT stores — htmlToText(html), not the
-        // markdown source (review r1). The migration-049 trigger builds pages.tsv
+        // markdown source (review r1). The page trigger builds pages.tsv
         // from title || body_text, so storing raw markdown would index heading
         // markers, code-fence syntax and every link URL: the keyword leg would be
         // scored against a corpus the product never produces, while the vector leg

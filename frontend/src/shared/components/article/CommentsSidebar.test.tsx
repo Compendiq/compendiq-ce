@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { CommentsSidebar } from './CommentsSidebar';
 import type { Comment } from './CommentThread';
@@ -148,5 +148,78 @@ describe('CommentsSidebar', () => {
     await vi.waitFor(() => {
       expect(screen.getByText('No comments yet')).toBeInTheDocument();
     });
+  });
+});
+
+describe('CommentsSidebar timers do not outlive the component (#2055)', () => {
+  beforeEach(() => {
+    mockApiFetch = vi.fn().mockResolvedValue(mockComments);
+  });
+
+  afterEach(() => {
+    // test-setup.ts skips its macrotask flush while fake timers are active.
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
+  function dispatch(name: string, commentId: string) {
+    act(() => {
+      window.dispatchEvent(new CustomEvent(name, { detail: { commentId } }));
+    });
+  }
+
+  function expectNoThreadLookupAfterUnmount(unmount: () => void) {
+    unmount();
+    const querySelector = vi.spyOn(document, 'querySelector');
+    expect(() => vi.advanceTimersByTime(2000)).not.toThrow();
+    expect(
+      querySelector.mock.calls.filter(([selector]) => String(selector).includes('comment-thread-')),
+    ).toEqual([]);
+  }
+
+  it('does not look up the document after unmount when a select-while-open timer is pending', async () => {
+    const view = renderSidebar();
+    fireEvent.click(screen.getByTestId('comments-toggle'));
+    await screen.findByTestId('comment-thread-c-1');
+
+    vi.useFakeTimers();
+    dispatch('compendiq:comment-select', 'c-1');
+    expectNoThreadLookupAfterUnmount(view.unmount);
+  });
+
+  it('does not look up the document after unmount when an open-sidebar timer is pending', async () => {
+    const view = renderSidebar();
+    await screen.findByText('2');
+
+    vi.useFakeTimers();
+    dispatch('compendiq:comment-open-sidebar', 'c-1');
+    expectNoThreadLookupAfterUnmount(view.unmount);
+  });
+
+  it('removes the flash class at unmount and runs no timer callback afterwards', async () => {
+    mockApiFetch = vi.fn().mockResolvedValue([
+      { ...mockComments[0], anchorData: { quote: 'Quoted text' } },
+    ]);
+    const anchor = document.createElement('span');
+    anchor.setAttribute('data-comment-id', 'c-1');
+    anchor.scrollIntoView = vi.fn();
+    document.body.appendChild(anchor);
+
+    const view = renderSidebar();
+    fireEvent.click(screen.getByTestId('comments-toggle'));
+    const quoteBtn = await screen.findByTestId('comment-quote-c-1');
+
+    vi.useFakeTimers();
+    fireEvent.click(quoteBtn);
+    expect(anchor).toHaveClass('comment-flash');
+
+    view.unmount();
+    expect(anchor).not.toHaveClass('comment-flash');
+
+    // A later jump must be able to replay the highlight: nothing stale may strip it.
+    anchor.classList.add('comment-flash');
+    vi.advanceTimersByTime(2000);
+    expect(anchor).toHaveClass('comment-flash');
   });
 });

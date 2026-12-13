@@ -181,15 +181,18 @@ export async function probeVision(
     // Reasoning is not the answer: colours named while thinking prove nothing.
     const visible = stripThinkBlocks(text);
     const named = replyNamesBandsInOrder(visible.text);
-    // No in-order answer, but the reply was cut off: that says nothing about
-    // image support, and a `false` would be cached for CAPABILITY_MAX_AGE_DAYS.
-    const result: { vision: boolean | null; error?: string } = named
-      ? { vision: true }
-      : visible.unclosed
-        ? { vision: null, error: 'Vision probe reply ended inside a reasoning block' }
-        : finishReason === 'length'
-          ? { vision: null, error: 'Vision probe reply was cut off by the token limit' }
-          : { vision: false };
+    let result: { vision: boolean | null; error?: string };
+    if (named) {
+      result = { vision: true };
+    } else if (visible.unclosed) {
+      result = { vision: null, error: 'Vision probe reply ended inside a reasoning block' };
+    } else if (finishReason === 'length') {
+      result = { vision: null, error: 'Vision probe reply was cut off by the token limit' };
+    } else if (visible.text !== text && !visible.text.trim()) {
+      result = { vision: null, error: 'Vision probe reply had reasoning but no visible answer' };
+    } else {
+      result = { vision: false };
+    }
     logger.debug(
       { providerId: cfg.providerId, model, vision: result.vision, reply: visible.text.slice(0, 120) },
       'Vision probe completed',

@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { m } from 'framer-motion';
 import { toast } from 'sonner';
@@ -95,7 +95,7 @@ function useLicenseStatus() {
 
 function ProviderTab({ disabled }: { disabled?: boolean }) {
   const queryClient = useQueryClient();
-  const { data, isLoading } = useOidcConfig();
+  const { data, isLoading, isError, error, refetch } = useOidcConfig();
 
   const [issuerUrl, setIssuerUrl] = useState('');
   const [clientId, setClientId] = useState('');
@@ -103,23 +103,25 @@ function ProviderTab({ disabled }: { disabled?: boolean }) {
   const [redirectUri, setRedirectUri] = useState('');
   const [groupsClaim, setGroupsClaim] = useState('groups');
   const [enabled, setEnabled] = useState(false);
-  const [initialized, setInitialized] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
+  const initializedRef = useRef(false);
 
-  // Populate form when data loads
-  if (data?.provider && !initialized) {
+  // Hydrate form from server state once on load (and again after a successful save).
+  useEffect(() => {
+    if (!data?.provider || initializedRef.current) return;
     setIssuerUrl(data.provider.issuerUrl);
     setClientId(data.provider.clientId);
     setRedirectUri(data.provider.redirectUri);
     setGroupsClaim(data.provider.groupsClaim);
     setEnabled(data.provider.enabled);
-    setInitialized(true);
-  }
+    initializedRef.current = true;
+  }, [data?.provider]);
 
   const saveMutation = useMutation({
     mutationFn: (body: Record<string, unknown>) =>
       apiFetch('/admin/oidc', { method: 'PUT', body: JSON.stringify(body) }),
     onSuccess: () => {
+      initializedRef.current = false;
       queryClient.invalidateQueries({ queryKey: ['admin', 'oidc'] });
       toast.success('OIDC configuration saved');
       setClientSecret(''); // Clear secret after save
@@ -185,6 +187,25 @@ function ProviderTab({ disabled }: { disabled?: boolean }) {
     );
   }
 
+  if (isError && !data) {
+    return (
+      <div
+        role="alert"
+        className="nm-card p-6 text-center text-sm text-destructive"
+        data-testid="oidc-provider-error"
+      >
+        <p>{error instanceof Error ? error.message : 'Failed to load OIDC configuration.'}</p>
+        <button
+          type="button"
+          onClick={() => void refetch()}
+          className="nm-button-secondary mt-3 text-xs"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
   // Warn when the Redirect URI origin diverges from the origin the admin loaded
   // the app from. The backend builds the post-login SPA redirect (hop 3) from
   // its FRONTEND_URL env var, not from this Redirect URI — so a mismatch here
@@ -215,18 +236,6 @@ function ProviderTab({ disabled }: { disabled?: boolean }) {
                   : 'Not configured'}
             </span>
           </div>
-          {data?.configured && (
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={enabled}
-                onChange={(e) => setEnabled(e.target.checked)}
-                className="h-4 w-4 rounded border-border accent-primary"
-                disabled={disabled}
-              />
-              Enabled
-            </label>
-          )}
         </div>
       </div>
 
@@ -441,7 +450,7 @@ function ProviderTab({ disabled }: { disabled?: boolean }) {
 
 function MappingsTab({ disabled }: { disabled?: boolean }) {
   const queryClient = useQueryClient();
-  const { data: mappings, isLoading } = useOidcMappings();
+  const { data: mappings, isLoading, isError, error, refetch } = useOidcMappings();
   const { data: roles } = useRoles();
 
   const [showForm, setShowForm] = useState(false);
@@ -491,6 +500,25 @@ function MappingsTab({ disabled }: { disabled?: boolean }) {
         {Array.from({ length: 3 }).map((_, i) => (
           <div key={i} className="nm-card h-16 animate-pulse" />
         ))}
+      </div>
+    );
+  }
+
+  if (isError && !mappings) {
+    return (
+      <div
+        role="alert"
+        className="nm-card p-6 text-center text-sm text-destructive"
+        data-testid="oidc-mappings-error"
+      >
+        <p>{error instanceof Error ? error.message : 'Failed to load OIDC group mappings.'}</p>
+        <button
+          type="button"
+          onClick={() => void refetch()}
+          className="nm-button-secondary mt-3 text-xs"
+        >
+          Retry
+        </button>
       </div>
     );
   }

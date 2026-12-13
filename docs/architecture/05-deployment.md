@@ -127,7 +127,7 @@ compose in `scripts/install.sh`):
 | Service   | `cap_drop` | extra `cap_add` | `read_only` | `mem_limit` / `cpus` / `pids_limit` |
 |-----------|------------|-----------------|-------------|-------------------------------------|
 | frontend  | `ALL`      | –               | **yes**     | 128m / 0.5 / 100 |
-| backend   | `ALL`      | –               | **yes**     | 1024m / 2.0 / 512 |
+| backend   | `ALL`      | –               | **yes**     | 2048m / 2.0 / 512 |
 | mcp-docs  | `ALL`      | –               | **yes**     | 256m / 0.5 / 100 |
 | searxng   | `ALL`      | –               | no          | 256m / 0.5 / 200 |
 | postgres  | `ALL`      | CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID | no | 1024m / 2.0 / 300 |
@@ -148,6 +148,13 @@ compose in `scripts/install.sh`):
   (`/app/data`), which stays writable under a read-only root. `read_only` is
   intentionally **deferred** on postgres/redis/searxng because they own
   complex writable paths (data dirs, sockets, rendered settings).
+- **One child process in the backend container.** The `body_text` backfill
+  parses in a child of the backend (#2117): `node` with its own heap flags, an
+  environment that holds `NODE_ENV` only, and no stdio but an IPC channel. At
+  most one exists at a time, and only during a run that parses. It counts toward
+  the backend's `mem_limit` and `pids_limit`, needs no capability and writes
+  nothing, so the read-only root and `cap_drop: [ALL]` are unchanged; it ends
+  with the backend (`dumb-init` is PID 1, and the child watches its parent).
 - **Resource limits** use the non-swarm `mem_limit` / `cpus` / `pids_limit`
   keys, **not** `deploy.resources` — the latter is Swarm-only and is silently
   ignored by `docker compose up`. `redis`'s `mem_limit` (320m) sits above its
@@ -155,9 +162,13 @@ compose in `scripts/install.sh`):
   killer. Each `mem_limit` is **env-overridable** as
   `${<SERVICE>_MEM_LIMIT:-<default>}` (e.g. `BACKEND_MEM_LIMIT`,
   `POSTGRES_MEM_LIMIT` — see `.env.example`), so an operator can raise a limit
-  without editing the compose file; the table values are the defaults. Raise
-  `BACKEND_MEM_LIMIT` first if the backend is OOM-killed during large syncs or
-  embedding batches.
+  without editing the compose file; the table values are the defaults. The
+  backend default is 2048m and its **minimum is 1024m**: under a 1,024 MiB cap
+  the production image idles at about 330 MiB and the `body_text` backfill
+  peaked at 795 MiB with a page at the job's limits (#2117, backend and parser
+  process together; arm64), so 1024m runs but leaves little room for a large
+  sync, embedding batch or PDF export at the same time. Raise
+  `BACKEND_MEM_LIMIT` first if the backend is OOM-killed.
 
 ### Image pinning
 
@@ -222,14 +233,26 @@ same value; the installer auto-generates it into `.env` on first install and
 | `postgres-data` | `/var/lib/postgresql/data` (postgres)  | Primary data + embeddings |
 | `attachments`   | `/app/data` (backend)                  | Cached Confluence attachments (images, drawio, PDFs) — also configurable via `ATTACHMENTS_DIR`. Operator-supplied client inference weights live at `/app/data/client-models` (`CLIENT_MODEL_ASSETS_DIR`). |
 
-## PDF export fonts
+## PDF export fonts and SQL migrations
 
-The backend runtime image carries the PDF export fonts (Noto Sans, Noto Sans
-Mono, Noto Sans SC and KR; about 17 MiB, SIL OFL 1.1) in
-`dist/core/services/fonts`. tsc emits no assets: `npm run build -w backend`
-copies them from `backend/src/core/services/fonts`, so both Dockerfiles, which
-copy the built `dist`, ship them without a step of their own. Without them every
-PDF export fails with `PDF export font missing`.
+The frontend image also serves the analytics renderer's four Noto faces,
+non-CJK SC subset and OFL notices at `/fonts/pdf/` (from `frontend/public`).
+These are static same-origin assets, not JS bundle payloads or runtime CDN
+dependencies. Only a report with non-WinAnsi glyphs needs its lazy Unicode
+module; the browser fetches only the faces needed by that report.
+
+The backend runtime image carries 18.1 MiB of article PDF fonts and licences
+in `dist/core/services/fonts` (Noto Sans, Mono, SC, KR, Armenian, Georgian,
+Symbols and Symbols 2; SIL OFL 1.1). The four additions in #1970 total
+855,704 font bytes before licences. The image also ships startup SQL migrations in
+`dist/core/db/migrations`. `tsc` emits no assets: `npm run build -w backend`
+copies the fonts from `backend/src/core/services/fonts` (#1729) and the
+top-level `*.sql` files from `backend/src/core/db/migrations` (excluding
+`__tests__/`, #2012), so both Dockerfiles, which copy the built `dist`, ship
+them without a separate `COPY` step. A missing required PDF font fails that
+export with `PDF export font missing`; optional faces are read only when
+needed. Without the migrations the compiled backend fails on startup with
+`ENOENT` reading `dist/core/db/migrations`.
 
 ## Backup process boundaries
 
@@ -326,7 +349,7 @@ fail open into running the job. It does not need external service secrets.
 
 ```mermaid
 flowchart LR
-    pr["Relevant PR or manual dispatch"] --> build["npm ci + build<br/>copy SQL migrations"]
+    pr["Relevant PR or manual dispatch"] --> build["npm ci + build"]
     build --> backend["Compiled backend<br/>:3051"]
     build --> preview["Vite preview<br/>:8081"]
     backend --> pg[("Job-local pgvector 17<br/>kb_e2e")]
@@ -372,7 +395,6 @@ stack, then run from the repository root:
 ```bash
 npm ci
 npm run build
-cp -R backend/src/core/db/migrations backend/dist/core/db/migrations
 npx playwright install chromium
 npx vitest run --config e2e/vitest.config.ts
 E2E_CI=1 E2E_BASE_URL=http://localhost:8081 \
@@ -386,13 +408,22 @@ CI-mode run. To test an already-running development installation instead, omit
 `E2E_CI` and set `E2E_BASE_URL` plus the existing collaboration admin credentials;
 normal mode neither provisions nor relaxes instance rate limits.
 
+For `confluence-create.spec.ts`, prefer the disposable CI recipe above. The
+browser runner serves a simulated Confluence on `127.0.0.1` at a random port.
+The backend must share the runner's loopback network; a backend in a separate
+container normally cannot reach it. Outside `E2E_CI=1`, use a disposable
+loopback HTTP origin with open registration and **article AI policy already
+enabled**. Only the fresh CI stack may temporarily enable that policy.
+
 ## Enterprise image
 
 `docker/Dockerfile.enterprise` is a multi-stage template that overlays the
 `@compendiq/enterprise` package onto the backend image. It builds the backend
-with the same `npm run build -w backend`, so the PDF export fonts arrive with
-`dist`; an overlay that compiles another way must copy
-`backend/src/core/services/fonts` to `dist/core/services/fonts`. It does **not**
+with the same `npm run build -w backend`, so both the PDF export fonts and the
+SQL migrations arrive with `dist`; an overlay that compiles another way must
+copy both `backend/src/core/services/fonts` to `dist/core/services/fonts` and
+`backend/src/core/db/migrations/*.sql` (excluding `__tests__/`) to
+`dist/core/db/migrations`. It does **not**
 modify the frontend image — the frontend is identical in CE and EE
 deployments and gates Enterprise UI at runtime (see
 [`04-frontend-structure.md`](./04-frontend-structure.md)).
@@ -473,6 +504,9 @@ flowchart LR
    (`scripts/install.sh`), and `docker/docker-compose.ee.yml`, so both CE
    and EE deployments get it out of the box. See ADR-024 →
    Graceful-shutdown order.
+   Observer SSE streams with no lifetime of their own (page presence, bulk
+   progress) are ended by a `preClose` hook so an open browser tab cannot
+   hold the drain until the deadline (#2134).
 
 3. **Redis must be reachable from every replica** with low latency
    (single-digit ms LAN). Pub/sub is advisory at-most-once — the

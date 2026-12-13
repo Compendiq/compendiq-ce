@@ -9,6 +9,8 @@ vi.mock('../../stores/auth-store', () => ({
     (selector: (s: Record<string, unknown>) => unknown) => selector(storeState),
     { getState: () => storeState },
   ),
+  // Read by refreshAccessTokenOnce (#2179); no sign-out ended this session.
+  isSessionBarrierUp: () => false,
 }));
 
 const { fetchJson, FetchJsonError } = await import('./fetch-json');

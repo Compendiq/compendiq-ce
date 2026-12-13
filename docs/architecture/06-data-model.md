@@ -27,6 +27,9 @@ erDiagram
     users o|--o{ page_baseline_feature_state : "activates; SET NULL"
     users o|--o{ page_governance_policies : "updates; SET NULL"
 
+    pages ||--o{ pending_sync_versions : "queues incoming versions for manual review"
+    pages ||--o{ confluence_restriction_refresh_failures : "tracks periodic read failures; CASCADE"
+    users ||--o{ confluence_restriction_refresh_failures : "owns retry delays; CASCADE"
     pages ||--o{ page_versions : "versioned as"
     pages ||--o{ page_embeddings : "chunked into"
     pages ||--o{ page_image_analyses : "#1615 (ADR-027, migration 115): one analysis row per referenced image; its text becomes derived page_embeddings rows (writer: #1616)"
@@ -43,6 +46,7 @@ erDiagram
     page_write_intents ||--o{ page_baselines : "preparation intent; RESTRICT"
     page_write_intents ||--o| page_relocation_preparations : "operation preparation; RESTRICT"
     page_write_intents ||--o{ page_write_recovery_history_segments : "append-only attempts; RESTRICT"
+    page_write_intents ||--o| page_restore_recovery_inputs : "pinned restore inputs; CASCADE"
     pages ||--o{ page_relocation_preparations : "preserves source until settlement; RESTRICT"
     page_versions o|--o{ page_baselines : "snapshot locator; SET NULL"
     page_baselines ||--o{ page_baseline_history : "evidence; RESTRICT"
@@ -107,11 +111,16 @@ erDiagram
         text body_storage "XHTML"
         text body_html
         text body_text
-        int version
+        tsvector tsv "169: title and body_text plus bounded positionless tag terms; GIN"
+        int version "local revision counter, advances past a replaced snapshot"
+        int remote_version "last observed Confluence version; null for standalone"
+        bigint confluence_binding_generation "migration 163 (ee#354): DEFAULT 0; +1 on any source or confluence_id change, else kept (trigger pages_confluence_binding_generation_guard); not protected"
         text parent_id "source-aware parent key; deliberately no FK"
         text source "confluence | standalone"
         text notion_page_id "live standalone import binding; successful relocation clears; legacy CF compensation metadata is ignored"
         text visibility "private | shared"
+        bool inherit_perms "false activates the page ACL"
+        timestamptz restrictions_synced_at "last successful Confluence restriction mirror"
         uuid created_by_user_id FK
         bool embedding_dirty
         bool image_analysis_dirty "migration 116, #1616 (ADR-027 D4): re-enumerate this page's images; raised by every attachment and body writer"
@@ -143,14 +152,35 @@ erDiagram
         bytea doc_state "Y.encodeStateAsUpdate persist form"
         bytea state_vector "nullable until first persist"
         int version "persistence generation NOT pages.version"
+        uuid doc_epoch "migration 159: lineage identity, DB-generated, NOT NULL (#2034)"
         timestamptz created_at
         timestamptz updated_at
+    }
+
+    confluence_restriction_refresh_failures {
+        uuid user_id PK,FK "sync user; migration 156"
+        int page_id PK,FK
+        timestamptz failed_at
+    }
+
+    pending_sync_versions {
+        uuid id PK
+        int page_id FK
+        int confluence_version
+        text title "incoming Confluence title, NULL for rows predating migration 155"
+        text body_storage
+        text body_html
+        text body_text
+        uuid sync_run_id
+        bigint binding_generation "migration 163: locked page generation at enqueue; NULL = binding unknown (older rows)"
+        timestamptz detected_at
     }
 
     page_versions {
         uuid id PK
         int page_id FK "universal FK since migration 030"
-        int version_number
+        text source "local | confluence"
+        int version_number "unique together with page_id and source"
         text title
         text body_html
         text body_text
@@ -158,6 +188,18 @@ erDiagram
         timestamptz edited_at "nullable; real Confluence edit time (migration 077)"
         text author "nullable; Confluence author display name (migration 077)"
         text message "nullable; Confluence version comment (migration 077)"
+        text source_storage_sha256 "nullable (migration 167, #2146): sha256 of the storage stored beside body_html; CHECK (NOT VALID) 64 hex, source = confluence, body present"
+    }
+
+    page_restore_recovery_inputs {
+        uuid intent_id PK,FK "page_write_intents; ON DELETE CASCADE; removed by trigger when the intent leaves pending"
+        text previous_storage "live body_storage at reservation; no bound"
+        boolean legacy_tasks "NOT NULL; task shape of the live body_html at reservation"
+        int evidence_version "nullable; > 0"
+        text evidence_storage "nullable; CHECK <= 6291456 bytes"
+        text evidence_destination_sha256 "nullable; CHECK 64 hex"
+        text evidence_space_key "nullable; only with evidence"
+        timestamptz created_at "DEFAULT NOW"
     }
 
     page_writer_runtimes {
@@ -218,6 +260,9 @@ erDiagram
         timestamptz effect_started_at
         timestamptz effect_finished_at
         timestamptz remote_effect_started_at "first mutating remote phase"
+        timestamptz remote_effect_failed_at "migration 160: the owner's remote phase ended without a terminal result (#2035); NULL unless remote_effect_started_at is set"
+        timestamptz remote_effect_lease_expires_at "migration 162: dispatch lease of a collaborative Save, DB clock (#2132); NULL unless remote_effect_started_at is set"
+        timestamptz remote_effect_lease_lost_at "migration 162: loss of that lease, recorded once by the first deciding process; final; removes write authority only"
         timestamptz remote_effects_completed_at "all remote phases succeeded"
         jsonb remote_terminal_result "bounded server-owned terminal identity"
         boolean cache_invalidation_pending "retry until pages/search eviction succeeds"
@@ -257,6 +302,8 @@ erDiagram
         text original_body_storage
         text original_body_text
         int original_version
+        int original_remote_version "nullable; provider rollback counter"
+        int published_local_version "nullable; post-publication recovery fence"
         text original_visibility
         uuid original_created_by_user_id
         boolean original_inherit_perms
@@ -889,7 +936,7 @@ allows only FK-driven nulling of `page_id`, actor IDs and
 The live page points to the active baseline with `ON DELETE RESTRICT`.
 `version_snapshot_id` is only a locator: publication inserts
 `page_versions` with `ON CONFLICT DO NOTHING`, then links it only if the
-existing same-version title/body are byte-equivalent. It never overwrites an
+existing title/body at the same version in the `local` namespace are byte-equivalent. It never overwrites an
 older snapshot, and the baseline remains authoritative when no link can be
 made.
 
@@ -1257,8 +1304,8 @@ together, which matters most for #1114's query-side prefix.
   `embedPage` checks before clearing `embedding_dirty`, so neither worker
   loses the other's update) and `page_embeddings.chunk_tsv` — a per-chunk
   tsvector maintained by a trigger that reads `admin_settings.fts_language`
-  like migration 049's, rebuilt in the SAME transaction as `pages.tsv` on a
-  language change. The QUERY side of that column is #1617's: the keyword leg
+  directly (no migration 169 allow-list), rebuilt alongside `pages.tsv` in one
+  transaction on a language change. The QUERY side of that column is #1617's: the keyword leg
   and the #1107 pin union `pages.tsv` with derived `chunk_tsv` matches, rank a
   page by the greater of the two, and resolve every hit to the matching chunk
   (ADR-027 D10, and see `09-flow-rag-chat.md`). #1617's own DDL is migration
@@ -1447,7 +1494,14 @@ together, which matters most for #1114's query-side prefix.
   against the client's bounded Snapshot (state-vector clocks **and** delete-set).
   `collab_request` admissions fence the Save but are not room owners. Lifecycle
   changes retire room ownership and prevent a stale document from being
-  replayed into the next generation. The feature flag
+  replayed into the next generation. `doc_epoch` (migration 159, `UUID NOT
+  NULL DEFAULT gen_random_uuid()`, #2034) identifies the document lineage: the
+  database sets it when the seed inserts the row, also for a row written by a
+  process older than the column, and it never changes for the life of the row;
+  a lineage ends when the row is deleted. Rooms only `UPDATE … WHERE page_id =
+  $1 AND doc_epoch = $2`, and a join that declares another epoch is refused
+  with `doc_reset`. The three inbound Confluence publication paths delete the
+  row in the transaction that publishes the body. The feature flag
   `admin_settings.collab_editing_enabled` defaults to `'0'`. Topology:
   [`12-realtime-collaboration.md`](./12-realtime-collaboration.md).
 - **Soft delete** on `pages.deleted_at` — the Trash feature filters on this.
@@ -1456,23 +1510,80 @@ together, which matters most for #1114's query-side prefix.
   daily maintenance job; dependent rows go via `ON DELETE CASCADE`).
   Confluence-synced pages have their own purge in `sync-service.ts`
   (`purgeDeletedPages`, with upstream re-confirmation — see 08-flow-sync).
-- **Version history & restore** (`page_versions`, keyed by `page_id`). Snapshots
+- **Version history & restore** (`page_versions`, unique on
+  `(page_id, source, version_number)`). Migration 157 labels existing history
+  by its page's current provenance and backfills `pages.remote_version`
+  from `version` for Confluence pages. Snapshot UUIDs and baseline links are
+  preserved. `remote_version` is outside the protected content columns and never exceeds
+  the local `version`. Migration 158 fills intervening Confluence rows and adds
+  `original_remote_version` and `published_local_version` to
+  `page_relocation_preparations` for recovery.
+  The insert trigger derives an omitted or NULL snapshot source from the
+  page's provenance. Retention ranks both sources together by edit time or
+  sync time. Undated body-less Confluence imports sort last.
+  Snapshots
   are written on sync, on draft-publish, and before a restore — so both
   Confluence-synced and standalone/local pages accumulate history. The
-  right-pane "Version history" UI lists snapshots + the live version, previews
-  any snapshot, and offers a Confluence-style **restore**
-  (`POST /api/pages/:id/versions/:version/restore`): after locking the live row,
-  it rejects a supplied stale optimistic version before writing history or live
-  content (an omitted version deliberately remains unconditional), snapshots
+  right-pane "Version history" UI displays source-qualified snapshots and the
+  current row. Only the exact current identity shadows a stored row. An edit
+  overwritten by a bulk Re-sync or scheduled version jump is saved with
+  `source = 'local'`. Storing a snapshot advances `pages.version` to at least
+  the saved revision plus one, while `pages.remote_version` records the
+  incoming provider number.
+  `POST /api/pages/:id/versions/:version/restore?source=local|confluence`
+  restores the selected snapshot. After locking the live row, it rejects a
+  supplied stale optimistic version before writing history or live content (an omitted version deliberately remains unconditional), snapshots
   the current live state, then applies the target snapshot as a **new** bumped
   version. Older versions remain, `embedding_dirty` is raised, and — for
   Confluence-sourced pages — the restored content is pushed upstream as a new
   Confluence version so the next sync doesn't clobber the revert. A restore that
   stays local (a standalone page, or the caller's integration is off) applies
   the `PUT /pages/:id` authority, `userCanAccessPage` AND `userCanEditPage`,
-  both before the write and under the page fence. Retention
-  keeps the last `RETENTION_VERSIONS_MAX` (default 50) snapshots per page
-  (`data-retention-service.ts`).
+  both before the write and under the page fence. Retention deletes a snapshot
+  past either the per-page `RETENTION_VERSIONS_MAX` cap (default 50, minimum 1)
+  or the 90-day `page_versions_retention_days` window ([7, 3650], env fallback
+  `RETENTION_PAGE_VERSIONS_DAYS`). Age uses the later of `synced_at` and
+  `edited_at`; there is no age floor, including for Local snapshots.
+  Body-less Confluence rows are age-exempt. Both limits preserve baseline
+  links and pages with pending write intents. Advisory keyset discovery is
+  followed by a fresh READ COMMITTED decision under the page lifecycle
+  try-lock; available history rows are locked without waiting before limiting
+  each batch to 10 000. Changed timestamps/body presence defer that statement
+  only; the next batch decides afresh. Age runs only in confirmed Community
+  mode, never on an unloaded, failed or Enterprise loader. Unreadable settings
+  skip age only; the heartbeat records committed counts and partial failure.
+- **Restore recovery inputs (migration 167, #2146).**
+  `page_versions.source_storage_sha256` identifies, by content, the storage a
+  Confluence snapshot's HTML was stored with; every row that existed before
+  the migration keeps NULL and is restored as saved. The column is added
+  nullable without a default and its CHECK
+  (`page_versions_source_storage_sha256_check`) `NOT VALID`: the migration
+  changes the catalog only and does not scan `page_versions` under its
+  ACCESS EXCLUSIVE lock, and the check is enforced for every row inserted or
+  updated afterwards. No `VALIDATE CONSTRAINT` runs: every existing row holds
+  NULL, which satisfies the check. A Confluence-mode restore
+  inserts one `page_restore_recovery_inputs` row in the transaction that
+  reserves its `page.version_restore` intent: the live storage and task shape
+  it derived from, and, only when carriers were recovered, the evidence
+  (version, storage, destination digest, space key; the three evidence CHECKs
+  keep them all-or-none). The table holds page content at rest and is part of
+  a backup. It is read by intent id inside the publishing or recovering
+  transaction only, and `page_restore_recovery_inputs_release` (AFTER UPDATE
+  OF `status` ON `page_write_intents`, pending → any other status) deletes the
+  row in the settling transaction. Retention never touches it.
+- **Confluence binding generation (migration 163, ee#354).**
+  `pages.confluence_binding_generation` identifies the binding incarnation:
+  a page keeps its primary key through relocation and rebinds, so equal ids do
+  not prove a queued version still belongs to it. The `BEFORE UPDATE OF
+  source, confluence_id, confluence_binding_generation` trigger
+  `pages_confluence_binding_generation_guard` sets the old value plus one when
+  `source` or `confluence_id` changes and otherwise keeps the old value, so a
+  supplied value is ignored and no older generation is ever restored. It is
+  row-local and outside the protected columns (it never moves
+  `content_revision` by itself). `pending_sync_versions.binding_generation`
+  stores the generation the enqueueing transaction locked and matched; the
+  Enterprise **Take Confluence** resolver refuses NULL or different values.
+  Flow: [`08-flow-sync.md`](./08-flow-sync.md).
 - **Cached asset expectations** (`pages.expected_image_files` /
   `expected_drawio_files`, migration 081, #887). The sync-overview dashboard
   needs each page's expected image/draw.io filenames; deriving them from raw
@@ -1484,6 +1595,69 @@ together, which matters most for #1114's query-side prefix.
   and persists them, so steady-state reads do zero XHTML parsing. NULL means
   "recompute"; an empty array means "computed, no assets". This trigger is
   independent of the migration 060 `local_modified` trigger (disjoint columns).
+
+## `body_text` backfill outcome tables (migrations 168, 170)
+
+Four auxiliary tables of the `body_text` backfill job (#1965); none has a
+text column of a page. Flow, write points and the two read routes:
+[`11-content-pipeline.md`](./11-content-pipeline.md), *What administrators
+can read*.
+
+```mermaid
+erDiagram
+    pages ||--o| body_text_backfill_page_outcomes : "left unrepaired; CASCADE"
+
+    body_text_backfill_page_outcomes {
+        integer page_id PK "FK pages.id"
+        text reason "paired_exempt | identity_conflict | unindexable | page_too_large"
+        integer pass "the pass that decided, >= 1"
+        integer copies "copies to correct at the decision"
+        bigint corrected_bytes "page_too_large only"
+        jsonb basis "closed shapes: copy names, ids, sizes"
+        timestamptz decided_at
+    }
+    body_text_backfill_list_coverage {
+        boolean singleton PK "always TRUE: one row"
+        text state_md5 "md5 of the state row after the latest write that maintained the list"
+        integer since_pass "fresh pass that began the unbroken series"
+        integer scanned_pass "latest pass whose scan ended inside it"
+    }
+    body_text_backfill_failed_attempts {
+        uuid attempt_id PK "the failed invocation"
+        text code "fixed code of its terminal log line"
+        text phase "fixed phase of that line"
+        timestamptz failed_at "the failing process's clock, as given"
+        timestamptz recorded_at "the database's clock"
+    }
+    body_text_backfill_open_attempts {
+        uuid attempt_id PK "claim id"
+        integer pass "positive"
+        timestamptz started_at "database clock"
+        integer witness_pid "observation session"
+        integer witness_key UK "positive noncycling sequence"
+    }
+```
+
+- **`body_text_backfill_page_outcomes`**: one row per page that a pass decided
+  not to repair as a whole, replaced in place, deleted when a pass repairs the
+  page or finds nothing to correct, and removed with the page. Index
+  `(reason, page_id)` for the filtered list. For `page_too_large`, `copies`
+  and `corrected_bytes` are where the check stopped, not the page's totals.
+  Written only by the job, inside the transaction that records the decision
+  in its state row.
+- **`body_text_backfill_list_coverage`**: no key to another table. It relates
+  to the job's state row (`admin_settings.body_text_backfill_1735`) by value
+  only: the stored md5 equals the md5 of that row exactly when the latest
+  state write was made by a backend that maintains the list.
+- **`body_text_backfill_failed_attempts`**: at most ten rows, the failed
+  attempts with the latest `failed_at`; no key to another table, and nothing
+  but the status read reads it. `failed_at` may be later than `recorded_at`
+  (a backend clock that runs ahead); no constraint relates the two.
+- **`body_text_backfill_open_attempts`** (170): at most ten claims without
+  confirmed ends, no FK or lease authority. `body_text_backfill_witness_key`
+  is an integer sequence owned by `witness_key`; never recycle its values
+  on cleanup. A PID alone cannot identify the session after reuse. Claim,
+  release, failure recording and the status read are detailed in diagram 11.
 
 ## Enterprise article AI policy governance (EE migration 930, SPEC-EE-001)
 

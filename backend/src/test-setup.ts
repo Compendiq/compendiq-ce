@@ -1,6 +1,6 @@
-import { afterAll, beforeAll } from 'vitest';
+import { afterAll, aroundEach, beforeAll } from 'vitest';
 import { closePool } from './core/db/postgres.js';
-import { setupTestDb } from './test-db-helper.js';
+import { runAsResetOwner, setupTestDb } from './test-db-helper.js';
 import {
   applyWorkerIsolation,
   ensureWorkerDatabase,
@@ -58,4 +58,14 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await closePool();
+});
+
+// #2056: each test, its hooks included, owns the truncateAllTables() calls it
+// starts. A reset that Vitest abandons mid-way (timeout) does not return
+// normally, so the abandoned caller does not go on to seed fixtures. Only that
+// reset is checked (see truncateAllTables): resets that begin after the abort,
+// including every reset of a retried attempt (same, already aborted signal),
+// run exactly as before — the fence does not block runner-owned cleanup.
+aroundEach(async (runTest, { signal }) => {
+  await runAsResetOwner(signal, runTest);
 });

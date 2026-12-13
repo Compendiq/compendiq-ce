@@ -36,10 +36,14 @@ Three rules do the real work.
    carries script/XXE risk.
 
 Determinism uses five checks: the page text against `textSha256`, the upstream
-Commons image `sha1`, encoded image bytes against a SHA-256 snapshot of the
-committed files, the inventory against the manifest, and the total image
-budget. The revision id selects a wikitext revision; it is not a check itself.
-The manifest and image digests are read BEFORE the output directory is replaced.
+Commons image `sha1`, the decoded pixels of every image whose bytes differ from
+the committed file, the inventory against the manifest, and the total image budget. The
+revision id selects a wikitext revision; it is not a check itself. Before any
+request, a pinned run verifies the corpus it compares against: every page
+hashes to its `textSha256`, every image matches its manifest entry, and git
+reports no uncommitted change under it (`read_committed`,
+`corpus_git_changes`). A run that passes stages a tree byte-identical to the
+corpus (`tree_drift` checks it last).
 
 A revid does NOT pin the text. `action=parse&oldid=` renders that revision's
 wikitext through the CURRENT template set and the current parser, so a template
@@ -55,8 +59,19 @@ in the manifest to notice it. So each image records the upstream `sha1`, and a
 pinned run reports every file whose sha1 has moved and exits non-zero.
 
 The upstream sha1 does not pin Commons' thumbnail renderer or Pillow's output.
-A pinned run therefore also compares encoded image bytes with the committed
-files, even when source sha1, dimensions, format and byte count are unchanged.
+A pinned run therefore also decodes every regenerated image whose bytes differ
+from the committed file (a byte-identical one needs no decoding) and compares its
+pixels (format, size and RGB values, `pixel_digest`) with the committed file.
+A byte difference alone is not a mismatch: Pillow's PNG writer deflates
+through the zlib its wheel bundles (zlib-ng on macOS, zlib 1.2.13 on
+manylinux), so identical pixels encode to different bytes per platform. Such
+an image keeps its committed bytes; one changed pixel fails the run.
+
+Upstream drift that was reviewed and deliberately NOT absorbed is listed in
+`accepted-drift.json` (#2057) as exact before/after digest pairs. A pinned run
+that observes exactly such a pair keeps the committed file and reports it as
+accepted; any other digest — another moved number, a re-rendered thumbnail —
+is new drift and fails.
 
 And nothing above covers whether a figure is still *usable*. Commons metadata is
 live, so a licence retagged, an author blanked or a thumbnail that stopped
@@ -67,16 +82,39 @@ manifest and exits non-zero on anything it lost (`lost_since`).
 The fifth check is not about reproduction: the corpus has a total image
 budget, and a build over it exits non-zero whether or not it was pinned.
 
-In all four DRIFT branches the bytes ARE written so the diff is inspectable;
-the run simply stops claiming to have reproduced the corpus. `--update`
-deliberately moves to current revisions and skips all four, which obliges a
-re-label. The budget check runs on every build.
+A pinned run NEVER writes the corpus directory. It stages into a sibling
+directory; on success the staged tree equals the corpus and is discarded, and
+on any failure it stays in staging for `git diff --no-index` while the corpus
+stays the comparison base. Writing a failed rebuild over the corpus would make
+the next run compare the rejected drift with itself and pass: re-running is
+never how drift gets accepted. `--update` deliberately moves to current
+revisions, skips the four drift checks and `accepted-drift.json`, which
+obliges a re-label, and is the only mode that replaces the corpus — never as
+recovery from a failed pinned run. The budget check runs on every build.
 
-Nothing is written into the corpus directory until the whole run succeeds: the
-build stages into a sibling directory and swaps it in at the end. A run that
-loses three articles to a flaky network would otherwise leave a thinner corpus
-behind AND destroy the revision pins of every article it did not rebuild, which
-is the reproducibility property above, deleted by a transient 502.
+`--update` replaces an existing corpus only when it can show nothing is lost,
+and fails closed otherwise. Before fetching AND again immediately before
+promotion it requires a usable git checkout reporting no modified, untracked or
+ignored file under the corpus, and at promotion the tree must still hash to
+what it was before fetching (a ten-minute run leaves time for an edit).
+Promotion is two renames, not an atomic swap: the old corpus to
+`corpus-de-images.previous/`, then the staged tree into place. Nothing is
+deleted, so the old bytes survive whatever happens between the re-check and the
+renames. A run interrupted between the two renames leaves no corpus beside
+`.previous`; the next run recognises that as an interrupted refresh, not a
+first build, refuses, and prints how to restore or promote — it never promotes
+an unreviewed staging tree itself. Any refusal before promotion leaves the
+corpus untouched and, once built, the refresh in staging. The image budget is
+checked after promotion: an over-budget `--update` exits 1 with the refresh in
+place and, when it replaced a corpus, the old tree in `.previous` (restore it
+from there to undo); an over-budget first build has no old tree to restore. Every
+writing run first refuses a corpus, staging or `.previous` root that is a
+symbolic link or overlaps another, before anything is deleted or created.
+A real first build (no corpus, no staging,
+no `.previous`) has nothing to lose and needs no git. It still promotes only
+once every article has succeeded: a run that loses three articles to a flaky
+network would otherwise leave a thinner corpus behind AND destroy the revision
+pins of every article it did not rebuild.
 
 Usage:
     python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
@@ -95,6 +133,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import unicodedata
@@ -117,6 +156,14 @@ CORPUS_DIR = REPO_ROOT / "backend" / "src" / "domains" / "llm" / "eval" / "corpu
 # Built into, then swapped over `CORPUS_DIR`. A sibling rather than a temp dir
 # elsewhere so the swap is a rename on one filesystem and cannot half-happen.
 STAGING_DIR = CORPUS_DIR.with_name(CORPUS_DIR.name + ".staging")
+#: Where `--update` moves the corpus it replaces. Never deleted by the builder:
+#: the maintainer reviews the refresh and removes it.
+PREVIOUS_DIR = CORPUS_DIR.with_name(CORPUS_DIR.name + ".previous")
+#: Upstream drift reviewed and accepted without refreshing the corpus (#2057):
+#: exact committed -> upstream digest pairs. Lives beside the builder rather
+#: than in the corpus, because `fixture-de-images.json` pins MANIFEST.json's
+#: bytes and the builder rewrites the corpus directory whole.
+ACCEPTED_DRIFT_PATH = TOOL_DIR / "accepted-drift.json"
 
 DE_API = "https://de.wikipedia.org/w/api.php"
 COMMONS_FILE_URL = "https://commons.wikimedia.org/wiki/"
@@ -1016,10 +1063,6 @@ class BuildStats:
     examined: int = 0
     accepted: int = 0
     rejections: list[Rejection] = field(default_factory=list)
-    #: Commons files whose upstream sha1 has moved since the recorded one. Not
-    #: a rejection — the image is still vendored — but a pinned run that hits
-    #: one has not reproduced the corpus, and says so.
-    drifted: list[str] = field(default_factory=list)
 
     def reject(self, file_title: str, reason: str) -> None:
         self.rejections.append(Rejection(file_title, reason))
@@ -1070,32 +1113,6 @@ def read_image_sha1s(manifest: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def text_drift(manifest: dict[str, Any], pages: list[dict[str, Any]]) -> list[str]:
-    """Pages whose rendered Markdown differs from the committed bytes.
-
-    The half of reproducibility a revision id does not buy. `action=parse` with
-    an `oldid` renders that revision's wikitext through the CURRENT templates and
-    parser, so an upstream template edit or a MediaWiki release changes the prose
-    of a page nobody edited. It has already happened to this builder once —
-    1.43 started wrapping `h2` in `<div class="mw-heading">`, which
-    `cut_tail_sections` carries a branch for.
-
-    Absent from the committed manifest means "not recorded yet", not "matches":
-    the field arrived after the first corpus was vendored, so a page without one
-    is skipped rather than reported as drifted.
-    """
-    recorded = {
-        page["file"]: page["textSha256"]
-        for page in manifest.get("pages", [])
-        if page.get("textSha256")
-    }
-    return [
-        f"{page['file']}: {recorded[page['file']][:12]} -> {page['textSha256'][:12]}"
-        for page in pages
-        if page["file"] in recorded and recorded[page["file"]] != page["textSha256"]
-    ]
-
-
 def lost_since(manifest: dict[str, Any], pages: list[dict[str, Any]]) -> list[str]:
     """Pages and images the committed manifest has and this build does not.
 
@@ -1127,40 +1144,414 @@ def lost_since(manifest: dict[str, Any], pages: list[dict[str, Any]]) -> list[st
     return lost
 
 
-def committed_image_digests(manifest: dict[str, Any], corpus_dir: Path) -> dict[str, str]:
-    """SHA-256 of every manifest-listed image as it sits in `corpus_dir` now.
+#: The encodings this builder writes (`encode`: an opaque, single-frame palette
+#: PNG or an RGB JPEG, flattened onto white) and the only ones `pixel_digest`
+#: represents exactly. Anything else — an alpha channel, a `tRNS` chunk, 16-bit
+#: samples, greyscale, a second frame — would be normalised away by the RGB
+#: conversion of frame one, so it is refused rather than digested.
+SUPPORTED_IMAGE_MODES = {("PNG", "P"), ("JPEG", "RGB")}
 
-    Taken before the swap deletes the old files. The upstream sha1 does not pin
-    Commons' thumbnail renderer or Pillow's output, and byte count alone cannot
-    detect every change. Missing local files remain the corpus Vitest guard's
-    responsibility; there are no bytes to compare in that case.
+
+def unsupported_image(data: bytes) -> str | None:
+    """Why `pixel_digest` cannot represent `data` exactly, or None when it can."""
+    with Image.open(io.BytesIO(data)) as img:
+        shape = (img.format, img.mode)
+        transparent = "transparency" in img.info
+        frames = getattr(img, "n_frames", 1)
+    if shape in SUPPORTED_IMAGE_MODES and not transparent and frames == 1:
+        return None
+    return (
+        f"{shape[0]} mode {shape[1]}"
+        + (" with transparency" if transparent else "")
+        + (f" with {frames} frames" if frames != 1 else "")
+    )
+
+
+def pixel_digest(data: bytes) -> str:
+    """SHA-256 over what a viewer sees: container format, size and decoded pixels.
+
+    Defined only for single-frame `SUPPORTED_IMAGE_MODES` and refuses anything
+    else, because the RGB expansion of frame one below would hide an alpha
+    channel, a `tRNS` chunk, the low byte of a 16-bit sample or a later frame.
+    `reconcile` calls it only for byte-different images: a byte-identical file
+    is accepted without decoding. Within that set it is exact: two PNGs that
+    differ only in deflate output or palette order digest alike, while one
+    changed pixel, a resize or a PNG -> JPEG switch does not. PNG decoding is
+    lossless; JPEG decoding goes through the libjpeg-turbo the pinned Pillow
+    wheel bundles and decoded identically on macOS arm64 and Linux arm64/amd64
+    for all 187 corpus images (#2057).
     """
-    digests: dict[str, str] = {}
+    problem = unsupported_image(data)
+    if problem:
+        raise ValueError(f"pixel_digest cannot represent {problem} exactly")
+    with Image.open(io.BytesIO(data)) as img:
+        img.load()
+        fmt = img.format
+        pixels = img.convert("RGB")
+    head = f"{fmt} {pixels.width}x{pixels.height} {pixels.mode}\n".encode("ascii")
+    return hashlib.sha256(head + pixels.tobytes()).hexdigest()
+
+
+@dataclass
+class CommittedCorpus:
+    """The comparison base of a pinned run: the corpus as it sits on disk, VERIFIED.
+
+    Bytes rather than digests: a page or image that reproduces, or matches an
+    accepted-drift record, is staged from these exact bytes, so the staged tree
+    can be compared with the corpus byte for byte. `problems` lists everything
+    that makes the directory unfit to be that base; a pinned run refuses to
+    start while it is non-empty, so nothing is ever retained unverified.
+    """
+
+    manifest: dict[str, Any]
+    pages: dict[str, bytes] = field(default_factory=dict)
+    images: dict[str, bytes] = field(default_factory=dict)
+    problems: list[str] = field(default_factory=list)
+
+
+#: Written by the builder from live data that no page, source or image check
+#: compares (author, credit, licence, caption, rejection statistics).
+GENERATED_FILES = ("MANIFEST.json", "LICENSE-ATTRIBUTION.md", "README.md")
+
+
+def read_committed(manifest: dict[str, Any], corpus_dir: Path) -> CommittedCorpus:
+    """Every manifest-listed page and image in `corpus_dir`, checked against the manifest.
+
+    A page must hash to its `textSha256`; an image must exist with the
+    manifest's byte count, format and dimensions. The manifest records no
+    encoded-image digest, so a same-size local edit of an image passes here —
+    that is `corpus_git_changes`' to catch.
+    """
+    committed = CommittedCorpus(manifest)
+    for name in GENERATED_FILES:
+        if not (corpus_dir / name).is_file():
+            committed.problems.append(f"{name} is missing")
     for page in manifest.get("pages", []):
+        path = corpus_dir / page["file"]
+        if not path.is_file():
+            committed.problems.append(f"{page['file']} is missing")
+        else:
+            data = path.read_bytes()
+            if page.get("textSha256") and hashlib.sha256(data).hexdigest() != page["textSha256"]:
+                committed.problems.append(f"{page['file']} does not hash to its manifest textSha256")
+            committed.pages[page["file"]] = data
         for image in page.get("images", []):
             path = corpus_dir / image["file"]
-            if path.is_file():
-                digests[image["file"]] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return digests
-
-
-def image_drift(committed: dict[str, str], pages: list[dict[str, Any]], out_dir: Path) -> list[str]:
-    """Built images whose bytes differ from the snapshot `committed_image_digests` took.
-
-    Only files present in both: an image this build no longer vendors is
-    `lost_since`'s to report, and one the snapshot never had (a first build, a
-    new page) has nothing to reproduce.
-    """
-    changed: list[str] = []
-    for page in pages:
-        for image in page.get("images", []):
-            before = committed.get(image["file"])
-            if before is None:
+            if not path.is_file():
+                committed.problems.append(f"{image['file']} is missing")
                 continue
-            after = hashlib.sha256((out_dir / image["file"]).read_bytes()).hexdigest()
-            if after != before:
-                changed.append(f"{image['file']} ({image.get('sourceTitle', '?')}): {before[:12]} -> {after[:12]}")
-    return changed
+            data = path.read_bytes()
+            try:
+                with Image.open(io.BytesIO(data)) as img:
+                    shape = (str(img.format).lower(), img.width, img.height)
+            except Exception:  # noqa: BLE001 - any decode failure disqualifies the file
+                shape = None
+            if len(data) != image["bytes"] or shape != (image["format"], image["width"], image["height"]):
+                committed.problems.append(
+                    f"{image['file']} does not match its manifest entry (bytes, format or dimensions)"
+                )
+            committed.images[image["file"]] = data
+    return committed
+
+
+def corpus_git_changes(corpus_dir: Path) -> list[str] | None:
+    """Modified, untracked and ignored files under `corpus_dir`, or None if git cannot tell.
+
+    The manifest pins page text by digest but images only by size, format and
+    dimensions, so the git index is the only record of the committed image
+    bytes. Ignored files are listed too: `--update` would delete them with the
+    rest of the directory. None means "cleanliness unknown" — git missing, not
+    a checkout (e.g. a worktree mounted into a container), or a failed status
+    — and callers that would replace the corpus must refuse on it.
+    """
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--", "."],
+            cwd=corpus_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if status.returncode != 0:
+        return None
+    return [line for line in status.stdout.splitlines() if line.strip()]
+
+
+def tree_digest(base: Path) -> str:
+    """SHA-256 over every file's relative path and bytes below `base`."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in base.rglob("*") if p.is_file() or p.is_symlink()):
+        digest.update(str(path.relative_to(base)).encode("utf8") + b"\0")
+        digest.update(path.read_bytes() if path.is_file() else b"symlink")
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def same_directory(a: Path, b: Path) -> bool:
+    """Whether `a` and `b` are one directory by device and inode; False if either is missing."""
+    try:
+        first, second = a.stat(), b.stat()
+    except FileNotFoundError:
+        return False
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
+def root_overlaps(roots: dict[str, Path]) -> list[str]:
+    """Why the corpus, staging and `.previous` roots are unsafe to clean up or rename.
+
+    The builder deletes staging at the start of every writing run and renames
+    the corpus to `.previous` on promotion. If one root is a symbolic link
+    (dangling or not), two resolve to the same name or one inside the other, or
+    two existing roots are one directory by device and inode (a second mount of
+    it, a case-insensitive spelling), that deletion or rename can hit the corpus
+    itself. Empty when all three are distinct, non-nested and not links.
+
+    Limit: a parent or child directory mounted a second time elsewhere nests
+    one root inside another without either name or root identity showing it.
+    """
+    problems = [f"{label} {path} is a symbolic link" for label, path in roots.items() if path.is_symlink()]
+    resolved: dict[str, Path] = {}
+    for label, path in roots.items():
+        try:
+            resolved[label] = path.resolve()
+        except (OSError, RuntimeError) as error:  # a symlink loop, an unreadable parent
+            problems.append(f"{label} {path} cannot be resolved: {error}")
+    labels = list(resolved)
+    for index, first in enumerate(labels):
+        for second in labels[index + 1 :]:
+            a, b = resolved[first], resolved[second]
+            if a == b or a.is_relative_to(b) or b.is_relative_to(a):
+                problems.append(f"{first} {roots[first]} and {second} {roots[second]} overlap ({a}, {b})")
+            elif same_directory(roots[first], roots[second]):
+                problems.append(
+                    f"{first} {roots[first]} and {second} {roots[second]} overlap: "
+                    "one directory under two names (same device and inode)"
+                )
+    return problems
+
+
+def interrupted_refresh(corpus_dir: Path, staging_dir: Path, previous_dir: Path) -> list[str]:
+    """Restore/promote instructions when the corpus is missing but refresh artefacts are not.
+
+    `--update` promotes with two renames (corpus -> `.previous`, staging ->
+    corpus). Interrupted between them, it leaves no corpus beside `.previous`
+    and a staging tree; a first build that never finished leaves a staging tree
+    alone. Neither is a first build, and neither staging tree has been
+    reviewed or is known to be complete, so the builder refuses and promotes
+    nothing itself. Empty when the corpus exists or no artefact is left.
+    """
+    if corpus_dir.exists() or not (staging_dir.exists() or previous_dir.exists()):
+        return []
+    lines = [f"{corpus_dir} is missing, but an earlier refresh left artefacts behind:"]
+    if previous_dir.exists():
+        lines.append(f"  {previous_dir}: the corpus a refresh moved aside. Restore it with")
+        lines.append(f"    mv {previous_dir} {corpus_dir}")
+    if staging_dir.exists():
+        lines.append(f"  {staging_dir}: a staged build, possibly incomplete and not reviewed. After reviewing")
+        lines.append(f"  it in full, promote it with  mv {staging_dir} {corpus_dir}  — otherwise delete it.")
+    lines.append("Nothing was fetched, promoted or deleted.")
+    return lines
+
+
+def promotion_refusal(corpus_dir: Path, previous_dir: Path, digest_before: str | None) -> list[str]:
+    """Why `--update` must not replace `corpus_dir` now; empty when it may.
+
+    Checked immediately before promotion, not only before the fetch: the run
+    takes minutes, and anything that changed, appeared or became ignored under
+    the corpus in that time would otherwise go with it. `digest_before` is
+    `tree_digest` from the start of the run, None if there was no corpus then.
+    """
+    if not corpus_dir.exists():
+        return [] if digest_before is None else [f"{corpus_dir} disappeared during the run"]
+    if digest_before is None:
+        return [f"{corpus_dir} appeared during the run"]
+    changes = corpus_git_changes(corpus_dir)
+    if changes is None:
+        return [f"git cannot establish that {corpus_dir} is clean (no usable checkout or `git status` failed)"]
+    if changes:
+        return [f"uncommitted, untracked or ignored: {line}" for line in changes]
+    if tree_digest(corpus_dir) != digest_before:
+        return [f"{corpus_dir} changed during the run"]
+    if previous_dir.exists():
+        return [f"{previous_dir} is still there from an earlier refresh; review and delete it first"]
+    return []
+
+
+def tree_drift(corpus_dir: Path, out_dir: Path) -> list[str]:
+    """Every file that differs between the corpus and the staged rebuild, byte for byte."""
+    def files(base: Path) -> dict[str, Path]:
+        return {str(path.relative_to(base)): path for path in base.rglob("*") if path.is_file()}
+
+    before, after = files(corpus_dir), files(out_dir)
+    drift = [f"{name}: not in the rebuild" for name in sorted(before.keys() - after.keys())]
+    drift += [f"{name}: new in the rebuild" for name in sorted(after.keys() - before.keys())]
+    drift += [
+        f"{name}: differs"
+        for name in sorted(before.keys() & after.keys())
+        if before[name].read_bytes() != after[name].read_bytes()
+    ]
+    return drift
+
+
+_SHA1 = re.compile(r"^[0-9a-f]{40}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclass
+class AcceptedDrift:
+    """`accepted-drift.json`: exact committed -> upstream pairs, nothing looser.
+
+    A record names the digest the committed corpus has and the digest upstream
+    renders today. Only that exact pair is accepted: the next moved number on
+    the same page, or a thumbnail re-rendered again, is a different digest and
+    fails as new drift.
+    """
+
+    #: page file -> (committed textSha256, upstream textSha256)
+    pages: dict[str, tuple[str, str]] = field(default_factory=dict)
+    #: Commons title -> (committed sha1, upstream sha1)
+    sources: dict[str, tuple[str, str]] = field(default_factory=dict)
+    #: image file -> (committed pixel_digest, upstream pixel_digest)
+    images: dict[str, tuple[str, str]] = field(default_factory=dict)
+
+
+def load_accepted_drift(path: Path) -> AcceptedDrift:
+    """Parse the record, refusing anything that could widen what it accepts."""
+    if not path.exists():
+        return AcceptedDrift()
+    data = json.loads(path.read_text(encoding="utf8"))
+    accepted = AcceptedDrift()
+    sections = (
+        ("pages", "file", "committedTextSha256", "upstreamTextSha256", _SHA256, accepted.pages),
+        ("sources", "sourceTitle", "committedSha1", "upstreamSha1", _SHA1, accepted.sources),
+        ("images", "file", "committedPixelSha256", "upstreamPixelSha256", _SHA256, accepted.images),
+    )
+    for section, key, before, after, shape, into in sections:
+        for entry in data.get(section, []):
+            name = entry[key]
+            pair = (entry[before], entry[after])
+            if not all(shape.match(digest) for digest in pair) or pair[0] == pair[1]:
+                raise ValueError(f"{path.name}: {section} entry {name!r} needs two different digests of the right shape")
+            cause = entry.get("cause")
+            if not isinstance(cause, str) or not cause.strip():
+                raise ValueError(f"{path.name}: {section} entry {name!r} needs a non-blank string cause")
+            if name in into:
+                raise ValueError(f"{path.name}: {section} entry {name!r} is listed twice")
+            into[name] = pair
+    return accepted
+
+
+@dataclass
+class Reconciliation:
+    """A pinned run's verdict, image by image and page by page."""
+
+    text: list[str] = field(default_factory=list)
+    sources: list[str] = field(default_factory=list)
+    images: list[str] = field(default_factory=list)
+    accepted: list[str] = field(default_factory=list)
+    #: Images whose bytes differ but whose pixels do not; committed bytes kept.
+    reencoded: list[str] = field(default_factory=list)
+    #: Images outside `SUPPORTED_IMAGE_MODES`: not compared, so never accepted.
+    unsupported: list[str] = field(default_factory=list)
+    #: Records this run did not observe: upstream moved back, or moved again.
+    unused: list[str] = field(default_factory=list)
+
+    @property
+    def new_drift(self) -> bool:
+        return bool(self.text or self.sources or self.images or self.unsupported)
+
+
+def reconcile(
+    committed: CommittedCorpus, pages: list[dict[str, Any]], accepted: AcceptedDrift, out_dir: Path
+) -> Reconciliation:
+    """Compare a pinned build with the committed corpus and keep what reproduces.
+
+    Text and sources compare exactly: a page's Markdown against `textSha256`
+    (a revid renders through the CURRENT templates, so a template edit moves the
+    prose of a page nobody edited), an image's Commons `sha1` against the
+    recorded one (Commons serves the current file). Images compare by
+    `pixel_digest`: bytes would fail on every platform whose zlib differs from
+    the one that built the corpus, and a reviewer facing 117 byte failures
+    cannot see the one with a moved pixel.
+
+    Mutates `pages` and writes into `out_dir` (staging) only to put COMMITTED
+    content back: an image whose pixels reproduce keeps its committed bytes and
+    byte count, and an exact accepted-drift pair keeps the committed page, sha1
+    or image. `committed` must come from `read_committed` with no problems, so
+    every retained byte has been verified against the manifest. New drift stays
+    as built so the diff against the corpus is inspectable.
+
+    Absent from the committed manifest means "not recorded yet", not "matches":
+    a page without `textSha256`, an image without `sha1` or without a committed
+    file has nothing to reproduce (a new page is `tree_drift`'s to report).
+    """
+    result = Reconciliation()
+    seen: set[tuple[str, str]] = set()
+    recorded_pages = {page["file"]: page for page in committed.manifest.get("pages", [])}
+    recorded_images = {
+        image["file"]: image for page in committed.manifest.get("pages", []) for image in page.get("images", [])
+    }
+    recorded_sha1 = read_image_sha1s(committed.manifest)
+
+    for page in pages:
+        before = (recorded_pages.get(page["file"]) or {}).get("textSha256")
+        after = page["textSha256"]
+        if before and before != after:
+            entry = f"{page['file']}: {before[:12]} -> {after[:12]}"
+            if accepted.pages.get(page["file"]) == (before, after):
+                (out_dir / page["file"]).write_bytes(committed.pages[page["file"]])
+                page["textSha256"] = before
+                result.accepted.append(f"text  {entry}")
+                seen.add(("pages", page["file"]))
+            else:
+                result.text.append(entry)
+
+        for image in page.get("images", []):
+            title = image.get("sourceTitle", "?")
+            pinned = recorded_sha1.get(title)
+            if pinned and image.get("sha1") and pinned != image["sha1"]:
+                entry = f"{title}: {pinned} -> {image['sha1']}"
+                if accepted.sources.get(title) == (pinned, image["sha1"]):
+                    image["sha1"] = pinned
+                    result.accepted.append(f"sha1  {entry}")
+                    seen.add(("sources", title))
+                else:
+                    result.sources.append(entry)
+
+            old = committed.images.get(image["file"])
+            if old is None:
+                continue
+            path = out_dir / image["file"]
+            new = path.read_bytes()
+            if new == old:
+                continue
+            modes = [f"{side} {problem}" for side, data in (("committed", old), ("rebuilt", new))
+                     if (problem := unsupported_image(data))]
+            if modes:
+                result.unsupported.append(f"{image['file']} ({title}): {'; '.join(modes)}")
+                continue
+            before, after = pixel_digest(old), pixel_digest(new)
+            entry = f"{image['file']} ({title}): pixels {before[:12]} -> {after[:12]}"
+            if before == after:
+                path.write_bytes(old)
+                image["bytes"] = len(old)
+                result.reencoded.append(image["file"])
+            elif accepted.images.get(image["file"]) == (before, after):
+                path.write_bytes(old)
+                for key in ("width", "height", "bytes", "format"):
+                    image[key] = recorded_images[image["file"]][key]
+                result.accepted.append(f"image {entry}")
+                seen.add(("images", image["file"]))
+            else:
+                result.images.append(entry)
+
+    for section in ("pages", "sources", "images"):
+        for name in getattr(accepted, section):
+            if (section, name) not in seen:
+                result.unused.append(f"{section}: {name}")
+    return result
 
 
 def build_page(
@@ -1170,7 +1561,6 @@ def build_page(
     stats: BuildStats,
     probe: bool,
     out_dir: Path,
-    pinned_sha1: dict[str, str],
 ) -> dict[str, Any] | None:
     soup = BeautifulSoup(fetch_parsed_html(revid), "html.parser")
     root = soup.select_one(".mw-parser-output") or soup
@@ -1233,9 +1623,6 @@ def build_page(
 
         source_title = commons_file_title(info["title"])
         sha1 = str(info.get("sha1") or "")
-        recorded = pinned_sha1.get(source_title)
-        if recorded and sha1 and recorded != sha1:
-            stats.drifted.append(f"{source_title}: {recorded} -> {sha1}")
         attribution = {
             "sourceTitle": source_title,
             "sourceUrl": COMMONS_FILE_URL + source_title.replace(" ", "_"),
@@ -1531,15 +1918,22 @@ bytes names the page and exits non-zero.
 
 Commons serves current source files: each image records the upstream `sha1`,
 and a changed sha1 makes the build exit non-zero. The source hash does not pin
-the thumbnail renderer or the local encoder. A plain build also snapshots the
-committed image files' SHA-256 digests and compares the regenerated bytes,
-including changes that preserve dimensions, format and file size.
+the thumbnail renderer or the local encoder, so a plain build also decodes every
+regenerated image whose bytes differ from the committed file and compares its
+format, size and pixels with it; a byte-identical image needs no decoding. A
+byte difference alone does not fail — PNG deflate output depends on the zlib
+Pillow bundles per platform — and an image whose pixels reproduce keeps its
+committed bytes. Upstream drift reviewed and deliberately not absorbed is
+listed as exact digest pairs in `tools/eval-corpus-images/accepted-drift.json`;
+only those exact pairs keep the committed file, anything else fails.
 
 The remaining checks detect lost pages/images and an exceeded image budget.
-`--update` skips the four drift checks, not the budget. Drifted output is still
-written for inspection; it is not a successful reproduction.
+`--update` skips the four drift checks, not the budget. A pinned run never
+writes this directory: it refuses an uncommitted or inconsistent corpus before
+fetching, and leaves a failed rebuild in `corpus-de-images.staging/` for
+`git diff --no-index`. Re-running never accepts drift.
 
-Do not hand-edit generated data. The builder stages the complete directory
+Do not hand-edit generated data. `--update` stages the complete directory
 before replacing it; fetch failures preserve the old corpus. For an encoder-only
 migration, follow the controlled refresh procedure in
 `tools/eval-corpus-images/README.md` rather than absorbing unrelated upstream
@@ -1597,13 +1991,91 @@ def main() -> int:
 
     manifest = read_manifest()
     pins = {} if args.update else read_pins(manifest)
-    pinned_sha1 = {} if args.update else read_image_sha1s(manifest)
-    # Hashed now, while the committed images still exist: the swap below
-    # deletes them. `--update` means "move" and `--probe` writes nothing, so
-    # neither has anything to compare.
-    committed_images = {} if args.update or args.probe else committed_image_digests(manifest, CORPUS_DIR)
+    pinned = not (args.update or args.probe)
+
+    # Before anything is cleaned up or created, in every writing mode: the
+    # three roots must be real, distinct, non-nested directories, or deleting
+    # "staging" could delete the corpus.
+    if not args.probe:
+        aliased = root_overlaps({"corpus": CORPUS_DIR, "staging": STAGING_DIR, "previous": PREVIOUS_DIR})
+        if aliased:
+            for line in aliased:
+                print(f"! {line}", file=sys.stderr)
+            print("! nothing was fetched, created or deleted.", file=sys.stderr)
+            return 1
+
+    # The corpus missing while refresh artefacts are left is an interrupted
+    # refresh, not a first build: refuse before staging is deleted or created.
+    if not args.probe:
+        leftovers = interrupted_refresh(CORPUS_DIR, STAGING_DIR, PREVIOUS_DIR)
+        if leftovers:
+            for line in leftovers:
+                print(f"! {line}", file=sys.stderr)
+            return 1
+
+    # A pinned run compares against the corpus and must never adopt or repair
+    # it; `--update` replaces it whole. Either way an uncommitted, untracked or
+    # ignored local file stops the run here, before any request. `--update`
+    # also refuses when git cannot tell (fail closed; it checks again before
+    # promoting) or when an earlier refresh's `.previous` is still there. A
+    # pinned run stays read-only either way and says what it cannot attest.
+    digest_before: str | None = None
+    if not args.probe and CORPUS_DIR.exists():
+        changes = corpus_git_changes(CORPUS_DIR)
+        if changes is None and args.update:
+            print(
+                f"! git cannot establish that {CORPUS_DIR} is clean (git missing, not a checkout, or "
+                "`git status` failed). `--update` replaces the corpus and refuses without that proof; "
+                "nothing was fetched or written.",
+                file=sys.stderr,
+            )
+            return 1
+        if changes is None:
+            print(
+                f"  ! git cannot attest {CORPUS_DIR}'s provenance: this read-only run compares against the "
+                "files on disk as MANIFEST.json describes them, not against a verified clean checkout",
+                file=sys.stderr,
+            )
+        elif changes:
+            print(f"! {len(changes)} uncommitted, untracked or ignored file(s) under {CORPUS_DIR}:", file=sys.stderr)
+            for line in changes:
+                print(f"!   {line}", file=sys.stderr)
+            print("! commit, restore or remove them first; nothing was fetched or written.", file=sys.stderr)
+            return 1
+        if args.update:
+            if PREVIOUS_DIR.exists():
+                print(
+                    f"! {PREVIOUS_DIR} is still there from an earlier refresh; review and delete it first. "
+                    "Nothing was fetched or written.",
+                    file=sys.stderr,
+                )
+                return 1
+            # Only `--update` consumes it: promotion compares against it.
+            digest_before = tree_digest(CORPUS_DIR)
+
+    # Verified now, before the first request: the comparison base must be the
+    # corpus its manifest describes. A pinned run never repairs it, so a dirty
+    # or incomplete corpus is refused rather than compared against or retained.
+    # The accepted-drift record is parsed here too, so a malformed one costs no
+    # network.
+    committed: CommittedCorpus | None = None
+    accepted = AcceptedDrift()
+    if pinned:
+        if not manifest.get("pages"):
+            print("! there is no corpus to reproduce; the first build is `--update`.", file=sys.stderr)
+            return 1
+        committed = read_committed(manifest, CORPUS_DIR)
+        if committed.problems:
+            print(f"! {CORPUS_DIR} is not the corpus its MANIFEST.json describes:", file=sys.stderr)
+            for problem in committed.problems:
+                print(f"!   {problem}", file=sys.stderr)
+            print("! restore it from git; a pinned run never repairs the corpus. Nothing was fetched.", file=sys.stderr)
+            return 1
+        accepted = load_accepted_drift(ACCEPTED_DRIFT_PATH)
     stats = BuildStats()
 
+    # Staging is replaced on every run; it keeps the previous run's REJECTED
+    # output only until the next run starts.
     out_dir = STAGING_DIR
     if not args.probe:
         if STAGING_DIR.exists():
@@ -1638,7 +2110,7 @@ def main() -> int:
                     f"committing, because its labels were written against the old text.",
                     file=sys.stderr,
                 )
-            result = build_page(resolved, category, revid, stats, args.probe, out_dir, pinned_sha1)
+            result = build_page(resolved, category, revid, stats, args.probe, out_dir)
         except Exception as error:  # noqa: BLE001 - report every bad article, then refuse to swap
             print(f"  ! {title}: {error}", file=sys.stderr)
             failed.append(f"{category}/{title}: {error}")
@@ -1687,6 +2159,10 @@ def main() -> int:
         return 1
 
     pages.sort(key=lambda page: page["file"])
+    # Before the manifest is written: reconciling stages the verified committed
+    # bytes, byte counts and digests wherever pixels reproduce or an accepted
+    # pair matches, so a reproduction stages a tree identical to the corpus.
+    verdict = reconcile(committed, pages, accepted, out_dir) if committed is not None else Reconciliation()
     total_bytes = sum(image["bytes"] for page in pages for image in page["images"])
 
     (out_dir / "MANIFEST.json").write_text(
@@ -1706,9 +2182,32 @@ def main() -> int:
     write_attribution(pages, out_dir)
     write_readme(pages, stats, total_bytes, out_dir)
 
-    if CORPUS_DIR.exists():
-        shutil.rmtree(CORPUS_DIR)
-    os.replace(out_dir, CORPUS_DIR)
+    lost = lost_since(manifest, pages) if pinned else []
+    # Last, and only when nothing above fired: the whole staged tree against
+    # the corpus, byte for byte. With every page, source and image reproduced
+    # or accepted, a remaining difference is a live field no check compares
+    # (author, credit, licence, caption, rejection statistics) or a page or
+    # image the corpus lacks.
+    drift = tree_drift(CORPUS_DIR, out_dir) if pinned and not (verdict.new_drift or lost) else []
+
+    # Only `--update` replaces the corpus. A pinned run never does: on success
+    # the staged tree IS the corpus, and on failure the corpus must stay the
+    # comparison base, or the next run would compare the rejected drift with
+    # itself and pass. `--update` re-checks the destination immediately before
+    # promoting and moves the old corpus aside rather than deleting it.
+    if not pinned:
+        refusal = promotion_refusal(CORPUS_DIR, PREVIOUS_DIR, digest_before)
+        if refusal:
+            print(f"! refusing to replace {CORPUS_DIR}:", file=sys.stderr)
+            for entry in refusal:
+                print(f"!   {entry}", file=sys.stderr)
+            print(f"! the corpus is untouched; the refreshed corpus is in {STAGING_DIR} for review.", file=sys.stderr)
+            return 1
+        # Two renames, not an atomic swap; the old tree is never deleted.
+        if CORPUS_DIR.exists():
+            os.replace(CORPUS_DIR, PREVIOUS_DIR)
+            print(f"previous corpus  moved to {PREVIOUS_DIR}; delete it once the refresh is reviewed")
+        os.replace(out_dir, CORPUS_DIR)
 
     print()
     print(f"pages            {len(pages)}")
@@ -1725,63 +2224,108 @@ def main() -> int:
     if total_bytes > TOTAL_BYTE_BUDGET:
         print("! over the image budget", file=sys.stderr)
         exit_code = 1
-    if stats.drifted and not args.update:
-        # The bytes ARE written — a diff you can look at is more use than a
-        # refusal — but this run did not reproduce the corpus, and saying so is
-        # the whole point of recording the sha1.
+    if not pinned:
+        return exit_code
+    if verdict.reencoded:
+        print(
+            f"re-encoded       {len(verdict.reencoded)} image(s) to different bytes with identical pixels; "
+            "committed bytes kept (PNG deflate output depends on the zlib Pillow bundles)"
+        )
+    if verdict.accepted:
+        print(f"accepted drift   {len(verdict.accepted)} item(s) from {ACCEPTED_DRIFT_PATH.name}; committed files kept:")
+        for entry in verdict.accepted:
+            print(f"                   {entry}")
+    if verdict.unused:
+        # Not a failure: upstream may have moved back. The record is stale
+        # either way, and test_build's consistency test names it too.
         print(file=sys.stderr)
-        print(f"! {len(stats.drifted)} upstream file(s) changed since the recorded sha1:", file=sys.stderr)
-        for entry in stats.drifted:
+        print(f"! {len(verdict.unused)} {ACCEPTED_DRIFT_PATH.name} record(s) not observed on this run:", file=sys.stderr)
+        for entry in verdict.unused:
+            print(f"!   {entry}", file=sys.stderr)
+    if verdict.sources:
+        # This run did not reproduce the corpus, and saying so is the whole
+        # point of recording the sha1. The rebuilt bytes stay in staging.
+        print(file=sys.stderr)
+        print(f"! {len(verdict.sources)} upstream file(s) changed since the recorded sha1:", file=sys.stderr)
+        for entry in verdict.sources:
             print(f"!   {entry}", file=sys.stderr)
         print("! this rebuild is NOT a reproduction of the committed bytes.", file=sys.stderr)
         exit_code = 1
-    if not args.update:
-        moved = text_drift(manifest, pages)
-        if moved:
-            # Same rule as the sha1 branch, for the half a revid cannot pin.
-            print(file=sys.stderr)
-            print(f"! {len(moved)} page(s) rendered different text at the pinned revision:", file=sys.stderr)
-            for entry in moved:
-                print(f"!   {entry}", file=sys.stderr)
-            print(
-                "! this rebuild is NOT a reproduction of the committed text. `oldid` renders through "
-                "the CURRENT template set: a template edit or a MediaWiki upgrade moved the prose. "
-                "Read the diff and re-label before committing.",
-                file=sys.stderr,
-            )
-            exit_code = 1
-        lost = lost_since(manifest, pages)
-        if lost:
-            # Same rule as the sha1 branch, for the half a sha1 cannot see: the
-            # bytes are written so the diff is inspectable, and the run stops
-            # claiming to have reproduced the corpus.
-            print(file=sys.stderr)
-            print(f"! {len(lost)} item(s) in the committed manifest are absent from this build:", file=sys.stderr)
-            for entry in lost:
-                print(f"!   {entry}", file=sys.stderr)
-            print(
-                "! this rebuild is NOT a reproduction of the committed corpus. Commons metadata is "
-                "live: a licence, an author field or a thumbnail moved. Re-label before committing.",
-                file=sys.stderr,
-            )
-            exit_code = 1
-        reencoded = image_drift(committed_images, pages, CORPUS_DIR)
-        if reencoded:
-            # Same rule again, for the half neither the revid nor the sha1 can
-            # see: an unchanged source re-encoded to different bytes. Every
-            # recorded field — size, format, dimensions, upstream sha1 — can
-            # survive this unchanged.
-            print(file=sys.stderr)
-            print(f"! {len(reencoded)} image(s) encoded to different bytes than the committed ones:", file=sys.stderr)
-            for entry in reencoded:
-                print(f"!   {entry}", file=sys.stderr)
-            print(
-                "! this rebuild is NOT a reproduction of the committed images. Unless the upstream "
-                "sha1 moved (listed above), the Commons thumbnail renderer or the pinned encoder "
-                "(requirements.txt) changed the output. Inspect the images before committing.",
-                file=sys.stderr,
-            )
-            exit_code = 1
+    if verdict.text:
+        # Same rule as the sha1 branch, for the half a revid cannot pin.
+        print(file=sys.stderr)
+        print(f"! {len(verdict.text)} page(s) rendered different text at the pinned revision:", file=sys.stderr)
+        for entry in verdict.text:
+            print(f"!   {entry}", file=sys.stderr)
+        print(
+            "! this rebuild is NOT a reproduction of the committed text. `oldid` renders through "
+            "the CURRENT template set: a template edit or a MediaWiki upgrade moved the prose. "
+            "Review the staged diff; accepting it takes an accepted-drift record or a re-label.",
+            file=sys.stderr,
+        )
+        exit_code = 1
+    if lost:
+        # Same rule as the sha1 branch, for the half a sha1 cannot see.
+        print(file=sys.stderr)
+        print(f"! {len(lost)} item(s) in the committed manifest are absent from this build:", file=sys.stderr)
+        for entry in lost:
+            print(f"!   {entry}", file=sys.stderr)
+        print(
+            "! this rebuild is NOT a reproduction of the committed corpus. Commons metadata is "
+            "live: a licence, an author field or a thumbnail moved. Accepting it takes a re-label.",
+            file=sys.stderr,
+        )
+        exit_code = 1
+    if verdict.images:
+        # Same rule again, for the half neither the revid nor the sha1 can
+        # see: an unchanged source rendered or encoded to different PIXELS.
+        # Every recorded field — size, format, dimensions, upstream sha1 — can
+        # survive this unchanged.
+        print(file=sys.stderr)
+        print(f"! {len(verdict.images)} image(s) decoded to different pixels than the committed ones:", file=sys.stderr)
+        for entry in verdict.images:
+            print(f"!   {entry}", file=sys.stderr)
+        print(
+            "! this rebuild is NOT a reproduction of the committed images. Unless the upstream "
+            "sha1 moved (listed above), the Commons thumbnail renderer or the pinned encoder "
+            "(requirements.txt) changed the output. Inspect the staged images.",
+            file=sys.stderr,
+        )
+        exit_code = 1
+    if verdict.unsupported:
+        print(file=sys.stderr)
+        print(
+            f"! {len(verdict.unsupported)} image(s) use an encoding pixel comparison cannot represent "
+            f"exactly (supported: {', '.join(f'{f} {m}' for f, m in sorted(SUPPORTED_IMAGE_MODES))}, "
+            "no transparency):",
+            file=sys.stderr,
+        )
+        for entry in verdict.unsupported:
+            print(f"!   {entry}", file=sys.stderr)
+        exit_code = 1
+    if drift:
+        print(file=sys.stderr)
+        print(f"! {len(drift)} file(s) of the staged rebuild differ from the corpus:", file=sys.stderr)
+        for entry in drift:
+            print(f"!   {entry}", file=sys.stderr)
+        print(
+            "! every page, source and image reproduced, so a live field moved that no check "
+            "compares (author, credit, licence, caption, rejection statistics) or the inventory grew.",
+            file=sys.stderr,
+        )
+        exit_code = 1
+    if exit_code:
+        print(file=sys.stderr)
+        print(f"! the corpus is untouched. The rejected rebuild is in {STAGING_DIR}; compare with", file=sys.stderr)
+        print(f"!   git diff --no-index --stat -- {CORPUS_DIR} {STAGING_DIR}", file=sys.stderr)
+        print(
+            "! Re-running cannot accept it. Review it, then record exact pairs in "
+            f"{ACCEPTED_DRIFT_PATH.name} or run the README's refresh with its re-label.",
+            file=sys.stderr,
+        )
+        return exit_code
+    shutil.rmtree(out_dir)
+    print("reproduced       the staged rebuild is byte-identical to the corpus; corpus untouched")
     return exit_code
 
 

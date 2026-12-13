@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import { query } from '../db/postgres.js';
+import { isDatabaseConnectionUnavailableError } from '../db/database-connection-errors.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -35,12 +36,26 @@ export const DEFAULT_REGISTRATION_MODE: RegistrationMode = 'closed';
  */
 export const SYSTEM_USER_ID = '00000000-0000-0000-0000-000000000000';
 
+export interface RegistrationPolicyReadOptions {
+  /**
+   * #2154: a read that got or kept no database connection rejects with the
+   * driver's error instead of taking its fallback. Only the register path
+   * sets it (its preflight and the locked read in the bootstrap
+   * transaction); any other failure of a read keeps its fallback.
+   */
+  propagateConnectionErrors?: boolean;
+}
+
 /**
- * Read the configured registration mode. Never throws: any DB error (or an
- * absent / unrecognised value) resolves to the fail-safe default `closed`.
- * Mirrors the never-throw style of `getAdminAccessDeniedRetentionDays`.
+ * Read the configured registration mode. Unless the caller asks for
+ * connection errors (see RegistrationPolicyReadOptions), never throws: any DB
+ * error (or an absent / unrecognised value) resolves to the fail-safe default
+ * `closed`. Mirrors the never-throw style of `getAdminAccessDeniedRetentionDays`.
  */
-export async function getRegistrationMode(client?: Pick<PoolClient, 'query'>): Promise<RegistrationMode> {
+export async function getRegistrationMode(
+  client?: Pick<PoolClient, 'query'>,
+  options: RegistrationPolicyReadOptions = {},
+): Promise<RegistrationMode> {
   try {
     const r = client
       ? await client.query<{ setting_value: string }>(
@@ -51,6 +66,7 @@ export async function getRegistrationMode(client?: Pick<PoolClient, 'query'>): P
       );
     return r.rows[0]?.setting_value === 'open' ? 'open' : 'closed';
   } catch (err) {
+    if (options.propagateConnectionErrors && isDatabaseConnectionUnavailableError(err)) throw err;
     logger.warn({ err }, 'Failed to read registration_mode; defaulting to closed');
     return DEFAULT_REGISTRATION_MODE;
   }
@@ -93,19 +109,23 @@ export async function realAdminExists(client?: Pick<PoolClient, 'query'>): Promi
  *     first account can always be created on a fresh install; OR
  *   - the stored mode is `open`.
  *
- * Never throws — a DB error falls back to `getRegistrationMode`'s default and,
- * for the admin-count probe, to treating the deployment as NON-bootstrap so we
- * fail closed rather than accidentally re-opening registration.
+ * Never throws by default — a DB error falls back to `getRegistrationMode`'s
+ * default and, for the admin-count probe, to treating the deployment as
+ * NON-bootstrap so we fail closed rather than accidentally re-opening
+ * registration. With `propagateConnectionErrors` a connection-class failure
+ * of either read rejects instead (#2154); other failures keep the fallbacks.
  */
 export async function getEffectiveRegistrationPolicy(
   client?: Pick<PoolClient, 'query'>,
+  options: RegistrationPolicyReadOptions = {},
 ): Promise<EffectiveRegistrationPolicy> {
-  const mode = await getRegistrationMode(client);
+  const mode = await getRegistrationMode(client, options);
 
   let adminExists = true; // fail closed if the probe fails
   try {
     adminExists = await realAdminExists(client);
   } catch (err) {
+    if (options.propagateConnectionErrors && isDatabaseConnectionUnavailableError(err)) throw err;
     logger.warn({ err }, 'Failed to count admins for registration policy; treating as non-bootstrap');
     adminExists = true;
   }

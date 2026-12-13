@@ -1,10 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import Fastify, { type FastifyInstance } from 'fastify';
 import sensible from '@fastify/sensible';
 import { createClient, type RedisClientType } from 'redis';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import pg from 'pg';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z, ZodError } from 'zod';
-import { query } from '../../core/db/postgres.js';
+import { getPool, query } from '../../core/db/postgres.js';
+import { confluenceToHtml, htmlToText } from '../../core/services/content-converter.js';
 import { setRedisClient } from '../../core/services/redis-cache.js';
 import {
   _resetWebhookEmitHookForTests,
@@ -17,6 +20,8 @@ import {
   setupTestDb,
   teardownTestDb,
   truncateAllTables,
+  waitForDatabaseCondition,
+  waitWhilePending,
 } from '../../test-db-helper.js';
 import { isRedisAvailable } from '../../test-redis-helper.js';
 import {
@@ -26,6 +31,7 @@ import {
   insertUser,
 } from './pages.test-helpers.js';
 import { pagesCrudRoutes } from './pages-crud.js';
+import { canLinkCreatedPage } from './created-page-visibility.js';
 import { localSpacesRoutes } from './local-spaces.js';
 
 interface CreateResponse {
@@ -73,6 +79,7 @@ const available = (await isDbAvailable()) && (await isRedisAvailable());
 const upstreamRequests: UpstreamRequest[] = [];
 const upstreamPageIds: string[] = [];
 const upstreamLabels = new Map<string, unknown>();
+let onLabelPost: (() => Promise<void>) | undefined;
 const webhookEvents: WebhookEvent[] = [];
 
 let app: FastifyInstance;
@@ -119,7 +126,10 @@ async function handleUpstream(request: IncomingMessage, response: ServerResponse
     }
 
     if (/^\/rest\/api\/content\/[^/]+\/label$/.test(recorded.url)) {
-      if (recorded.method === 'POST') upstreamLabels.set(recorded.url, payload);
+      if (recorded.method === 'POST') {
+        upstreamLabels.set(recorded.url, payload);
+        await onLabelPost?.();
+      }
       sendJson(response, 200, { results: upstreamLabels.get(recorded.url) ?? [] });
       return;
     }
@@ -380,6 +390,7 @@ describe.skipIf(!available)('POST /api/pages with real admission boundaries', ()
     upstreamRequests.length = 0;
     upstreamPageIds.length = 0;
     upstreamLabels.clear();
+    onLabelPost = undefined;
     webhookEvents.length = 0;
     currentUserId = await insertUser('create_route_user');
     otherUserId = await insertUser('create_route_other');
@@ -399,6 +410,7 @@ describe.skipIf(!available)('POST /api/pages with real admission boundaries', ()
     const body = response.json<CreateResponse>();
     const row = await oneRowByTitle('Root note');
     expect(body).toMatchObject({ id: row.id, source: 'standalone', version: 1, pageType: 'page' });
+    expect(body).not.toHaveProperty('localPageId');
     expect(row).toMatchObject({
       body_html: '<p>Hello <strong>world</strong></p>',
       body_text: 'Hello world',
@@ -845,8 +857,8 @@ describe.skipIf(!available)('POST /api/pages with real admission boundaries', ()
 
     expect(automatic.statusCode).toBe(200);
     expect(explicit.statusCode).toBe(200);
-    expect(automaticBody.source).toBe('confluence');
-    expect(explicitBody.source).toBe('confluence');
+    expect(automaticBody).toMatchObject({ source: 'confluence', id: 'auto-remote', localPageId: automaticRow.id });
+    expect(explicitBody).toMatchObject({ source: 'confluence', id: 'explicit-remote', localPageId: explicitRow.id });
     expect(automaticRow.confluence_id).toBe('auto-remote');
     expect(explicitRow.confluence_id).toBe('explicit-remote');
     const requests = createRequests();
@@ -865,6 +877,68 @@ describe.skipIf(!available)('POST /api/pages with real admission boundaries', ()
       space: { key: 'LOCAL_A' },
       body: { storage: { value: '<p>explicit</p>', representation: 'storage' } },
     });
+  });
+
+  it('creates a Confluence page with no ri:url link that is not a web address: a new page has no stored origin (#1955)', async () => {
+    await configureConfluence(currentUserId);
+    await grantSpace(currentUserId, 'CONF');
+    upstreamPageIds.push('links-remote');
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/pages',
+      payload: {
+        title: 'Created with links',
+        spaceKey: 'CONF',
+        bodyHtml: '<p>Odd <a href="#confluence-url:javascript%3Aalert%281%29?body=plain">click me</a>,'
+          + ' raw <ac:link><ri:url ri:value="/relative/a"></ri:url><ac:plain-text-link-body>docs</ac:plain-text-link-body></ac:link>,'
+          + ' web <a href="https://example.com/" class="#confluence-url:https%3A%2F%2Fexample.com%2F">example</a>,'
+          + ' space <a href="#confluence-space:OPS">OPS</a>.</p>',
+      },
+    });
+
+    expect(response.statusCode, response.body).toBe(200);
+    const [request] = createRequests();
+    expect(request!.body.body.storage.value).toBe(
+      '<p>Odd click me, raw docs,'
+      + ' web <ac:link><ri:url ri:value="https://example.com/"></ri:url><ac:plain-text-link-body><![CDATA[example]]></ac:plain-text-link-body></ac:link>,'
+      + ' space <ac:link><ri:space ri:space-key="OPS"></ri:space></ac:link>.</p>',
+    );
+  });
+
+  it('refuses a Confluence create whose storage would carry a link past the check, with no intent, request or row (#1955)', async () => {
+    await configureConfluence(currentUserId);
+    await grantSpace(currentUserId, 'CONF');
+    upstreamPageIds.push('never-created');
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/pages',
+      payload: {
+        title: 'Refused create',
+        spaceKey: 'CONF',
+        bodyHtml: '<p>x</p><style><ac:link><ri:url ri:value="javascript:alert(1)"></ri:url></ac:link></style>',
+      },
+    });
+
+    expect(response.statusCode, response.body).toBe(422);
+    // (The suite's own error handler answers with the message; app.test.ts pins the production body.)
+    expect(response.json<ErrorResponse>().error).toMatch(/^This page cannot be saved to Confluence: /);
+    expect(upstreamRequests).toEqual([]);
+    expect(await rowsByTitle('Refused create')).toEqual([]);
+    expect((await query('SELECT 1 FROM page_write_intents')).rowCount).toBe(0);
+    // The same body is stored as written on a standalone page: nothing is sent anywhere.
+    const local = await app.inject({
+      method: 'POST',
+      url: '/api/pages',
+      payload: {
+        title: 'Local create',
+        source: 'standalone',
+        bodyHtml: '<p>x</p><style><ac:link><ri:url ri:value="javascript:alert(1)"></ri:url></ac:link></style>',
+      },
+    });
+    expect(local.statusCode, local.body).toBe(200);
+    expect(upstreamRequests).toEqual([]);
   });
 
   it('treats missing integration settings as enabled but unconfigured', async () => {
@@ -966,6 +1040,256 @@ describe.skipIf(!available)('POST /api/pages with real admission boundaries', ()
     expect((await oneRowByTitle('Remote child')).parent_id).toBe('3000000000');
   });
 
+  it.each([true, false])('discloses a matching sync-first child only with a readable ACE (granted: %s)', async (granted) => {
+    await configureConfluence(currentUserId);
+    await grantSpace(currentUserId, 'CONF');
+    const parentId = await seedConfluenceParent('remote-parent', 'Parent');
+    const providerId = '91892189';
+    const storage = '<p>child</p>';
+    const html = confluenceToHtml(storage, providerId, 'CONF');
+    const child = await query<{ id: number }>(
+      `INSERT INTO pages (confluence_id, source, space_key, title, body_storage, body_html, body_text,
+                          version, parent_id, inherit_perms, labels)
+       VALUES ($1, 'confluence', 'CONF', 'Synced child', $2, $3, $4, 1, 'remote-parent', FALSE, ARRAY['all-ai'])
+       RETURNING id`, [providerId, storage, html, htmlToText(html)],
+    );
+    const childId = child.rows[0]!.id;
+    await query(
+      `INSERT INTO access_control_entries (resource_type, resource_id, principal_type, principal_id, permission)
+       VALUES ('page', $1, 'user', $2, 'read')`, [childId, granted ? currentUserId : otherUserId],
+    );
+    upstreamPageIds.push(providerId);
+    const response = await app.inject({
+      method: 'POST', url: '/api/pages',
+      payload: { spaceKey: 'CONF', title: 'Synced child', bodyHtml: storage, parentId },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({ id: providerId, source: 'confluence', title: 'Synced child', version: 1 });
+    if (granted) expect(response.json().localPageId).toBe(childId);
+    else expect(response.json()).not.toHaveProperty('localPageId');
+    expect((await oneRowByTitle('Synced child')).id).toBe(childId);
+    expect((await query(`SELECT status FROM page_write_intents WHERE kind = 'pages.create.confluence'`)).rows)
+      .toEqual([{ status: 'completed' }]);
+    const detail = await app.inject({ method: 'GET', url: `/api/pages/${childId}` });
+    expect(detail.statusCode).toBe(granted ? 200 : 404);
+    expect((await app.inject({ method: 'GET', url: `/api/pages/${providerId}` })).statusCode).toBe(404);
+    expect(createRequests()).toHaveLength(1);
+  });
+
+  it('withholds the link when the space grant is revoked after publication despite cached admission', async () => {
+    await configureConfluence(currentUserId);
+    await grantSpace(currentUserId, 'CONF');
+    upstreamPageIds.push('91892189');
+    onLabelPost = async () => {
+      await query(`DELETE FROM space_role_assignments WHERE principal_id = $1 AND space_key = 'CONF'`, [currentUserId]);
+    };
+    const response = await app.inject({
+      method: 'POST', url: '/api/pages',
+      payload: { spaceKey: 'CONF', title: 'Grant revoked', bodyHtml: '<p>remote</p>' },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({ id: '91892189', source: 'confluence' });
+    expect(response.json()).not.toHaveProperty('localPageId');
+    expect((await oneRowByTitle('Grant revoked')).confluence_id).toBe('91892189');
+    expect(createRequests()).toHaveLength(1);
+  });
+
+  it('answers without a link and drains the blocked visibility read while the ACE lock is still held', async () => {
+    await configureConfluence(currentUserId);
+    await grantSpace(currentUserId, 'CONF');
+    upstreamPageIds.push('91892189');
+    const holder = await getPool().connect();
+    let blocker: number | undefined;
+    onLabelPost = async () => {
+      await holder.query('BEGIN');
+      await holder.query('LOCK TABLE access_control_entries IN ACCESS EXCLUSIVE MODE');
+      blocker = (await holder.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    };
+    let answered = false;
+    const pending = app.inject({
+      method: 'POST', url: '/api/pages',
+      payload: { spaceKey: 'CONF', title: 'Locked grant', bodyHtml: '<p>remote</p>' },
+    }).finally(() => { answered = true; });
+    try {
+      let waiter: number | undefined;
+      await waitWhilePending(pending, 'the post-publication visibility check waiting on the ACE lock', async () => {
+        if (!blocker) return false;
+        const blocked = await query<{ pid: number }>(
+          `SELECT pid FROM pg_stat_activity
+            WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))
+              AND query LIKE 'SELECT 1 FROM pages cp%'`, [blocker],
+        );
+        waiter = blocked.rows[0]?.pid;
+        return waiter !== undefined;
+      });
+      // Closing the socket and returning 200 is insufficient if PostgreSQL is still waiting.
+      expect(await waitForDatabaseCondition(async () => answered &&
+        (await query('SELECT 1 FROM pg_stat_activity WHERE pid = $1', [waiter])).rowCount === 0)).toBe(true);
+      const response = await pending;
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).toEqual({
+        id: '91892189', source: 'confluence', title: 'Locked grant', version: 1,
+        synchronization: { status: 'complete', pendingIntentIds: [] },
+      });
+      expect(createRequests()).toHaveLength(1);
+      expect((await oneRowByTitle('Locked grant')).confluence_id).toBe('91892189');
+      expect((await query(`SELECT status FROM page_write_intents WHERE kind = 'pages.create.confluence'`)).rows)
+        .toEqual([{ status: 'completed' }]);
+    } finally {
+      await holder.query('ROLLBACK');
+      holder.release();
+      await pending;
+    }
+  });
+
+  describe('post-publication visibility deadline', () => {
+    let pool: pg.Pool;
+    let pageId: number;
+    beforeEach(async () => {
+      await grantSpace(currentUserId, 'CONF');
+      pageId = await seedConfluenceParent('linked', 'Visible page');
+      pool = new pg.Pool({ connectionString: process.env.POSTGRES_URL, max: 1, idleTimeoutMillis: 0, connectionTimeoutMillis: 5_000 });
+    });
+
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+      await pool.end();
+    });
+
+    function readLink() {
+      return canLinkCreatedPage(pageId, { actorId: currentUserId, spaceKey: 'CONF', confluenceId: 'linked' }, pool);
+    }
+
+    it.each(['checkout', 'pool timeout'])('bounds acquisition and consumes a late %s without SQL', async (late) => {
+      const held = await pool.connect();
+      const sent = vi.spyOn(held, 'query');
+      const released = vi.fn();
+      pool.on('release', released);
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      let result: boolean | undefined;
+      const pending = readLink().then((value) => { result = value; });
+      try {
+        expect(pool.waitingCount).toBe(1);
+        await vi.advanceTimersByTimeAsync(999);
+        expect(result).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(result).toBe(false);
+        if (late === 'pool timeout') await vi.advanceTimersByTimeAsync(4_000);
+        expect(pool.waitingCount).toBe(late === 'checkout' ? 1 : 0);
+      } finally {
+        held.release();
+        await pending;
+        await nextTurn();
+      }
+      expect(sent).not.toHaveBeenCalled();
+      expect(released).toHaveBeenCalledTimes(late === 'checkout' ? 2 : 1);
+      expect(pool.idleCount).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each(['open transaction', 'outstanding statement'])('discards a checkout with an %s before BEGIN', async (state) => {
+      const holder = await getPool().connect();
+      let outstanding: Promise<unknown> | undefined;
+      try {
+        await holder.query('BEGIN');
+        await holder.query('LOCK TABLE access_control_entries IN ACCESS EXCLUSIVE MODE');
+        const client = await pool.connect();
+        if (state === 'open transaction') await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        else outstanding = Promise.allSettled([client.query('SELECT 1 FROM access_control_entries')]);
+        const sent = vi.spyOn(client, 'query');
+        client.release();
+        expect(await readLink()).toBe(false);
+        expect(sent).not.toHaveBeenCalled();
+        expect(pool.totalCount).toBe(0);
+      } finally {
+        await holder.query('ROLLBACK');
+        holder.release();
+        await outstanding;
+      }
+    });
+
+    it.each(['disabled', 'stricter'])('caps only the remaining time, preserving %s session limits', async (mode) => {
+      const client = await pool.connect();
+      const run = client.query.bind(client);
+      const settings = `SELECT pg_backend_pid() AS pid, current_setting('statement_timeout') AS statement,
+        current_setting('idle_in_transaction_session_timeout') AS idle, current_setting('lock_timeout') AS lock`;
+      const limits = mode === 'disabled' ? ['0', '0', '0'] : ['650ms', '700ms', '350ms'];
+      await run(`SELECT set_config('statement_timeout', $1, false), set_config('idle_in_transaction_session_timeout', $2, false),
+        set_config('lock_timeout', $3, false)`, limits);
+      const before = (await run(settings)).rows[0];
+      client.release();
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      pool.once('acquire', () => vi.advanceTimersByTime(100));
+      let during;
+      const observe = vi.spyOn(client, 'query').mockImplementation(async (text: string, values?: unknown[]) => {
+        if (text.startsWith('BEGIN')) vi.advanceTimersByTime(100);
+        if (text.startsWith('SELECT 1 FROM pages cp')) during = (await run(settings)).rows[0];
+        return run(text, values);
+      });
+      expect(await readLink()).toBe(true);
+      observe.mockRestore();
+      expect(during).toEqual(mode === 'stricter' ? before : { ...before, statement: '800ms', idle: '800ms' });
+      expect((await pool.query(settings)).rows[0]).toEqual(before);
+      expect(client.listenerCount('error')).toBe(1); // pool idle handler only
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      ['BEGIN', 'late clock'],
+      ['SELECT v.name', 'timer'],
+      ['SELECT 1 FROM pages cp', 'timer'],
+      ['SELECT 1 FROM pages cp', 'disconnect'],
+      ['ROLLBACK', 'late clock'],
+    ])('abandons a withheld %s answer on %s, with no later SQL or link', async (step, cause) => {
+      const client = await pool.connect();
+      const run = client.query.bind(client);
+      const pid = (await run('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      client.release();
+      const reached = Promise.withResolvers<void>();
+      const deliver = Promise.withResolvers<void>();
+      const sent = vi.spyOn(client, 'query').mockImplementation(async (text: string, values?: unknown[]) => {
+        const answer = await run(text, values);
+        if (text.startsWith(step)) {
+          reached.resolve();
+          await deliver.promise;
+        }
+        return answer;
+      });
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      let result: boolean | undefined;
+      const pending = readLink().then((value) => { result = value; });
+      try {
+        await Promise.race([reached.promise, pending]);
+        expect(result).toBeUndefined();
+        if (cause === 'late clock') {
+          // The event loop has not delivered the timer yet.
+          vi.spyOn(performance, 'now').mockReturnValue(1_000);
+          deliver.resolve();
+          await pending;
+        } else if (cause === 'disconnect') {
+          // No deadline ticks while the server terminates the actual checkout.
+          const ended = Promise.withResolvers<void>();
+          client.once('end', ended.resolve);
+          const control = await getPool().connect();
+          onTestFinished(() => control.release());
+          await control.query('SELECT pg_terminate_backend($1)', [pid]);
+          await ended.promise;
+        } else {
+          await vi.advanceTimersByTimeAsync(1_000);
+        }
+        expect(result).toBe(false);
+        expect(pool.totalCount).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        deliver.resolve();
+        await pending;
+        await nextTurn();
+      }
+      expect(sent.mock.calls.at(-1)?.[0]?.toString().startsWith(step)).toBe(true);
+    });
+  });
+
   it('applies Confluence labels to the created row when its numeric content id collides with another row id', async () => {
     await configureConfluence(currentUserId);
     await grantSpace(currentUserId, 'CONF');
@@ -986,7 +1310,13 @@ describe.skipIf(!available)('POST /api/pages with real admission boundaries', ()
 
     expect(response.statusCode).toBe(200);
     const localResult = await query<{ labels: string[] }>('SELECT labels FROM pages WHERE id = $1', [localId]);
-    const remoteResult = await query<{ labels: string[] }>('SELECT labels FROM pages WHERE confluence_id = $1', [String(localId)]);
+    const remoteResult = await query<{ id: number; labels: string[] }>('SELECT id, labels FROM pages WHERE confluence_id = $1', [String(localId)]);
+    const remoteId = remoteResult.rows[0]!.id;
+    expect(remoteId).not.toBe(localId);
+    expect(response.json()).toMatchObject({ id: String(localId), source: 'confluence', localPageId: remoteId });
+    expect((await app.inject({ method: 'GET', url: `/api/pages/${localId}` })).json().title).toBe('Collision target');
+    expect((await app.inject({ method: 'GET', url: `/api/pages/${remoteId}` })).json().title).toBe('Collision-safe remote');
+    expect(createRequests()).toHaveLength(1);
     expect(localResult.rows[0]?.labels).toEqual([]);
     expect(remoteResult.rows[0]?.labels).toEqual(['remote-label', 'all-ai']);
     expect(response.json().synchronization).toEqual({ status: 'complete', pendingIntentIds: [] });

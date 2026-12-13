@@ -37,7 +37,7 @@ flowchart TB
     subgraph shared["shared/"]
         direction LR
         sEnt["enterprise/<br/>context · loader · types · hook"]
-        sComp["components/<br/>layout · article · diagrams · effects ·<br/>banners (TrialBanner) · feedback ·<br/>badges/ VisionBadge (#1154) ·<br/>upload/ DocumentUploadZone (#1131) ·<br/>ImageAttachZone · composer-row (#1154)"]
+        sComp["components/<br/>layout · article · diagrams · effects ·<br/>banners (TrialBanner) · feedback ·<br/>layout/ SignOutIncompleteNotice (#2182,<br/>chassis banner slot) ·<br/>badges/ VisionBadge (#1154) ·<br/>upload/ DocumentUploadZone (#1131) ·<br/>ImageAttachZone · composer-row (#1154)"]
         sHooks["hooks/<br/>useSessionInit · useTokenRefreshTimer ·<br/>useThemeEffect · useSetupStatus ·<br/>useAttachments · usePrepareImage (#1154) ·<br/>useOnboarding / useOnboardingActions (#1402)"]
         sLib["lib/ (api client, utils)<br/>downscale-image (#1154)"]
     end
@@ -52,6 +52,7 @@ flowchart TB
         zDock["ai-dock (ephemeral)"]
         zCmd["command-palette"]
         zKb["keyboard-shortcuts"]
+        zSo["sign-out-incomplete (#2182)<br/>observes auth; module-level owner"]
     end
 
     features --> stores
@@ -63,7 +64,7 @@ flowchart TB
     class providers,qp,rp,ep,shell prov
     class features,fAuth,fPages,fSpaces,fAI,fGraph,fOnboarding,fSettings,fAdmin feat
     class shared,sEnt,sComp,sHooks,sLib sh
-    class stores,zAuth,zTheme,zUI,zAV,zDock,zCmd,zKb st
+    class stores,zAuth,zTheme,zUI,zAV,zDock,zCmd,zKb,zSo st
 ```
 
 ## Stream completion and partial output (#1801)
@@ -471,7 +472,7 @@ shows the editor and recovery contract.
 flowchart TB
     page["PageViewPage"]
     cfg["GET /api/collab/config"]
-    hook["useCollabProvider<br/>joined lifecycle is immutable<br/>explicit writable_admission<br/>disableBc"]
+    hook["useCollabProvider<br/>joined lifecycle is immutable<br/>explicit writable_admission<br/>clean Y.Doc after a pre-sync drop<br/>disableBc"]
     ed["Editor<br/>Collaboration + CollaborationCaret<br/>StarterKit undoRedo false"]
     save["Save start<br/>Y.snapshot clocks + delete-set<br/>base64 field ≤ 1,048,576 chars"]
     api["POST /api/pages/:id/collab/commit<br/>expected lifecycle + document state"]
@@ -518,6 +519,44 @@ flowchart TB
   toast's **Reload** leaves edit mode with the local draft intact and the next
   Edit offers it. A newer version this session did not write — another user,
   another tab, a version restore or an inbound sync — is a conflict.
+- **The same session holds an edit base (#2175).** Beside the version, the
+  three seed sites capture `pageEditBaseState(page)` and Save sends its
+  `editBase`, so an inbound write that kept the version is refused too. The
+  base is `unprotected` (the detail has no `editBase`: version fence only),
+  `protected`, or `unconfirmed`. Only the session's own successful PUT
+  replaces it, with the successor the reply names; a protected PUT whose
+  successful response is unreadable or names no valid successor makes the
+  session unconfirmed, independent of the label write that follows. An
+  unconfirmed session sends no content PUT: Save shows the
+  conflict toast, and Reload plus a new session is the only way on.
+  `useUpdatePage` marks the optimistic `['pages', id]` entry unconfirmed
+  (`editBaseUnconfirmed`) until a detail read replaces it and never writes the
+  reply's base into the cache, because a Confluence save stores normalized
+  bytes. An unreadable/unusable successful response leaves that cache entry
+  unconfirmed too; a rejection or transport failure restores the previous
+  entry and keeps the session's version and base (#1746). `DiagramMode`
+  reads the same state and saves through `useUpdatePage`.
+- **Save sends only the session's own tag delta (#1931).** The three session
+  seeding points (Edit, Restore draft, Edit published version) capture a label
+  baseline next to `draftLabels`: in React state for the render-time dirty
+  checks and mirrored in a ref for the Save closure. Save snapshots the draft
+  at submit and sends `addLabels = draft − baseline`, `removeLabels = baseline
+  − draft` to `PUT /api/pages/:id/labels`, which the server applies to the tags
+  it holds now; no label request is sent when the session changed no tag (both
+  the collaborative commit and the ordinary PUT). `isEditorDirty` and
+  `titleOrLabelsDiverged` compare against the baseline, never the live
+  `page.labels`, so a tag change by another client, an admin rename/delete or a
+  sync neither dirties an untouched session nor opens the discard dialog. When a
+  successful label write leaves the session open (the collaborative "document
+  changed while saving" branch), the baseline becomes the committed labels the
+  server returned (it normalizes) and the draft is rebased onto them, keeping
+  only the edits made after the submitted snapshot; guarded by
+  `editSessionRef`. Committed labels are never derived locally: a successful
+  write whose reply carries no valid label set keeps the session open, leaves
+  baseline and draft untouched and warns that the tag change could not be
+  confirmed. A refused reserved-label write (#283) changes neither. If
+  both sides touched the same tag, the later write wins; there is no conflict
+  dialog.
 - **Save is single-flight per editing session.** `PageViewPage` claims the
   flight synchronously before draw.io draining (the first await), so the Save
   button, editor callback, and `Ctrl`/`Cmd`+`S` cannot overlap either the
@@ -553,7 +592,77 @@ flowchart TB
   orphaned focus to the editor column, a region named "Page body". `flag_off`
   refetches the config, and lifecycle and reset refusals refetch the page, so
   closing and reopening the editor uses current state. After the first sync
-  every 4403 keeps the read-only draft treatment above.
+  every 4403 keeps the read-only draft treatment above, and the banner names
+  the reason (#1927): `flag_off`, `rate_limited` and `readonly` reach the page
+  in `readOnlyReason` and each has its own sentence (`readOnlyDraftMessage`);
+  `forbidden`, an unknown and an empty reason stay `permission_loss` with "The
+  page or your access changed". A post-sync `flag_off` also refetches the
+  collaboration config.
+- **Rejoin of a rate-limited draft (#2036, amendment A4).** The hook reports
+  `rejoinOffered` only for a post-sync `rate_limited` of a document with a
+  pinned epoch (`docEpochPinned`), `canRetry` once one full
+  `COLLAB_UPGRADE_WINDOW_SEC` has passed or an attempt ended unconfirmed, and
+  `rejoinAttempt` (`idle`, `attempting`, `unconfirmed`). The attempt itself is
+  `collab-rejoin-attempt.ts` (no React; the live-gateway tests run it too).
+  The read-only banner then shows **Rejoin** beside `Download draft` and
+  `Open current version`, with a status line (`rejoinStatusMessage`). Like the
+  join `Retry` it is inert through `aria-disabled`, never `disabled`, keeps
+  focus and reads `Rejoining…` while the attempt runs. Focus ownership is read
+  when the control leaves the document, not when it was pressed; if it held
+  focus and nothing else took it, focus goes to the "Page body" region, and a
+  surviving control or another page never loses focus to it. The banner and
+  both draft controls stay mounted before, during and after an attempt, and
+  Save stays blocked. An attempt merges the room's state into the only open
+  document, which can remove text typed offline; that is ordinary collaborative
+  behaviour, so **Download draft** always writes what the editor shows at that
+  moment (body, title, labels, page and lifecycle identity), in every state and
+  also after an attempt, and the page keeps no earlier copy. The status after an
+  unconfirmed attempt says only that the server could not be confirmed to hold
+  the draft and that Rejoin can be pressed again. A 4401 during an attempt
+  is refreshed once by the hook (`refreshAccessTokenOnce`, as outside an
+  attempt) and the same attempt continues on a new connection, so the banner keeps
+  reading `Rejoining…`, but only while the signed-in account is still the
+  document's (checked before the request and before its result is used); a second
+  4401, a refresh without a session or another account's session ends it in the
+  read-only draft with reason `unauthorized` (the generic "The page or your
+  access changed" banner), and a refresh that fails or does not settle within
+  `REJOIN_REFRESH_WAIT_MS` (30 s) ends it unconfirmed with Rejoin available
+  again. The editor becomes writable only
+  when the attempt proves the server
+  holds the draft (`docs/architecture/12-realtime-collaboration.md`). No other
+  reason is offered a rejoin. An unknown collaborative save (#2035) replaces the
+  retryable `rate_limited` state, whether it arrives during the cooldown, after
+  it or after an unconfirmed attempt (the Save answer may be the only signal: the
+  socket is closed and no cue follows): the reason becomes `commit_unknown`, the
+  cooldown and Rejoin go and the draft is kept. It never overwrites a terminal
+  refusal, and an answer for another document changes nothing.
+- **An unknown collaborative save pauses editing (#2035).** The
+  `commit_unknown` control (parsed with `CollabCommitUnknownControlSchema`) or
+  the `1001 commit_unknown` close sets `readOnlyReason: 'commit_unknown'`
+  through the same `preserveReadOnly` path: the `Y.Doc` stays mounted, the
+  provider disconnects and never reconnects, and the `permission_loss` the
+  server sends afterwards for older bundles changes nothing. After the first
+  sync the banner says "A collaborative save of this page did not finish, and
+  its result is unknown. Editing is paused until that save is resolved. Your
+  open draft remains below and is not reapplied automatically." with
+  `Download draft` and `Open current version`; before it, the editor slot
+  shows the first two sentences and no draft controls. Save stays blocked.
+  The answer to the saver's own Save does the same without the control: a 409
+  whose body carries `saveOutcome: 'unknown'` (`CollabCommitConflictSchema`)
+  makes `PageViewPage` call `declareCommitUnknown(document)` for the document
+  it submitted, so the tab is on the read-only draft even when the control is
+  late or lost. `ConfluenceModifiedAlert` is for `not_dispatched` (or no
+  field) only, the version check before dispatch, where the session really is
+  still open; it is not rendered in the `commit_unknown` state, whichever of
+  the 409 and the control arrived first. A Save that answers 200 after the
+  document it submitted entered a read-only state (for example
+  `commit_unknown` from the room while the request was in flight, #2132) does
+  not close that draft. The success toast appears; the banner, `Download
+  draft` and `Open current version` stay; a newly opened editor joins
+  writable if the user may still edit. `useCollabProvider` exposes the
+  document's current reason as `readOnlyReasonOf(document)` for this check,
+  read when the answer arrives; it covers every read-only reason of the
+  submitted document, not only `commit_unknown`.
 - **Carets** use a dedicated palette (`shared/lib/collab-colors.ts`), measured
   ≥3:1 on Graphite and Paper `--surface-card`. Steel and status hues are not a
   caret palette. `@tiptap/extension-collaboration-caret` — not the v2
@@ -1073,9 +1182,10 @@ the backend side.
   states: the attached inspector's left hairline (both sides are Pane), card borders
   (a card paints Pane on a Pane), `--color-border-interactive` on anything
   operable **except the one owner exception, `nm-composer`** (quiet hairline by
-  explicit decision; focus-within restores a ≥3:1 border plus ring), and the two
-  sticky headers whose own content scrolls under them
-  (`SettingsLayout`'s title strip, `Editor`'s fallback toolbar) plus the pane
+  explicit decision; focus-within restores a ≥3:1 border plus ring), and the one
+  sticky header whose own content scrolls under it
+  (`Editor`'s fallback toolbar — `SettingsLayout`'s title strip went with the
+  settings title on 2026-11-19) plus the pane
   footers a scrolling list ends against. `app-shell-layout.test.ts` holds a
   1.08:1 floor under the card's value step, since an unlined card fails
   silently (ADR-010 v1.1).
@@ -1121,6 +1231,11 @@ the backend side.
 ## Version History (#1404)
 
 `VersionHistory` (`features/pages/`) opens an enlarged dialog (`w-[96vw] sm:w-[92vw] max-w-5xl max-h-[90vh]`) allowing users to inspect historical page revisions.
+- Each row displays **Local** or **Confluence**. Detail cache keys, selection,
+  comparison and restore include the source and version number, so two rows at
+  the same number stay distinct. Restore sends the current local version as its
+  optimistic guard. Text and AI comparison controls name the adjacent
+  entry's source and number in their tooltips and accessible names.
 - **Rich Document Preview**: Renders formatted HTML using `ArticleViewer` inside a `FeatureErrorBoundary` fallback wrapper, preserving headings, tables, panels, diagrams, and image attachments.
 - **View Mode Toggle**: Users can toggle between **Formatted View** (rich TipTap rendering) and **Raw Text View** (monospaced `<pre>` view).
 - **Graceful Fallback**: Automatically falls back to plain `bodyText` if `bodyHtml` is absent or fails to parse.

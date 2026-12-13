@@ -5,7 +5,7 @@
  * two pods: a delayed second subscriber must still converge, and applying
  * with origin `'redis'` must not republish.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi, onTestFinished } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -39,12 +39,13 @@ import {
   type CollabRuntime,
   type CollabInboundResult,
 } from './collab-room-service.js';
-import { assertNoLiveCollabRoom } from './collab-guard.js';
+import { assertNoLiveCollabRoom, isLiveCollabRoom } from './collab-guard.js';
 import { setRedisClient } from './redis-cache.js';
 import * as persist from './collab-persistence.js';
 import {
   admitPageRuntime,
   cancelPageWriteIntentBeforeEffect,
+  PageWriteError,
   releasePageRuntime,
   reservePageWriteIntent,
   withPageWriteTransaction,
@@ -278,6 +279,13 @@ beforeEach(async () => {
   runtimeA = await createCollabRuntime(main, 'pod-a');
   runtimeB = await createCollabRuntime(main, 'pod-b');
 });
+
+/** The epoch of the page's persisted document, which a Save's post-commit marks carry (#2034). */
+async function docEpochOf(pageId: number): Promise<string> {
+  const epoch = await persist.readCollabDocEpoch(pageId);
+  if (epoch === null) throw new Error('the page has no persisted collaborative document');
+  return epoch;
+}
 
 describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
 
@@ -619,6 +627,54 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
     expect(persisted.rows[0]?.count).toBe('0');
   });
 
+  it.each([
+    ['malformed', { kind: 'malformed' }],
+    ['mismatched', { kind: 'declared', epoch: '7b0f4c1e-52a8-4d3f-9c6b-1a2b3c4d5e6f' }],
+  ] as const)(
+    'a join to a frozen page keeps its read-only outcome with a %s expectedDocEpoch: no epoch decision (#2034)',
+    async (_name, expectedDocEpoch) => {
+      const pageId = nextPageId();
+      await setPageBaselineCreationEnabled(SYSTEM_ADMIN, true);
+      const prepared = await previewPageBaseline(pageId, USER_A);
+      await freezePage({
+        pageId,
+        actorId: USER_A,
+        reason: 'Publish the reviewed page before a collaboration join',
+        expectedContentRevision: prepared.contentRevision,
+        expectedManifestDigest: prepared.manifestDigest,
+      });
+      const state = await query<{ lifecycle_revision: string }>(
+        'SELECT lifecycle_revision::text FROM pages WHERE id = $1', [pageId],
+      );
+      const sent: Uint8Array[] = [];
+      const closes: Array<{ code: number; reason: string }> = [];
+
+      // Edit permission and the current lifecycle revision: only the freeze keeps it read-only.
+      const joined = await runtimeA!.attachSocket(pageId, {
+        id: 'frozen-editor',
+        ws: {
+          readyState: 1,
+          send(frame: Uint8Array) { sent.push(frame); },
+          close(code?: number, reason?: string) { closes.push({ code: code ?? 1005, reason: String(reason ?? '') }); },
+        } as unknown as WebSocket,
+        userId: USER_A,
+        writable: true,
+        expectedLifecycleRevision: state.rows[0]!.lifecycle_revision,
+        expectedDocEpoch,
+      });
+
+      expect(joined.writable).toBe(false);
+      expect(joined.joinRefused).toBeUndefined();
+      expect(closes).toEqual([]);
+      expect(runtimeA!.getRoom(pageId)!.sockets.has('frozen-editor')).toBe(true);
+      expect(decodeControlFrames(sent)).toEqual([
+        expect.objectContaining({
+          type: 'page_lifecycle', isFrozen: true, lifecycleRevision: state.rows[0]!.lifecycle_revision,
+        }),
+      ]);
+    },
+  );
+
   it('freeze loses to an admitted editor and leaves its in-memory work mounted', async () => {
     const pageId = nextPageId();
     await setPageBaselineCreationEnabled(SYSTEM_ADMIN, true);
@@ -642,6 +698,89 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
     expect(runtimeA!.getRoom(pageId)?.doc.getText('unsaved').toString())
       .toBe('copy this before reload');
     expect(runtimeA!.getRoom(pageId)?.sockets.get('active-editor')?.writable).toBe(true);
+  });
+
+  it('refuses a freeze while writers are admitted in two runtimes, then publishes once they leave', async () => {
+    const pageId = nextPageId();
+    await setPageBaselineCreationEnabled(SYSTEM_ADMIN, true);
+    const prepared = await previewPageBaseline(pageId, SYSTEM_ADMIN);
+    await runtimeA!.attachSocket(pageId, {
+      id: 'pod-a-editor',
+      ws: stubWs(),
+      userId: USER_A,
+      writable: true,
+    });
+    await runtimeB!.attachSocket(pageId, {
+      id: 'pod-b-editor',
+      ws: stubWs(),
+      userId: USER_B,
+      writable: true,
+    });
+    const roomA = runtimeA!.getRoom(pageId)!;
+    roomA.doc.getText('unsaved').insert(0, 'two pods, one page');
+    // Both runtimes hold their own durable admission: runtimeB's join is not
+    // inferred from runtimeA's.
+    const admitted = await query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM page_runtime_admissions
+        WHERE page_id = $1 AND released_at IS NULL`,
+      [pageId],
+    );
+    expect(admitted.rows[0]?.count).toBe('2');
+
+    // Two writable room admissions — the state the #277 browser run had — are
+    // not a reason to commit over them. The freeze refuses and nothing is
+    // published (#325, enforcing the #279 shared decision).
+    await expect(freezePage({
+      pageId,
+      actorId: SYSTEM_ADMIN,
+      reason: 'This publication must wait for both admitted editors',
+      expectedContentRevision: prepared.contentRevision,
+      expectedManifestDigest: prepared.manifestDigest,
+    })).rejects.toMatchObject({ statusCode: 409, reason: 'freeze_busy' });
+    const refused = await query<{ baseline_id: string | null; freeze_provenance: string | null }>(
+      'SELECT baseline_id::text AS baseline_id, freeze_provenance FROM pages WHERE id = $1',
+      [pageId],
+    );
+    expect(refused.rows[0]).toEqual({ baseline_id: null, freeze_provenance: null });
+    expect(roomA.doc.getText('unsaved').toString()).toBe('two pods, one page');
+    expect(runtimeA!.getRoom(pageId)?.sockets.get('pod-a-editor')?.writable).toBe(true);
+    expect(runtimeB!.getRoom(pageId)?.sockets.get('pod-b-editor')?.writable).toBe(true);
+
+    // One writer leaving does not release the other's admission: the second
+    // pod alone still refuses the freeze.
+    await runtimeA!.detachSocket(pageId, 'pod-a-editor');
+    await expect(freezePage({
+      pageId,
+      actorId: SYSTEM_ADMIN,
+      reason: 'The second pod still has an admitted editor',
+      expectedContentRevision: prepared.contentRevision,
+      expectedManifestDigest: prepared.manifestDigest,
+    })).rejects.toMatchObject({ statusCode: 409, reason: 'freeze_busy' });
+    const stillOpen = await query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM page_runtime_admissions
+        WHERE page_id = $1 AND released_at IS NULL`,
+      [pageId],
+    );
+    expect(stillOpen.rows[0]?.count).toBe('1');
+
+    // The admission, not a transient failure, was the blocker: once both
+    // writers leave and their final flush releases the admissions, the same
+    // freeze succeeds.
+    await runtimeB!.detachSocket(pageId, 'pod-b-editor');
+    const afterLeave = await previewPageBaseline(pageId, SYSTEM_ADMIN);
+    await freezePage({
+      pageId,
+      actorId: SYSTEM_ADMIN,
+      reason: 'Both editors saved and closed',
+      expectedContentRevision: afterLeave.contentRevision,
+      expectedManifestDigest: afterLeave.manifestDigest,
+    });
+    const frozen = await query<{ baseline_id: string | null; freeze_provenance: string | null }>(
+      'SELECT baseline_id::text AS baseline_id, freeze_provenance FROM pages WHERE id = $1',
+      [pageId],
+    );
+    expect(frozen.rows[0]!.baseline_id).not.toBeNull();
+    expect(frozen.rows[0]!.freeze_provenance).toBe('manual_assertion');
   });
 
   it('missing expected lifecycle revision keeps an otherwise editable join read-only', async () => {
@@ -1385,34 +1524,6 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
     }
   });
 
-  it('a real reset preserves inbound bytes when the peer retires its older document', async () => {
-    const pageId = nextPageId();
-    await runtimeA!.attachSocket(pageId, {
-      id: 'a1', ws: stubWs(), userId: USER_A, writable: true,
-    });
-    await runtimeB!.attachSocket(pageId, {
-      id: 'b1', ws: stubWs(), userId: USER_B, writable: true,
-    });
-    const paragraph = new Y.XmlElement('paragraph');
-    const text = new Y.XmlText();
-    text.insert(0, 'COLLAB_TYPED_PARAGRAPH');
-    paragraph.insert(0, [text]);
-    runtimeB!.getRoom(pageId)!.doc.getXmlFragment('default').push([paragraph]);
-    await runtimeA!.resetFromHtml(pageId, '<p>REMOTE_WINS</p>');
-    await vi.waitFor(() => expect(runtimeB!.getRoom(pageId)).toBeUndefined(), { timeout: 2_000 });
-    const stored = await query<{ doc_state: Buffer }>(
-      'SELECT doc_state FROM page_collaborative_docs WHERE page_id = $1', [pageId],
-    );
-    const restored = new Y.Doc();
-    try {
-      Y.applyUpdate(restored, new Uint8Array(stored.rows[0]!.doc_state));
-      expect(yDocToHtml(restored)).toBe('<p>REMOTE_WINS</p>');
-    } finally {
-      restored.destroy();
-    }
-    await expect(assertNoLiveCollabRoom(pageId)).resolves.toBeUndefined();
-  });
-
   it('activates the durable admission before BYTEA initialization so a writer already 409s', async () => {
     if (!main) throw new Error('unreachable');
     const pageId = nextPageId();
@@ -1586,7 +1697,7 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
       await main!.publish(collabDocChannel(pageId), JSON.stringify({
         origin: 'delayed-peer', kind: 'tombstone', code: 1001, reason: 'doc_reset',
       }));
-      await vi.waitFor(() => expect(persist.isCollabResetting(pageId)).toBe(true));
+      await vi.waitFor(() => expect(oldRoom.resetFrozen).toBe(true));
       await holder.query('COMMIT');
       await Promise.all([detach, freshJoin]);
       await vi.waitFor(() => expect(oldRoom.flushing).toBe(false));
@@ -1606,7 +1717,6 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
       await holder.query('ROLLBACK');
       holder.release();
       await Promise.allSettled([detach, freshJoin]);
-      persist.endCollabReset(pageId);
     }
   });
 
@@ -1715,30 +1825,32 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
     expect(namesAfter).not.toContain('Alice');
   });
 
-  it('ignores state_dump while a doc_reset freeze is in flight', async () => {
+  it('an untagged freeze from an older pod stops the room persisting and taking state dumps until its tombstone', async () => {
     const pageId = nextPageId();
+    const closes: Array<{ code: number; reason: string }> = [];
     await runtimeA!.attachSocket(pageId, {
-      id: 'writer', ws: stubWs(), userId: USER_A, writable: true,
+      id: 'writer', ws: stubWs((code, reason) => closes.push({ code, reason })), userId: USER_A, writable: true,
     });
     const roomA = runtimeA!.getRoom(pageId)!;
-    const roomB = await runtimeB!.getOrCreateRoom(pageId);
-    persist.beginCollabReset(pageId);
-    roomB.persistable = false;
-    const dumpDoc = new Y.Doc();
-    dumpDoc.getText('t').insert(0, 'SHOULD_NOT_APPLY');
-    const dump = Y.encodeStateAsUpdate(dumpDoc);
-    dumpDoc.destroy();
+    expect(roomA.persistable).toBe(true);
+    appendParagraph(roomA.doc, 'TYPED_BEFORE_OLD_POD_RESET');
+    // A pod that predates #2034 still resets in place: freeze, replace, tombstone.
     await main!.publish(collabDocChannel(pageId), JSON.stringify({
-      origin: runtimeA!.podId,
-      kind: 'state_dump',
-      update: Buffer.from(dump).toString('base64'),
-      lifecycleRevision: roomA.lifecycleRevision,
-      admission: roomA.admission,
+      origin: 'older-pod', kind: 'freeze', reason: 'doc_reset',
     }));
-    await new Promise((r) => setTimeout(r, 200));
-    expect(roomB.doc.getText('t').toString()).not.toContain('SHOULD_NOT_APPLY');
-    expect(roomB.persistable).toBe(false);
-    persist.endCollabReset(pageId);
+    await vi.waitFor(() => expect(roomA.resetFrozen).toBe(true));
+    expect(roomA.persistable).toBe(false);
+    expect(roomA.persistTimer).toBeNull();
+    await persist.flushCollabPersist(roomA);
+    const body = await query<{ body_html: string }>('SELECT body_html FROM pages WHERE id = $1', [pageId]);
+    expect(body.rows[0]!.body_html).not.toContain('TYPED_BEFORE_OLD_POD_RESET');
+
+    await main!.publish(collabDocChannel(pageId), JSON.stringify({
+      origin: 'older-pod', kind: 'tombstone', code: 1001, reason: 'doc_reset',
+    }));
+    await vi.waitFor(() => expect(runtimeA!.getRoom(pageId)).toBeUndefined());
+    expect(closes).toEqual([{ code: 1001, reason: 'doc_reset' }]);
+    await expect(assertNoLiveCollabRoom(pageId)).resolves.toBeUndefined();
   });
 
   it('a throwing bus apply does not skip the rest of the queue', async () => {
@@ -1858,7 +1970,7 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
       const bus = await observeBus(pageId);
       const request = await admitPageRuntime(pageId, USER_A, 'collab_request');
       try {
-        await runtimeA!.markUploadedImages(pageId, request, MARKERS);
+        await runtimeA!.markUploadedImages(pageId, request, MARKERS, await docEpochOf(pageId));
 
         expect(imageAttributes(roomA.doc)).toEqual([MARKED]);
         expect(originsA).toEqual([COLLAB_IMAGE_MARKER_ORIGIN]);
@@ -1906,7 +2018,7 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
       const room = runtimeA!.getRoom(pageId)!;
       const request = await admitPageRuntime(pageId, USER_A, 'collab_request');
       try {
-        await runtimeA!.markUploadedImages(pageId, request, MARKERS);
+        await runtimeA!.markUploadedImages(pageId, request, MARKERS, await docEpochOf(pageId));
       } finally {
         await releasePageRuntime(request);
       }
@@ -1931,7 +2043,7 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
       const bus = await observeBus(pageId);
       const request = await admitPageRuntime(pageId, USER_A, 'collab_request');
       try {
-        await runtimeA!.markUploadedImages(pageId, request, MARKERS);
+        await runtimeA!.markUploadedImages(pageId, request, MARKERS, await docEpochOf(pageId));
 
         await vi.waitFor(() => expect(imageAttributes(roomB.doc)).toEqual([MARKED]));
         await bus.drain();
@@ -2069,7 +2181,7 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
       const bus = await observeBus(pageId);
       const request = await admitPageRuntime(pageId, USER_A, 'collab_request');
       try {
-        await runtimeA!.markUploadedImages(pageId, request, MARKERS);
+        await runtimeA!.markUploadedImages(pageId, request, MARKERS, await docEpochOf(pageId));
 
         await vi.waitFor(() => expect(imageAttributes(roomA.doc)).toEqual([MARKED]), { timeout: 4_000 });
         expect(imageAttributes(roomB.doc)).toEqual([MARKED]);
@@ -2094,7 +2206,7 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
       expect(runtimeA!.getRoom(pageId)).toBeUndefined();
       const request = await admitPageRuntime(pageId, USER_A, 'collab_request');
       try {
-        await runtimeA!.markUploadedImages(pageId, request, MARKERS);
+        await runtimeA!.markUploadedImages(pageId, request, MARKERS, await docEpochOf(pageId));
       } finally {
         await releasePageRuntime(request);
       }
@@ -2123,7 +2235,7 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
       }) as typeof redis.publish);
       const request = await admitPageRuntime(pageId, USER_A, 'collab_request');
       try {
-        await runtimeA!.markUploadedImages(pageId, request, MARKERS);
+        await runtimeA!.markUploadedImages(pageId, request, MARKERS, await docEpochOf(pageId));
       } finally {
         publishSpy.mockRestore();
         await releasePageRuntime(request);
@@ -2167,7 +2279,8 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
         const info = vi.spyOn(logger, 'info');
         const warn = vi.spyOn(logger, 'warn');
         try {
-          await expect(runtimeA!.markUploadedImages(pageId, request, MARKERS)).resolves.toBeUndefined();
+          await expect(runtimeA!.markUploadedImages(pageId, request, MARKERS, await docEpochOf(pageId)))
+            .resolves.toBeUndefined();
           expect(imageAttributes(room.doc)).toEqual([{ src: IMAGE_SRC }]);
           expect(await persist.htmlFromPersistedDoc(pageId)).not.toContain('data-confluence-filename');
           // Both steps were refused by the write fence: an expected outcome, logged with its reason.
@@ -2198,7 +2311,8 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
       const info = vi.spyOn(logger, 'info');
       const warn = vi.spyOn(logger, 'warn');
       try {
-        await expect(runtimeA!.markUploadedImages(pageId, request, MARKERS)).resolves.toBeUndefined();
+        await expect(runtimeA!.markUploadedImages(pageId, request, MARKERS, await docEpochOf(pageId)))
+          .resolves.toBeUndefined();
 
         // The in-place step does not depend on the persisted one.
         expect(imageAttributes(room.doc)).toEqual([MARKED]);
@@ -2309,7 +2423,7 @@ describe.skipIf(!canRun)('collab-room-service Redis fan-out (#1444)', () => {
       expect(runtimeA!.getRoom(pageId)).toBeUndefined();
       const request = await admitPageRuntime(pageId, USER_A, 'collab_request');
       try {
-        await runtimeA!.markWrittenTaskIds(pageId, request, []);
+        await runtimeA!.markWrittenTaskIds(pageId, request, [], await docEpochOf(pageId));
       } finally {
         await releasePageRuntime(request);
       }
@@ -2550,11 +2664,13 @@ describe.skipIf(!canRun)('own collaborative Save window (#1763)', () => {
       // Cancellation settles the intent without a `pages_version` cue.
       await cancelPageWriteIntentBeforeEffect(commit);
       settled = true;
+      // The retry releases the admission, then drops the room after a further
+      // await: the row can read released while the room is still in the map.
       await vi.waitFor(async () => {
         expect(await activePurposes(pageId)).toEqual([]);
+        expect(runtimeA!.getRoom(pageId)).toBeUndefined();
       }, { timeout: 5_000 });
       await expect(assertNoLiveCollabRoom(pageId)).resolves.toBeUndefined();
-      expect(runtimeA!.getRoom(pageId)).toBeUndefined();
     } finally {
       if (!settled) await cancelPageWriteIntentBeforeEffect(commit);
     }
@@ -2577,10 +2693,12 @@ describe.skipIf(!canRun)('own collaborative Save window (#1763)', () => {
         settled = true;
         // Pod A has no room for this page: the cue reaches pod B over Redis only.
         runtimeA!.broadcastControl(pageId, { type: 'pages_version', version: 2 });
+        // Inside the wait as well (see the test above): the 3 s bound still
+        // tells the cue from the 60 s backoff.
         await vi.waitFor(async () => {
           expect(await activePurposes(pageId)).toEqual([]);
+          expect(runtimeB!.getRoom(pageId)).toBeUndefined();
         }, { timeout: 3_000 });
-        expect(runtimeB!.getRoom(pageId)).toBeUndefined();
       } finally {
         if (!settled) await cancelPageWriteIntentBeforeEffect(commit);
       }
@@ -2752,5 +2870,741 @@ describe.skipIf(!canRun)('own collaborative Save window (#1763)', () => {
       // Shutdown retained this admission on purpose; retire the known token.
       await releasePageRuntime(admission);
     }
+  });
+});
+
+describe.skipIf(!canRun)('room admission of a hard-deleted page (#1922)', () => {
+  type Close = { code: number; reason: string };
+
+  /**
+   * A second backend process: fresh module instances with their own writer
+   * runtime, local drain state, pool and default collaboration runtime. Its
+   * quiescence proves its local admissions drained without closing the gate
+   * of the process the other tests share.
+   */
+  async function collabReplica() {
+    // Dynamic on purpose: a static import would share this process's
+    // instances (body-text-backfill.integration.test.ts uses the same pattern).
+    vi.resetModules();
+    const roomService = await import('./collab-room-service.js');
+    const tombstones = await import('./collab-tombstone.js');
+    const writer = await import('./page-write-admission.js');
+    const pg = await import('../db/postgres.js');
+    vi.resetModules();
+    const teardown = await roomService.initCollabBus(main!);
+    return {
+      runtime: roomService.getDefaultCollabRuntime()!,
+      tombstoneAfterCommit: tombstones.tombstoneCollabRoomAfterCommit,
+      /** Resolves `true` once the replica acknowledged quiescence, `false` if it is still waiting after 5 s. */
+      async drains(): Promise<boolean> {
+        // Quiescence waits for drain without a deadline of its own: a retained
+        // admission would hang the test instead of failing this assertion.
+        const { promise: waiting, resolve } = Promise.withResolvers<false>();
+        const timer = setTimeout(() => resolve(false), 5_000);
+        try {
+          return await Promise.race([
+            writer.quiescePageWriterRuntime({
+              actorId: SYSTEM_ADMIN,
+              reason: 'Drain the replica that hosted the deleted page',
+            }).then(() => true),
+            waiting,
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      async close(): Promise<void> {
+        await teardown();
+        await pg.closePool();
+      },
+    };
+  }
+
+  async function admissionState(admissionId: string): Promise<{ released: boolean; kind: string | null }> {
+    const result = await query<{ released: boolean; kind: string | null }>(
+      `SELECT released_at IS NOT NULL AS released, release_kind AS kind
+         FROM page_runtime_admissions WHERE id = $1`,
+      [admissionId],
+    );
+    return result.rows[0]!;
+  }
+
+  async function hardDelete(pageId: number): Promise<void> {
+    await query('DELETE FROM pages WHERE id = $1', [pageId]);
+  }
+
+  async function attachWriter(runtime: CollabRuntime, pageId: number, id: string, closes: Close[] = []) {
+    await runtime.attachSocket(pageId, {
+      id, ws: stubWs((code, reason) => { closes.push({ code, reason }); }), userId: USER_A, writable: true,
+    });
+    const room = runtime.getRoom(pageId)!;
+    expect(room.admission).not.toBeNull();
+    return room.admission!;
+  }
+
+  /** The one backend whose statement `holder` blocks, with that statement's text. */
+  async function statementBlockedBy(holderPid: number): Promise<{ pid: number; query: string }> {
+    let blocked: { pid: number; query: string } | undefined;
+    await vi.waitFor(async () => {
+      const rows = await query<{ pid: number; query: string }>(
+        `SELECT pid, query FROM pg_stat_activity
+          WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))`,
+        [holderPid],
+      );
+      expect(rows.rows).toHaveLength(1);
+      blocked = rows.rows[0]!;
+    });
+    return blocked!;
+  }
+
+  /** Cancel the one statement `holder` blocks, the way a statement timeout would end it. */
+  async function cancelStatementBlockedBy(holderPid: number): Promise<void> {
+    const { pid } = await statementBlockedBy(holderPid);
+    await query('SELECT pg_cancel_backend($1)', [pid]);
+  }
+
+  async function withSlowDeferredRetry<T>(run: () => Promise<T>): Promise<T> {
+    const previousRetry = process.env.COLLAB_DEFERRED_RELEASE_RETRY_MS;
+    // A 60 s backoff leaves the deferral outstanding until the test acts.
+    process.env.COLLAB_DEFERRED_RELEASE_RETRY_MS = '60000';
+    try {
+      return await run();
+    } finally {
+      if (previousRetry === undefined) delete process.env.COLLAB_DEFERRED_RELEASE_RETRY_MS;
+      else process.env.COLLAB_DEFERRED_RELEASE_RETRY_MS = previousRetry;
+    }
+  }
+
+  it('the deleting pod closes its writable room 4404, releases the admission and drains', async () => {
+    const replica = await collabReplica();
+    try {
+      const pageId = nextPageId();
+      const closes: Close[] = [];
+      const admission = await attachWriter(replica.runtime, pageId, 'editor', closes);
+      expect(await main!.sMembers(`collab:active:${pageId}`)).toContain(`${replica.runtime.podId}:editor`);
+      await hardDelete(pageId);
+
+      await replica.tombstoneAfterCommit(pageId);
+
+      expect(closes).toEqual([{ code: 4404, reason: 'committed_delete' }]);
+      expect(await admissionState(admission.id)).toEqual({ released: true, kind: 'clean_disconnect' });
+      expect(await isLiveCollabRoom(pageId)).toBe(false);
+      expect(replica.runtime.getRoom(pageId)).toBeUndefined();
+      expect(await main!.sMembers(`collab:active:${pageId}`)).toEqual([]);
+      expect(await replica.drains()).toBe(true);
+    } finally {
+      await replica.close();
+    }
+  });
+
+  it('a peer pod closes its writable room on the Redis tombstone, releases the admission and drains', async () => {
+    const replica = await collabReplica();
+    try {
+      const pageId = nextPageId();
+      const closes: Close[] = [];
+      const admission = await attachWriter(replica.runtime, pageId, 'peer-editor', closes);
+      await hardDelete(pageId);
+
+      // What `tombstoneCollabRoomAfterCommit` runs on the deleting pod, which hosts no room.
+      await runtimeA!.tombstone(pageId, 4404, 'committed_delete');
+
+      await vi.waitFor(async () => {
+        expect(closes).toEqual([{ code: 4404, reason: 'committed_delete' }]);
+        expect(replica.runtime.getRoom(pageId)).toBeUndefined();
+        expect(await admissionState(admission.id)).toEqual({ released: true, kind: 'clean_disconnect' });
+      }, { timeout: 5_000 });
+      expect(await isLiveCollabRoom(pageId)).toBe(false);
+      expect(await main!.sMembers(`collab:active:${pageId}`)).toEqual([]);
+      expect(await replica.drains()).toBe(true);
+    } finally {
+      await replica.close();
+    }
+  });
+
+  it('the last writer leaving after a hard delete without a tombstone releases the admission and drops the room', async () => {
+    const replica = await collabReplica();
+    try {
+      const pageId = nextPageId();
+      const admission = await attachWriter(replica.runtime, pageId, 'last-editor');
+      await hardDelete(pageId);
+
+      await replica.runtime.detachSocket(pageId, 'last-editor');
+
+      expect(await admissionState(admission.id)).toEqual({ released: true, kind: 'clean_disconnect' });
+      expect(await isLiveCollabRoom(pageId)).toBe(false);
+      // Both the socket's and the room's suffixes; no tombstone deleted the key.
+      expect(await main!.sMembers(`collab:active:${pageId}`)).toEqual([]);
+      await vi.waitFor(() => {
+        expect(replica.runtime.getRoom(pageId)).toBeUndefined();
+      });
+      expect(await replica.drains()).toBe(true);
+    } finally {
+      await replica.close();
+    }
+  });
+
+  it('a deferred release retried after the page was hard-deleted releases the admission and drops the room', async () => {
+    await withSlowDeferredRetry(async () => {
+      const pageId = nextPageId();
+      const admission = await attachWriter(runtimeA!, pageId, 'deferred-editor');
+      const commit = await reservePageWriteIntent({
+        pageIds: [pageId],
+        kind: 'collab.commit.confluence',
+        actorId: USER_A,
+        effect: {
+          effectClass: 'remote',
+          pageId,
+          confluenceId: `cf-${pageId}`,
+          expectedRemoteVersion: '4',
+          intendedStateDigest: 'a'.repeat(64),
+        },
+      });
+      let settled = false;
+      try {
+        await runtimeA!.detachSocket(pageId, 'deferred-editor');
+        const room = runtimeA!.getRoom(pageId)!;
+        expect(room.deferredReleaseAttempts).toBe(1);
+        await cancelPageWriteIntentBeforeEffect(commit);
+        settled = true;
+        await hardDelete(pageId);
+
+        // The commit's cue runs the outstanding retry now instead of in 60 s.
+        runtimeA!.broadcastControl(pageId, { type: 'pages_version', version: 2 });
+
+        await vi.waitFor(async () => {
+          expect(await admissionState(admission.id)).toEqual({ released: true, kind: 'clean_disconnect' });
+          expect(runtimeA!.getRoom(pageId)).toBeUndefined();
+        }, { timeout: 5_000 });
+        expect(await isLiveCollabRoom(pageId)).toBe(false);
+        expect(await main!.sMembers(`collab:active:${pageId}`)).toEqual([]);
+      } finally {
+        if (!settled) await cancelPageWriteIntentBeforeEffect(commit);
+      }
+    });
+  });
+
+  it('a page_not_found flush keeps the admission while the page row still exists', async () => {
+    const pageId = nextPageId();
+    const admission = await attachWriter(runtimeA!, pageId, 'editor');
+    const flush = vi.spyOn(persist, 'flushCollabPersist')
+      .mockRejectedValue(new PageWriteError(404, 'page_not_found', 'One or more pages no longer exist'));
+    try {
+      await runtimeA!.tombstone(pageId, 4404, 'committed_delete');
+
+      expect(flush).toHaveBeenCalled();
+      expect(await admissionState(admission.id)).toEqual({ released: false, kind: null });
+      await expect(assertNoLiveCollabRoom(pageId)).rejects.toMatchObject({ code: 'collab_session_active' });
+    } finally {
+      flush.mockRestore();
+      // The room is gone and kept this admission on purpose; retire the known token.
+      await releasePageRuntime(admission);
+    }
+  });
+
+  it('a deleted page whose absence cannot be proven keeps the admission', async () => {
+    const pageId = nextPageId();
+    const admission = await attachWriter(runtimeA!, pageId, 'editor');
+    await hardDelete(pageId);
+    const holder = await getPool().connect();
+    const holderPid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+    const realFlush = persist.flushCollabPersist;
+    // The real flush fails with page_not_found; the table lock then holds the
+    // release's absence proof until it is cancelled.
+    const flush = vi.spyOn(persist, 'flushCollabPersist').mockImplementation(async (room) => {
+      try {
+        await realFlush(room);
+      } finally {
+        await holder.query('BEGIN');
+        await holder.query('LOCK TABLE pages IN ACCESS EXCLUSIVE MODE');
+      }
+    });
+    const warn = vi.spyOn(logger, 'warn');
+    let closing: Promise<void> | undefined;
+    try {
+      closing = runtimeA!.tombstone(pageId, 4404, 'committed_delete');
+      const proof = await statementBlockedBy(holderPid);
+      // The blocked read is the absence proof, and its transaction already
+      // holds the runtime row (FOR SHARE) and the page lifecycle lock: the
+      // proof runs behind the lifecycle fence, not before it.
+      expect(proof.query).toBe('SELECT 1 FROM pages WHERE id = $1');
+      const lifecycleLock = await query<{ granted: boolean }>(
+        `SELECT granted FROM pg_locks
+          WHERE pid = $1 AND locktype = 'advisory'
+            AND classid = $2::int::oid AND objid = $3::int::oid AND objsubid = 2`,
+        [proof.pid, PAGE_LIFECYCLE_LOCK_KEY, pageId],
+      );
+      expect(lifecycleLock.rows).toEqual([{ granted: true }]);
+      await expect(query('SELECT pg_try_advisory_xact_lock($1, $2) AS acquired', [PAGE_LIFECYCLE_LOCK_KEY, pageId]))
+        .resolves.toMatchObject({ rows: [{ acquired: false }] });
+      await expect(query(
+        'SELECT 1 FROM page_writer_runtimes WHERE runtime_id = $1 FOR UPDATE NOWAIT',
+        [admission.runtimeId],
+      )).rejects.toMatchObject({ code: '55P03' });
+      await query('SELECT pg_cancel_backend($1)', [proof.pid]);
+      await closing;
+
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ pageId, err: expect.objectContaining({ code: '57014' }) }),
+        'collab: deleted-page release could not prove the page absent',
+      );
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ pageId, err: expect.objectContaining({ reason: 'page_not_found' }) }),
+        'collab: room close retained durable admission',
+      );
+      expect(await admissionState(admission.id)).toEqual({ released: false, kind: null });
+      expect(await isLiveCollabRoom(pageId)).toBe(true);
+    } finally {
+      await holder.query('ROLLBACK');
+      holder.release();
+      await closing?.catch(() => undefined);
+      warn.mockRestore();
+      flush.mockRestore();
+      await releasePageRuntime(admission);
+    }
+  });
+
+  it('a transient flush failure on a hard-deleted page keeps the admission', async () => {
+    const pageId = nextPageId();
+    const admission = await attachWriter(runtimeA!, pageId, 'editor');
+    await hardDelete(pageId);
+    const holder = await getPool().connect();
+    let closing: Promise<void> | undefined;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT pg_advisory_xact_lock($1, $2)', [PAGE_LIFECYCLE_LOCK_KEY, pageId]);
+      const holderPid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+      closing = runtimeA!.tombstone(pageId, 4404, 'committed_delete');
+      // The flush waits for the lifecycle lock; cancelling it is its failure.
+      await cancelStatementBlockedBy(holderPid);
+      await closing;
+
+      expect(await admissionState(admission.id)).toEqual({ released: false, kind: null });
+      expect(await isLiveCollabRoom(pageId)).toBe(true);
+    } finally {
+      await holder.query('ROLLBACK');
+      holder.release();
+      await closing?.catch(() => undefined);
+      await releasePageRuntime(admission);
+    }
+  });
+
+  it.each([
+    ['stale_lifecycle', new PageWriteError(409, 'stale_lifecycle', 'The page lifecycle changed after room admission')],
+    ['admission_token_mismatch', new PageWriteError(409, 'admission_token_mismatch', 'The writable room admission is stale')],
+    ['runtime_fenced', new PageWriteError(409, 'runtime_fenced', 'This writer runtime has been permanently fenced')],
+    ['page_write_busy', new PageWriteError(409, 'page_write_busy', 'Another external page write is unresolved')],
+    ['another 404 reason', new PageWriteError(404, 'attachment_not_found', 'The attachment no longer exists')],
+    ['a bare 404', Object.assign(new Error('Not Found'), { statusCode: 404 })],
+    ['a lost connection', Object.assign(new Error('Connection terminated unexpectedly'), { code: 'ECONNRESET' })],
+  ] as const)('a %s flush failure on a hard-deleted page keeps the admission', async (_label, failure) => {
+    const pageId = nextPageId();
+    const admission = await attachWriter(runtimeA!, pageId, 'editor');
+    await hardDelete(pageId);
+    const flush = vi.spyOn(persist, 'flushCollabPersist').mockRejectedValue(failure);
+    try {
+      await runtimeA!.tombstone(pageId, 4404, 'committed_delete');
+
+      expect(flush).toHaveBeenCalled();
+      expect(await admissionState(admission.id)).toEqual({ released: false, kind: null });
+      expect(await isLiveCollabRoom(pageId)).toBe(true);
+    } finally {
+      flush.mockRestore();
+      await releasePageRuntime(admission);
+    }
+  });
+
+  it('a collab_commit_pending flush on a hard-deleted page defers the release and keeps the admission', async () => {
+    await withSlowDeferredRetry(async () => {
+      const pageId = nextPageId();
+      const admission = await attachWriter(runtimeA!, pageId, 'editor');
+      await hardDelete(pageId);
+      const flush = vi.spyOn(persist, 'flushCollabPersist')
+        .mockRejectedValue(new PageWriteError(409, 'collab_commit_pending', "The page's own collaborative Save has not settled"));
+      try {
+        await runtimeA!.detachSocket(pageId, 'editor');
+
+        const room = runtimeA!.getRoom(pageId)!;
+        expect(room.deferredReleaseAttempts).toBe(1);
+        expect(room.deferredRelease).not.toBeNull();
+        expect(room.admission?.id).toBe(admission.id);
+        expect(await admissionState(admission.id)).toEqual({ released: false, kind: null });
+      } finally {
+        flush.mockRestore();
+        await runtimeA!.close();
+        await releasePageRuntime(admission);
+      }
+    });
+  });
+});
+
+describe.skipIf(!canRun)('server SyncStep1 after a lineage-verified writable join (#1928)', () => {
+  type Recorder = { ws: WebSocket; sent: Uint8Array[]; closes: Array<[number, string]> };
+
+  function recorder(): Recorder {
+    const sent: Uint8Array[] = [];
+    const closes: Array<[number, string]> = [];
+    const ws = {
+      readyState: 1,
+      send(frame: Uint8Array) { sent.push(new Uint8Array(frame)); },
+      close(code?: number, reason?: string) { closes.push([code ?? 1005, String(reason ?? '')]); },
+    } as unknown as WebSocket;
+    return { ws, sent, closes };
+  }
+
+  /** What a frame is: a control by its type, or a sync message by its subtype. */
+  function kindOf(frame: Uint8Array): string {
+    if (frame[0] === 0) return ['sync_step1', 'sync_step2', 'sync_update'][frame[1]!] ?? 'sync_other';
+    if (frame[0] === 1) return 'awareness';
+    if (frame[0] === 4) return `control:${decodeControlFrames([frame])[0]!.type as string}`;
+    return 'other';
+  }
+
+  function kinds(sent: readonly Uint8Array[]): string[] {
+    return sent.map(kindOf);
+  }
+
+  function serverSyncStep1s(sent: readonly Uint8Array[]): Uint8Array[] {
+    return sent.filter((frame) => kindOf(frame) === 'sync_step1');
+  }
+
+  function stateVectorOf(syncStep1: Uint8Array): Uint8Array {
+    const decoder = decoding.createDecoder(syncStep1);
+    decoding.readVarUint(decoder);
+    decoding.readVarUint(decoder);
+    return decoding.readVarUint8Array(decoder);
+  }
+
+  /** The reply y-websocket sends to a server SyncStep1: a SyncStep2 with what the server lacks. */
+  function replyTo(syncStep1: Uint8Array, client: Y.Doc): Uint8Array {
+    const decoder = decoding.createDecoder(syncStep1);
+    decoding.readVarUint(decoder);
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, 0);
+    syncProtocol.readSyncMessage(decoder, encoder, client, 'server');
+    return encoding.toUint8Array(encoder);
+  }
+
+  /** A tab's document of the room's lineage that holds an edit the room never received. */
+  function tabWithUnsentEdit(room: CollabRoom, text: string): Y.Doc {
+    const tab = new Y.Doc();
+    Y.applyUpdate(tab, Y.encodeStateAsUpdate(room.doc));
+    appendParagraph(tab, text);
+    onTestFinished(() => tab.destroy());
+    return tab;
+  }
+
+  /** A first writer seeds the room's persisted document; its epoch is what a returning tab declares. */
+  async function seededRoom(pageId: number): Promise<{ room: CollabRoom; epoch: string; revision: string; seed: Recorder }> {
+    const state = await query<{ lifecycle_revision: string }>(
+      'SELECT lifecycle_revision::text FROM pages WHERE id = $1', [pageId],
+    );
+    const revision = state.rows[0]!.lifecycle_revision;
+    const seed = recorder();
+    await runtimeA!.attachSocket(pageId, {
+      id: 'seed-writer', ws: seed.ws, userId: USER_A, writable: true, expectedLifecycleRevision: revision,
+    });
+    const room = runtimeA!.getRoom(pageId)!;
+    return { room, epoch: room.docEpoch!, revision, seed };
+  }
+
+  /** A writer whose join declared `epoch`; a replay-safe client unless `docReplaySafe` is false. */
+  async function joinVerified(
+    pageId: number, id: string, epoch: string, revision: string, docReplaySafe = true,
+  ): Promise<Recorder> {
+    const socket = recorder();
+    const joined = await runtimeA!.attachSocket(pageId, {
+      id,
+      ws: socket.ws,
+      userId: USER_A,
+      writable: true,
+      expectedLifecycleRevision: revision,
+      expectedDocEpoch: { kind: 'declared', epoch },
+      docReplaySafe,
+    });
+    expect(joined.writable).toBe(true);
+    expect(joined.lineageVerified).toBe(true);
+    return socket;
+  }
+
+  /**
+   * The page's own collaborative Save dispatched its remote effect: in flight,
+   * or with `unknown` its failure marker committed. No cue is published, as if
+   * the Redis cue were still on its way. Settled when the test finishes.
+   */
+  async function ownCommit(pageId: number, state: 'in_flight' | 'unknown'): Promise<void> {
+    const intent = await reservePageWriteIntent({
+      pageIds: [pageId],
+      kind: 'collab.commit.confluence',
+      actorId: USER_A,
+      effect: {
+        effectClass: 'remote',
+        pageId,
+        confluenceId: `cf-${pageId}`,
+        expectedRemoteVersion: '4',
+        intendedStateDigest: 'a'.repeat(64),
+      },
+    });
+    await query(
+      `UPDATE page_write_intents
+          SET remote_effect_started_at = NOW(),
+              remote_effect_failed_at = CASE WHEN $2 THEN NOW() END
+        WHERE id = $1`,
+      [intent.id, state === 'unknown'],
+    );
+    onTestFinished(async () => {
+      await query(
+        `UPDATE page_write_intents
+            SET status = 'cancelled', settled_at = NOW(), settlement_reason = 'test settlement',
+                settlement_proof = '{}'::jsonb
+          WHERE id = $1`,
+        [intent.id],
+      );
+    });
+  }
+
+  it('sends a verified writer exactly one SyncStep1 with the room state vector, right after writable_admission, and applies its reply through the fenced path', async () => {
+    const pageId = nextPageId();
+    const { room, epoch, revision, seed } = await seededRoom(pageId);
+    // The seeding first join declared nothing: it is not lineage-verified and is not asked.
+    expect(serverSyncStep1s(seed.sent)).toEqual([]);
+
+    const tab = await joinVerified(pageId, 'verified-writer', epoch, revision);
+
+    const sequence = kinds(tab.sent);
+    expect(sequence.filter((kind) => kind === 'sync_step1')).toHaveLength(1);
+    expect(sequence.slice(-2)).toEqual(['control:writable_admission', 'sync_step1']);
+    const [solicitation] = serverSyncStep1s(tab.sent);
+    expect(stateVectorOf(solicitation!)).toEqual(Y.encodeStateVector(room.doc));
+
+    // The tab answers with what the room lacks; the reply is an ordinary fenced write.
+    const reply = replyTo(solicitation!, tabWithUnsentEdit(room, 'UNSENT_BEFORE_REJOIN'));
+    expect(kindOf(reply)).toBe('sync_step2');
+    expect(await runtimeA!.handleInboundFrame(pageId, 'verified-writer', reply)).toBe('ok');
+    expect(yDocToHtml(room.doc)).toContain('UNSENT_BEFORE_REJOIN');
+    // None at any later time on that socket.
+    expect(serverSyncStep1s(tab.sent)).toHaveLength(1);
+  });
+
+  it('sends a first join that declares an empty document exactly one SyncStep1 right after writable_admission; its empty reply changes nothing, and its own SyncStep1 is answered under the fence', async () => {
+    const pageId = nextPageId();
+    const state = await query<{ lifecycle_revision: string }>(
+      'SELECT lifecycle_revision::text FROM pages WHERE id = $1', [pageId],
+    );
+    const tab = recorder();
+    const joined = await runtimeA!.attachSocket(pageId, {
+      id: 'empty-first-join',
+      ws: tab.ws,
+      userId: USER_A,
+      writable: true,
+      expectedLifecycleRevision: state.rows[0]!.lifecycle_revision,
+      expectedDocEpoch: { kind: 'empty' },
+      docReplaySafe: true,
+    });
+
+    // The join seeded the room's persisted document and is verified against it.
+    expect(joined.writable).toBe(true);
+    expect(joined.lineageVerified).toBe(true);
+    const room = runtimeA!.getRoom(pageId)!;
+    expect(room.docEpoch).not.toBeNull();
+    const sequence = kinds(tab.sent);
+    expect(sequence.filter((kind) => kind === 'sync_step1')).toHaveLength(1);
+    expect(sequence.slice(-2)).toEqual(['control:writable_admission', 'sync_step1']);
+    const [solicitation] = serverSyncStep1s(tab.sent);
+    expect(stateVectorOf(solicitation!)).toEqual(Y.encodeStateVector(room.doc));
+
+    // The tab holds nothing: its reply is applied on the fenced path and changes nothing.
+    const before = Y.encodeStateAsUpdate(room.doc);
+    const empty = new Y.Doc();
+    onTestFinished(() => empty.destroy());
+    const reply = replyTo(solicitation!, empty);
+    expect(kindOf(reply)).toBe('sync_step2');
+    expect(await runtimeA!.handleInboundFrame(pageId, 'empty-first-join', reply)).toBe('ok');
+    expect(Y.encodeStateAsUpdate(room.doc)).toEqual(before);
+
+    // Its own SyncStep1 is answered like any verified writer's: inside the
+    // fence, so a committed invalidation of the row leaves it unanswered.
+    let sent = tab.sent.length;
+    expect(await runtimeA!.handleInboundFrame(pageId, 'empty-first-join', encodeSyncStep1(new Y.Doc()))).toBe('ok');
+    expect(kinds(tab.sent.slice(sent))).toEqual(['sync_step2']);
+    await query('DELETE FROM page_collaborative_docs WHERE page_id = $1', [pageId]);
+    sent = tab.sent.length;
+    expect(await runtimeA!.handleInboundFrame(pageId, 'empty-first-join', encodeSyncStep1(new Y.Doc())))
+      .toBe('dropped');
+    await vi.waitFor(() => expect(tab.closes).toEqual([[1001, 'doc_reset']]));
+    expect(kinds(tab.sent.slice(sent))).toEqual(['control:doc_reset']);
+    expect(serverSyncStep1s(tab.sent)).toHaveLength(1);
+  });
+
+  it.each([
+    ['a pinned rejoin with the matching epoch', 'declared'],
+    ['a first join with the empty-document marker', 'empty'],
+  ] as const)('verifies %s from a client without the replay-safe capability but sends it no SyncStep1; its own SyncStep1 is still answered under the fence', async (_name, kind) => {
+    const pageId = nextPageId();
+    const state = await query<{ lifecycle_revision: string }>(
+      'SELECT lifecycle_revision::text FROM pages WHERE id = $1', [pageId],
+    );
+    const revision = state.rows[0]!.lifecycle_revision;
+    let tab: Recorder;
+    if (kind === 'declared') {
+      const { epoch } = await seededRoom(pageId);
+      tab = await joinVerified(pageId, 'older-bundle', epoch, revision, false);
+    } else {
+      tab = recorder();
+      const joined = await runtimeA!.attachSocket(pageId, {
+        id: 'older-bundle',
+        ws: tab.ws,
+        userId: USER_A,
+        writable: true,
+        expectedLifecycleRevision: revision,
+        expectedDocEpoch: { kind: 'empty' },
+      });
+      expect(joined).toMatchObject({ writable: true, lineageVerified: true });
+    }
+
+    expect(kinds(tab.sent).at(-1)).toBe('control:writable_admission');
+    expect(serverSyncStep1s(tab.sent)).toEqual([]);
+    // The fence on its own SyncStep1 does not depend on the capability: once
+    // the row is invalidated it is not answered, and the room retires.
+    let sent = tab.sent.length;
+    expect(await runtimeA!.handleInboundFrame(pageId, 'older-bundle', encodeSyncStep1(new Y.Doc()))).toBe('ok');
+    expect(kinds(tab.sent.slice(sent))).toEqual(['sync_step2']);
+    await query('DELETE FROM page_collaborative_docs WHERE page_id = $1', [pageId]);
+    sent = tab.sent.length;
+    expect(await runtimeA!.handleInboundFrame(pageId, 'older-bundle', encodeSyncStep1(new Y.Doc())))
+      .toBe('dropped');
+    await vi.waitFor(() => expect(tab.closes).toEqual([[1001, 'doc_reset']]));
+    expect(kinds(tab.sent.slice(sent))).toEqual(['control:doc_reset']);
+    expect(serverSyncStep1s(tab.sent)).toEqual([]);
+  });
+
+  it.each([
+    'an undeclared rejoin',
+    'a read-only join',
+    'a stale lifecycle revision (writable_refused)',
+    'a missing lifecycle revision (writable_refused)',
+    'an unknown own commit (commit_unknown)',
+  ] as const)('sends no SyncStep1 to %s', async (join) => {
+    const pageId = nextPageId();
+    const { epoch, revision } = await seededRoom(pageId);
+    if (join === 'an unknown own commit (commit_unknown)') await ownCommit(pageId, 'unknown');
+    const info = vi.spyOn(logger, 'info');
+    onTestFinished(() => info.mockRestore());
+    const socket = recorder();
+
+    const joined = await runtimeA!.attachSocket(pageId, {
+      id: 'not-asked',
+      ws: socket.ws,
+      userId: USER_A,
+      writable: join !== 'a read-only join',
+      expectedLifecycleRevision: join === 'a stale lifecycle revision (writable_refused)'
+        ? String(BigInt(revision) + 1n)
+        : join === 'a missing lifecycle revision (writable_refused)' ? null : revision,
+      ...(join === 'an undeclared rejoin' ? {} : { expectedDocEpoch: { kind: 'declared' as const, epoch } }),
+      // A replay-safe client: only the join's outcome keeps it from being asked.
+      docReplaySafe: true,
+    });
+
+    expect(joined.lineageVerified).toBe(false);
+    expect(joined.writable).toBe(join === 'an undeclared rejoin');
+    const outcome = {
+      'an undeclared rejoin': 'control:writable_admission',
+      'a read-only join': 'control:permission_loss',
+      'a stale lifecycle revision (writable_refused)': 'control:writable_refused',
+      'a missing lifecycle revision (writable_refused)': 'control:writable_refused',
+      'an unknown own commit (commit_unknown)': 'control:commit_unknown',
+    }[join];
+    expect(kinds(socket.sent)).toContain(outcome);
+    expect(serverSyncStep1s(socket.sent)).toEqual([]);
+    // Its own SyncStep1 is answered as before, and nothing counts as a refused write.
+    const before = socket.sent.length;
+    expect(await runtimeA!.handleInboundFrame(pageId, 'not-asked', encodeSyncStep1(new Y.Doc()))).toBe('ok');
+    expect(kinds(socket.sent.slice(before))).toEqual(['sync_step2']);
+    expect(info.mock.calls.filter((call) => call[1] === 'collab.readonly_drop')).toEqual([]);
+  });
+
+  it('sends a demoted writer no later SyncStep1, clears its verification and answers its SyncStep1 as a reader', async () => {
+    const pageId = nextPageId();
+    const { epoch, revision } = await seededRoom(pageId);
+    const tab = await joinVerified(pageId, 'demoted-writer', epoch, revision);
+    expect(serverSyncStep1s(tab.sent)).toHaveLength(1);
+
+    await runtimeA!.demoteSocket(pageId, 'demoted-writer');
+    // A read-only socket is never lineage-verified.
+    expect(runtimeA!.getRoom(pageId)!.sockets.get('demoted-writer'))
+      .toMatchObject({ writable: false, lineageVerified: false });
+    const before = tab.sent.length;
+    expect(await runtimeA!.handleInboundFrame(pageId, 'demoted-writer', encodeSyncStep1(new Y.Doc()))).toBe('ok');
+
+    expect(kinds(tab.sent.slice(before))).toEqual(['sync_step2']);
+    expect(serverSyncStep1s(tab.sent)).toHaveLength(1);
+  });
+
+  describe('fenced answer to a verified writer', () => {
+    /** A verified writer whose reply to the server SyncStep1 the room has applied, and a reader. */
+    async function afterValidReplay(pageId: number): Promise<{ writer: Recorder; reader: Recorder }> {
+      const { room, epoch, revision } = await seededRoom(pageId);
+      const writer = await joinVerified(pageId, 'replayed-writer', epoch, revision);
+      const reply = replyTo(serverSyncStep1s(writer.sent)[0]!, tabWithUnsentEdit(room, 'REPLAYED'));
+      expect(await runtimeA!.handleInboundFrame(pageId, 'replayed-writer', reply)).toBe('ok');
+      expect(yDocToHtml(room.doc)).toContain('REPLAYED');
+      const reader = recorder();
+      await runtimeA!.attachSocket(pageId, { id: 'reader', ws: reader.ws, userId: USER_B, writable: false });
+      return { writer, reader };
+    }
+
+    it('sends no answer once an invalidation of the collaborative row committed, and the room retires', async () => {
+      const pageId = nextPageId();
+      const { writer, reader } = await afterValidReplay(pageId);
+      await query('DELETE FROM page_collaborative_docs WHERE page_id = $1', [pageId]);
+
+      // A reader's SyncStep1 is answered as before, without a fence.
+      const readerBefore = reader.sent.length;
+      expect(await runtimeA!.handleInboundFrame(pageId, 'reader', encodeSyncStep1(new Y.Doc()))).toBe('ok');
+      expect(kinds(reader.sent.slice(readerBefore))).toEqual(['sync_step2']);
+
+      const writerBefore = writer.sent.length;
+      expect(await runtimeA!.handleInboundFrame(pageId, 'replayed-writer', encodeSyncStep1(new Y.Doc())))
+        .toBe('dropped');
+
+      await vi.waitFor(() => expect(writer.closes).toEqual([[1001, 'doc_reset']]));
+      expect(kinds(writer.sent.slice(writerBefore))).toEqual(['control:doc_reset']);
+      await vi.waitFor(() => expect(runtimeA!.getRoom(pageId)).toBeUndefined());
+    });
+
+    it('sends no answer once the own commit is marked unknown before its cue arrives, and demotes the writer and clears its verification', async () => {
+      const pageId = nextPageId();
+      const { writer, reader } = await afterValidReplay(pageId);
+      await ownCommit(pageId, 'unknown');
+
+      const readerBefore = reader.sent.length;
+      expect(await runtimeA!.handleInboundFrame(pageId, 'reader', encodeSyncStep1(new Y.Doc()))).toBe('ok');
+      expect(kinds(reader.sent.slice(readerBefore))).toEqual(['sync_step2']);
+
+      const writerBefore = writer.sent.length;
+      expect(await runtimeA!.handleInboundFrame(pageId, 'replayed-writer', encodeSyncStep1(new Y.Doc())))
+        .toBe('dropped');
+
+      expect(kinds(writer.sent.slice(writerBefore))).toEqual(['control:commit_unknown', 'control:permission_loss']);
+      expect(writer.closes).toEqual([[1001, 'commit_unknown']]);
+      expect(runtimeA!.getRoom(pageId)!.sockets.get('replayed-writer'))
+        .toMatchObject({ writable: false, lineageVerified: false, commitUnknownGated: true });
+    });
+
+    it('refuses neither the replay nor the answer while the page\'s own Save is in flight', async () => {
+      const pageId = nextPageId();
+      const { room, epoch, revision } = await seededRoom(pageId);
+      await ownCommit(pageId, 'in_flight');
+
+      const writer = await joinVerified(pageId, 'writer-during-save', epoch, revision);
+      const reply = replyTo(serverSyncStep1s(writer.sent)[0]!, tabWithUnsentEdit(room, 'REPLAYED_DURING_SAVE'));
+      expect(await runtimeA!.handleInboundFrame(pageId, 'writer-during-save', reply)).toBe('ok');
+      const before = writer.sent.length;
+      expect(await runtimeA!.handleInboundFrame(pageId, 'writer-during-save', encodeSyncStep1(new Y.Doc())))
+        .toBe('ok');
+
+      expect(kinds(writer.sent.slice(before))).toEqual(['sync_step2']);
+      expect(yDocToHtml(room.doc)).toContain('REPLAYED_DURING_SAVE');
+      expect(writer.closes).toEqual([]);
+    });
   });
 });

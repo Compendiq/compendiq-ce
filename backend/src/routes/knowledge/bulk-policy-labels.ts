@@ -31,6 +31,8 @@ export async function publishBulkPolicyLabels(
   kind: 'pages.bulk.tags' | 'pages.bulk.replace_tags',
 ) {
   const ids = rows.map((row) => row.id).sort((a, b) => a - b);
+  // Any selected row can land on `none` and purge, so the transaction takes
+  // the `page_embeddings` guard as its first lock (#2153).
   const pending = await withPageWriteTransaction(ids, async (client) => {
     await lockAiPolicyForPages(client, ids);
     const actor = await client.query('SELECT 1 FROM users WHERE id = $1 AND deactivated_at IS NULL', [userId]);
@@ -79,7 +81,7 @@ export async function publishBulkPolicyLabels(
       }
     }
     return remote;
-  });
+  }, { mayPurgeDerivedAiState: true });
 
   const syncPending: string[] = [];
   const limit = pLimit(5);

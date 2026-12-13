@@ -11,6 +11,7 @@ import {
   usePage,
   useUpdatePage,
   useUpdatePageLabels,
+  parseCommittedLabels,
   usePageFilterOptions,
   usePinnedPages,
   usePinPage,
@@ -19,7 +20,13 @@ import {
   useUpdatePageIcon,
   useUploadPageIcon,
   describeAiPolicyRefusal,
+  editBaseAfterSave,
+  pageEditBaseState,
+  PageSaveUnconfirmedError,
+  UNCONFIRMED_EDIT_BASE,
   type AiPolicyRefusal,
+  type PageEditBaseState,
+  type SavedPage,
 } from '../../shared/hooks/use-pages';
 
 /**
@@ -44,7 +51,12 @@ import { PageTitleIcon } from '../../shared/components/page-icon/PageTitleIcon';
 import { ArticleReadToolbar } from '../../shared/components/article/ArticleReadToolbar';
 import { AiPolicyChip } from '../../shared/components/badges/AiPolicyChips';
 import { downscaleImage, ImageDecodeError } from '../../shared/lib/downscale-image';
-import { CollabCommitResponseSchema, type CollabConfig, type SettablePageIcon } from '@compendiq/contracts';
+import {
+  CollabCommitConflictSchema,
+  CollabCommitResponseSchema,
+  type CollabConfig,
+  type SettablePageIcon,
+} from '@compendiq/contracts';
 import { useSubmitFeedback } from '../../shared/hooks/use-standalone';
 import { useSettings } from '../../shared/hooks/use-settings';
 import { useInlineCompletionAvailability } from '../../shared/hooks/use-inline-completion-availability';
@@ -76,10 +88,20 @@ import { confluenceDeleteConfirmCopy, trashConfirmCopy } from '../../shared/lib/
 import { usePresence } from './use-presence';
 import { PresenceAvatarStack } from './PresenceAvatarStack';
 import { ConfluenceModifiedAlert } from './ConfluenceModifiedAlert';
-import { useCollabProvider, type UseCollabProviderResult } from './use-collab-provider';
+import {
+  useCollabProvider,
+  type CollabReadOnlyReason,
+  type CollabRejoinAttempt,
+  type UseCollabProviderResult,
+} from './use-collab-provider';
 import { mergePresence } from './merge-presence';
 import { caretColorForUserId } from '../../shared/lib/collab-colors';
 import { ImageLightbox } from '../../shared/components/article/ImageLightbox';
+
+/** Tag sets compare as sets: order and duplicates carry no meaning. */
+function sameLabelSet(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((l) => b.includes(l));
+}
 
 function scrollArticleToTop() {
   const container = (
@@ -153,12 +175,55 @@ function collabPreSyncMessage(
       return 'This page is no longer available for collaborative editing.';
     case 'unauthorized':
       return 'Your session expired. Sign in again to keep editing together.';
+    // The join was gated before any document arrived (#2035): no draft to mention.
+    case 'commit_unknown':
+      return 'A collaborative save of this page did not finish, and its result is unknown. Editing is paused until that save is resolved.';
+    // Set only after the first sync, where the banner owns the copy (#1927).
+    case 'flag_off':
+    case 'rate_limited':
+    case 'readonly':
     case null:
       break;
   }
   return collab.reconnecting
     ? 'Could not connect to the collaborative session. Retrying…'
     : 'Connecting to the collaborative session…';
+}
+
+/**
+ * Body of the read-only draft banner (#1927). After the first sync a 4403 names
+ * its reason, and an unknown collaborative save names itself (#2035); every
+ * other cause, and any reason not listed, keeps the original sentence (fail
+ * closed).
+ */
+function readOnlyDraftMessage(reason: CollabReadOnlyReason | null): string {
+  switch (reason) {
+    case 'flag_off':
+      return 'Collaborative editing was turned off. Your open draft remains below and is not reapplied automatically.';
+    case 'rate_limited':
+      return 'Too many connection attempts from your account. Your open draft remains below and is not reapplied automatically.';
+    case 'readonly':
+      return 'The server stopped accepting changes from this tab. Your open draft remains below and is not reapplied automatically.';
+    case 'commit_unknown':
+      return 'A collaborative save of this page did not finish, and its result is unknown. Editing is paused until that save is resolved. Your open draft remains below and is not reapplied automatically.';
+    default:
+      return 'The page or your access changed. Your open draft remains below and is not reapplied automatically.';
+  }
+}
+
+/**
+ * Status line of the Rejoin offered after a post-sync `rate_limited` (#2036,
+ * A4). It claims only what the client knows: the server is never said to hold
+ * the draft until the attempt proved it.
+ */
+function rejoinStatusMessage(attempt: CollabRejoinAttempt, available: boolean): string {
+  if (attempt === 'attempting') {
+    return 'Rejoining. Editing resumes once the server is confirmed to hold your draft.';
+  }
+  if (attempt === 'unconfirmed') {
+    return 'We could not confirm that the server has your draft, so editing stays paused. You can press Rejoin again.';
+  }
+  return available ? 'You can rejoin now.' : 'Rejoin becomes available after a minute.';
 }
 
 export function PageViewPage() {
@@ -216,7 +281,28 @@ export function PageViewPage() {
   // the live HTML is read from `editorInstance.getHTML()` on save (#954).
   const [editHtml, setEditHtml] = useState('');
   const [editTitle, setEditTitle] = useState('');
+  // The draft tags the editor shows and sends. Mirrored in a ref so Save and
+  // the tag handlers read the latest set across awaits (#1931).
   const [draftLabels, setDraftLabels] = useState<string[]>([]);
+  const draftLabelsRef = useRef<string[]>([]);
+  // #1931: the tag set this editing session started from (or last rebased
+  // onto). Save sends only the session's own delta against it; the dirty
+  // checks compare against it, never the live cache, which a peer, admin
+  // rename or sync can move mid-session. State for render-time dirty checks,
+  // ref for the Save closure.
+  const [labelBaseline, setLabelBaselineState] = useState<string[]>([]);
+  const labelBaselineRef = useRef<string[]>([]);
+  const seedLabelSession = useCallback((labels: readonly string[]) => {
+    const baseline = [...labels];
+    labelBaselineRef.current = baseline;
+    setLabelBaselineState(baseline);
+    draftLabelsRef.current = [...labels];
+    setDraftLabels([...labels]);
+  }, []);
+  const updateDraftLabels = useCallback((next: string[]) => {
+    draftLabelsRef.current = next;
+    setDraftLabels(next);
+  }, []);
   // #283: the server's reserved-label verdict on the last refused label
   // write, shown inside the tag control; null once a write commits.
   const [labelPolicyNotice, setLabelPolicyNotice] = useState<string | null>(null);
@@ -230,6 +316,15 @@ export function PageViewPage() {
   // stale draft onto someone else's version. 0 = no session; no page has
   // version 0 and UpdatePageSchema refuses it, so an unset base fails closed.
   const editBaseVersionRef = useRef(0);
+  // #2175: the content base of the same session, sent beside the version so
+  // an inbound write that kept `version` is refused too. Seeded at the same
+  // three sites from the detail that seeds the editor, and replaced only by
+  // this session's own successful PUT, whose reply names the successor. An
+  // `unconfirmed` base sends no content PUT at all: the base before the
+  // session's own write must never be reused, and a missing successor is not
+  // an old server. Only a new session (Reload, then one of the seed sites)
+  // ends it. No session = unconfirmed, so an unset base fails closed.
+  const editBaseRef = useRef<PageEditBaseState>(UNCONFIRMED_EDIT_BASE);
   // State-backed pending flags update on the next render, which leaves a
   // same-tick Ctrl/Cmd+S window. Claim the ref synchronously so every entry
   // path shares one flight, including draw.io draining and collab commit; keep
@@ -345,6 +440,13 @@ export function PageViewPage() {
   // The refusal copy says to close and reopen the editor; make that reopen use
   // the current config and page instead of the cached ones.
   useEffect(() => {
+    // Post-sync `flag_off` (#1927): the server just said the feature is off, so
+    // record that at once; a pending or failed refresh must not leave the refused
+    // `enabled: true` able to start a new join. The refetch re-enables on fresh evidence.
+    if (collab.readOnlyReason === 'flag_off') {
+      queryClient.setQueryData<CollabConfig>(['collab-config'], { enabled: false });
+      void queryClient.invalidateQueries({ queryKey: ['collab-config'] });
+    }
     if (!collabPreSync) return;
     if (collab.error === 'flag_off') void queryClient.invalidateQueries({ queryKey: ['collab-config'] });
     if (collab.readOnlyReason === 'lifecycle_changed' || collab.readOnlyReason === 'document_changed' ||
@@ -374,6 +476,38 @@ export function PageViewPage() {
       if (document.activeElement === document.body) editorColumnRef.current?.focus();
     });
   }, [joinRetryInFlight, collabPreSync, collab.error, collab.readOnlyReason]);
+  // Rejoin of the read-only draft (#2036) follows the join Retry pattern: the
+  // control stays mounted and focusable as `aria-disabled` while the attempt
+  // runs. Download draft exports what the editor shows, in every state.
+  const { rejoinOffered, rejoinAttempt } = collab;
+  const rejoinInFlight = rejoinAttempt === 'attempting';
+  const rejoinButtonRef = useRef<HTMLButtonElement | null>(null);
+  const rejoinHadFocusRef = useRef(false);
+  // Focus is read when the control leaves the document (React detaches the ref
+  // before removing the node), not when it was pressed: the user may only reach
+  // it by keyboard after the attempt started.
+  const setRejoinButton = useCallback((node: HTMLButtonElement | null) => {
+    if (node === null) {
+      rejoinHadFocusRef.current = rejoinButtonRef.current !== null &&
+        document.activeElement === rejoinButtonRef.current;
+    }
+    rejoinButtonRef.current = node;
+  }, []);
+  const handleRejoin = useCallback(() => {
+    if (rejoinInFlight || !collabCanRetry) return;
+    retryCollabJoin();
+  }, [collabCanRetry, rejoinInFlight, retryCollabJoin]);
+  // A Rejoin that vanished with focus on it hands focus to the named editor
+  // column, unless something else took it (a surviving control keeps it) or the
+  // page changed first.
+  useEffect(() => {
+    if (rejoinOffered || !rejoinHadFocusRef.current) return;
+    rejoinHadFocusRef.current = false;
+    const frame = requestAnimationFrame(() => {
+      if (document.activeElement === document.body) editorColumnRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [id, rejoinOffered]);
   const mergedViewers = useMemo(
     () => (collabLive
       ? mergePresence(presenceViewers, collab.awarenessUsers)
@@ -390,6 +524,15 @@ export function PageViewPage() {
     remoteVersion?: number;
     localVersion?: number;
   } | null>(null);
+  // The Confluence-modified notice says the session is still open. Once the
+  // save's result is unknown that is no longer true, whichever of the HTTP
+  // error and the `commit_unknown` control arrived first (#2035).
+  const commitUnknown = collab.readOnlyReason === 'commit_unknown';
+  const declareCommitUnknown = collab.declareCommitUnknown;
+  const readOnlyReasonOf = collab.readOnlyReasonOf;
+  useEffect(() => {
+    if (commitUnknown && confluenceModified) setConfluenceModified(null);
+  }, [commitUnknown, confluenceModified]);
   useEffect(() => {
     setPresenceEditing(collabLive ? false : editing);
   }, [editing, collabLive, setPresenceEditing]);
@@ -438,7 +581,7 @@ export function PageViewPage() {
       setOpeningCurrent(false);
       setEditHtml('');
       setEditTitle('');
-      setDraftLabels([]);
+      seedLabelSession([]);
       setIsDirty(false);
       setPendingDraft(null);
       setEditorInstance(null);
@@ -450,7 +593,7 @@ export function PageViewPage() {
       setCollabSession(false);
       setCollabHasSynced(false);
     }
-  }, [id, setStoreHeadings]);
+  }, [id, seedLabelSession, setStoreHeadings]);
   const editingScrollOffsetRef = useRef<number>(0);
 
   const captureScrollOffset = useCallback(() => {
@@ -581,11 +724,12 @@ export function PageViewPage() {
     }
     editSessionRef.current += 1;
     editBaseVersionRef.current = page.version;
+    editBaseRef.current = pageEditBaseState(page);
     setEditingBlocked(false);
     setSessionLifecycleRevision(page.lifecycleRevision);
     captureScrollOffset();
     setEditTitle(page.title);
-    setDraftLabels(page.labels ?? []);
+    seedLabelSession(page.labels ?? []);
     const startCollab = collabConfig?.enabled === true;
     setCollabSession(startCollab);
     if (startCollab) {
@@ -606,7 +750,7 @@ export function PageViewPage() {
     setEditHtml(page.bodyHtml);
     setIsDirty(false);
     setEditing(true);
-  }, [id, page, collabConfig?.enabled, draftKey, captureScrollOffset, contentWriteRefusal, rejectStartEditingDuringSave]);
+  }, [id, page, collabConfig?.enabled, draftKey, captureScrollOffset, contentWriteRefusal, rejectStartEditingDuringSave, seedLabelSession]);
 
   const handleRestoreDraft = useCallback(() => {
     if (pendingDraft === null) return;
@@ -616,39 +760,37 @@ export function PageViewPage() {
     // and the title must describe that same version (#1746).
     if (page) {
       editBaseVersionRef.current = page.version;
+      editBaseRef.current = pageEditBaseState(page);
       setEditTitle(page.title);
     }
     setEditHtml(pendingDraft);
-    if (page?.labels) setDraftLabels(page.labels);
+    if (page) seedLabelSession(page.labels ?? []);
     // A restored draft diverges from the published page, so the editor is
     // dirty from the outset — Cancel must guard it and Save must persist it.
     setIsDirty(true);
     setPendingDraft(null);
     setEditing(true);
-  }, [pendingDraft, page, captureScrollOffset]);
+  }, [pendingDraft, page, captureScrollOffset, seedLabelSession]);
 
   const handleDeclineDraft = useCallback(() => {
     setPendingDraft(null);
     captureScrollOffset();
     if (!page) return;
     editBaseVersionRef.current = page.version;
+    editBaseRef.current = pageEditBaseState(page);
     setEditTitle(page.title);
     setEditHtml(page.bodyHtml);
-    setDraftLabels(page.labels ?? []);
+    seedLabelSession(page.labels ?? []);
     setIsDirty(false);
     setEditing(true);
-  }, [page, captureScrollOffset]);
+  }, [page, captureScrollOffset, seedLabelSession]);
 
   // The editor is dirty when the title diverges from the persisted page, the
   // body was touched, or draft tag changes exist.
   const isEditorDirty = useCallback(() => {
     if (!page) return false;
-    const currentLabels = page.labels ?? [];
-    const labelsDiverged =
-      draftLabels.length !== currentLabels.length ||
-      draftLabels.some((l) => !currentLabels.includes(l));
-    return editTitle !== page.title || isDirty || labelsDiverged;
-  }, [page, editTitle, isDirty, draftLabels]);
+    return editTitle !== page.title || isDirty || !sameLabelSet(draftLabels, labelBaseline);
+  }, [page, editTitle, isDirty, draftLabels, labelBaseline]);
 
   const discardAndExit = useCallback(() => {
     editSessionRef.current += 1;
@@ -657,18 +799,14 @@ export function PageViewPage() {
     setCollabSession(false);
     setCollabHasSynced(false);
     setIsDirty(false);
-    setDraftLabels([]);
+    seedLabelSession([]);
     setEditing(false);
-  }, [captureScrollOffset, draftKey]);
+  }, [captureScrollOffset, draftKey, seedLabelSession]);
 
   const titleOrLabelsDiverged = useCallback(() => {
     if (!page) return false;
-    const currentLabels = page.labels ?? [];
-    const labelsDiverged =
-      draftLabels.length !== currentLabels.length ||
-      draftLabels.some((l) => !currentLabels.includes(l));
-    return editTitle !== page.title || labelsDiverged;
-  }, [page, editTitle, draftLabels]);
+    return editTitle !== page.title || !sameLabelSet(draftLabels, labelBaseline);
+  }, [page, editTitle, draftLabels, labelBaseline]);
 
   // Cancel guards against silently throwing away unsaved work: when dirty it
   // opens the discard confirmation, otherwise it exits immediately. Backs the
@@ -866,6 +1004,22 @@ export function PageViewPage() {
     heading.focus();
   }, []);
 
+  // The one notice for a save whose base is stale or cannot be confirmed:
+  // Reload leaves edit mode with the local draft kept, and the next session
+  // (Restore draft or Edit published version) starts from a fresh detail.
+  const showVersionConflictNotice = useCallback(() => {
+    toast.error('Version conflict detected.', {
+      action: {
+        label: 'Reload',
+        onClick: () => {
+          queryClient.invalidateQueries({ queryKey: ['pages', id] });
+          setEditing(false);
+        },
+      },
+      duration: 10_000,
+    });
+  }, [id, queryClient]);
+
   const handleSave = useCallback(async () => {
     if (!id || !page || saveInFlightRef.current) return;
     if (saveBlocked) {
@@ -876,6 +1030,10 @@ export function PageViewPage() {
     setSaveInFlight(true);
     const session = editSessionRef.current;
     const metadataRevision = metadataRevisionRef.current;
+    // #1931: the draft tags at submit and the baseline they are measured
+    // against. Edits typed while the Save is in flight are not part of it.
+    const submittedLabels = [...draftLabelsRef.current];
+    const baselineLabels = labelBaselineRef.current;
     const document = collab.ydoc;
     let submittedState: Y.Snapshot | undefined;
     let pushedToConfluence = false;
@@ -904,6 +1062,13 @@ export function PageViewPage() {
         pushedToConfluence = result.pushedToConfluence === true;
         setConfluenceModified(null);
       } else {
+        const base = editBaseRef.current;
+        if (base.status === 'unconfirmed') {
+          // #2175: nothing describes the content this session is based on, so
+          // no PUT is sent, before any diagram is uploaded either.
+          showVersionConflictNotice();
+          return;
+        }
         const drain = await drainPendingDrawioDiagrams(editorInstance, {
           attachmentPageId: page.confluenceId ?? id,
           pageSource: page.confluenceId ? 'confluence' : 'standalone',
@@ -915,33 +1080,65 @@ export function PageViewPage() {
           return;
         }
         const bodyToSave = editorInstance.getHTML();
-        const saved = await updateMutation.mutateAsync({
-          id,
-          title: editTitle,
-          bodyHtml: bodyToSave,
-          version: editBaseVersionRef.current,
-        });
+        let saved: SavedPage;
+        try {
+          saved = await updateMutation.mutateAsync({
+            id,
+            title: editTitle,
+            bodyHtml: bodyToSave,
+            version: editBaseVersionRef.current,
+            ...(base.status === 'protected' ? { editBase: base.base } : {}),
+          });
+        } catch (saveError) {
+          // A 2xx with an unreadable reply or no usable version may have
+          // written: a protected session has no confirmed next base (#2175).
+          if (saveError instanceof PageSaveUnconfirmedError && base.status === 'protected'
+              && editSessionRef.current === session) {
+            editBaseRef.current = UNCONFIRMED_EDIT_BASE;
+          }
+          throw saveError;
+        }
         // This session's own write is its new base: a Save that stays open
-        // (a refused label write below) must not 409 against it (#1746).
-        if (editSessionRef.current === session) editBaseVersionRef.current = saved.version;
+        // (a refused label write below) must not 409 against it (#1746), and
+        // never reuses the base from before that write (#2175).
+        if (editSessionRef.current === session) {
+          editBaseVersionRef.current = saved.version;
+          editBaseRef.current = editBaseAfterSave(base, saved.editBase);
+        }
       }
       if (editSessionRef.current !== session) return;
+      let committedLabels: string[] | null = null;
       if (editing) {
-        const currentLabels = page.labels ?? [];
-        const addLabels = draftLabels.filter((l) => !currentLabels.includes(l));
-        const removeLabels = currentLabels.filter((l) => !draftLabels.includes(l));
+        // The session's own delta: the draft at submit against the baseline
+        // the session started from, applied by the server to whatever it
+        // holds now (#1931).
+        const baseline = baselineLabels;
+        const addLabels = submittedLabels.filter((l) => !baseline.includes(l));
+        const removeLabels = baseline.filter((l) => !submittedLabels.includes(l));
         if (addLabels.length > 0 || removeLabels.length > 0) {
           try {
-            await labelsMutation.mutateAsync({ id, addLabels, removeLabels });
+            const written = await labelsMutation.mutateAsync({ id, addLabels, removeLabels });
+            // Only the labels the server committed (it normalizes, and peers
+            // may have changed tags) can become the baseline: never derive
+            // them locally. A success without a valid label set leaves the
+            // session open with baseline and draft untouched.
+            const confirmedLabels = parseCommittedLabels(written);
+            if (!confirmedLabels) {
+              if (editSessionRef.current !== session) return;
+              toast.warning('Content saved, but the tag change could not be confirmed. The editor stays open; check the tags and save again.');
+              return;
+            }
+            committedLabels = confirmedLabels;
             setLabelPolicyNotice(null);
           } catch (labelError) {
             // #283: a reserved-label verdict from the server (contradictory
             // policy labels, a relaxation without policy authority,
             // enforcement not activated) is not a save failure — the content
-            // save above already committed. Keep the edit session and the
-            // draft labels so the user can resolve the conflict, and say
-            // exactly what the server refused and why, inside the tag
-            // control. Anything else is an ordinary label-write error.
+            // save above already committed. Keep the edit session, the
+            // baseline and the draft labels so the user can resolve the
+            // conflict, and say exactly what the server refused and why,
+            // inside the tag control. Anything else is an ordinary
+            // label-write error.
             const refusal = describeAiPolicyRefusal(labelError);
             if (!refusal || editSessionRef.current !== session) throw labelError;
             setLabelPolicyNotice(labelRefusalMessage(refusal));
@@ -951,23 +1148,46 @@ export function PageViewPage() {
         }
       }
       if (editSessionRef.current !== session) return;
-      if (collabLive && (
+      const changedSinceSubmit = collabLive && (
         metadataRevisionRef.current !== metadataRevision ||
         !document || document.isDestroyed || !submittedState ||
         !Y.equalSnapshots(submittedState, Y.snapshot(document))
-      )) {
-        toast.info('Saved the captured version. The document changed while saving; it remains open.');
+      );
+      // A document demoted to a read-only draft while this Save was in flight
+      // keeps that draft when its own answer arrives (the owner's Save is
+      // never stopped): leaving it is the user's action. Read at answer time.
+      const demotedToDraft = collabLive && !!document && readOnlyReasonOf(document) !== null;
+      const isConfluence = collabLive
+        ? pushedToConfluence
+        : page.source === 'confluence' || Boolean(page.confluenceId);
+      if (changedSinceSubmit || demotedToDraft) {
+        if (committedLabels) {
+          // The session stays open: rebase onto what the server committed
+          // (it normalizes, and peers may have changed tags), keeping only
+          // the edits made since the submitted snapshot. Advancing the
+          // baseline alone would undo a peer's change on the next Save.
+          const current = draftLabelsRef.current;
+          const addedSince = current.filter((l) => !submittedLabels.includes(l));
+          const removedSince = submittedLabels.filter((l) => !current.includes(l));
+          const rebased = committedLabels.filter((l) => !removedSince.includes(l));
+          for (const l of addedSince) if (!rebased.includes(l)) rebased.push(l);
+          labelBaselineRef.current = [...committedLabels];
+          setLabelBaselineState([...committedLabels]);
+          updateDraftLabels(rebased);
+        }
+        if (changedSinceSubmit) {
+          toast.info('Saved the captured version. The document changed while saving; it remains open.');
+        } else {
+          toast.success(isConfluence ? 'Page saved & synced to Confluence DC.' : 'Page saved.');
+        }
         return;
       }
       if (draftKey) clearDraft(draftKey);
       setCollabSession(false);
       setCollabHasSynced(false);
       setIsDirty(false);
-      setDraftLabels([]);
+      seedLabelSession([]);
       setEditing(false);
-      const isConfluence = collabLive
-        ? pushedToConfluence
-        : page.source === 'confluence' || Boolean(page.confluenceId);
       toast.success(isConfluence ? 'Page saved & synced to Confluence DC.' : 'Page saved.');
     } catch (error) {
       if (editSessionRef.current !== session) return;
@@ -980,6 +1200,16 @@ export function PageViewPage() {
         return;
       }
       if (error instanceof ApiError && error.code === 'confluence_modified') {
+        // The typed body tells a Save that was never sent from one whose
+        // result is unknown. Only the first leaves the session open. The
+        // second ends it here, on the route's own answer: the room's
+        // `commit_unknown` control may be late or lost, and until it arrives
+        // the editor would keep taking edits and another Save (#2035).
+        const conflict = CollabCommitConflictSchema.safeParse(error.body);
+        if (document && conflict.success && conflict.data.saveOutcome === 'unknown') {
+          declareCommitUnknown(document);
+          return;
+        }
         setConfluenceModified({
           remoteVersion: error.remoteVersion,
           localVersion: error.localVersion,
@@ -988,16 +1218,7 @@ export function PageViewPage() {
       }
       const message = error instanceof Error ? error.message : 'Failed to save page.';
       if (message.includes('modified since you loaded')) {
-        toast.error('Version conflict detected.', {
-          action: {
-            label: 'Reload',
-            onClick: () => {
-              queryClient.invalidateQueries({ queryKey: ['pages', id] });
-              setEditing(false);
-            },
-          },
-          duration: 10_000,
-        });
+        showVersionConflictNotice();
       } else {
         toast.error(message);
       }
@@ -1005,7 +1226,7 @@ export function PageViewPage() {
       saveInFlightRef.current = false;
       setSaveInFlight(false);
     }
-  }, [collab.ydoc, collabLive, draftKey, draftLabels, editTitle, editing, editorInstance, id, labelsMutation, page, queryClient, saveBlocked, sessionLifecycleRevision, updateMutation]);
+  }, [collab.ydoc, collabLive, declareCommitUnknown, draftKey, editTitle, editing, editorInstance, id, labelsMutation, page, queryClient, readOnlyReasonOf, saveBlocked, seedLabelSession, sessionLifecycleRevision, showVersionConflictNotice, updateDraftLabels, updateMutation]);
 
   // Draw.io inline editing handlers
   const handleEditDiagram = useCallback(async (diagramName: string) => {
@@ -1097,9 +1318,9 @@ export function PageViewPage() {
   const handleAddTag = useCallback((tag: string) => {
     if (!id) return;
     if (editing) {
-      if (!draftLabels.includes(tag)) {
+      if (!draftLabelsRef.current.includes(tag)) {
         metadataRevisionRef.current += 1;
-        setDraftLabels((prev) => [...prev, tag]);
+        updateDraftLabels([...draftLabelsRef.current, tag]);
         setIsDirty(true);
       }
       return;
@@ -1116,13 +1337,13 @@ export function PageViewPage() {
         },
       },
     );
-  }, [editing, draftLabels, id, labelsMutation]);
+  }, [editing, id, labelsMutation, updateDraftLabels]);
 
   const handleRemoveTag = useCallback((tag: string) => {
     if (!id) return;
     if (editing) {
       metadataRevisionRef.current += 1;
-      setDraftLabels((prev) => prev.filter((t) => t !== tag));
+      updateDraftLabels(draftLabelsRef.current.filter((t) => t !== tag));
       setIsDirty(true);
       return;
     }
@@ -1137,7 +1358,7 @@ export function PageViewPage() {
         },
       },
     );
-  }, [editing, id, labelsMutation]);
+  }, [editing, id, labelsMutation, updateDraftLabels]);
 
   const handlePinToggle = useCallback(() => {
     if (!id || !page) return;
@@ -1412,13 +1633,15 @@ export function PageViewPage() {
 
           Carries a thin hairline (border-b border-border) below the edit bar
           and toolbar, separating the 48px pinned strip from the article content
-          below it. The height stays 48 — the sidebar's chrome row and the
-          inspector's tab row still start their content on that same y. */}
+          below it. Because the parent draws the 1px border-b, the inner bar
+          uses `calc(3rem-1px)` (47px + 1px = 48px) so its hairline lands on
+          the exact same y as the left sidebar's and right inspector's `h-12
+          border-b` bands. */}
       <div className="relative z-30 shrink-0">
         {!isError && (inlineArticlePolicy(page).articlePolicy === 'none' || inlineArticlePolicy(page).articlePolicy === 'local_only') && (
           <div className="px-3 py-1"><AiPolicyChip compact policy={inlineArticlePolicy(page).articlePolicy!} /></div>
         )}
-        {confluenceModified && (
+        {confluenceModified && !commitUnknown && (
           <ConfluenceModifiedAlert
             remoteVersion={confluenceModified.remoteVersion}
             localVersion={confluenceModified.localVersion}
@@ -1440,7 +1663,7 @@ export function PageViewPage() {
           ) : (
             <div
               className={cn(
-                'flex min-h-12 w-full items-center gap-1.5 px-2',
+                'flex min-h-[calc(3rem-1px)] w-full items-center gap-1.5 px-2',
                 editing && 'justify-end',
               )}
               {...(!editing
@@ -1492,10 +1715,27 @@ export function PageViewPage() {
                   </p>
                   <p className="mt-1 leading-6 text-muted-foreground">
                     {writeLocked
-                      ? 'The page or your access changed. Your open draft remains below and is not reapplied automatically.'
+                      ? readOnlyDraftMessage(collab.readOnlyReason)
                       : 'Changes stay in this tab while the connection is unavailable. Reconnect before saving.'}
                   </p>
+                  {writeLocked && rejoinOffered && (
+                    <p className="mt-1 leading-6 text-muted-foreground" data-testid="collab-rejoin-status">
+                      {rejoinStatusMessage(rejoinAttempt, collab.canRetry)}
+                    </p>
+                  )}
                   <div className="mt-2 flex flex-wrap gap-2">
+                    {writeLocked && rejoinOffered && (
+                      <button
+                        ref={setRejoinButton}
+                        type="button"
+                        className="nm-button-ghost h-8 aria-disabled:cursor-default aria-disabled:opacity-70"
+                        aria-disabled={rejoinInFlight || !collab.canRetry || undefined}
+                        onClick={handleRejoin}
+                        data-testid="collab-rejoin"
+                      >
+                        {rejoinInFlight ? 'Rejoining…' : 'Rejoin'}
+                      </button>
+                    )}
                     <button type="button" className="nm-button-ghost h-8" onClick={downloadOpenDraft}>Download draft</button>
                     <button type="button" className="nm-button-ghost h-8" onClick={() => setConfirmReloadOpen(true)}>Open current version</button>
                   </div>
@@ -1707,7 +1947,7 @@ export function PageViewPage() {
             <ArticleConnections key={`connections-${page.id}`} pageId={page.id} />
 
             {/* Feedback widget — hidden on the author's own standalone pages */}
-            {!isOwnStandalonePage && <FeedbackWidget pageId={id} />}
+            {!isOwnStandalonePage && <FeedbackWidget key={`feedback-${id}`} pageId={id} />}
           </div>
         )}
       </div>

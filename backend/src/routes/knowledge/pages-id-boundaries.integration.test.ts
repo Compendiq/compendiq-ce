@@ -90,9 +90,9 @@ const legacyCases: LegacyCase[] = [
   { code: 'L14', method: 'POST', suffix: '/presence/heartbeat', payload: { isEditing: false }, hidden: 404 },
   { code: 'L15', method: 'DELETE', suffix: '/presence', hidden: 204 },
   { code: 'L16', method: 'GET', suffix: '/versions', hidden: 200 },
-  { code: 'L17', method: 'GET', suffix: '/versions/1', hidden: 404 },
-  { code: 'L18', method: 'POST', suffix: '/versions/semantic-diff', payload: { v1: 1, v2: 1 }, hidden: 404 },
-  { code: 'L19', method: 'POST', suffix: '/versions/1/restore', payload: { version: 3 }, hidden: 404 },
+  { code: 'L17', method: 'GET', suffix: '/versions/1?source=local', hidden: 404 },
+  { code: 'L18', method: 'POST', suffix: '/versions/semantic-diff', payload: { v1: { versionNumber: 1, source: 'local' }, v2: { versionNumber: 1, source: 'local' } }, hidden: 404 },
+  { code: 'L19', method: 'POST', suffix: '/versions/1/restore?source=confluence', payload: { version: 3 }, hidden: 404 },
   { code: 'L20', method: 'POST', suffix: '/images', payload: { dataUri: DATA_URI, filename: 'id-boundary.png' }, hidden: 403 },
   { code: 'L21', method: 'POST', suffix: '/images/import', payload: { url: IMAGE_URL }, hidden: 403 },
 ];
@@ -313,8 +313,8 @@ describe('#1739 real page-ID route boundaries', () => {
 
   async function seedHistory(page: Page, title = 'Historical target', marker = 'Historical target body') {
     await query(
-      `INSERT INTO page_versions (page_id, version_number, title, body_html, body_text, synced_at, edited_at, author, message)
-       VALUES ($1, 1, $2, $3, $4, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 'Fixture author', 'Fixture history')`,
+      `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text, synced_at, edited_at, author, message)
+       VALUES ($1, (SELECT CASE WHEN source = 'confluence' THEN 'confluence' ELSE 'local' END FROM pages WHERE id = $1), 1, $2, $3, $4, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 'Fixture author', 'Fixture history')`,
       [page.id, title, `<p>${marker}</p>`, marker],
     );
   }
@@ -469,7 +469,14 @@ describe('#1739 real page-ID route boundaries', () => {
         expect(response.json()).toMatchObject({ id: String(page.id), confluenceId: page.confluence_id, title: 'ID target', bodyHtml: before.body_html, version: before.version });
         break;
       case 'L02':
-        expect(response.json()).toEqual({ id: page.id, title: 'Updated', version: 2, source: 'confluence' });
+        expect(response.json()).toEqual({
+          id: page.id, title: 'Updated', version: 2, source: 'confluence',
+          // #2175: the base of the next save describes the row as written.
+          editBase: {
+            contentRevision: after!.content_revision,
+            contentDigest: createHash('sha256').update('Updated\0<p>Updated</p>').digest('hex'),
+          },
+        });
         expect(after).toMatchObject({ title: 'Updated', body_html: '<p>Updated</p>', version: 2, confluence_id: page.confluence_id });
         break;
       case 'L03':
@@ -547,13 +554,11 @@ describe('#1739 real page-ID route boundaries', () => {
         expect(response.json()).toMatchObject({ versionNumber: 1, confluenceId: page.confluence_id, title: 'ID target', bodyHtml: before.body_html });
         break;
       case 'L18':
-        expect(response.json()).toEqual({ diff: 'identifier diff', v1: 1, v2: 1, pageId: raw });
+        expect(response.json()).toEqual({ diff: 'identifier diff', v1: { versionNumber: 1, source: 'local' }, v2: { versionNumber: 1, source: 'local' }, pageId: raw });
         expect(llmRequests.length - providerCount).toBe(1);
         expect(JSON.stringify(llmRequests.at(-1))).toContain('ID target body');
         expect(JSON.stringify(llmRequests.at(-1))).not.toContain('ID decoy');
-        expect((await query('SELECT version_number, body_html FROM page_versions WHERE page_id = $1', [page.id])).rows).toEqual([
-          { version_number: 1, body_html: before.body_html },
-        ]);
+        expect((await query('SELECT version_number, body_html FROM page_versions WHERE page_id = $1', [page.id])).rows).toEqual([]);
         break;
       case 'L19':
         expect(response.json()).toEqual({ id: page.id, title: 'Historical target', version: 4, restoredFrom: 1, source: 'confluence', pushedToConfluence: false });
@@ -917,7 +922,7 @@ describe('#1739 real page-ID route boundaries', () => {
       await seedHistory(page);
       const before = await observableState();
       const response = await app.inject({ method: 'POST',
-        url: `/api/pages/${page.id}/versions/${refusal === 'current' ? 3 : 1}/restore`,
+        url: `/api/pages/${page.id}/versions/${refusal === 'current' ? 3 : 1}/restore?source=${refusal === 'current' ? 'local' : 'confluence'}`,
         payload: refusal === 'current' ? {} : { version: 2 } });
       expect(response.statusCode, response.body).toBe(refusal === 'current' ? 400 : 409);
       expect(await observableState()).toEqual(before);
@@ -936,14 +941,16 @@ describe('#1739 real page-ID route boundaries', () => {
   }
 
   it('#1739 CONTROL single export uses the real renderer and exact readable page', async () => {
-    const page = await seedPage({ title: 'Target Export', marker: 'Visible export body' });
+    const page = await seedPage({ title: 'Target Résumé', marker: 'Visible export body' });
     const response = await app.inject({ method: 'POST', url: `/api/pages/000${page.id}/export/pdf` });
     expect(response.statusCode, response.body).toBe(200);
     expect(response.headers['content-type']).toBe('application/pdf');
-    expect(response.headers['content-disposition']).toBe('attachment; filename="target-export.pdf"');
+    expect(response.headers['content-disposition']).toBe(
+      `attachment; filename="target-resume.pdf"; filename*=UTF-8''target-r%C3%A9sum%C3%A9.pdf`,
+    );
     const pdf = await extractPdf(response.rawPayload);
     expect(pdf.pages).toBeGreaterThan(0);
-    expect(pdf.text).toContain('Target Export');
+    expect(pdf.text).toContain('Target Résumé');
     expect(pdf.text).toContain('Visible export body');
     expect(pdf.text).not.toContain('ID decoy');
   });

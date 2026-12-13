@@ -6,7 +6,10 @@ import type { PoolClient } from 'pg';
 import { confluenceToHtml, htmlToText } from '../../../core/services/content-converter.js';
 import { materializeDrawioPreviews } from '../../../core/services/drawio-previews.js';
 import { attachmentCacheDir } from '../../../core/services/attachment-store.js';
+import { invalidateCollabDocAfterBodyWrite } from '../../../core/services/collab-guard.js';
+import { hintCollabDocRetired } from '../../../core/services/collab-room-service.js';
 import { tombstoneCollabRoomAfterCommit } from '../../../core/services/collab-tombstone.js';
+import { logger } from '../../../core/utils/logger.js';
 import {
   discardPageIconForDeletedPage,
   pageIconDirectoryAbsent,
@@ -42,6 +45,7 @@ import {
   registerCanonicalLabelRepairer,
   registerCommittedPolicyLabelDispatcher,
   runPageWriteIntentEffect,
+  type ConfluenceBinding,
   type PageWriteIntentReconciler,
   type PageWriteRecoveryIntent,
   type PageWriteIntentRepairer,
@@ -193,11 +197,18 @@ export { initialPolicyFromEffect };
  * terminal, never `intent_recovery_metadata_invalid`); the same recovery
  * succeeds once that runtime is fenced. The sync walker defers the snapshot
  * on it (`sync-service.ts`), HTTP maps it centrally to 409.
+ *
+ * A restrictive initial policy can purge, so every caller's transaction takes
+ * the `page_embeddings` guard as its first lock (#2153).
  */
 export async function publishCreatedConfluencePage(
   client: PoolClient,
   publication: CreatedConfluencePagePublication,
+  binding: ConfluenceBinding | undefined,
 ): Promise<PublishedConfluencePage> {
+  if (binding?.kind !== 'create' || binding.confluenceId !== publication.confluenceId) {
+    throw new PageWriteError(409, 'intent_terminal_evidence_mismatch', 'The acknowledged child does not match the pinned binding');
+  }
   const bodyHtml = (await materializeDrawioPreviews(
     confluenceToHtml(publication.storage, publication.confluenceId, publication.spaceKey),
     publication.confluenceId,
@@ -205,8 +216,7 @@ export async function publishCreatedConfluencePage(
   const bodyText = htmlToText(bodyHtml);
   const initialLabels = [...(publication.initialLabels ?? [])];
   const initialPolicy = stricterPolicy(publication.initialPolicy ?? 'all', policyFromLabels(initialLabels));
-  const alreadyPublished = await client.query('SELECT 1 FROM pages WHERE confluence_id = $1', [publication.confluenceId]);
-  if (initialPolicy !== 'all' && alreadyPublished.rowCount === 0) {
+  if (initialPolicy !== 'all' && !binding.existing) {
     const actor = publication.actorId && await client.query(
       'SELECT 1 FROM users WHERE id = $1 AND deactivated_at IS NULL', [publication.actorId],
     );
@@ -257,30 +267,22 @@ export async function publishCreatedConfluencePage(
       throw aiPolicyRefusalFromResult({ reason: 'enforcement_unavailable', pageIds: [] });
     }
   }
-  const inserted = await client.query<PublishedConfluencePage>(
-    `INSERT INTO pages
-       (confluence_id, space_key, title, body_storage, body_html, body_text,
-        version, parent_id, source, embedding_dirty, image_analysis_dirty, embedding_status,
-        labels, ai_policy)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'confluence', TRUE, TRUE, 'not_embedded', $9, $10)
-     ON CONFLICT (confluence_id) WHERE confluence_id IS NOT NULL DO NOTHING
-     RETURNING id, labels, ai_policy AS "aiPolicy", content_revision::text AS "contentRevision",
-               lifecycle_revision::text AS "lifecycleRevision"`,
-    [
-      publication.confluenceId,
-      publication.spaceKey,
-      publication.title,
-      publication.storage,
-      bodyHtml,
-      bodyText,
-      publication.version,
-      publication.parentConfluenceId,
-      applyCanonicalAiPolicyLabel(initialLabels, 'all'),
-      'all',
-    ],
-  );
-  if (inserted.rows[0]) {
-    const fresh = inserted.rows[0];
+  await lockAiPolicyForPages(client, [binding.childId]);
+  if (!binding.existing) {
+    const { rows: [fresh] } = await client.query<PublishedConfluencePage>(
+      `INSERT INTO pages
+         (id, confluence_id, space_key, title, body_storage, body_html, body_text,
+          version, remote_version, parent_id, source, embedding_dirty, image_analysis_dirty, embedding_status,
+          labels, ai_policy)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, 'confluence', TRUE, TRUE, 'not_embedded', $10, 'all')
+       ON CONFLICT (confluence_id) WHERE confluence_id IS NOT NULL DO NOTHING
+       RETURNING id, labels, ai_policy AS "aiPolicy", content_revision::text AS "contentRevision",
+                 lifecycle_revision::text AS "lifecycleRevision"`,
+      [binding.childId, publication.confluenceId, publication.spaceKey, publication.title,
+        publication.storage, bodyHtml, bodyText, publication.version, publication.parentConfluenceId,
+        applyCanonicalAiPolicyLabel(initialLabels, 'all')],
+    );
+    if (!fresh) throw new PageWriteError(409, 'intent_local_identity_changed', 'The reserved Confluence binding is no longer free');
     if (initialPolicy === 'all') return fresh;
     const applied = await applyAiPolicyOnClient(client, {
       userId: publication.actorId!,
@@ -298,13 +300,6 @@ export async function publishCreatedConfluencePage(
   // policy strictness are different checks: identity is compared on the
   // locked row below; a matching row that is LOOSER than the trusted initial
   // policy is ours and is tightened, never refused and never left at `all`.
-  // Lock order: AI-policy advisory lock BEFORE the row lock.
-  const located = await client.query<{ id: number }>(
-    `SELECT id FROM pages WHERE confluence_id = $1`,
-    [publication.confluenceId],
-  );
-  const locatedId = located.rows[0]?.id;
-  if (locatedId !== undefined) await lockAiPolicyForPages(client, [locatedId]);
   const existing = await client.query<PublishedConfluencePage & {
     spaceKey: string | null;
     parentId: string | null;
@@ -323,14 +318,13 @@ export async function publishCreatedConfluencePage(
             body_storage AS storage, body_html AS "bodyHtml",
             body_text AS "bodyText", version, source, deleted_at AS "deletedAt"
        FROM pages
-      WHERE confluence_id = $1
+      WHERE confluence_id = $1 AND id = $2
       FOR UPDATE`,
-    [publication.confluenceId],
+    [publication.confluenceId, binding.childId],
   );
   const row = existing.rows[0];
   if (
     !row ||
-    row.id !== locatedId ||
     row.deletedAt !== null ||
     row.source !== 'confluence' ||
     row.spaceKey !== publication.spaceKey ||
@@ -359,10 +353,8 @@ export async function publishCreatedConfluencePage(
   }
   // Exact matching row published looser than the durable creation authority
   // (sync-first import before the creator's labels reached Confluence).
-  // Tighten it to the initial policy through the policy primitive: policy,
-  // revision, canonical labels and the purge of anything derived under the
-  // former policy commit with this publication. A tighten needs no
-  // mutation authority (the same rule ingestion applies).
+  // Canonical labels, revision, evidence and purge commit with the tighten.
+  // The primitive checks current child visibility and policy authority.
   if (!publication.actorId) {
     throw new PageWriteError(
       409,
@@ -513,7 +505,7 @@ function remoteNotStarted(reference: string, result: unknown) {
 }
 
 
-const reconcilePageCreate: PageWriteIntentReconciler = async (client, intent) => {
+const reconcilePageCreate: PageWriteIntentReconciler = async (client, intent, binding) => {
   const spaceKey = stringValue(intent.effect.spaceKey, 'spaceKey');
   const expectedTitleDigest = sha256Value(intent.effect.titleSha256, 'titleSha256');
   const expectedStorageDigest = sha256Value(intent.effect.storageSha256, 'storageSha256');
@@ -620,7 +612,7 @@ const reconcilePageCreate: PageWriteIntentReconciler = async (client, intent) =>
     ...initialPolicyFromEffect(intent.effect),
     actorId,
     recoveryIntentId: intent.id,
-  });
+  }, binding);
   await reservePolicyLabelSynchronization(client, actorId, published.id);
   await enqueuePageWriteInvalidation(client, intent.id);
   return {
@@ -1024,6 +1016,29 @@ const reconcilePagePut: PageWriteIntentReconciler = async (client, intent) => {
   if (terminal.confluenceId !== expectedConfluenceId) {
     throw new PageWriteError(409, 'intent_terminal_result_invalid', 'The page acknowledgment names another operation target');
   }
+  const isEditorPut = intent.kind === 'pages.update.confluence';
+  // Older effects used expectedVersion for the common pre-write number.
+  // A local-first draft already advanced the local revision at reservation.
+  const acceptedVersion = terminal.expectedVersion;
+  const versionInEffect = Object.hasOwn(intent.effect, 'expectedRemoteVersion')
+    ? intent.effect.expectedRemoteVersion
+    : intent.effect.expectedVersion;
+  const expectedRemoteVersion = versionInEffect === undefined && acceptedVersion !== undefined
+    ? acceptedVersion - 1
+    : versionInEffect;
+  const expectedLocalVersion = Object.hasOwn(intent.effect, 'expectedLocalVersion')
+    ? intent.effect.expectedLocalVersion
+    : typeof versionInEffect === 'number' ? versionInEffect + Number(!isEditorPut) : undefined;
+  if (
+    typeof expectedRemoteVersion !== 'number' || !Number.isSafeInteger(expectedRemoteVersion)
+    || expectedRemoteVersion < 1 || acceptedVersion !== expectedRemoteVersion + 1
+    || (expectedLocalVersion !== undefined && (
+      typeof expectedLocalVersion !== 'number' || !Number.isSafeInteger(expectedLocalVersion)
+      || expectedLocalVersion < expectedRemoteVersion + Number(!isEditorPut)
+    ))
+  ) {
+    throw new PageWriteError(409, 'intent_recovery_metadata_invalid', 'The page publication lacks valid version metadata');
+  }
   const confluence = await getClientForUser(actorId, client);
   if (!confluence) {
     throw new PageWriteError(409, 'intent_provider_unavailable', 'The original Confluence connection is unavailable');
@@ -1031,22 +1046,37 @@ const reconcilePagePut: PageWriteIntentReconciler = async (client, intent) => {
   const observed = await confirmPagePublication(confluence, terminal);
   const storage = observed.body.storage.value;
   const storageDigest = createHash('sha256').update(storage).digest('hex');
-  const local = await client.query<{ space_key: string | null }>(
-    `SELECT space_key FROM pages WHERE id = $1 AND confluence_id = $2 AND source = 'confluence'`,
+  // The publication ends the page's collaborative lineage in this transaction
+  // (#2127): a room of an older session would otherwise persist its document
+  // over the recovered body. Collab-init and the delete come before the page
+  // row lock, the order of every collab-init taker; a later failure rolls the
+  // delete back with the publication. For a draft publish the row is already
+  // gone (deleted before dispatch), so this deletes nothing.
+  await invalidateCollabDocAfterBodyWrite(pageId, client);
+  const local = await client.query<{ space_key: string | null; version: number; remote_version: number | null }>(
+    `SELECT space_key, version, remote_version FROM pages
+      WHERE id = $1 AND confluence_id = $2 AND source = 'confluence' FOR UPDATE`,
     [pageId, expectedConfluenceId],
   );
-  if (!local.rows[0]) {
+  const page = local.rows[0];
+  if (!page) {
     throw new PageWriteError(409, 'intent_local_identity_changed', 'The local page identity changed after admission');
   }
+  if (
+    (expectedLocalVersion !== undefined && page.version !== expectedLocalVersion)
+    || (page.remote_version ?? (isEditorPut ? page.version : expectedRemoteVersion)) !== expectedRemoteVersion
+  ) {
+    throw new PageWriteError(409, 'intent_local_publication_stale', 'The local or Confluence revision changed after admission');
+  }
   const bodyHtml = (await materializeDrawioPreviews(
-    confluenceToHtml(storage, expectedConfluenceId, local.rows[0].space_key ?? undefined),
+    confluenceToHtml(storage, expectedConfluenceId, page.space_key ?? undefined),
     expectedConfluenceId,
   )).html;
-  const resetDerivedWork = intent.kind === 'pages.update.confluence';
-  await client.query(
+  const updated = await client.query<{ version: number }>(
     `UPDATE pages SET
        title = $2, body_storage = $3, body_html = $4, body_text = $5,
-       version = $6, last_synced = NOW(), embedding_dirty = TRUE,
+       version = GREATEST(version + CASE WHEN $7::boolean THEN 1 ELSE 0 END, $6),
+       remote_version = $6, last_synced = NOW(), embedding_dirty = TRUE,
        image_analysis_dirty = CASE WHEN body_html IS DISTINCT FROM $4 THEN TRUE ELSE image_analysis_dirty END,
        embedding_status = 'not_embedded', embedded_at = NULL,
        last_modified_at = NOW(), local_modified_at = NULL, local_modified_by = NULL,
@@ -1054,7 +1084,7 @@ const reconcilePagePut: PageWriteIntentReconciler = async (client, intent) => {
        summary_retry_count = CASE WHEN $7::boolean THEN 0 ELSE summary_retry_count END,
        quality_status = CASE WHEN $7::boolean THEN 'pending' ELSE quality_status END,
        quality_retry_count = CASE WHEN $7::boolean THEN 0 ELSE quality_retry_count END
-     WHERE id = $1`,
+     WHERE id = $1 RETURNING version`,
     [
       pageId,
       observed.title,
@@ -1062,7 +1092,7 @@ const reconcilePagePut: PageWriteIntentReconciler = async (client, intent) => {
       bodyHtml,
       htmlToText(bodyHtml),
       observed.version.number,
-      resetDerivedWork,
+      isEditorPut,
     ],
   );
   await enqueuePageWriteInvalidation(client, intent.id);
@@ -1074,7 +1104,10 @@ const reconcilePagePut: PageWriteIntentReconciler = async (client, intent) => {
       reference: `confluence-page:${expectedConfluenceId}:v${observed.version.number}`,
       details: { remoteEffectsCompleted: true, terminalEvidence: storageDigest },
     },
-    result: { pageId, version: observed.version.number },
+    result: { pageId, version: updated.rows[0]!.version },
+    // Started after COMMIT and never awaited: every room of the ended lineage
+    // also finds the row gone at its next boundary without it.
+    afterCommit: () => { void hintCollabDocRetired(pageId); },
   };
 };
 
@@ -1132,13 +1165,34 @@ const reconcileDelete: PageWriteIntentReconciler = async (client, intent) => {
       details: { remoteEffectsCompleted: true, terminalEvidence: 'remote-page-absent' },
     },
     result: { pageId },
-    // 4404 is permanent. Unlike the local-delete siblings, this row is
-    // destroyed by the settlement transaction itself, so close the rooms only
-    // after that COMMIT; doing it in here would also wait on our own page
-    // lifecycle lock, which a writable room's final flush takes.
+    // 4404 is permanent, and a writable room's final flush takes the page
+    // lifecycle lock this settlement transaction holds. Close the rooms only
+    // after that COMMIT, never inside it; the local-delete kinds do the same
+    // through `tombstoneDeletedPagesAfterCommit`.
     afterCommit: () => tombstoneCollabRoomAfterCommit(pageId),
   };
 };
+
+/**
+ * The `afterCommit` side effect of the local-delete kinds. Each id is closed
+ * independently: one failing tombstone is logged and must not skip the others.
+ * `runAfterSettlement` only contains the closure's rejection as a whole.
+ */
+function tombstoneDeletedPagesAfterCommit(intentId: string, pageIds: readonly number[]): () => Promise<void> {
+  return async () => {
+    const outcomes = await Promise.allSettled(
+      pageIds.map((pageId) => tombstoneCollabRoomAfterCommit(pageId)),
+    );
+    outcomes.forEach((outcome, index) => {
+      if (outcome.status === 'rejected') {
+        logger.warn(
+          { err: outcome.reason, intentId, pageId: pageIds[index] },
+          'page-write recovery: closing the collaboration room of a deleted page failed after the intent settled',
+        );
+      }
+    });
+  };
+}
 const LOCAL_DELETE_KINDS = [
   'pages.delete.standalone',
   'pages.delete.local',
@@ -1307,7 +1361,6 @@ const reconcileLocalDelete: PageWriteIntentReconciler = async (client, intent) =
     // it. Re-running the existing cleanup applies those rules without guessing.
     for (const pageId of deletedIds) {
       await cleanupStandalonePageAttachmentDirs({ id: pageId }, client);
-      await tombstoneCollabRoomAfterCommit(pageId);
     }
     await enqueuePageWriteInvalidation(client, intent.id);
     return {
@@ -1323,6 +1376,8 @@ const reconcileLocalDelete: PageWriteIntentReconciler = async (client, intent) =
         },
       },
       result: { deletedCount: deletedIds.length },
+      // This transaction holds the page lifecycle lock; see reconcileDelete.
+      afterCommit: tombstoneDeletedPagesAfterCommit(intent.id, deletedIds),
     };
   }
 
@@ -1382,7 +1437,6 @@ const reconcileLocalDelete: PageWriteIntentReconciler = async (client, intent) =
   // Even with the directory already absent, repeat the cleanup service so its
   // Redis failure counters converge too. It is identity-bound and idempotent.
   await cleanPageAttachments(identity.confluenceId, { client, strict: true });
-  await tombstoneCollabRoomAfterCommit(identity.pageId);
   await enqueuePageWriteInvalidation(client, intent.id);
   return {
     outcome: 'applied' as const,
@@ -1397,6 +1451,8 @@ const reconcileLocalDelete: PageWriteIntentReconciler = async (client, intent) =
       },
     },
     result: { pageId: identity.pageId },
+    // This transaction holds the page lifecycle lock; see reconcileDelete.
+    afterCommit: tombstoneDeletedPagesAfterCommit(intent.id, [identity.pageId]),
   };
 };
 
@@ -1437,11 +1493,16 @@ let registered = false;
 
 export function registerOrdinaryPageWriteReconcilers(): void {
   if (registered) return;
-  for (const kind of LABEL_KINDS) registerPageWriteIntentReconciler(kind, reconcileLabels);
+  // Both verifiers reach the AI-policy primitive (label recovery through
+  // `applyPageLabelsOnClient`, creation through `publishCreatedConfluencePage`):
+  // their settlement transaction takes the `page_embeddings` guard first (#2153).
+  for (const kind of LABEL_KINDS) {
+    registerPageWriteIntentReconciler(kind, reconcileLabels, undefined, { mayPurgeDerivedAiState: true });
+  }
   registerGeneratedLabelCompensator(compensateGeneratedLabels);
   registerCanonicalLabelRepairer(repairCanonicalLabels);
   registerCommittedPolicyLabelDispatcher(dispatchCommittedPolicyLabels);
-  registerPageWriteIntentReconciler('pages.create.confluence', reconcilePageCreate);
+  registerPageWriteIntentReconciler('pages.create.confluence', reconcilePageCreate, undefined, { mayPurgeDerivedAiState: true });
   registerPageWriteIntentReconciler('pages.update.confluence', reconcilePagePut);
   registerPageWriteIntentReconciler('pages.draft.publish.confluence', reconcilePagePut);
   registerPageWriteIntentReconciler('pages.delete.confluence', reconcileDelete);

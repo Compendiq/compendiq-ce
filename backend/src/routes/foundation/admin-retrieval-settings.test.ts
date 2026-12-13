@@ -576,17 +576,11 @@ describe('admin settings — the keyword-index language comes from the row alone
     expect(stored('fts_language')).toBe('german');
 
     const rebuild = mockQuery.mock.calls.find(([sql]) =>
-      /UPDATE pages SET tsv = to_tsvector/i.test(String(sql)),
+      /UPDATE pages SET tsv =/i.test(String(sql)),
     );
     expect(rebuild, 'saving the language must rebuild the keyword index').toBeDefined();
-    // Bound, not interpolated, on this one statement — the reader's
-    // interpolation is what the allow-list exists for.
-    expect(rebuild![1]).toEqual(['german']);
-    // EVERY page, trash included (review r2). The maintenance trigger fires
-    // on `title`/`body_text` only and the restore path clears `deleted_at`
-    // alone, so a skipped row returns from the trash indexed in the previous
-    // language with nothing left to rebuild it — and the panel's copy says
-    // "every page".
+    // The trigger reads the setting written above. Restore clears only
+    // deleted_at, so the assignment must include trashed pages too.
     expect(
       String(rebuild![0]),
       'a `deleted_at` filter leaves restorable pages indexed in the old language',
@@ -627,7 +621,7 @@ describe('admin settings — the keyword-index language comes from the row alone
     expect(chunks, 'the language save must rebuild the per-chunk lexical document').toBeGreaterThan(begin);
     expect(chunks).toBeGreaterThan(pages);
     expect(commit).toBeGreaterThan(chunks);
-    // Bound, not interpolated, like the pages rebuild; every row, no filter.
+    // Bound, not interpolated; every row, no filter.
     expect(calls[chunks]!.params).toEqual(['german']);
     expect(calls[chunks]!.sql).not.toMatch(/WHERE/i);
   });

@@ -28,6 +28,7 @@ import {
   isDbAvailable,
 } from '../../../test-db-helper.js';
 import { query, getPool } from '../../../core/db/postgres.js';
+import { PAGE_LIFECYCLE_LOCK_KEY } from '../../../core/db/advisory-locks.js';
 
 // ── Policy mock ─────────────────────────────────────────────────────────
 // `getSyncConflictPolicy()` reads from the in-process cache populated by
@@ -134,6 +135,7 @@ async function getPageRow(id: number): Promise<{
 }
 
 async function getPendingVersions(pageId: number): Promise<Array<{
+  title: string | null;
   body_html: string;
   body_text: string;
   body_storage: string;
@@ -141,13 +143,14 @@ async function getPendingVersions(pageId: number): Promise<Array<{
   sync_run_id: string;
 }>> {
   const r = await query<{
+    title: string | null;
     body_html: string;
     body_text: string;
     body_storage: string;
     confluence_version: number;
     sync_run_id: string;
   }>(
-    `SELECT body_html, body_text, body_storage, confluence_version, sync_run_id
+    `SELECT title, body_html, body_text, body_storage, confluence_version, sync_run_id
        FROM pending_sync_versions
       WHERE page_id = $1
       ORDER BY detected_at ASC`,
@@ -176,7 +179,7 @@ function makeArgs(overrides: Partial<Parameters<typeof __internal.applyConflictP
   return {
     confluenceId: 'c-100',
     confluenceVersion: 2,
-    pageDbTitle: 'Test Page',
+    title: 'Test Page',
     bodyStorage: 'INCOMING-STORAGE',
     bodyHtml: 'INCOMING-HTML',
     bodyText: 'INCOMING-TEXT',
@@ -242,6 +245,19 @@ describe.skipIf(!dbAvailable)('sync-service conflict policy branch (EE #118 Phas
       sync_run_id: SYNC_RUN_ID,
     });
     expect(args.counts.pagesUpdated).toBe(1);
+    // #2091: the overwritten local edit is kept as Local history and the live
+    // counter moves past it, so the snapshot is not the current version.
+    const history = await query<{ source: string; version_number: number; title: string; body_html: string }>(
+      'SELECT source, version_number, title, body_html FROM page_versions WHERE page_id = $1',
+      [inserted.id],
+    );
+    expect(history.rows).toEqual([
+      { source: 'local', version_number: 1, title: 'Test Page', body_html: 'LOCAL-EDIT-CONTENT' },
+    ]);
+    const counters = await query<{ version: number; remote_version: number }>(
+      'SELECT version, remote_version FROM pages WHERE id = $1', [inserted.id],
+    );
+    expect(counters.rows[0]).toEqual({ version: 2, remote_version: 2 });
   });
 
   /**
@@ -386,7 +402,7 @@ describe.skipIf(!dbAvailable)('sync-service conflict policy branch (EE #118 Phas
       withLocalEdit: true,
     });
 
-    const args = makeArgs({ confluenceId: 'c-300', confluenceVersion: 7 });
+    const args = makeArgs({ confluenceId: 'c-300', confluenceVersion: 7, title: 'Remote title' });
     await __internal.applyConflictPolicyForExistingPage(args);
 
     const row = await getPageRow(inserted.id);
@@ -400,6 +416,7 @@ describe.skipIf(!dbAvailable)('sync-service conflict policy branch (EE #118 Phas
     const pending = await getPendingVersions(inserted.id);
     expect(pending).toHaveLength(1);
     expect(pending[0]).toMatchObject({
+      title: 'Remote title',
       body_html: 'INCOMING-HTML',
       body_text: 'INCOMING-TEXT',
       body_storage: 'INCOMING-STORAGE',
@@ -515,5 +532,64 @@ describe.skipIf(!dbAvailable)('sync-service conflict policy branch (EE #118 Phas
     // Trigger cleared the local-edit markers because the body changed AND
     // the racing UPDATE explicitly NULLed both columns.
     expect(final.local_modified_at).toBeNull();
+  });
+
+  it('a decision that loses the observed id while waiting for its lifecycle never publishes onto the replacement (#2034)', async () => {
+    activePolicy = 'confluence-wins';
+    const page = await insertPage({ confluenceId: 'c-flip', spaceKey: 'DOCS', body: 'SYNCED-BODY' });
+    const other = await insertPage({ confluenceId: 'c-flip-other', spaceKey: 'DOCS', body: 'OTHER-BODY' });
+    await query(
+      `INSERT INTO page_collaborative_docs (page_id, doc_state) VALUES ($1, '\\x01'::bytea), ($2, '\\x01'::bytea)`,
+      [page.id, other.id],
+    );
+    const before = { page: await getPageRow(page.id), other: await getPageRow(other.id) };
+    const args = makeArgs({
+      confluenceId: 'c-flip',
+      observed: { id: page.id, remote_version: null, confluence_binding_generation: '0' },
+    });
+
+    const holder = await getPool().connect();
+    let applying: Promise<void> | undefined;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT pg_advisory_xact_lock($1, $2)', [PAGE_LIFECYCLE_LOCK_KEY, page.id]);
+      applying = __internal.applyConflictPolicyForExistingPage(args);
+      await vi.waitFor(async () => {
+        const waiting = await query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_locks
+            WHERE locktype = 'advisory' AND classid = $1 AND objid = $2 AND objsubid = 2 AND NOT granted
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+          [PAGE_LIFECYCLE_LOCK_KEY, page.id],
+        );
+        expect(waiting.rows[0]!.n).toBe(1);
+      }, { timeout: 10_000 });
+      // A bypassing SQL writer vacates the discovered PK while the conflict
+      // owner waits. A raw-ID-only lookup would now find an unprotected row.
+      await query(`UPDATE pages SET confluence_id = 'c-flip-parked' WHERE id = $1`, [page.id]);
+      await query(`UPDATE pages SET confluence_id = 'c-flip' WHERE id = $1`, [other.id]);
+      await holder.query('ROLLBACK');
+      await expect(applying).rejects.toMatchObject({ reason: 'binding_lost' });
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      holder.release();
+      await applying?.catch(() => undefined);
+    }
+
+    await query(`UPDATE pages SET confluence_id = 'c-flip-other' WHERE id = $1`, [other.id]);
+    await query(`UPDATE pages SET confluence_id = 'c-flip' WHERE id = $1`, [page.id]);
+    expect(await getPageRow(page.id)).toEqual(before.page);
+    expect(await getPageRow(other.id)).toEqual(before.other);
+    expect(args.counts.pagesUpdated).toBe(0);
+    expect(await getAuditEntriesForPage(page.id)).toEqual([]);
+    const docs = await query<{ page_id: number }>('SELECT page_id FROM page_collaborative_docs ORDER BY page_id');
+    expect(docs.rows.map((row) => row.page_id)).toEqual([page.id, other.id].sort((a, b) => a - b));
+
+    // The next walk observes the row afresh (it moved back: generation 2),
+    // holds the row's lock and publishes.
+    await __internal.applyConflictPolicyForExistingPage({
+      ...args, observed: { id: page.id, remote_version: null, confluence_binding_generation: '2' },
+    });
+    expect((await getPageRow(page.id)).body_html).toBe('INCOMING-HTML');
+    expect(args.counts.pagesUpdated).toBe(1);
   });
 });

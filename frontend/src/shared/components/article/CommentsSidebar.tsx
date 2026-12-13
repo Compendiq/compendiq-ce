@@ -7,6 +7,7 @@ import { apiFetch } from '../../lib/api';
 import { CommentForm } from './CommentForm';
 import { CommentThread, type Comment } from './CommentThread';
 import { cn } from '../../lib/cn';
+import { useOwnedTimeouts } from '../../hooks/use-owned-timeouts';
 
 interface CommentsSidebarProps {
   pageId: string;
@@ -74,6 +75,7 @@ export function CommentsSidebar({ pageId, className }: CommentsSidebarProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [showResolved, setShowResolved] = useState(false);
   const [selectedCommentId, setSelectedCommentId] = useState<string | null>(null);
+  const scheduleTimeout = useOwnedTimeouts();
 
   const { data: comments, isLoading } = useComments(pageId);
   const addComment = useAddComment(pageId);
@@ -99,9 +101,9 @@ export function CommentsSidebar({ pageId, className }: CommentsSidebarProps) {
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       el.classList.add('comment-flash');
-      setTimeout(() => el.classList.remove('comment-flash'), 1500);
+      scheduleTimeout(() => el.classList.remove('comment-flash'), 1500, 'run');
     }
-  }, []);
+  }, [scheduleTimeout]);
 
   // Listen to global selection clicks on inline marks in editor/viewer
   useEffect(() => {
@@ -120,7 +122,7 @@ export function CommentsSidebar({ pageId, className }: CommentsSidebarProps) {
       }
 
       if (isOpen) {
-        setTimeout(() => {
+        scheduleTimeout(() => {
           const card = document.querySelector(`[data-testid="comment-thread-${targetId}"]`);
           card?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }, 100);
@@ -137,7 +139,7 @@ export function CommentsSidebar({ pageId, className }: CommentsSidebarProps) {
         if (isResolvedComment) {
           setShowResolved(true);
         }
-        setTimeout(() => {
+        scheduleTimeout(() => {
           const card = document.querySelector(`[data-testid="comment-thread-${targetId}"]`);
           card?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }, 100);
@@ -150,7 +152,7 @@ export function CommentsSidebar({ pageId, className }: CommentsSidebarProps) {
       window.removeEventListener('compendiq:comment-select', handleCommentSelect);
       window.removeEventListener('compendiq:comment-open-sidebar', handleOpenSidebar);
     };
-  }, [resolvedThreads, isOpen]);
+  }, [resolvedThreads, isOpen, scheduleTimeout]);
 
   const handleNewComment = useCallback(
     (body: string) => {

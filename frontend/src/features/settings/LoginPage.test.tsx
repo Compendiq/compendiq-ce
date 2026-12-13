@@ -8,6 +8,7 @@ import { reloadPage } from '../../shared/lib/client-protocol';
 import type * as ClientProtocol from '../../shared/lib/client-protocol';
 import { useAuthStore } from '../../stores/auth-store';
 import { toast } from 'sonner';
+import { EnterpriseProvider } from '../../shared/enterprise/context';
 
 vi.mock('../../shared/lib/api', async (importOriginal) => {
   const actual = await importOriginal();
@@ -1140,4 +1141,84 @@ describe('LoginPage', () => {
     });
   });
 
+});
+
+describe('LoginPage with the EnterpriseProvider (#2133, R21)', () => {
+  beforeEach(() => {
+    useAuthStore.getState().clearAuth();
+    vi.resetAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    useAuthStore.getState().clearAuth();
+  });
+
+  function renderWithProvider() {
+    return render(
+      <LazyMotion features={domAnimation}>
+        <MemoryRouter initialEntries={['/login']}>
+          <EnterpriseProvider>
+            <LoginPage />
+          </EnterpriseProvider>
+        </MemoryRouter>
+      </LazyMotion>,
+    );
+  }
+
+  const configCalls = () =>
+    vi.mocked(apiFetch).mock.calls.filter(([u]) => String(u).includes('/auth/login-page-config')).length;
+  const licenseCalls = () =>
+    vi.mocked(apiFetch).mock.calls.filter(([u]) => String(u).includes('/admin/license')).length;
+
+  it('sends one login-page-config request for the provider and the login screen together', async () => {
+    const gate = deferred<Record<string, unknown>>();
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/auth/login-page-config')) return gate.promise as never;
+      if (u.includes('/auth/oidc/config')) return { enabled: false, issuer: null, name: null, enterpriseRequired: false } as never;
+      if (u.includes('/auth/registration-policy')) return { allowRegistration: false } as never;
+      throw new Error(`unexpected apiFetch url: ${u}`);
+    });
+
+    renderWithProvider();
+    await waitFor(() => expect(configCalls()).toBe(1));
+    await act(async () => {
+      gate.resolve({ variant: 'local-loop', edition: 'community' });
+    });
+    await waitFor(() => expect(screen.getByPlaceholderText('Enter username')).toBeInTheDocument());
+    expect(configCalls()).toBe(1);
+    // Community and logged out: the provider asks nothing of /admin/license.
+    expect(licenseCalls()).toBe(0);
+  });
+
+  it('a failed lookup is not replayed: Check again sends a fresh request', async () => {
+    let calls = 0;
+    let oidcCalls = 0;
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/auth/login-page-config')) {
+        calls += 1;
+        if (calls === 1) throw new Error('Bad Gateway');
+        return { variant: 'local-loop', edition: 'community' } as never;
+      }
+      if (u.includes('/auth/oidc/config')) {
+        oidcCalls += 1;
+        if (oidcCalls === 1) throw new Error('Bad Gateway');
+        return { enabled: false, issuer: null, name: null, enterpriseRequired: false } as never;
+      }
+      if (u.includes('/auth/registration-policy')) return { allowRegistration: false } as never;
+      if (u.includes('/admin/license')) throw new ApiError(401, 'Unauthorized');
+      throw new Error(`unexpected apiFetch url: ${u}`);
+    });
+
+    renderWithProvider();
+    const retry = await screen.findByRole('button', { name: 'Check again' });
+    expect(configCalls()).toBe(1);
+    // The unknown edition made the provider ask for the license as today.
+    await waitFor(() => expect(licenseCalls()).toBe(1));
+
+    fireEvent.click(retry);
+    await waitFor(() => expect(configCalls()).toBe(2));
+  });
 });

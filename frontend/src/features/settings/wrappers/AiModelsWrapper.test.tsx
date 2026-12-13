@@ -9,7 +9,7 @@ vi.mock('../../../shared/lib/api', () => ({
 }));
 
 describe('AiModelsWrapper client inference tab (#1418 SPEC-042)', () => {
-  it('places Client inference after Retrieval and before Workers', () => {
+  it('places Client inference after Retrieval and before Workers, and Search text repair last (#2115, T4.1)', () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={queryClient}>
@@ -25,6 +25,7 @@ describe('AiModelsWrapper client inference tab (#1418 SPEC-042)', () => {
       'Retrieval',
       'Client inference',
       'Workers',
+      'Search text repair',
     ]);
   });
 });

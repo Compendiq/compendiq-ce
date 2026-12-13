@@ -4,7 +4,7 @@ Thank you for your interest in contributing to Compendiq! This guide will help y
 
 ## Prerequisites
 
-- **Node.js** >= 22.13.0 (24 recommended)
+- **Node.js** >= 22.19.0 (24 recommended)
 - **Docker** + **Docker Compose** (for PostgreSQL and Redis)
 - **Git**
 
@@ -26,6 +26,15 @@ Always install from the repo root (npm workspaces):
 ```bash
 npm install
 ```
+
+For a checkout with an unchanged lockfile, use `npm ci`. It installs the locked
+versions; it does not choose newer releases. The repository does not enforce a
+release cooldown through npm. When changing a lockfile, the CE maintainer
+reviewing the change must verify **each newly selected package version**,
+including transitives: check its version's timestamp in `npm view <package> time
+--json` is at least 24 hours old and match `npm view <package>@<version>
+dist.integrity` to the lockfile. Record the result in the PR; if a version is
+too new, wait or choose an older compatible release and recheck.
 
 ### 3. Configure environment
 

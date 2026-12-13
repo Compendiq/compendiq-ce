@@ -2,7 +2,6 @@ import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from '
 import { useLocation } from 'react-router-dom';
 import {
   AlertCircle,
-  CheckCircle2,
   ChevronRight,
   Cpu,
   ExternalLink,
@@ -37,7 +36,7 @@ import { EmbeddingStatusBadge } from '../badges/EmbeddingStatusBadge';
 import { PageLifecycleSection } from './PageLifecycleSection';
 import { ArticleAiPolicySection } from './ArticleAiPolicySection';
 import { QualityScoreBadge } from '../badges/QualityScoreBadge';
-import { neutralChipInk, statusChipClass } from '../badges/neutral-chip';
+import { neutralChipInk } from '../badges/neutral-chip';
 import { formatDateStamp } from '../../lib/format-relative-time';
 import { m, AnimatePresence, useReducedMotion } from 'framer-motion';
 import { getShortcutHint, formatKeysForPlatform } from '../../lib/shortcut-registry';
@@ -68,7 +67,10 @@ import {
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useExportPdf, useVerifyPage } from '../../hooks/use-standalone';
 import { useSettings } from '../../hooks/use-settings';
-import { apiFetch, ApiError } from '../../lib/api';
+import { ApiError } from '../../lib/api';
+import { downloadArticlePdf } from '../../lib/article-pdf-download';
+import type { UsecaseDefault } from '@compendiq/contracts';
+import { fetchUsecaseDefault } from '../../lib/usecase-default';
 import { cn } from '../../lib/cn';
 import { BLOCK_REASON_LABEL } from '../../lib/article-ai-policy';
 import { ConfirmDialog } from '../ConfirmDialog';
@@ -312,6 +314,55 @@ function HealthAction({
 }
 
 /**
+ * Quiet 32x32 row-level maintenance trigger (e.g. re-index, re-check quality)
+ * paired directly beside the health dimension it refreshes. Keeps `aria-disabled`
+ * and `aria-describedby` when policy-blocked (#1882) so keyboard and screen-reader
+ * users can reach it and hear why it is unavailable.
+ */
+function HealthIconAction({
+  onClick,
+  pending = false,
+  icon: Icon,
+  label,
+  pendingLabel,
+  testId,
+  title,
+  blocked = false,
+  describedBy,
+}: {
+  onClick: () => void;
+  pending?: boolean;
+  icon: LucideIcon;
+  label: string;
+  pendingLabel?: string;
+  testId: string;
+  title?: string;
+  blocked?: boolean;
+  describedBy?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => { if (!blocked) onClick(); }}
+      disabled={pending}
+      aria-busy={pending}
+      aria-disabled={blocked || undefined}
+      aria-describedby={blocked ? describedBy : undefined}
+      aria-label={pending && pendingLabel ? pendingLabel : label}
+      data-testid={testId}
+      title={title ?? label}
+      className={cn('nm-icon-button shrink-0', blocked && POLICY_BLOCKED_ACTION_CLASS)}
+    >
+      {pending ? (
+        <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+      ) : (
+        <Icon size={14} aria-hidden="true" />
+      )}
+    </button>
+  );
+}
+
+/**
  * A refused action must not paint as accepted on hover/press. Opacity stays
  * at 0.7 (never 0.45) so 13px labels keep their contrast.
  */
@@ -529,15 +580,27 @@ export function ArticleRightPane({
   const policyReasonIdBase = useId();
   const healthPolicyReasonId = `${policyReasonIdBase}-health`;
   const railPolicyReasonId = `${policyReasonIdBase}-rail`;
+  const hasPolicyBlockedStages = (page?.aiPolicyBlockedStages?.length ?? 0) > 0;
+  const isPolicyBlocked =
+    page?.embeddingStatus === 'policy_blocked'
+    || page?.qualityStatus === 'policy_blocked'
+    || page?.summaryStatus === 'policy_blocked'
+    || hasPolicyBlockedStages;
+  // On a healthy page the aligned key-value rows below ARE the summary; reserve
+  // the callout strip for attention, in-flight work, policy blocks, or recovery.
+  const showHealthCallout =
+    overallHealth.tone !== 'neutral'
+    || isPolicyBlocked
+    || Boolean(page?.aiPolicyRecovering);
 
   // #718: gate the Auto-tag button on the NEW provider source, not the removed
   // legacy settings.llmProvider/ollamaModel/openaiModel fields (ADR-021 / migration
   // 054). The backend resolves the auto_tag use-case itself; we only hide the button
   // when we positively know no provider can serve auto-tag. Default to VISIBLE while
   // the query is in flight so the button never flickers out on load.
-  const autoTagDefaultQuery = useQuery<{ model?: string | null }>({
+  const autoTagDefaultQuery = useQuery<UsecaseDefault | null>({
     queryKey: ['llm', 'usecase-default', 'auto_tag'],
-    queryFn: () => apiFetch('/llm/usecase-default?usecase=auto_tag'),
+    queryFn: () => fetchUsecaseDefault('auto_tag'),
     retry: false,
     staleTime: 30_000,
   });
@@ -549,14 +612,7 @@ export function ArticleRightPane({
   const handleExportPdf = useCallback(async () => {
     if (!id) return;
     try {
-      const blob = await exportPdf.mutateAsync(parseInt(id, 10));
-      if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${page?.title?.replace(/[^a-zA-Z0-9-_ ]/g, '').replace(/\s+/g, '-').toLowerCase() ?? 'page'}.pdf`;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadArticlePdf(await exportPdf.mutateAsync(parseInt(id, 10)), page?.title);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'PDF export failed';
       toast.error(msg.includes('Chromium') ? 'PDF generation unavailable — Chromium not installed on the server' : msg);
@@ -574,21 +630,7 @@ export function ArticleRightPane({
   const [assistantMounted, setAssistantMounted] = useState(() => activeInspectorView === 'assistant' || isNewPage);
   // Keep local note/reply drafts across tab switches; the page key resets them on navigation.
   const [detailsMounted, setDetailsMounted] = useState(() => activeInspectorView === 'details');
-
-  const notesScrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (notesScrollTimer.current !== null) clearTimeout(notesScrollTimer.current);
-    notesScrollTimer.current = null;
-  }, [id]);
-
-  const scrollToNotesSection = useCallback(() => {
-    if (notesScrollTimer.current !== null) clearTimeout(notesScrollTimer.current);
-    notesScrollTimer.current = setTimeout(() => {
-      notesScrollTimer.current = null;
-      const el = document.getElementById('details-notes-section');
-      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 100);
-  }, []);
+  const [notesMounted, setNotesMounted] = useState(() => activeInspectorView === 'notes');
 
   useEffect(() => {
     if (activeInspectorView === 'assistant') {
@@ -596,6 +638,9 @@ export function ArticleRightPane({
     }
     if (activeInspectorView === 'details') {
       setDetailsMounted(true);
+    }
+    if (activeInspectorView === 'notes') {
+      setNotesMounted(true);
     }
   }, [activeInspectorView]);
 
@@ -675,13 +720,8 @@ export function ArticleRightPane({
   useEffect(() => {
     if (!inspectorViewRequest) return;
     inspectorViewTouchedRef.current = true;
-    setActiveInspectorView('details');
-    if (inspectorViewRequest.view === 'notes') {
-      scrollToNotesSection();
-    } else {
-      setActiveInspectorView(inspectorViewRequest.view);
-    }
-  }, [inspectorViewRequest, scrollToNotesSection]);
+    setActiveInspectorView(inspectorViewRequest.view);
+  }, [inspectorViewRequest]);
 
   const { data: pageNotes } = usePageNotes(id);
   const openNotesCount = useMemo(
@@ -716,28 +756,26 @@ export function ArticleRightPane({
         } else if (key === 'n') {
           e.preventDefault();
           inspectorViewTouchedRef.current = true;
-          setActiveInspectorView('details');
+          setActiveInspectorView('notes');
           handleExpandSidebar();
-          scrollToNotesSection();
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleExpandSidebar, scrollToNotesSection]);
+  }, [handleExpandSidebar]);
 
   // Listen to open-sidebar requests from inline comment popovers
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleOpenNotes = () => {
       inspectorViewTouchedRef.current = true;
-      setActiveInspectorView('details');
+      setActiveInspectorView('notes');
       handleExpandSidebar();
-      scrollToNotesSection();
     };
     window.addEventListener('compendiq:comment-open-sidebar', handleOpenNotes);
     return () => window.removeEventListener('compendiq:comment-open-sidebar', handleOpenNotes);
-  }, [handleExpandSidebar, scrollToNotesSection]);
+  }, [handleExpandSidebar]);
 
   // Persist collapsed section IDs
   useEffect(() => {
@@ -1013,10 +1051,11 @@ export function ArticleRightPane({
   // Calls the /pages/bulk/sync endpoint with a singleton ID; the bulk route
   // already does the right per-page validation (auth, ownership, queue gating).
   //
-  // The bulk endpoint can return `{succeeded: 0, failed: 0, errors: []}` when
-  // the page silently no-ops (e.g. confluenceId became null between render
-  // and click, or the user lost access mid-session). Treat that case as info,
-  // not an error — there's nothing wrong, just nothing to do.
+  // A single-id request always returns `succeeded + failed === 1`: a page
+  // without a Confluence id, a missing or inaccessible page, or a failed
+  // upstream fetch comes back as `failed: 1` with its reason in `errors`
+  // (shown by the error toast below). The empty `{0, 0, []}` branch is kept
+  // as a defensive fallback only.
   const handleConfirmResync = useCallback(() => {
     setConfirmResyncOpen(false);
     if (!id) return;
@@ -1200,10 +1239,23 @@ export function ArticleRightPane({
               nothing is lost for a mouse user, and `aria-label` for everyone
               else. The left-opening flyout is what a sighted keyboard user
               gets — native `title` is hover-only. */}
-          <div className="panel-toolbar nm-popover-glass flex h-12 w-full shrink-0 items-center justify-center rounded-none border-none shadow-none" aria-hidden="true" />
+          {/* Same 48px band, same right inset, same hairline and same 28px
+              control as the expanded tab row's toggle, so closing the
+              inspector does not move it and the hairline stays continuous with
+              the article toolbar and left sidebar band. */}
+          <div className="panel-toolbar nm-popover-glass flex h-12 w-full shrink-0 items-center justify-end rounded-none border-0 border-b border-border px-2 shadow-none">
+            <button
+              type="button"
+              onClick={handleExpandSidebar}
+              className="flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--glass-pill-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-label="Expand inspector"
+              title="Expand inspector (.)"
+            >
+              <PanelRight size={15} aria-hidden="true" />
+            </button>
+          </div>
 
-          <div className="my-1 h-px w-6 bg-border" />
-          <div className="group relative flex w-full justify-center">
+          <div className="group relative mt-1.5 flex w-full justify-center">
             <button
               type="button"
               onClick={() => {
@@ -1284,13 +1336,12 @@ export function ArticleRightPane({
                   type="button"
                   onClick={() => {
                     inspectorViewTouchedRef.current = true;
-                    setActiveInspectorView('details');
+                    setActiveInspectorView('notes');
                     handleExpandSidebar();
-                    scrollToNotesSection();
                   }}
                   className={cn(
                     railIconBtn,
-                    activeInspectorView === 'details' && 'nm-pill-active',
+                    activeInspectorView === 'notes' && 'nm-pill-active',
                   )}
                   aria-label={`Notes (${openNotesCount} open)`}
                   title={`Notes — ${openNotesCount} open note${openNotesCount === 1 ? '' : 's'}. (Alt+N)`}
@@ -1379,17 +1430,6 @@ export function ArticleRightPane({
                 </span>
               </div>
             )}
-          </div>
-          <div className="mb-1.5 mt-auto flex w-full shrink-0 justify-end pr-1.5">
-            <button
-              type="button"
-              onClick={handleExpandSidebar}
-              className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--glass-pill-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              aria-label="Expand inspector"
-              title="Expand inspector (.)"
-            >
-              <PanelRight size={15} aria-hidden="true" />
-            </button>
           </div>
           <span
             data-rail-hairline
@@ -1682,16 +1722,10 @@ export function ArticleRightPane({
           pane was spending 48px restating it. The tabs are the only thing in
           this chrome anyone operates, so they take the row.
 
-          No hairline under it since 2026-08-31: the owner took the 48px rule
-          off every pane. The segmented control below carries its own track and
-          border, so the row still reads as chrome without one, and the height
-          survives because the panes' content must still start on one y.
-
-          `h-12` is that shared height (see SidebarTreeView and PageViewPage's
-          context strip). It is not free space: the segmented control is 34px
-          (28px segments + 2px track inset + 1px borders), so the row has ~7px
-          of breathing room and no more. */}
-      <div className="panel-toolbar flex h-12 shrink-0 items-center gap-1 px-2 nm-popover-glass rounded-none border-none shadow-none">
+          Carries the same 48px height and `border-b border-border` hairline as
+          the left sidebar's top band and the article toolbar, so all three
+          panes share one continuous horizontal rule at y = 48px. */}
+      <div className="panel-toolbar flex h-12 shrink-0 items-center gap-1 px-2 nm-popover-glass rounded-none border-0 border-b border-border shadow-none">
         {/* Two stable views replace one long mixed-purpose column.
             Same segmented-control shape as the main nav, the settings sub-tabs
             and the search-mode toggle: `rounded-md` track, 2px inset, one raised
@@ -1701,12 +1735,12 @@ export function ArticleRightPane({
             white chip rather than a grey well on the glass toolbar; Graphite
             keeps muted. The active chip's elevation is `panel-tab-active`. */}
         <div
-          className="panel-tab-track grid min-w-0 flex-1 grid-cols-3 gap-0.5 rounded-md p-0.5"
+          className="panel-tab-track grid min-w-0 flex-1 grid-cols-4 gap-0.5 rounded-md p-0.5"
           role="tablist"
           aria-label="Page context views"
           onKeyDown={(e) => {
-            const tabs: ('assistant' | 'outline' | 'details')[] = ['assistant', 'outline', 'details'];
-            const currentIndex = tabs.indexOf(activeInspectorView as 'assistant' | 'outline' | 'details');
+            const tabs: InspectorView[] = ['assistant', 'outline', 'details', 'notes'];
+            const currentIndex = tabs.indexOf(activeInspectorView);
             if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
               e.preventDefault();
               const nextView = tabs[(currentIndex + 1) % tabs.length]!;
@@ -1793,6 +1827,29 @@ export function ArticleRightPane({
         >
           <FileText size={13} />
           Details
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="page-context-tab-notes"
+          aria-controls="page-context-panel-notes"
+          aria-selected={activeInspectorView === 'notes'}
+          tabIndex={activeInspectorView === 'notes' ? 0 : -1}
+          title="Notes (Alt+N)"
+          onClick={() => {
+            inspectorViewTouchedRef.current = true;
+            setActiveInspectorView('notes');
+          }}
+          className={cn(
+            'flex h-7 items-center justify-center gap-1 rounded-sm px-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            activeInspectorView === 'notes'
+              ? 'panel-tab-active'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+          data-testid="page-context-tab-notes"
+        >
+          <MessageSquare size={13} />
+          Notes
           {openNotesCount > 0 && (
             <span className="tabular-nums text-xs text-muted-foreground">
               {openNotesCount}<span className="sr-only"> open {openNotesCount === 1 ? 'note' : 'notes'}</span>
@@ -1800,6 +1857,22 @@ export function ArticleRightPane({
           )}
         </button>
         </div>
+
+        {!isSheet && (
+          /* The pane's own width control, inside the tab row and at its right
+             edge (owner, 2026-11-19). It used to sit in a footer strip below
+             the scroller, which put it as far as possible from the tabs it
+             belongs with and made collapsing the pane a scroll away. */
+          <button
+            type="button"
+            onClick={handleCollapseSidebar}
+            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--glass-pill-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label="Collapse page sidebar"
+            title="Collapse sidebar (.)"
+          >
+            <PanelRightClose size={15} aria-hidden="true" />
+          </button>
+        )}
 
         {isSheet && (
           <button
@@ -1851,7 +1924,6 @@ export function ArticleRightPane({
           activeInspectorView !== 'details' && 'hidden',
         )}
       >
-      {id && <ArticleAiPolicySection key={id} pageId={id} defaultOpen={false} />}
       {isNewPage ? (
         <div className="px-3 py-4">
           <h3 className="text-xs font-semibold text-foreground">New page draft</h3>
@@ -1898,24 +1970,12 @@ export function ArticleRightPane({
                       )}
                     </dd>
                   </div>
-                  <div className={detailRowClass}>
-                    <dt className="text-muted-foreground">Type</dt>
-                    <dd className="flex items-center gap-1.5 font-medium text-foreground/85">
-                      {page.pageType === 'folder'
-                        ? <><FolderOpen size={13} className="text-muted-foreground" aria-hidden="true" /> Folder</>
-                        : <><FileText size={13} className="text-muted-foreground" aria-hidden="true" /> Article</>}
-                    </dd>
-                  </div>
                   {page.author && (
                     <div className={detailRowClass}>
                       <dt className="text-muted-foreground">Author</dt>
                       <dd className="min-w-0 break-words text-right font-medium text-foreground/85">{page.author}</dd>
                     </div>
                   )}
-                  <div className={detailRowClass}>
-                    <dt className="text-muted-foreground">Version</dt>
-                    <dd className="font-medium tabular-nums text-foreground/85">v{page.version}</dd>
-                  </div>
                   {page.hasDraft && (
                     <div className={detailRowClass}>
                       <dt className="text-muted-foreground">Draft</dt>
@@ -1940,18 +2000,6 @@ export function ArticleRightPane({
                       </dd>
                     </div>
                   )}
-                  <div className={detailRowClass}>
-                    <dt className="text-muted-foreground">Version</dt>
-                    <dd className="font-medium tabular-nums text-foreground/85">v{page.version}</dd>
-                  </div>
-                  <div className={detailRowClass}>
-                    <dt className="text-muted-foreground">Type</dt>
-                    <dd className="flex items-center gap-1.5 font-medium text-foreground/85">
-                      {page.pageType === 'folder'
-                        ? <><FolderOpen size={13} className="text-muted-foreground" aria-hidden="true" /> Folder</>
-                        : <><FileText size={13} className="text-muted-foreground" aria-hidden="true" /> Article</>}
-                    </dd>
-                  </div>
                   {page.author && (
                     <div className={detailRowClass}>
                       <dt className="text-muted-foreground">Author</dt>
@@ -1963,166 +2011,215 @@ export function ArticleRightPane({
             </dl>
           </section>
 
-          <section className="mt-5" data-testid="document-health">
+          {/* Order is Source -> AI policy -> Document lifecycle -> Document
+              health (owner, 2026-11-19). Provenance leads, then the two
+              collapsible policy/state sections, then the readouts. AI policy
+              is mounted on capability rather than on the page read, so it
+              still reports its own permission loss when `page` is absent. */}
+          {id && (
+            <ArticleAiPolicySection key={id} pageId={id} defaultOpen={false} inset="none" />
+          )}
+
+          {id && (
+            <PageLifecycleSection pageId={id} page={page} defaultOpen={false} />
+          )}
+
+          <section className="border-t border-border/60 pt-3" data-testid="document-health">
             <h3 className="text-xs font-semibold text-foreground">Document health</h3>
-            <div className="mt-1.5 flex items-start gap-2 text-xs font-medium text-foreground/85">
-              {overallHealth.tone === 'active' ? (
-                <Loader2 size={14} className="mt-0.5 shrink-0 animate-spin" aria-hidden="true" />
-              ) : overallHealth.tone === 'warning' ? (
-                <AlertCircle size={14} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
-              ) : (
-                <Cpu size={14} className="mt-0.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              )}
-              <span data-testid="document-health-summary">{overallHealth.label}</span>
-            </div>
-            {/* #281/#283: the server's OWN block reason and the stages it
-                refused now, or the recovering verdict after a policy/provider
-                change — visible prose, never a tooltip, and never inferred
-                from a bare status. */}
-            {page.aiPolicyBlockedStages && page.aiPolicyBlockedStages.length > 0 && (
-              <p id={healthPolicyReasonId} className="mt-1.5 text-xs text-muted-foreground" data-testid="document-health-policy-reason">
-                {policyBlockReasonText}
-                {' — '}
-                {page.aiPolicyBlockedStages.map((s) => ({ embedding: 'indexing', summary: 'summary', quality: 'quality' })[s]).join(', ')}
-                {' not completed. Relaxing the policy or assigning a declared-local provider requeues eligible work.'}
-              </p>
+
+            {showHealthCallout && (
+              <div
+                className={cn(
+                  'mt-2 rounded-md border p-2.5',
+                  overallHealth.tone === 'warning'
+                    ? 'border-warning/30 bg-warning/10'
+                    : 'border-border bg-foreground/[0.03]',
+                )}
+                data-testid="document-health-callout"
+              >
+                <div className="flex items-start gap-2 text-xs font-medium text-foreground">
+                  {overallHealth.tone === 'active' ? (
+                    <Loader2 size={14} className="mt-0.5 shrink-0 animate-spin" aria-hidden="true" />
+                  ) : overallHealth.tone === 'warning' ? (
+                    <AlertCircle size={14} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
+                  ) : (
+                    <Cpu size={14} className="mt-0.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  )}
+                  <span data-testid="document-health-summary">{overallHealth.label}</span>
+                </div>
+                {/* #281/#283: the server's OWN block reason and the stages it
+                    refused now, or the recovering verdict after a policy/provider
+                    change — visible prose, never a tooltip, and never inferred
+                    from a bare status. */}
+                {page.aiPolicyBlockedStages && page.aiPolicyBlockedStages.length > 0 && (
+                  <p id={healthPolicyReasonId} className="mt-1.5 text-xs text-muted-foreground" data-testid="document-health-policy-reason">
+                    {policyBlockReasonText}
+                    {' — '}
+                    {page.aiPolicyBlockedStages.map((s) => ({ embedding: 'indexing', summary: 'summary', quality: 'quality' })[s]).join(', ')}
+                    {' not completed. Relaxing the policy or assigning a declared-local provider requeues eligible work.'}
+                  </p>
+                )}
+                {page.aiPolicyRecovering && (
+                  <p className="mt-1.5 text-xs text-muted-foreground" data-testid="document-health-recovering">
+                    Recovering: previously policy-blocked work was requeued after a policy or provider change and has
+                    not completed yet. This is not a completed result.
+                  </p>
+                )}
+                {overallHealth.remedy && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="document-health-actions">
+                    {overallHealth.remedy === 'index' && (
+                      <HealthAction
+                        onClick={handleReembed}
+                        pending={reembedMutation.isPending}
+                        icon={Cpu}
+                        label="Index now"
+                        pendingLabel="Queuing…"
+                        testId="health-remedy-index"
+                      />
+                    )}
+                    {overallHealth.remedy === 'retry-index' && (
+                      <HealthAction
+                        onClick={handleReembed}
+                        pending={reembedMutation.isPending}
+                        icon={RefreshCw}
+                        label="Retry indexing"
+                        pendingLabel="Queuing…"
+                        testId="health-remedy-retry-index"
+                      />
+                    )}
+                    {overallHealth.remedy === 'requality' && (
+                      <HealthAction
+                        onClick={handleRequality}
+                        pending={requalityMutation.isPending}
+                        icon={Gauge}
+                        label="Re-check quality"
+                        pendingLabel="Queuing…"
+                        testId="health-remedy-requality"
+                      />
+                    )}
+                    {overallHealth.remedy === 'assistant' && (
+                      <HealthAction
+                        onClick={openAssistantTab}
+                        icon={Sparkles}
+                        label="Open Assistant"
+                        testId="health-open-assistant"
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
             )}
-            {page.aiPolicyRecovering && (
-              <p className="mt-1.5 text-xs text-muted-foreground" data-testid="document-health-recovering">
-                Recovering: previously policy-blocked work was requeued after a policy or provider change and has
-                not completed yet. This is not a completed result.
-              </p>
-            )}
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5" data-testid="document-health-actions">
-              {overallHealth.remedy === 'index' && (
-                <HealthAction
-                  onClick={handleReembed}
-                  pending={reembedMutation.isPending}
-                  icon={Cpu}
-                  label="Index now"
-                  pendingLabel="Queuing…"
-                  testId="health-remedy-index"
-                />
-              )}
-              {overallHealth.remedy === 'retry-index' && (
-                <HealthAction
-                  onClick={handleReembed}
-                  pending={reembedMutation.isPending}
-                  icon={RefreshCw}
-                  label="Retry indexing"
-                  pendingLabel="Queuing…"
-                  testId="health-remedy-retry-index"
-                />
-              )}
-              {overallHealth.remedy === 'requality' && (
-                <HealthAction
-                  onClick={handleRequality}
-                  pending={requalityMutation.isPending}
-                  icon={Gauge}
-                  label="Re-check quality"
-                  pendingLabel="Queuing…"
-                  testId="health-remedy-requality"
-                />
-              )}
-              {overallHealth.remedy === 'assistant' && (
-                <HealthAction
-                  onClick={openAssistantTab}
-                  icon={Sparkles}
-                  label="Open Assistant"
-                  testId="health-open-assistant"
-                />
-              )}
-              <HealthAction
-                onClick={() => { void handleVerify(); }}
-                pending={verifyMutation.isPending}
-                icon={CheckCircle2}
-                label="Record verification"
-                pendingLabel="Recording…"
-                testId="verify-btn"
-                title="Record that this article has been reviewed and verified for accuracy"
-              />
-              {overallHealth.remedy !== 'index' && overallHealth.remedy !== 'retry-index' && (
-                <HealthAction
-                  onClick={handleReembed}
-                  pending={reembedMutation.isPending}
-                  icon={Cpu}
-                  label="Re-index for search"
-                  pendingLabel="Queuing…"
-                  testId="article-reembed-btn"
-                  blocked={reembedBlocked}
-                  describedBy={healthPolicyReasonId}
-                />
-              )}
-              {overallHealth.remedy !== 'requality' && (
-                <HealthAction
-                  onClick={handleRequality}
-                  pending={requalityMutation.isPending}
-                  icon={Gauge}
-                  label="Re-check quality"
-                  pendingLabel="Queuing…"
-                  testId="article-requality-btn"
-                  blocked={requalityBlocked}
-                  describedBy={healthPolicyReasonId}
-                />
-              )}
-            </div>
+
             {/* Mounted permanently: a live region inserted together with its
                 text is the case assistive tech is least reliable about. */}
             <span className="sr-only" role="status" aria-live="polite" data-testid="verify-announcer">
               {verifyStatusMsg}
             </span>
-            <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="document-health-badges">
-              <span
-                className={statusChipClass}
-                data-testid="verification-chip"
-                title={verifiedDateStr ? `Human-verified on ${verifiedDateStr}` : 'Not yet verified by a reviewer'}
-              >
-                <ShieldCheck size={12} className="shrink-0" aria-hidden="true" />
-                <span>{verifiedDateStr ? `Verified ${verifiedDateStr}` : 'Not verified'}</span>
-              </span>
-              {page.lastModifiedAt && <FreshnessBadge lastModified={page.lastModifiedAt} />}
-              <EmbeddingStatusBadge
-                embeddingStatus={page.embeddingStatus}
-                embeddingDirty={page.embeddingDirty}
-                embeddedAt={page.embeddedAt}
-                embeddingError={page.embeddingError}
-                onRetry={handleReembed}
-              />
-              {(page.qualityScore !== undefined && page.qualityScore !== null || page.qualityStatus) && (
-                <QualityScoreBadge
-                  showDetails={activeInspectorView === 'details'}
-                  qualityScore={page.qualityScore ?? null}
-                  qualityStatus={page.qualityStatus ?? null}
-                  qualityCompleteness={page.qualityCompleteness}
-                  qualityClarity={page.qualityClarity}
-                  qualityStructure={page.qualityStructure}
-                  qualityAccuracy={page.qualityAccuracy}
-                  qualityReadability={page.qualityReadability}
-                  qualitySummary={page.qualitySummary}
-                  qualityAnalyzedAt={page.qualityAnalyzedAt}
-                  qualityError={page.qualityError}
-                />
-              )}
-            </div>
-          </section>
 
-          {id && (
-            <PageLifecycleSection pageId={id} page={page} defaultOpen={frozen} />
-          )}
+            <dl className="mt-2 divide-y divide-border/40 text-xs" data-testid="document-health-rows">
+              <div className="flex items-center justify-between gap-2 py-1.5" data-testid="health-row-quality">
+                <dt className="shrink-0 text-muted-foreground">Quality</dt>
+                <dd className="flex min-w-0 items-center justify-end gap-1">
+                  {(page.qualityScore !== undefined && page.qualityScore !== null) || page.qualityStatus ? (
+                    <QualityScoreBadge
+                      showDetails={activeInspectorView === 'details'}
+                      qualityScore={page.qualityScore ?? null}
+                      qualityStatus={page.qualityStatus ?? null}
+                      qualityCompleteness={page.qualityCompleteness}
+                      qualityClarity={page.qualityClarity}
+                      qualityStructure={page.qualityStructure}
+                      qualityAccuracy={page.qualityAccuracy}
+                      qualityReadability={page.qualityReadability}
+                      qualitySummary={page.qualitySummary}
+                      qualityAnalyzedAt={page.qualityAnalyzedAt}
+                      qualityError={page.qualityError}
+                    />
+                  ) : (
+                    <span className="text-muted-foreground">Not scored</span>
+                  )}
+                  {overallHealth.remedy !== 'requality' && (
+                    <HealthIconAction
+                      onClick={handleRequality}
+                      pending={requalityMutation.isPending}
+                      icon={RefreshCw}
+                      label="Re-check quality"
+                      pendingLabel="Queuing quality check…"
+                      testId="article-requality-btn"
+                      blocked={requalityBlocked}
+                      describedBy={healthPolicyReasonId}
+                    />
+                  )}
+                </dd>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 py-1.5" data-testid="health-row-indexing">
+                <dt className="shrink-0 text-muted-foreground">Search index</dt>
+                <dd className="flex min-w-0 items-center justify-end gap-1">
+                  <EmbeddingStatusBadge
+                    embeddingStatus={page.embeddingStatus}
+                    embeddingDirty={page.embeddingDirty}
+                    embeddedAt={page.embeddedAt}
+                    embeddingError={page.embeddingError}
+                  />
+                  {overallHealth.remedy !== 'index' && overallHealth.remedy !== 'retry-index' && (
+                    <HealthIconAction
+                      onClick={handleReembed}
+                      pending={reembedMutation.isPending}
+                      icon={RefreshCw}
+                      label="Re-index for search"
+                      pendingLabel="Queuing re-index…"
+                      testId="article-reembed-btn"
+                      blocked={reembedBlocked}
+                      describedBy={healthPolicyReasonId}
+                    />
+                  )}
+                </dd>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 py-1.5" data-testid="health-row-verification">
+                <dt className="shrink-0 text-muted-foreground">Verification</dt>
+                <dd className="flex min-w-0 items-center justify-end gap-1.5">
+                  <span
+                    className="truncate font-medium text-foreground/85"
+                    data-testid="verification-chip"
+                    title={verifiedDateStr ? `Human-verified on ${verifiedDateStr}` : 'Not yet verified by a reviewer'}
+                  >
+                    {verifiedDateStr ? `Verified ${verifiedDateStr}` : 'Not verified'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => { void handleVerify(); }}
+                    disabled={verifyMutation.isPending}
+                    aria-busy={verifyMutation.isPending}
+                    data-testid="verify-btn"
+                    title="Record that this article has been reviewed and verified for accuracy"
+                    className="nm-button-ghost h-8 shrink-0 px-2.5 text-xs"
+                  >
+                    {verifyMutation.isPending ? (
+                      <Loader2 size={12} className="shrink-0 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <ShieldCheck size={12} className="shrink-0 opacity-70" aria-hidden="true" />
+                    )}
+                    <span>{verifyMutation.isPending ? 'Recording…' : verifiedDateStr ? 'Re-verify' : 'Verify'}</span>
+                  </button>
+                </dd>
+              </div>
+
+              {page.lastModifiedAt && (
+                <div className="flex items-center justify-between gap-2 py-1.5" data-testid="health-row-freshness">
+                  <dt className="shrink-0 text-muted-foreground">Freshness</dt>
+                  <dd className="min-w-0 text-right">
+                    <FreshnessBadge lastModified={page.lastModifiedAt} />
+                  </dd>
+                </div>
+              )}
+            </dl>
+          </section>
         </div>
-      ) : null}
-      {id && page && (
-        <div id="details-notes-section" className="px-3 pb-4" data-testid="details-notes-section">
-          <div className="mb-2 flex items-center justify-between">
-            <h3 className="text-xs font-semibold text-foreground">Notes</h3>
-            {openNotesCount > 0 && (
-              <span className="text-xs font-medium text-muted-foreground tabular-nums">
-                {openNotesCount} open
-              </span>
-            )}
-          </div>
-          <NotesInspectorPanel pageId={id} className="max-h-[420px]" />
-        </div>
+      ) : (
+        // No page data yet (loading, or the read was denied). AI policy is the
+        // one Details section that reports its own state without the page row.
+        id ? <ArticleAiPolicySection key={id} pageId={id} defaultOpen={false} inset="none" /> : null
       )}
 
 
@@ -2203,20 +2300,29 @@ export function ArticleRightPane({
       </div>
       )}
 
-      {/* Footer collapse toggle & resize handle — pinned to the right edge so the icon stays fixed when toggling */}
-      {!isSheet && (
-        <div className="panel-toolbar flex shrink-0 items-center justify-end border-t border-[var(--rail-divider)] py-1.5 pl-2 pr-1.5">
-          <button
-            type="button"
-            onClick={handleCollapseSidebar}
-            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--glass-pill-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            aria-label="Collapse page sidebar"
-            title="Collapse sidebar (.)"
-          >
-            <PanelRightClose size={15} aria-hidden="true" />
-          </button>
-        </div>
+      {(notesMounted || activeInspectorView === 'notes') && (
+      <div
+        key={`notes-${id ?? 'new'}`}
+        id="page-context-panel-notes"
+        role="tabpanel"
+        aria-label="Notes"
+        hidden={activeInspectorView !== 'notes'}
+        className={cn(
+          'flex min-h-0 flex-1 flex-col overflow-hidden',
+          activeInspectorView !== 'notes' && 'hidden',
+        )}
+      >
+        {/* Notes are their own tab (owner, 2026-11-19) instead of the bottom of
+            a long Details column. The panel keeps its own filter header and
+            list scroller; the tab label and its open count are the heading, so
+            nothing repeats it above. Mounted lazily on first open and kept
+            mounted afterwards so a half-typed note or reply survives a tab
+            switch. */}
+        <NotesInspectorPanel pageId={id} className="h-full" />
+      </div>
       )}
+
+      {/* Resize handle — pinned to the left edge so the icon stays fixed when toggling. */}
       {!isSheet && (
         <div
           role="separator"

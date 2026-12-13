@@ -165,7 +165,7 @@ describe('ImageAnalysisCard', () => {
     const { unmount } = renderCard({ savedAssignment: assigned });
     expect(await screen.findByTestId('vision-badge')).toHaveTextContent('Unconfirmed');
     expect(screen.getByTestId('image-analysis-probed-at')).toHaveTextContent(/^Checked /);
-    expect(screen.getByTestId('image-analysis-unconfirmed-note')).toHaveTextContent(/did not answer the probe/i);
+    expect(screen.getByTestId('image-analysis-unconfirmed-note')).toHaveTextContent(/no usable visible answer/i);
     expect(screen.getByTestId('image-analysis-unconfirmed-note')).toHaveTextContent(/not evidence the model is text-only/i);
     expect(screen.queryByTestId('image-analysis-unchecked-note')).not.toBeInTheDocument();
     expect(screen.queryByTestId('image-analysis-text-only-note')).not.toBeInTheDocument();
@@ -252,6 +252,18 @@ describe('ImageAnalysisCard', () => {
     await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(expect.stringMatching(/^17 image analyses are no longer valid/)));
     expect(toast.success).toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByTestId('image-analysis-identity-drift')).not.toBeInTheDocument());
+  });
+
+  it('Re-check explains a reasoning-only reply without calling the model text-only', async () => {
+    const probeError = 'Vision probe reply had reasoning but no visible answer';
+    mockRoutes({ recheck: detail({ vision: null, probeError }) });
+    renderCard({ savedAssignment: assigned });
+    await screen.findByTestId('vision-badge');
+    fireEvent.click(screen.getByTestId('image-analysis-recheck'));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/still unconfirmed.*see the probe error/i)));
+    expect(screen.getByTestId('vision-badge')).toHaveTextContent('Unconfirmed');
+    expect(screen.getByTestId('image-analysis-unconfirmed-note')).toHaveTextContent(/no usable visible answer/i);
+    expect(screen.getByTestId('image-analysis-probe-error-text')).toHaveTextContent(probeError);
   });
 
   it('Re-check: a negative or inconclusive verdict is an error toast, not a success', async () => {

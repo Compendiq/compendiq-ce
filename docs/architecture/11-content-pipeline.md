@@ -4,6 +4,11 @@ Confluence Data Center 9.2 exposes its pages in **XHTML Storage Format**
 only — no ADF, no REST API v2. Compendiq normalizes this into three
 representations that flow through the rest of the system.
 
+Article PDFs render this stored HTML on the server; they do not print the
+editor DOM. [ADR-028](../ARCHITECTURE-DECISIONS.md#adr-028-complex-text-in-pdf-exports)
+selects PDFKit for a future article writer. Production still uses pdf-lib;
+activating the new writer requires correct printed glyphs and copied text.
+
 ## Representations
 
 | Form | Stored in | Consumed by |
@@ -24,7 +29,7 @@ truth. Two writers move `body_html`:
 | Path | What it writes | What it must not write |
 |------|----------------|------------------------|
 | **Snapshot** (debounced 2 s after an applied update, and immediately on last disconnect) | `pages.body_html`, `pages.body_text`, `embedding_dirty`, gated `image_analysis_dirty`. `page_collaborative_docs.doc_state` / `state_vector` (persistence generation `version`). | `pages.version`, `local_modified_at` / `local_modified_by`, `summary_status` / `quality_status`, `body_storage`. Snapshot HTML is search freshness, not a Save. Stamping local-modified would make confluence-wins treat a pause as `hasLocalEdits`. |
-| **Commit** (`POST /api/pages/:id/collab/commit`) | Snapshot HTML from the Y.Doc (do **not** bump `pages.version` yet). **Standalone:** `title`, `body_html`, `body_text`, `version = version + 1`, `local_modified_*`, summary/quality pending, embedding flags. Retry once if two commits race. **Confluence:** GET remote version; if `version.number` moved vs current `pages.version` → 409 `{ code: 'confluence_modified', remoteVersion, localVersion }`, no `updatePage`, room stays live. Else `htmlToConfluence` + `uploadLocalImagesToConfluence` then **`client.updatePage` first** (pass the current local version; the client adds 1). On 5xx local version unchanged. On success one transaction: `body_html` / `body_text` / `body_storage` / `version = confPage.version.number` / `last_synced` / clear `local_modified_*` / summary+quality pending. A commit that uploaded pasted images then marks them (`data-confluence-filename`, `data-confluence-image-source="attachment"`) in the live room and in `page_collaborative_docs`, so the room's next snapshot keeps them and the next commit does not upload them again (#1764). Broadcasts WS control type 4 `pages_version`. | Client `bodyHtml` / client `version`. Never increment `pages.version` before the remote write succeeds. |
+| **Commit** (`POST /api/pages/:id/collab/commit`) | Snapshot HTML from the Y.Doc (do **not** bump `pages.version` yet). **Standalone:** `title`, `body_html`, `body_text`, `version = version + 1`, `local_modified_*`, summary/quality pending, embedding flags. Retry once if two commits race. **Confluence:** GET remote version; if `version.number` moved vs current `pages.version` → 409 `{ code: 'confluence_modified', remoteVersion, localVersion }`, no `updatePage`, room stays live. Else `htmlToConfluence` on the planned pasted images (`planLocalImagesForConfluence`, then `preparePastedImagePlan` and `uploadPreparedPastedImage` inside the effect; pasted images only; draw.io preview `img`s inside `.confluence-drawio` are never uploaded, #1935) then **`client.updatePage` first** (pass the current local version; the client adds 1). On 5xx local version unchanged. On success one transaction: `body_html` / `body_text` / `body_storage` / `version = confPage.version.number` / `last_synced` / clear `local_modified_*` / summary+quality pending. A commit that uploaded pasted images then marks them (`data-confluence-filename`, `data-confluence-image-source="attachment"`) in the live room and in `page_collaborative_docs`, so the room's next snapshot keeps them and the next commit does not upload them again (#1764). Broadcasts WS control type 4 `pages_version`. | Client `bodyHtml` / client `version`. Never increment `pages.version` before the remote write succeeds. |
 
 A non-collab `body_html` writer (PUT, restore, Apply, draft-publish) **409s**
 `collab_session_active` while `collab:active:{pageId}` is non-empty. When the
@@ -35,9 +40,12 @@ so the next join re-inits from HTML (Decision B).
 skips confluence-wins / HTML-equality overwrite while `collab:active:{pageId}` is
 non-empty **unless** the remote `version.number` increased (lossy snapshot HTML
 would look like `htmlChanged` even when nobody edited Confluence). On a real
-remote increase: apply the inbound HTML, rebuild the Y.Doc + BYTEA, send control
-`doc_reset`, close sockets with **1001** so `y-websocket` reconnects onto the
-remote body. Empty-room inbound writes still `DELETE` BYTEA (Decision B).
+remote increase: apply the inbound HTML and, in the same transaction, `DELETE`
+the page's `page_collaborative_docs` row (#2034). That ends the document
+lineage for a live room as well as for none: the room of the previous
+generation can no longer persist, is retired with control `doc_reset` and
+close **1001** (its editors keep their documents as read-only drafts), and the
+next writable join seeds a new document from the remote body (Decision B).
 
 ## Flow
 
@@ -54,7 +62,7 @@ flowchart LR
     NC["Articles + child-pages macros<br/>or parent property tables"]
 
     CF -- "confluenceToHtml()" --> DB
-    DB -- "htmlToConfluence()" --> CF
+    DB -- "htmlToConfluence()<br/>(+ #1953 carrier recovery on lockstep rows)" --> CF
     DB -- "htmlToMarkdown()" --> LLM
     LLM -- "markdownToHtml()" --> DB
     DB <--> ED
@@ -85,14 +93,16 @@ Custom turndown rules handle Confluence-specific macros:
 
 | Confluence macro                     | HTML form                                                    | Markdown form                 |
 |--------------------------------------|--------------------------------------------------------------|-------------------------------|
-| `ac:structured-macro[code]`          | `<pre data-title="…" data-macro-params="{…}"><code class="language-x">` — `language` is the whole class token (`language-(\S+)`, so `c#` / `objective-c` / `c++` survive), `title` lives in `data-title`, every other direct text parameter (`linenumbers`, `collapse`, `firstline`, `theme`, …) in `data-macro-params` (#1749) | ` ```x … ``` ` fenced block — the language survives Improve; `data-title` / `data-macro-params` do not (#1749, out of scope) |
-| `ac:task-list` / `ac:task`           | `<ul data-type="taskList"><li data-type="taskItem" data-checked="true\|false" data-task-id="…">` — the task's own `ac:task-id` rides in `data-task-id` (`taskId` on `taskItem`); write-back keeps it and gives a new or copied task the next free id (#1751) | `- [ ]` / `- [x]` — the id is not carried: AI Improve apply gives back only the ids of tasks whose text it left unchanged |
+| `ac:structured-macro[code]`          | `<pre data-title="…" data-macro-params="{…}"><code class="language-x">` — `language` is the whole class token (`language-(\S+)`, so `c#` / `objective-c` / `c++` survive), `title` lives in `data-title`, every other direct text parameter (`linenumbers`, `collapse`, `firstline`, `theme`, …) in `data-macro-params` (#1749) | ` ```x … ``` ` fenced block; on Improve an annotated block carries `[[[CODE-META n=… title=… params=…]]]` on the line above its fence and gets the stored title and options back on Accept only when its language and code are unchanged; blocks that cannot travel are frozen (#1958, see "AI Improve code-block metadata") |
+| `ac:task-list` / `ac:task`           | `<ul data-type="taskList"><li data-type="taskItem" data-checked="true\|false" data-task-id="…">` — the task's own `ac:task-id` rides in `data-task-id` (`taskId` on `taskItem`); write-back keeps it and gives a new or copied task the next free id (#1751); a subtask's `ac:task-list` in its `ac:task-body` becomes a `ul` inside the parent's `li` within 32 levels; deeper pages convert as before (#1957) | `- [ ]` / `- [x]` — the id is not carried: AI Improve apply gives back only the ids of tasks whose text it left unchanged; nested tasks are flattened |
 | `ac:structured-macro[info\|warning\|note\|tip]` | `<div class="panel-…">` | `> **INFO:** …` block-quote |
 | native `ac:structured-macro[panel]` | `<div class="panel-info" data-macro-name="panel" data-macro-params="{…}">` — uses the existing panel node for display while retaining its original name and arbitrary direct text parameters (#1438) | `> **INFO:** …` block-quote |
 | `ac:structured-macro[expand]` and `[ui-expand]` (Refined) | `<details data-macro-name="expand\|ui-expand" data-macro-params="{…}">` + an always-present `<summary>` holding the `title` param — **empty when the macro had none, and it writes back with none** (#1227) (#1211: the identity stamp lets the reverse pass write back the producing macro's `ac:name` — absent defaults to `expand`, an unrecognised value passes through, never coerced — so both macros survive editor saves). `ui-expand`'s `expanded` param maps to the `open` attribute and lives there only (#1129) | flattened content by default; on Improve (#1221) the section round-trips as `[[[EXPAND …]]]` boundary tokens so its **body prose stays improvable**, except when it sits in a markdown-constrained container (`td`/`th`/`li`/`blockquote`/panel) where it is opaque-protected instead. The `<summary>` is never improvable either way — it rides percent-encoded in the token |
 | `ri:user`                            | `<span class="confluence-user-mention" data-username="…">@user</span>` | `@user` (inline) |
 | `ac:emoticon`                        | `<span class="confluence-emoticon" data-emoticon-attrs="{…}" data-emoticon-label="✅" role="img" aria-label="tick"></span>` — every attribute of the element, in source order, as one JSON object; empty: the label is drawn by CSS, the name is the `aria-label` (#1750) | nothing (it holds no text); opaque-protected on Improve |
-| `ac:link` (`ri:page` / `ri:attachment` / `ac:anchor`) | `<a href="#confluence-page:<title>[?…]" data-confluence-link="page">` / `#confluence-attachment:<filename>[?…]` / `#confluence-anchor:<anchor>[?…]` — the href carries the whole link, values percent-encoded, then the link's other `ac:*` / `ri:*` attributes (#1748, grammar below); any other resource (`ri:blog-post`, `ri:space`, …) stays its text | `[text](href)` (the href is a valid link destination) |
+| `th` / `td` with `style="text-align: left\|center\|right;"` (#1956) | the same cell with `align="…"` appended (the stored `style` is kept); the editor schemas model it as the cell's `align` and render `align="…"` | the stock GFM rule's column markers (`:--` / `:-:` / `--:`, from the header row) on the Improve conversion, unchanged by #1956; the write-back turns `align` into `style="text-align: X;"` again (feature `cell-align`) |
+| `ac:link` (`ri:page` / `ri:attachment` / `ac:anchor`) | `<a href="#confluence-page:<title>[?…]" data-confluence-link="page">` / `#confluence-attachment:<filename>[?…]` / `#confluence-anchor:<anchor>[?…]` — the href carries the whole link, values percent-encoded, then the link's other `ac:*` / `ri:*` attributes (#1748, grammar below); `ri:user` is a mention; any other resource stays its text | `[text](href)` (the href is a valid link destination); an image body is `[![alt](src)](href)`, on Improve `[CQ_MEDIA_PLACEHOLDER_n](href)` with the image frozen (#1954); inline code is `` [`code`](href) ``; code holding a backtick is escaped link text only for callers outside AI Improve (`linkedCodeAsText`), while every Markdown an Improve prompt holds is as before #1954 (D24) |
+| `ac:link` (`ri:space` / `ri:blog-post` / `ri:shortcut` / `ri:content-entity` / `ri:url`) | `<a href="#confluence-space:<key>[?…]" data-confluence-link="space">` / `#confluence-blog-post:<title>[?…]` / `#confluence-shortcut:<key>[?…]` / `#confluence-content-entity:<id>[?…]` / `#confluence-url:<value>[?…]`; a `ri:url` whose value is a lowercase `http:`, `https:` or `mailto:` URL is `<a href="<value>" class="#confluence-url:<value>[?…]" data-confluence-link="url">` (#1955, below) | `[text](href)`; on Improve a `ri:url` link is `[text](#confluence-url:…)` |
 | `ac:structured-macro[drawio]`        | `div.confluence-drawio` with raster preview or explicit unavailable text and editable source | fenced `drawio` name |
 | `ac:structured-macro[jira]`          | `<span class="confluence-jira-issue" data-key="…">[JIRA: KEY]</span>` | `[JIRA: KEY]` (inline) |
 | `ac:structured-macro[include]`       | `<div class="confluence-include-macro" data-page-title="…">[Include: …]</div>` | `[Include: …]` placeholder |
@@ -103,6 +113,12 @@ Custom turndown rules handle Confluence-specific macros:
 | `ac:layout` / `ac:layout-section` / `ac:layout-cell` | `div.confluence-layout` / `div.confluence-layout-section[data-layout-type]` / `div.confluence-layout-cell` | flattened content (default); `[[[LAYOUT]]]` / `[[[LAYOUT-SECTION type]]]` / `[[[LAYOUT-CELL]]]` boundary tokens with `{ layoutTokens: true }` (#765, Improve only) |
 | `ac:structured-macro[section]` / `[column]` (legacy) | `div.confluence-section[data-border]` / `div.confluence-column[data-cell-width]` | flattened content (default); `[[[SECTION border=…]]]` / `[[[COLUMN width=…]]]` boundary tokens with `{ layoutTokens: true }` (#765, Improve only) |
 | any other macro (catch-all) | `<div class="confluence-macro-unknown" data-macro-name="…" data-macro-params="{…}">` (#865; was lossy) | placeholder; opaque-protected on Improve |
+
+The code, emoticon, page/attachment/anchor link, toc and status rows hold
+carriers that `body_html` synced before v0.10.0 lacks; the first PUT, draft
+publish, AI Improve Apply or newly seeded room of such a page takes back what
+the matcher proves from `body_storage` (see "Carrier recovery on pages synced
+before v0.10.0 (#1953)"); every other case still needs a re-sync.
 
 Diagram attachment publication promotes only source-only wrappers bound to the
 saved file URL, after full PNG validation, in the existing admitted transaction.
@@ -116,9 +132,31 @@ any change to the existing conflict policy.
 - `<ri:user/>` is emitted by Confluence in self-closing form. Because we
   parse storage XHTML with JSDOM in `text/html` mode (void-element rules
   apply), adjacent self-closing `<ri:user/>` tags would nest and swallow
-  surrounding text. The forward path pre-expands self-closing
-  `ri:user` / `ri:page` / `ri:attachment` / `ri:url` / `ac:emoticon`
-  tags into explicit close-tag form before parsing.
+  surrounding text. The forward path pre-expands self-closing tags into
+  explicit close-tag form before parsing. With the storage-derivation
+  feature `empty-elements` (#2147) that is every non-void self-closing tag,
+  lexed as the HTML tokenizer lexes it (`expandEmptyElements`, one linear
+  pass): a quoted value may hold `/>` or `>`; comments, `<?…>`/`<!…>`, end
+  tags and the content of `script`, `style`, `xmp`, `iframe`, `noembed`,
+  `noframes`, `textarea` and `title` are copied as they are, with script data's
+  escaped/double-escaped transitions (a double-escaped `</script>` does not close
+  the element); a self-closing one of those is expanded and opens no text
+  content; `plaintext` is never expanded and the scan stops there (HTML reads
+  the rest as text). An
+  unterminated quote, tag, comment or text content leaves the rest as it is;
+  nothing throws. Supported grammar, where the HTML tree equals the storage
+  reader's: storage the reader reads `ok`, no `svg`, `math` or `plaintext`,
+  and HTML names only where their content model allows them (no flow element
+  in `p`, no table part outside a table, nothing else directly in
+  `table`/`tbody`/`tr`/`select`, no `html`/`head`/`body`/`frameset`). Outside
+  it the expansion is best effort and the reading comparisons decide (#1953
+  `storage_reading_differs`, D19, the #2147 stale check). A restore recorded
+  without the feature uses `legacyExpandLinear`: the seven names `ri:user`,
+  `ri:page`, `ri:attachment`, `ri:url`, `ac:emoticon`, `ac:parameter`,
+  `ac:link`, with the bytes the old expression `<T((?:\s+[^>/]*)?)\s*/>`
+  wrote (a `/>` in a value ends the tag), made linear: that expression
+  backtracked cubically over white space after a name (14.9 s for 4,000
+  spaces) on every sync conversion.
 - Confluence's canonical on-disk shape for a mention is
   `<ac:link><ri:user .../></ac:link>`. The forward `ac:link` handler
   detects a nested `ri:user` and unwraps the link, delegating to the
@@ -157,15 +195,18 @@ any change to the existing conflict policy.
   byte for byte. The carrier is always written (`{}` for an element without
   attributes); a span without one, or whose carrier is not a JSON object,
   was not made by the forward pass and writes its label as text rather than
-  an emoticon with no identity. An emoticon whose attribute value holds `/` escapes the
-  self-closing expansion above, opens as an element and swallows what follows
-  it; the forward pass moves that content back out behind the placeholder
-  (it used to be deleted with the element). Attribute names are those the
+  an emoticon with no identity. Without `empty-elements` (#2147), an emoticon
+  whose attribute value holds `/` escapes the legacy self-closing expansion
+  above, opens as an element and swallows what follows it; the forward pass
+  moves that content back out behind the placeholder (it used to be deleted
+  with the element). Attribute names are those the
   HTML parser reports, lowercased; every known Confluence attribute is
   lowercase. Only `body_html` converted after #1750 holds the placeholders: a
   page synced earlier gets them when its body is next re-derived from
-  Confluence (an upstream change, or a re-sync); saving it before then still
-  writes it back without emoticons.
+  Confluence (an upstream change, or a re-sync). Until then, the first PUT,
+  draft publish, AI Improve Apply or newly seeded room of a lockstep page
+  recovers the emoticons the matcher proves (#1953, "Carrier recovery" below);
+  any other save still writes the page back without them.
 - `jira`, `include`, `excerpt-include`, and `toc` all round-trip
   losslessly by stashing the original parameters on `data-*` attributes
   of the placeholder element; `htmlToConfluence` reads them back to
@@ -211,7 +252,8 @@ any change to the existing conflict policy.
   entity `&nbsp;` as `&#160;`. An href that breaks the grammar's rules stays
   the `<a>` it is. An href written before #1748
   (`#confluence-page:<title as written>`) still converts, as a link by title
-  alone — its space, anchor and other attributes were never stored. An older
+  alone — its space, anchor and other attributes were never stored (unless
+  the first save of a lockstep page recovers them from `body_storage`, #1953). An older
   href that also parses as the grammar (its title made only of unreserved
   characters and `%XX`, or ending in a valid `?name=value` list such as
   `?body=plain`) is read as the grammar, because every href written since
@@ -224,18 +266,306 @@ any change to the existing conflict policy.
   (it lives in a space that is not synced, say). The incremental `LIKE` scan
   has a pattern for each shape, the encoded one escaped for `%` and `_`. A
   self-closing anchor link (`<ac:link ac:anchor="x" />`) is expanded like
-  `ri:page`; one whose value holds `/` or `>` moves what it swallowed back
-  out. Clicking these links in Compendiq does not navigate (non-goal).
-  Deferred, unchanged since before #1748 (the converters and Improve keep all
-  of these but the mention): in the editor, a link whose body is an image or
-  inline code is lost — the image is a block node, and StarterKit's Code mark
-  excludes every other mark — and a link whose text mixes inline code with
-  other text is split into two links around the code; on a collaborative
-  save, a line break, mention, status or emoticon inside a link is left out of
-  it, splitting the link around it (Yjs keeps marks on text only). A mention
+  `ri:page`, with `empty-elements` also when its value holds `/>` or `>`;
+  under the legacy expansion one whose value holds `/` or `>` moves what it
+  swallowed back out. Clicking these links in Compendiq does not navigate (non-goal).
+  A link whose body is an image (#1954) rides on the block image node: `href`,
+  and for a navigable `ri:url` the class carrier as `linkClass`, read from the
+  enclosing `<a>` under the Link mark's `isAllowedUri` (and
+  `isConfluenceUrlClassCarrierFor` for the class) and rendered back as that
+  wrapper; both are checked again at render, so a value a collaborator writes
+  into the Yjs image element never renders a link the parse would refuse. The
+  image still leaves its paragraph, so a body of several images, or images and
+  text, is written back as one link per piece; the write-back path and the
+  `ri:url` origin rule are #1955's, with no image branch. The editor, read mode
+  and the collab schema share one image schema, `data-confluence-*` markers
+  included. Inline code is `LinkableCode` in all three schemas (#1954): a Code
+  mark that excludes only itself, so the Link mark stays on code text and a
+  link whose text mixes code and prose is one link; its Yjs key stays `code`.
+  Code holding a backtick inside a link is escaped link text only in Markdown
+  that never reaches AI Improve (`linkedCodeAsText`); the Improve prompt, parent
+  and sub-pages, and its Accept are unchanged by #1954 (D24, parity with slice A
+  pinned), with slice A's limits: such a link can be lost, and a placeholder
+  spelling matching a real media entry is replaced (#723, pre-existing). A line break inside a
+  link survives a collaborative save: `yDocToHtml` gives a run of unmarked hard
+  breaks between two text nodes with equal Link marks (every attribute, a
+  missing one taking its schema default, an explicit null not) that mark
+  again, so the HTML has one `<a>` and write-back one `ac:link`; a break at
+  either end of a link body
+  stays outside it, and two separate same-target links around a break become
+  one after a collaborative session (documented limit). Deferred, unchanged
+  since before #1748 (the converters and Improve keep all of these but the
+  mention): on a collaborative save, a mention, status or emoticon inside a
+  link is left out of it, splitting the link around it (Yjs keeps marks on text
+  only). A mention
   inside a link is a nested `ac:link`, which `confluenceToHtml` unwraps by
   replacing the whole outer link, text included, with the mention (#314);
   Confluence never writes that nesting.
+- **Five more link kinds, and `ri:url` links that are judged before they are
+  written (#1955).** `ri:space` (`ri:space-key`), `ri:blog-post`
+  (`ri:content-title`), `ri:shortcut` (`ri:key`), `ri:content-entity`
+  (`ri:content-id`) and `ri:url` (`ri:value`) links used to become their text
+  on import and were deleted by the next write-back. They are carried by the
+  #1748 grammar under five more prefixes, `#confluence-space:`,
+  `#confluence-blog-post:`, `#confluence-shortcut:`,
+  `#confluence-content-entity:` and `#confluence-url:`, with the same
+  parameters and caps. The grammar is pure and lives in `@compendiq/contracts`
+  (`confluence-link-grammar.ts`), where both editor schemas can read it;
+  `core/services/confluence-link.ts` re-exports it and is the only module that
+  reads or builds link elements. Three things differ from the #1748 kinds:
+  - **Body.** `body=plain|rich` is carried whenever the link has a body, and is
+    the first thing reserved inside the href cap, so the body element never
+    depends on comparing the text. Without a body the text is the value with
+    every run of white space collapsed and the ends trimmed, or
+    `(empty link)` when nothing is left (a link without text is no link in the
+    editor); the label is display only and no body is written back for it. A
+    body that holds only white space counts as no body.
+  - **A navigable `ri:url` is a real link.** A value that is a lowercase
+    `http:`, `https:` or `mailto:` URL with no white space, control or format
+    character anywhere (`isNavigableConfluenceUrl`) is written as the `href`,
+    and the carrier goes in `class`, the one other attribute the Link mark
+    keeps. A class is a carrier only when it is one token that parses as a
+    `url` carrier whose value is exactly the element's href
+    (`isConfluenceUrlClassCarrierFor`); any other class is a class. Every
+    other value (`javascript:`, `data:`, `vbscript:`, `file:`, a relative
+    path, `HTTPS:`, an empty value, anything with a space or an invisible
+    character) is the inert fragment `#confluence-url:<value>` and is never an
+    href in the stored HTML, the editor, the viewer, Markdown or the Improve
+    preview. The baseline manifest and `link-extractor.ts` treat the five
+    kinds as links without a file and without a page.
+  - **An unsafe `ri:url` needs a stored origin.** A navigable `ri:url` is
+    always written back. Any other `ri:url` in the storage about to be sent is
+    kept only where the origin, the storage the page holds now
+    (`HtmlToConfluenceOptions.linkOrigin`, by default `previousStorage`), has
+    the same link: the same resource and attributes in any order, with either
+    the same body (text with white space collapsed, plus its media) or the
+    same place (the task it is in and the 64 characters of text before and
+    after it). Everything stored that points somewhere takes part: every
+    link-like element and every `<a href>`, whatever its body, because
+    body_html cannot tell the carrier of a link from a stored `<a>` with the
+    same href. A link of any kind without a body of its own takes part with
+    the text the forward pass shows for it (the display text of its primary
+    value: a page title, a space key, an anchor, a URL), with white space
+    collapsed as for an explicit body, in its body and in the places around
+    it, exactly as an explicit body would; this is only evidence against a
+    match, never a grant. A link whose shown text is not known (a mention, an
+    unknown resource, a link not written `ac:link`, a value holding U+2329,
+    U+232A or a C1 control, which the HTML reading the editor shows may read
+    as another character) is never taken for one that shows nothing or for
+    one that shows another text: it stands in the places around it as one
+    unknown character, matches no body, and when it is missing from what is
+    written, every link that could be it retargeted is not kept. A
+    link in a place that holds one thing in each string, the stored one being
+    a link of its target and body, is kept. A link in its stored place with an
+    edited body is kept, unless the new body is that of anything stored with
+    another target. A moved link with its stored body is kept, unless
+    something stored with that body and another target is missing from what is
+    written. A link that took the place of something stored with another
+    target, one of several identical copies outside the stored place, and one
+    with no match at all are not kept. With no origin no such link is kept.
+  - **A link that is not kept becomes what it shows, or the write is
+    refused.** The link is taken away in the document and what it shows stays:
+    the nodes of an `ac:link-body`, the text an XML reader reads from an
+    `ac:plain-text-link-body` (the CDATA text, not the document's text of the
+    element), or the display text of the exact shape without a body. It is
+    logged as `Confluence URL links without a stored origin written as text
+    (#1955)`, counts only. What a link shows is not known when it is not an
+    `ac:link` element, holds text or an element outside its bodies other than
+    empty resource elements, or has no body with content and is not the exact
+    shape; such a link is not taken away, the write is refused.
+  The judgement runs on the storage string itself, last, after every other
+  stage (`enforceConfluenceUrlLinkOrigin`, `confluence-url-origin.ts`). It
+  reads the string with `confluence-storage-reader.ts`: a streaming XML reader
+  (saxes, namespace-aware, the 248 XHTML entity names, no DOM) with fixed
+  limits (8 MiB, depth 1,024, 1,000,000 nodes) that stops at its first
+  refusal; the start of a tag and each attribute are charged at their own
+  parser event, so a refusal leaves the rest of a tag unread. Storage format
+  is XML, and JSDOM reads the same string as HTML: the
+  two disagree about raw-text elements, templates, CDATA and comments. A link
+  is recognised by the local name `url` in any prefix and any case; only
+  `ri:url` in the Confluence namespace directly inside an `ac:link` with a
+  lossless carrier can be approved. A string is not read at all only when it
+  cannot hold such an element by XML's name grammar (no `<`, name characters,
+  `url`, end of name). After a repair the string is serialised and read again;
+  the second reading is the one that counts, and it must show the same text
+  as the first. `ConfluenceStorageRefusedError` (`not-well-formed`,
+  `too-large`, `too-deep`, `too-many-nodes`, `unapproved-link`; the link
+  checks below add `changed-link-target` and `unverified-link-target`) is thrown:
+  - when the string may hold a `url` element and cannot be read. It is left
+    as it was only when a lexical scan accounts for all of it (comments, CDATA
+    sections, processing instructions, end tags, start tags with quoted
+    values) and finds no start tag named `url`; a `<` that opens no tag, an
+    unquoted value or anything else the scan cannot account for is a refusal;
+  - when the links cannot be judged within the work limit
+    (`STORAGE_LINK_LIMITS.work`, steps plus characters kept), in the written
+    or in the stored storage. There is no other cap: a body of any length and
+    with any number of images is compared in full, and a link is never
+    dropped because judging it was costly;
+  - when a link that is not kept cannot be taken away without loss (above),
+    is no element of the document (markup in raw text), or is still there.
+  The refusal is logged once, where it is decided, with its reason only. The
+  global error handler answers **422** with the reason and a message that
+  says nothing was changed; the user can remove the link or the markup around
+  it, or edit the page in Confluence. That a Confluence server rejects storage
+  that is not well-formed XML is an assumption: it was not tested against a
+  server, and nothing here depends on it. Every writer of a synced page
+  (`PUT /pages/:id`, draft publish, collaborative Save, version restore,
+  Improve apply) gives the stored storage as the origin and derives the
+  storage once, before the intent is reserved and before any upload, then
+  sends that very string; draft publish and collaborative Save pass it as
+  `linkOrigin` because they keep `previousStorage` for task ids alone.
+  `PUT /pages/:id` and draft publish authorize the page (active actor, the
+  page's own access entries, the revision read) before they plan pasted
+  images or derive anything from the stored body or draft, so a space member
+  the page denies gets that denial and no refusal that describes content.
+  Create and relocation have no origin. Recovery of a version restore reads a
+  refusal of the recorded derivation as `intent_restore_target_changed` and
+  sends nothing.
+  On Improve the Markdown destination of a `ri:url` link is always its
+  carrier, so a model that keeps the link returns the carrier and
+  `markdownToHtml` turns a navigable one back into the real href with its
+  class (`materializeConfluenceUrlLinks`). `restoreMedia` replaces a media
+  token only where it stands as content (`locateMediaTokens`, parse5 source
+  locations): a token spelled in an attribute value, a comment or raw text
+  stays as written, so restoring media cannot rewrite an href or a class. A
+  token is no placement either where a reparse would not hold what is spliced
+  in at the place reported: under an element the tree builder moved (an
+  element or text directly inside a table, misnested formatting rebuilt
+  around a block), in a `select` (it drops every element inserted into it),
+  in SVG or MathML (an inserted image leaves foreign content), and under an
+  element whose own content holds a start tag the tree builder ignored (a
+  cell outside a table, a `div` in a `select`: what it held stands under
+  another element), also when prose around it joins into one text node whose
+  source holds the tag. It stays text and the drop-guard re-appends the media.
+  The forward pass reads the start tag of every link of the five kinds, and
+  of its resource, as XML does (`keepXmlLinkValues`): the storage reader
+  reads the stored string itself, before its CDATA is turned into text, and
+  finds those tags by their ranges in it (never a comment, a
+  processing instruction or raw text), and only they are spelled so that the
+  HTML parser reads each value as XML reads it: `&lang;`/`&rang;` as the
+  references of U+2329/U+232A, a C1 numeric reference as its own character
+  (HTML would map it to windows-1252), a literal TAB, LF, CR or CR LF as a
+  space (XML's attribute normalisation). Those are the places where the two
+  readings of a well-formed attribute value differ in spelling. They are not
+  the only way a target can change: the HTML reading of the whole page can
+  still differ (two attribute names HTML folds into one; without #2147's
+  `empty-elements` also a literal `/>` inside a quoted value that the legacy
+  self-closing expansion takes for the end of the element), and so can a later step of the forward pass (a panel serialises
+  and re-parses its body before its links are read, so a CR in a title is an
+  LF in the carrier). So every writer checks at write time (owner decisions
+  D19/D21, coordinator decision D20): it runs the forward pass itself over the
+  stored storage with the write-back's own profile (`writeBackProfile`:
+  without `nested-tasks` past 32 task-list levels, D13) and a witness. The
+  first pass marks each link start tag the
+  storage reader found in the stored string with its index there (a random
+  attribute name); the link loop marks each `<a>` it emits for a link of the
+  five kinds with whether that carrier gives back the reader's XML target of
+  the same link (resource, primary value, section and every carried
+  attribute). Only a marked `<a>` still in the completed result of every pass
+  is an occurrence (a macro that replaces its subtree afterwards, such as a
+  status, toc or jira macro, drops it), and it is faithful only if it still
+  carries the carrier it was emitted with. An outgoing link that carries the
+  carrier of an unfaithful occurrence is refused before any effect
+  with `ConfluenceStorageRefusedError` `changed-link-target` (422, nothing
+  sent, intent not reserved, draft kept; restore recovery fences it as a
+  changed target). A carrier no occurrence has (a newly authored link, or
+  a candidate the pass discards, such as a macro parameter) is not
+  refused. When a faithful and an unfaithful occurrence carry the same
+  carrier, which one the outgoing link is cannot be told: it is refused alike,
+  logged with the detail `ambiguous` (a limit: the faithful one alone would be
+  written). The storage reader tells a stop at a limit (`isStorageLimitStop`:
+  well-formed as far as read, the rest unread and not certified) from known
+  malformed input, both of the stored string itself: every occurrence from
+  storage stopped at a limit has no XML target to keep and is refused with the
+  limit as the reason; storage known not to be well-formed is read and written
+  with the HTML values, as before #1955, and is not checked. Text, bodies and the three
+  #1748 kinds keep the HTML values, as the base commit read them; the `/>`
+  case is fixed by #2147 (below).
+  The whole change is the storage-derivation feature `link-kinds` (#1953): a
+  version restore reserved before it, or under a profile without it, derives
+  the bytes of the base commit and never meets the judgement. Owner decision
+  D21 (fallback after reviews r8 and r9) narrows what the `ri:url` judgement
+  may grant; it does not prove that every unproven non-web occurrence becomes
+  text. A stored link outside every dormant context is eligible as a source
+  only if the forward pass delivered it to the editor as a link (its emitted
+  anchor is still in the completed result of the same witness run as the D19
+  check); one only a macro parameter or another discarded part held is a
+  competitor only, matched by no written link, ordinary or dormant (a new
+  template's link included), so that written link keeps its label and no
+  `ri:url`. A stored link that is itself dormant (inside a template, a style,
+  …) is never delivered and keeps its own round trip in its own place. An
+  ordinary anchor the editor shows (`a` or `A`, `href` or `HREF`) is
+  competing evidence, never a source.
+  Limits, all on
+  the declining side: a link the editor splits (around inline code, an image,
+  a line break on a collaborative Save) keeps at most one piece as an unsafe
+  (not navigable) `ri:url` link, while every piece of a navigable one is
+  written; a link moved and relabelled in one save becomes text, and so may
+  one relabelled next to another link with the same text; on a page that
+  also stores something else showing the same text as a link (an `<a>` such
+  as a hand-written `<a href="#confluence-url:…">`, an ordinary anchor in any
+  letter case, or a
+  link of another kind such as a page link titled like the URL), when one of
+  the two is deleted, the link is still kept where it stands in its own
+  stored place and that place names it alone, but a link that has moved, or
+  whose surroundings changed with the deletion, becomes text, since which one
+  is left cannot be told; a page link whose title, or any link or ordinary
+  anchor whose own body, holds U+2329, U+232A or a C1 control is such a rival of
+  unknown text, never the same body as another, and is still there only when
+  it alone stood in its place, one thing is written there and that one points
+  to its target (never by things pointing there elsewhere, nor from a place
+  of the same signature it shares); schemes are matched in
+  lowercase only, so `HTTPS://…` is an inert carrier; a stored link with more
+  attributes than the grammar carries is no
+  origin; raw link markup that is not the exact shape and has no body is
+  refused rather than removed. A row synced before #1955 holds these links as
+  text; they come back only with its next sync from Confluence (a re-sync).
+  No Save and no restore turns that text back into a link: #1953 does not
+  recover these five kinds.
+- **Stale link carriers (#2147, design r3).** With `empty-elements` and a
+  stored storage (`previousStorage` or `linkOrigin`), every outgoing link of
+  all eight kinds is also checked against the stored page per occurrence. The
+  write-back's own reading of the stored storage (the D19 run) records, for
+  each pass, whether `legacyExpandLinear` and `expandEmptyElements` of that
+  pass's own input differ (JSDOM serialises a raw `>` in a value, so a later
+  pass can spell `/>` where the stored string did not). When none differs the
+  readings are today's and nothing more is done. Otherwise every `ac:link`
+  start tag the storage reader reads in the stored string gets a random
+  occurrence attribute after its name (the `keepXmlLinkValues` mechanism,
+  before either expansion; inert to both, pinned over the corpus), and the
+  marked string is read twice, with the write-back's set and with the same
+  set without `empty-elements`; each emitted `<a>` is tied to the occurrence
+  of its `ac:link` and only those still in the completed result count (the
+  D20 rule, clones keep their emission). The unsafe set U holds every legacy
+  carrier of an occurrence unless today's reading of that occurrence emits
+  exactly that one carrier, and every legacy carrier tied to no occurrence (an
+  `ac:link` HTML reads inside a processing instruction; every emission of
+  storage the reader cannot read or stopped at a limit). An outgoing link
+  carrying a carrier in U is refused (`changed-link-target`, logged
+  `ambiguous` when today's reading also emits it), after D19 and at the same
+  points. Consequences: `body_html` a pre-#2147 reading cut is refused until
+  the page is re-synced, then the faithful target saves; a carrier unsafe for
+  one occurrence and faithful for another stays refused before and after a
+  re-sync (remedy: edit the link in Confluence); unreadable or limit-stopped
+  storage whose expansions differ refuses every such link. D19 verdicts are
+  computed as before and do not read this check. Recorded sets without the
+  feature run none of it.
+- **Unverified link targets (#2147, opt-in).** Page relocation and version
+  restore re-send existing page HTML that a pre-#2147 reading may have cut,
+  and no stored storage can show it (relocation has none; a restored version's
+  link may be gone from the live storage). They set
+  `refuseUnverifiedLinkTargets`: with `empty-elements`, a link to a page, an
+  attachment or an anchor whose primary target (`ri:content-title`,
+  `ri:filename`, `ac:anchor`; never a secondary attribute) holds its own
+  element's closing tag (`></ri:page>`, `></ri:attachment>`, `></ac:link>`,
+  what the legacy expansion injected) is refused with `unverified-link-target`
+  unless today's reading of the live storage emits that link. A genuine target
+  spelled so is refused too: the remedy is a re-sync where that re-derives the
+  page, otherwise editing the link in Confluence. Create, the ordinary
+  writers and Enterprise AI review do not set it. Not healed by any of this:
+  blocks a pre-fix reading already swallowed from `body_html` (after a
+  self-closing toc, say) are missing there, and a save before the page's next
+  sync deletes them upstream.
 - `confluenceToHtml` terminates only when `body_html` contains no raw
   `ac:structured-macro` (#1438). Each pass uses static DOM snapshots, so
   replacing an outer macro can clone a nested macro after that nested macro's
@@ -273,7 +603,8 @@ any change to the existing conflict policy.
   inside `include` / `excerpt-include` is unaffected — it is read by walking
   `ri:page`, not by name. The fix corrects new conversions only; a stolen value
   already baked into stored `body_html` stays until that page is re-synced.
-- **`ac:parameter` is in the self-closing pre-expansion list** (#1222 review),
+- **`ac:parameter` is expanded from self-closing form** (every name with
+  `empty-elements`; in the legacy list since the #1222 review),
   and the rule above depends on it. "Direct child by schema" is only a *DOM*
   guarantee once the tag closes: a value-less parameter is empty, so an XML
   serializer may write `<ac:parameter ac:name="subtle"/>`, and under the HTML
@@ -317,7 +648,9 @@ any change to the existing conflict policy.
   pages, **Pull from Confluence…** on a page, or Settings → Spaces & Sync →
   Sync schedule → **Force Re-sync All**, all calling `POST /api/pages/bulk/sync`;
   **Sync Now** is incremental and does not refresh unchanged pages). Saving it
-  before then still writes back without them.
+  before then writes back without them, except what the first PUT, draft
+  publish, AI Improve Apply or newly seeded room of a lockstep page recovers
+  (#1953, "Carrier recovery" below).
 - `<details>` carries its producing macro's identity (#1211):
   the forward expand branch stamps the source `ac:name` as
   `data-macro-name="expand|ui-expand"` (plus
@@ -406,6 +739,61 @@ any change to the existing conflict policy.
   columns and unknown macros). The one exception is a duplicate sibling
   `ac:task` an earlier write-back already created: by then it is a real,
   well-formed task, indistinguishable from one the author typed, so it stays.
+- **A subtask nests inside its parent, once (#1957).** The forward pass used
+  the mirror image of the #1220 bug: it converted the outer `ac:task-list`
+  first and took every descendant `ac:task`, so a subtask was cloned raw into
+  its parent's body *and* listed beside it, and each level re-cloned the
+  levels below it (17 s at 100 levels).
+  `convertTaskLists` now indexes each element's nearest enclosing task list,
+  task and task body in one preorder pass; a list inside the body of a task of
+  its enclosing list is kept one level below and converted where it stands,
+  innermost first, and each task gets its `li` once in its final list, each
+  body node and `li` moving once, with the page detached from the document
+  (JSDOM walks the whole subtree of a node moved in a connected tree). A move
+  is one DOM call, not constant time: JSDOM still walks the moved node's
+  ancestors. Lists in a list but not in a task body stay flat in source order,
+  as before. Nesting applies only within `MAX_TASK_LIST_NESTING` = 32, decided
+  once per document, before anything is restructured, as a pure function of
+  the input, so a recorded restore derivation still reproduces its bytes. The
+  count is syntactic, by one walk of the tree the pass already parses (no
+  second parse, no string scan; `taskListNesting`): every task list present
+  in the input — editor `ul[data-type="taskList"]` and raw `ac:task-list`
+  alike, empty ones included — by element ancestry, whatever task owns it,
+  whichever body a task's content is read from, and whether or not an
+  enclosing macro later keeps, flattens or drops it; comments and CDATA are
+  text. Write-back skips only the generated figure and table indexes it
+  removes. `indexTaskLists` places tasks and plays no part in the decision. A
+  list placed directly in a list therefore counts toward the limit even though
+  it stays flat within it. It may overcount the output,
+  never undercount it; an overcounted page takes the pre-#1957 path, whose
+  bytes and task ids are those of `bff6d4ec`. Write-back's decision
+  (`writeBackProfile`) is shared by `assignTaskIds`, so draft publish,
+  collaborative Save, PUT and a direct `htmlToConfluence` derive a page with
+  the same profile; a task write-back drops (in a generated index) can still
+  get different ids from the two-step writers, which number it before the
+  index is removed, as before #1957. Deeper, the page converts exactly as
+  before #1957 on both passes (the
+  pre-#1957 forward loop; write-back reads the stored tasks with it too):
+  nothing is refused, sync, history, Save, draft publish and restore behave as
+  before, and such a page keeps the duplicated pre-#1957 shape — #1957 is not
+  fixed for it. The number comes from the reverse pass, whose per-level
+  re-parse makes it superlinear: with a status and a toc macro in every task
+  it writes 32 levels in about 0.2 s, 64 in 1.5 s and 100 in 5–10 s, while
+  both TipTap schemas and the collaborative document stay under 0.2 s at 100.
+  Known limit, inherited and unchanged: the JSDOM parse every conversion
+  already starts with costs more than linear time in the nesting depth (an
+  ancestor walk per inserted node), and the limit is decided on that parsed
+  tree, not before it.
+  The editor schemas read a task item's content the way write-back does
+  (`taskItemContent`): from TipTap's `label` + `div` only when the `li` is
+  exactly that, else from the `li`. TaskItem's stock `querySelector('div')`
+  took the first `div` at any depth, so a block macro in a task or subtask
+  replaced the whole task in the editor. The content is parsed as if its first
+  paragraph were already there, so a body that opens with a block stays in its
+  task behind an empty first paragraph instead of being pushed out of the
+  list. Rows synced before #1957 keep their duplicated `body_html` until the
+  next sync, and the restore derivation keeps the old loop for intents
+  reserved without the `nested-tasks` feature (#1953).
 - **A task keeps its Confluence id (#1751).** Confluence numbers a page's
   tasks and needs the numbers unique within the page: two tasks that share an
   `ac:task-id` check and uncheck together (Atlassian KB "Checking/unchecking
@@ -442,7 +830,11 @@ any change to the existing conflict policy.
   no entries). AI Improve apply never pairs. The same input always gets the
   same ids: publishing a version restore re-derives the storage, with the
   same stored page, and compares digests (`page-put-intent-reconciler.ts`),
-  which per-call random ids made fail. PUT, restore and Improve apply store a
+  which per-call random ids made fail. That derivation is also pinned across
+  releases (#1953): a change to what write-back derives from existing HTML is
+  a named feature in `storage-derivation.ts`, the restore intent records the
+  names in force, and recovery derives with that record, an intent without
+  it with none. PUT, restore and Improve apply store a
   body re-derived from the storage Confluence returns, so the ids come back
   with it. The two writers that keep their own HTML store the ids they wrote:
   draft publish stores `assignTaskIds`' HTML as the live body, and a
@@ -578,7 +970,7 @@ upload zones; the per-format rules live in
 | `pdf`  | `unpdf` → plain text + page count | leading `%PDF-` |
 | `docx` | `mammoth` → HTML → `htmlToMarkdown()` | `PK\x03\x04` **and** a `word/document.xml` entry |
 | `odt`  | `content.xml` → ODF `text:*` walk → Markdown-ish text | `PK\x03\x04` **and** a `mimetype` entry equal to `application/vnd.oasis.opendocument.text` |
-| `rtf`  | control-word scan → plain text (`\uN` replaces its `\ucN` fallback; `\'hh` decoded in the `\ansicpgN` code page, windows-1252 by default) | leading `{\rtf` |
+| `rtf`  | control-word scan → plain text (`\uN` replaces its `\ucN` fallback; `\'hh` decoded in the `\ansicpgN` code page, windows-1252 by default; raw CR/LF ignored) | leading `{\rtf` |
 | `md` / `txt` | read directly | UTF-8 decodes losslessly **and** carries no NUL byte |
 
 The filename extension states only what the caller *claims*; the sniffed format
@@ -609,11 +1001,15 @@ paragraph nested inside another — a footnote or endnote body, a frame's text
 box — splits it in document order: the text before it, the nested lines, then
 the rest of the outer paragraph on a new line (#1734). Comments
 (`office:annotation`), forms, binary data and the rendered footnote mark
-(`text:note-citation`) are dropped; text deleted under change tracking is not
-filtered out. At most 64 paragraphs are tracked open (deeper ones join the
+(`text:note-citation`) are dropped, and so is the whole `text:tracked-changes`
+subtree: text deleted under change tracking is not extracted, inserted text is
+(elements are resolved to the OpenDocument namespaces per element from the
+`xmlns` declarations in scope, so another prefix or a default namespace is
+recognised; `text:`/`office:` that nothing declares read as ODF, #2113).
+At most 64 paragraphs are tracked open (deeper ones join the
 innermost), character references are decoded once with invalid code points
-read as U+FFFD, and no DTD is loaded or interpreted: a declared entity is never
-expanded.
+read as U+FFFD, and no DTD is loaded or interpreted and nothing a declaration
+holds is read: a declared entity is never expanded.
 
 **Where the text goes.** The response is never persisted; the frontend holds it
 and sends it back on the *next* LLM call, as a dedicated bounded field of that
@@ -685,8 +1081,10 @@ split into consecutive runs: a task list holds task items only, and
 `htmlToConfluence` rebuilds `ac:task-list` from `li[data-type="taskItem"]`
 alone, so a plain item left inside one would vanish on write-back. A task item
 whose content holds a `<div>` stays a plain item with its `[x]` / `[ ]` kept
-as text, because TipTap's TaskItem parses its content from the first
-descendant `div` and would drop the rest. That covers raw HTML (`<div/>`
+as text. The rule dates from TipTap's stock TaskItem, which parsed its content
+from the first descendant `div` and dropped the rest; since #1957 both schemas
+read a task's content the way write-back does and keep such a block, and the
+fallback is unchanged only to keep this path's output stable. That covers raw HTML (`<div/>`
 included), a draw.io fence, and — on AI Improve Accept, which passes its
 protectMedia map as `protectedMedia` — a placeholder whose original HTML holds
 a div (a draw.io or mermaid diagram, a macro placeholder). Inline placeholders
@@ -700,9 +1098,30 @@ writes as `- [x]` / `- [ ]`) back as `ac:task-list`, mentions, status lozenges
 and Jira links inside its tasks included, instead of a bullet list with raw
 `<input>` elements in the stored body, and the retrieval-eval seeders store the
 same markup. The import sanitiser admits exactly `start` and `type`
-(`OrderedList`), `data-type` and `data-checked`, and `data-diagram-name`
-(draw.io, below), by name. `ALLOW_DATA_ATTR` stays `false`, so every other
+(`OrderedList`), `data-type` and `data-checked`, `data-diagram-name`
+(draw.io, below) and, on `th`/`td` only, `align` (GFM column alignment, below), by name.
+`ALLOW_DATA_ATTR` stays `false`, so every other
 `data-*` attribute is still stripped, and `<input>` is never admitted.
+
+**Table column alignment survives (#1956).** marked emits `align="left|center|right"` on
+every cell of an aligned GFM column. The sanitiser keeps it on `th`/`td` only (a post-pass
+after DOMPurify: `ALLOWED_ATTR` is global), lower case, with those three values; the schemas
+(`ConfluenceTableCell`/`ConfluenceTableHeader`) parse it, together with a stored inline
+`text-align` style, into the cell's `align` attribute and render it back as `align="…"`.
+Write-back (storage-derivation feature `cell-align`) writes `style="text-align: X;"` and
+`confluenceToHtml` appends `align` beside a plain stored style, so a Confluence cell
+round-trips byte for byte; a style that mentions `text-align` always decides and an
+ambiguous one (duplicate, quoted, custom property, upper-case property, a priority other
+than a lower-case `!important`, a bracket, brace or unbalanced parenthesis, over 1,024
+characters) means no alignment and is never rewritten. #1956 makes no change to the AI
+Improve chain (decision D15; pinned against the slice base for aligned and unaligned
+tables). Through AI Improve, alignment survives as far as the stock GFM table rule
+expresses it, i.e. per column from the header row; when the stock rule emits a GFM table, a
+body cell aligned differently from its column header takes the header's alignment on Accept
+(when it keeps the table as raw HTML, the cell keeps its own alignment on an unchanged
+echo); whatever the stock rule mangled before this change (a pipe inside a cell, a table
+inside a panel) it still mangles.
+Markdown → HTML → Markdown keeps the column alignment.
 
 **Draw.io placeholders keep their name (#1754).** `markdownToHtml()` turns a
 ` ```drawio ` fence into `div.confluence-drawio[data-diagram-name]`, and the
@@ -921,6 +1340,611 @@ path; decide there.) Until the sweep runs, the index mixes blob-shaped and
 section-shaped chunks under one model — comparable scores, but
 `section_title` is only trustworthy on re-embedded pages.
 
+## `body_text` backfill of pre-#1735 rows (#1965)
+
+Rows written before #1735 hold the twice-decoded text of their own HTML (an
+escaped `&amp;lt;br&amp;gt;` stored as `<br>`), so FTS, snippets and restores
+keep the wrong text until the next write. `core/services/body-text-backfill.ts`
+repairs them: `pages.body_text`, `pages.draft_body_text` and
+`page_versions.body_text`, live and trashed pages alike. It adds no env var and
+no trigger bypass; every write is an ordinary protected write. Its four
+tables (migrations 168, 170) and its two admin-only read routes hold and
+return no page text; they are described under *What administrators can read*
+below.
+
+**Predicate (per copy, in order, one counter each).** `no_text` (html or text
+NULL; history rows with a NULL column are outside the job and not counted) →
+`oversized` (either column above 32 MiB: never loaded, never scanned) →
+`no_ampersand` (html without `&`: nothing can have been decoded twice; not a
+claim that the text is current) → parsed in the parser process: `unevaluable`
+(time or memory limit, a crash, or the parse threw, on a parser that passed its
+canary) →
+`current` (stored = `htmlToText(html)`) → `diverged` (the text content holds no
+`&`, or stored ≠ the frozen pre-#1940 derivation `he.decode(textContent)`,
+collapsed) → **affected**, new value `htmlToText(html)`. The pre-fix function is
+frozen in `body-text-backfill-parser.ts`; Notion-joined, folder (`''`) and
+manually diverged rows therefore never match. `page_baselines`, any
+baseline-linked snapshot, `page_relocation_preparations` and
+`pending_sync_versions` are never read for repair and never written.
+
+**A page is repaired as a whole, or not at all (D11).** An *owner* is a page with
+its history; its *copies* are the published and draft columns and every
+history row with text. **A** = the writable affected copies (page columns of a
+page that is not frozen; complete, unlinked history rows). The closing
+transaction writes all of A or nothing. It writes nothing when:
+
+| Rule | Condition | Recorded as |
+|---|---|---|
+| (a) | a copy outside A has stored text byte-equal to a member of A (a *witness*: linked or text-only snapshot, a frozen page's own text, a diverged/current/no-`&` copy, a copy with over-ceiling html — only its text is hashed) | `paired_exempt` (every member) |
+| (b) | two members of A have equal stored text but different corrected texts | `paired_exempt` |
+| (c) | more than 200 members, or more than 64 MiB of corrected text (D12) | `page_too_large`, listed exception; daily recheck |
+| (d) | PostgreSQL refuses the corrected published text (`54000` + routine `make_tsvector`, D9) | `unindexable` |
+| (e) | writing the published text of a row with `local_modified_by` set and `local_modified_at` NULL turns its identity (`livePageVersion`) into `local:V`, and that key holds anything but the page's own content; an absent row, or an unlinked bodyless row with exactly the page's title (compared in the database; no title leaves it), is free (D13) | `identity_conflict` |
+
+*Why this is sufficient.* The job changes stored text and, through migration
+060's Rule A, can set the edit marker — nothing else. Every later writer that
+compares or forwards stored text (`snapshotLocalVersionBeforeOverwrite`, the
+remote restore completion, baseline `reconcileVersionSnapshot`, draft publish,
+restore, relocation) relates two copies of the same page whose stored texts are
+equal; after a whole-page repair any two copies that were equal still are. The
+identity key is (`source`, `version`); the job never changes `version`,
+`source` or `remote_version`, and rule (e) covers the one input it can move.
+Scope: collisions and link decisions among a page's own copies. Not covered:
+the exempt stores above, comparisons against recomputed text (the relocation
+verifier), digests captured before the repair (a semantic-diff or baseline
+preview stale-input refusal stays as it is), and SQL outside the CE code
+(migration 157's legacy archival inserts, EE archival).
+
+```mermaid
+flowchart TD
+  Claim["claim / resume (state row FOR UPDATE, owner + seq)"] --> Next{"next owner\n(scan: cursor < id <= highWater\nretry: listed ids)"}
+  Next -->|none| Release["release: end-of-pass table"]
+  Next --> Open["Open: REPEATABLE READ READ ONLY\nC0, L0, V, column lengths"]
+  Open -->|absent| Gone["checkpoint: gone"]
+  Open --> Scan["Scan: ids, lengths, link flag (keyset, 1,000)\n& flags (<= 32 MiB per statement)\nloads (<= 8 MiB windows), or one pair with a column > 4 MiB\nstreamed in slices inside one snapshot -> parser process\nD12 on the announced sizes, then the texts are taken"]
+  Scan -->|A > 200 or > 64 MiB| TooLarge["checkpoint: page_too_large<br/>listed, not a transient retry"]
+  Scan -->|A empty| Fenced["fenced close: page FOR SHARE,\nC0/L0/V unchanged"]
+  Scan --> Close["closing transaction (READ COMMITTED; the parser is released first when A > 8 MiB):\nadmission -> state row -> page FOR UPDATE ->\nNULL-html rows FOR UPDATE NOWAIT -> members FOR UPDATE NOWAIT ->\nrules (b), (a), (e) -> write (D9 savepoint) -> state row"]
+  Close -->|refused / moved| Unresolved["rollback -> checkpoint: busy or changed"]
+  Fenced --> Next
+  Close --> Next
+  Unresolved --> Next
+  TooLarge --> Next
+  Gone --> Next
+```
+
+**Owner steps.** *Open* reads the page's `content_revision` (C0),
+`lifecycle_revision` (L0), `version` (V) and its column lengths
+(`octet_length`, no detoast). *Scan* never holds a lock or a body across a
+transaction: each observation statement is its own short read-only transaction,
+each body-touching statement (the `&` flags, loads, digests) selects ids whose
+expected bytes fit 32 MiB (a larger column alone) and re-checks both current
+lengths and, for history rows, the fresh "not linked" predicate, so a row that
+changed is not returned and the owner is `changed`. A pair with a column above
+4 MiB is not loaded at all: it is streamed to the parser (below). History is read by keyset
+on the uuid column itself (no lower bound on the first read, compared and
+ordered as uuid). The one statement that may exceed the budget is the page
+update: the corrected published and draft texts are written in one statement
+(one `content_revision` step) and it carries their sum. Memory held for an
+owner is A only (ids, lengths, two SHA-256
+digests and the corrected text). *Close* takes, in this order, the writer
+runtime epoch, hierarchy share and owner lifecycle lock (`lockPageWrites`, or
+for a frozen page `lockPageWrites([])` + `lockPageLifecycle` + a pending-intent
+test), the state row, the page row `FOR UPDATE` (C0, L0, V verified; this also
+blocks every `page_versions` insert through the foreign key), every history row
+with `body_html IS NULL` `FOR UPDATE NOWAIT` (the only rows a lazy fill can
+change), and the members of A by id and digests. The witness search then runs
+in new `READ COMMITTED` commands against that frozen state (only ids and
+digests leave the database; a found witness is locked too). A page with nothing
+to write closes with its row `FOR SHARE` after the same revision check. Every
+transaction sets `lock_timeout 5s`, `statement_timeout 10s` and, on PostgreSQL
+17 or later, `transaction_timeout 30s`; on an older server the close is bounded
+only by its statement count times the statement timeout. A lock not available
+at once or within the lock deadline (the page row `FOR SHARE` included), a
+deadlock or an expired deadline rolls back and records `busy` (the cursor moves
+on; retried from Open); a moved revision or a frozen page records `changed`; a
+vanished page `gone`; a stop, a quiesced, fenced or unknown writer runtime ends
+the run `interrupted` without advancing anything (checked before and after each
+connection checkout, the empty close included).
+
+**What a close and `done` state.** Under the premise that every producer of
+stored text contains the #1940 fix: at a page's closing instant, every copy that
+still exists is current or a counted exemption, and the page was repaired whole
+or not touched; whole-page decisions rest on rows locked in that transaction.
+Per-copy scan reasons are observations. A pass's cohort is every page committed
+before its claim (`id <= highWater`); pages created later are written by fixed
+code. `done` is not a snapshot of the database at one instant, and says nothing
+about history rows with a NULL column. **Rolling upgrades:** while a backend
+older than #1940 still serves, it can write pre-fix text before or after a close;
+treat the first completion after an upgrade as provisional and the 24-hour
+re-check pass as the first made entirely by fixed writers (assuming the rollout
+finished within that day). Old text can also return from the exempt stores, a
+later thaw, a row whose exemption no longer applies, or SQL outside the CE code;
+re-check passes exist for all of these (D8).
+
+**State row.** `admin_settings` key `body_text_backfill_1735`, a strictly
+validated versioned JSON document (`v`, `status` new/idle/running/waiting/done,
+`owner`, `lastOwner`, `seq`, `pass`, `passStartedAt`, `highWater`, `phase`
+scan/retry, `cursor`, `unresolved` {exact ids ≤ 200, or `overflow` + count +
+sample}, `tooLarge`, `nextFullPassAfter`, `overflowBackoffMs`,
+`firstCompletedAt`, `completedAt`, pass and lifetime counters). Validation also
+rejects combinations the job never writes: an owner exactly when `running`;
+`cursor ≤ highWater`; `done`/`waiting` only in the scan phase at cursor 0 with a
+next time (`done` with no unresolved ids or pending `tooLarge`, `waiting`
+with overflow or a legacy empty list beside a too-large owner); no overflow in
+the retry phase; an exact list within the list bound, strictly ascending,
+within `highWater`, its count and 20-id sample matching; an overflow with a
+count above the list bound and a strictly ascending sample within `highWater`
+of `min(count, 20)` ids; in an idle or running scan, listed owners and an
+overflow sample at or below the cursor (a `waiting` scan sits at cursor 0 and
+its overflow sample keeps its ids); both completion stamps set or both unset
+(their order is not checked: they are database wall-clock times);
+`seq ≥ pass`; pass counters within the lifetime counters and `tooLarge` within
+the pass's `page_too_large`; `new` only in the canonical bootstrap shape. Every
+status runs every check. It runs on the fast path and in every claim, a forced
+restart included, so an invalid document fails before it is used or replaced.
+Every state write except the bootstrap insert
+is fenced (row `FOR UPDATE`, own `owner` and `seq`, `seq + 1`); the lease is 15
+minutes, kept alive by a heartbeat after 60 s without a state write; a stale
+owner is taken over and the pass resumed. **Bootstrap → neutral row:** the
+canonical `new` document (no owner, seq 0, pass 0) is inserted with
+`ON CONFLICT DO NOTHING` in its own committed transaction under the lock,
+statement and transaction deadlines. It is the one state write without an
+owner/sequence fence and it grants no ownership; an uncertain outcome is
+settled by repeating it (three attempts; a repeat waits for an insert still
+committing). **Claim → leased row → release:** the claim then locks that
+committed row in a separate deadline-bounded transaction and writes the lease
+(owner, `seq + 1`); the release clears it. Every uncertain `COMMIT` (the
+acknowledgment lost, or the session refused or ended) is settled by a
+reconciliation read that locks the row again, so it waits for a `COMMIT` still
+in flight. A read showing this attempt's owner and `seq` → committed; the
+previous owner and `seq` → not committed; another owner or sequence →
+`already_running` for a claim, `ownership_lost` for a fenced step. Only an
+unreadable or unsettled result (an expired deadline, a lost connection) is
+`reconciliation_failed`; a physically missing row is `reconciliation_failed` on
+a claim and `ownership_lost` on a fenced step. The lease then expires as any
+other.
+Not committed: an owner step is recorded `busy` and redone, the terminal
+release is retried (three attempts), a claim ends the run `interrupted`
+(`claim_transaction_refused` or `claim_acknowledgment_lost`). **Stop:** during
+the bootstrap, nothing is claimed: a stopped first insertion leaves the neutral
+`new` row (seq 0, pass 0), and a forced restart's bootstrap on an existing
+document leaves that document as it is (`ON CONFLICT DO NOTHING`, not
+necessarily `new`); the stopped run makes no further checkout. During a claim, if the lock
+deadline expires first, the run ends `interrupted` and nothing is claimed; if
+the lock frees before the deadline, the claim already open commits and the run
+releases at once on the stop latch (checked before the next owner is chosen,
+in the scan and the retry phase alike): `interrupted`, owner NULL, the phase
+kept, no owner processed, no completion recorded. An invalid document is never
+overwritten: the run fails with `state_invalid`; a `new` document is valid
+only in the bootstrap's canonical shape. One pooled connection at a time
+(`PG_POOL_MAX=1` works); the observation session below is separate.
+
+**Completion and re-checks (#2184).** End of a pass with no transient
+owners → `done`, even with permanent exceptions. Record completion times
+and clear pending `tooLarge` to zero, preserving `passTotals.page_too_large`,
+lifetime counters and outcome rows. This keeps the older `done` shape.
+A pre-upgrade `waiting` with only over-limit owners stays readable and
+runs when due. An over-limit decision schedules a full pass at
+`passStartedAt + 24 h`; otherwise recheck 24 h after first completion
+and 30 days after later completions. An exact nonempty transient list
+(`busy`, `changed`) → retry those owners hourly; overflow → `waiting`
+with doubling backoff from 1 h to 24 h. With over-limit owners the daily
+full pass supplements exact retries and replaces overflow backoff.
+An explicit restart
+before a stored, still-future re-check
+keeps it: a too-large checkpoint stores the earlier of that time and
+`passStartedAt + 24 h`, and the release keeps the earlier of it and its own
+next time, also after the restarted pass is interrupted. A trigger that is due
+is consumed: its fresh pass starts with no stored time.
+
+**Parser process and budget (#2117).** Every parse runs in a child process
+(`body-text-backfill-parser.ts`) started with `spawn(process.execPath,
+['--max-old-space-size=256', '--max-semi-space-size=16', <entry>, <marker>])`:
+no shell, nothing of the backend's `execArgv`, and an environment that holds
+`NODE_ENV` only (the logger that a parser import pulls in reads it). Neither a
+`--max-old-space-size` of the backend (argv or `NODE_OPTIONS`) nor a secret,
+database URL or telemetry setting reaches it, so its heap bound holds whatever
+the backend runs with. Its stdio is ignored; the fourth descriptor is the IPC
+channel (V8 serialization: strings keep their exact code units). It has no
+database access, logs nothing and parses with a `VirtualConsole` that forwards
+nothing. It must announce `ready` (protocol 2, with its V8 heap limit) and
+classify a built-in canary pair (30 s each) before any row is sent. A limit
+other than old + 3 × semi = 304 MiB (±16) ends the run `parser_heap_limit`
+before a row is sent; the limit is on the parser's own command line, so this
+now means the runtime did not honour it, never that an operator set a flag. A
+parser that cannot be started, exits, does not answer in time or answers the
+canary wrongly ends the run `parser_unavailable`; a malformed message at any
+time ends it `parser_protocol`. The compiled job loads the compiled parser next
+to it; source runs (`tsx`, vitest) load the TypeScript entry with
+`--import tsx`, resolved from the entry's directory.
+
+*Requests (protocol 2).* A request sends its pairs as `part` messages of at
+most 1,048,576 UTF-16 code units, never between the halves of a surrogate pair
+(so the UTF-8 length of a text is the sum over its parts), each send awaited
+before the next, then `classify` with the units of every pair. The `result`
+holds one entry per pair, in order: the outcome and, for an affected pair, the
+two SHA-256 digests and the size of the corrected text in code units and bytes,
+never the text. The job decides D12 over those sizes (the affected copies it
+holds plus the request's entries in order, the same two thresholds, the refused
+copy counted): a request that crosses a limit ends `page_too_large` and
+transfers no text. Otherwise each text is asked for with `take` and received in
+parts; a part beyond the announced units or bytes is refused before it is
+retained, and the sizes must match at the `end`. The texts of a request are
+staged and join the owner's affected copies together when the last one has
+ended. A request that fails at any point (240 s over its sends, result and
+takes; a crash; the memory limit; a channel error) therefore publishes nothing:
+no member, byte, counter or log line. The parser is then replaced: killed, its
+end awaited (a deadline never waits for a send the parser no longer reads).
+The pairs of a failed window are requested again one per request, each against
+the affected copies as they were before the window, so a copy is never charged
+twice; a pair that fails alone is `unevaluable`. Between the pairs of a request
+the parser yields one macrotask: JSDOM windows created in one synchronous loop
+are not released.
+
+*Windows and streamed pairs.* An ordinary window carries at most 8 MiB of
+bodies, each pair loaded by one statement. A pair with a column above 4 MiB
+(or above the 32 MiB statement budget as a pair) is parsed alone and never
+loaded into the backend: the job reads `substr(column, from, 1048576)` in a
+loop, html then text, and forwards each slice before it reads the next. All
+slice statements of a pair run on one connection in one `REPEATABLE READ READ
+ONLY` transaction and repeat the row predicates of a load, so the parser
+classifies one committed version of the row, complete; the snapshot takes no
+row lock and delays no writer. The transfer has a deadline of its own (30 s,
+the transaction deadline), and it owns the transfer: at expiry, or when the
+parser ends for any other reason, the transfer is given up at once and its
+connection is closed with the open transaction, also under a statement whose
+answer never arrives. On expiry, a deadline or lock wait of a statement or
+a lost connection the owner is `busy`, which says nothing about the copy, and
+the parser is replaced. A row that no longer matches is `changed`. An
+`affected` classification of a row that changed after the snapshot is caught by
+the digest comparison under the row locks (`changed`); a `current` or
+`diverged` one was true of the version that was read, and the replaced copy is
+classified by the next pass. A streamed pair is never requested twice: once it
+is with the parser, a failed request makes it `unevaluable`.
+
+*Termination.* Every parser process has one end, settled by the first of
+`exit`, `close`, or the `error` of a child that never started (such a child
+emits no `exit`). A stop latches, kills the parser and returns only after it
+has ended; a latched client never starts another. The parser ends itself when
+the backend is gone: on IPC `disconnect`, and through a watchdog that polls its
+parent process id every 500 ms, because a synchronous parse cannot see the
+disconnect. The watchdog is two threads, each with that poll. Each also holds
+one end of a channel to the other, which the runtime closes when a thread
+ends, however it ends; the thread that is left kills the process at once. So
+neither the backend's end nor the loss of a watchdog thread needs the main
+thread, which the parse occupies. The watchdog is part of readiness: the
+parser announces `ready` only after both threads have reported that their
+poll runs and that they hear each other, and a thread that cannot be started,
+or that the main thread sees fail or end, ends the parser (exit code 3), so no
+row is parsed without it. Not covered: both threads ending during one
+synchronous parse, which the main thread sees only when that parse returns.
+Before a close that holds more than 8 MiB of corrected text the
+parser is released and the next request starts a fresh one (under a second): an
+idle parser keeps hundreds of MiB resident while the write adds driver buffers.
+
+*Backend heap.* The backend itself holds an owner's corrected texts (at most
+64 MiB, twice that as two-byte strings). A claim that would write therefore
+requires `heap_size_limit − used_heap_size ≥ 224 MiB` (2 × 64 + 96); otherwise it
+rolls back and the run fails `parent_heap_limit` with nothing claimed. A backend
+may thus run with `--max-old-space-size`, but with a limit that leaves less
+free heap (it uses about 140–160 MiB when idle) the job repairs nothing. The rule
+is a precondition, not a guarantee. History texts are written as one plain
+parameter per text (`VALUES ($1::uuid, $2::text), …`; at most 32 MiB and 30,000
+rows per statement), never as an array of texts: the driver builds an array
+parameter as one escaped literal in the heap, whose size depends on the text.
+
+*Measured (#2117).* Production image, `--memory=1024m` without swap, 2 CPUs,
+arm64 native, the backend started plain, with `--max-old-space-size=768` and
+with `NODE_OPTIONS=--max-old-space-size=768`, one page per input, every text
+two-byte: 200 history copies of 64 MiB corrected text in total; 64 MiB of
+copies followed by a 32 + 32 MiB pair; 61 MiB of copies followed by a single
+10 MiB text node (7.5 MiB corrected) that crosses the byte limit; 56 MiB
+followed by the same pair, repaired; published and draft of that shape with
+49 MiB of history. cgroup `memory.peak` stayed between 733 and 795 MiB (78 %
+of the limit at most), no OOM kill, every copy as expected; the parser
+announced 304 MiB in every configuration; with `--max-old-space-size=160` the
+run ended `parent_heap_limit` within seconds, claimed nothing and left every
+page as it was. Before #2117 the second of these shapes peaked at 946–974 MiB.
+A single text node of 10 MiB of html and a 4 MiB body of 2 KiB paragraphs are
+evaluated; a 32 MiB column is transferred but not evaluated (`unevaluable`).
+`scripts/backfill-memory-evidence.sh` repeats the runs;
+`.github/workflows/backfill-memory.yml` runs them on native amd64. A record
+passes only on what it observed: every measurement its input needs must be
+present and a non-negative integer (parser starts, the hold and take numbers,
+`memory.peak`), an input that must not start a parser must report zero starts,
+and the input whose large text must be refused needs the job's
+`page_too_large` decision above the byte limit. Two numbers are fixed by the
+seed, whatever the parser answers: the count of large transfers equals the
+seeded pairs that are streamed (two for the page with a large published and a
+large draft text), and when no text of the large pair is taken (it was
+refused, or reported `unevaluable`) the largest text taken is exactly the
+largest corrected text of the other copies. The negative run must leave
+the whole neutral state document of the bootstrap, not only its header. One
+outcome is repeated, once, with a smaller pair: the job itself reports the
+seeded large pair `unevaluable`. That is judged as a result of its own, in
+full: the terminal line, the state and every stored text (the pair untouched,
+every other copy as the pass without it leaves it) must be those of the pass
+without that pair, beside the load numbers above and the bytes held when the
+last-key transfer began; only the large text that was not taken is explained
+by it. A record with any other difference is final, also beside a passing
+repeat. The repeat is stored under its own name (`…-large8`)
+beside the first record; a failed record is never repeated or replaced. The
+run is decided from the stored records, so a missing record fails it.
+
+**Schedule.** BullMQ: queue `body-text-backfill`, concurrency 1, repeat every
+60 min, plus one non-throwing startup kick (an existing scheduler keeps its next
+slot across restarts). Legacy (`USE_BULLMQ=false`): first run after 30 s, then
+hourly. A tick on `done`/`waiting` with nothing due is one settings read.
+`stopQueueWorkers()` (both modes, before workers and the pool close) latches the
+job, clears the legacy timers, terminates the parser and awaits the run.
+
+**Reporting.** One progress line per committed owner transaction (close, empty
+close, checkpoint: pass, phase, page id, step, bytes loaded, counter deltas);
+the claim, heartbeat and release are reported by the terminal line. Residual
+lines carry `kind`: `observation` for per-copy scan reasons as observed
+(`oversized`, `unevaluable`), `decision` for whole-page outcomes
+(`paired_exempt` with the witness, its `witnessKind` and the matched member, or
+the two rule-(b) members, `identity_conflict` with the occupied slot, `unindexable`,
+`page_too_large`), each logged only after the transaction recording it
+committed. Exactly one terminal line per invocation, including
+`already_running`, `already_completed`, `waiting`, interruptions and failures
+(at error level, outcome `failed` with code, phase and page id; a legacy timer
+invocation adds no second line). It also carries numbers about memory:
+`parentHeap` (the backend's heap limit, its use at the claim and at its peak,
+the free heap a claim needs), `parser` (processes started, the announced limit)
+and `held` (the most corrected text held, in bytes, also at the moment a
+streamed pair was handed over, and the largest text taken). The
+BullMQ processor returns a summary of at most 500 characters (stored in
+`job_history`; legacy mode stores nothing). Errors leaving the job carry a fixed
+code, phase and page id only — no page text and no raw parser or PostgreSQL
+error text. Every invocation has one id, created before anything else: it is
+the claim's owner id and the `runId` of every summary and terminal line, a
+failure before the claim included.
+
+**What administrators can read (#2115, #2186).**
+`routes/foundation/admin-body-text-backfill.ts` exposes two admin-only read
+routes. Neither route bootstraps, claims or repairs anything.
+
+*Outcome rows* (`body_text_backfill_page_outcomes`, one row per page, `ON
+DELETE CASCADE`). A whole-page decision is stored in the body of the fenced
+transaction that counts it, after the state row lock and ownership check, so
+one COMMIT covers the state and the row, an uncertain COMMIT is settled for
+both by the existing reconciliation read, and a stale owner writes neither.
+A `write` decision and an empty close delete the row; `paired_exempt`,
+`identity_conflict` and `unindexable` upsert it with `copies` = the size of A
+and a `basis` of a closed shape (the witness with its `witnessKind`
+`baseline_snapshot` / `text_only_snapshot` / `frozen_page_text` /
+`other_copy`, taken from two booleans the witness lock statement returns; the
+two rule-(b) members; the occupied slot; `published_text`).
+`frozen_page_text` identifies the frozen published or draft field, not
+a linked snapshot. A draft need not match a snapshot, and even for
+published text a version-slot collision can prevent a matching link.
+Only `baseline_snapshot` establishes that the witness is linked.
+A `page_too_large` checkpoint upserts the figures where the D12 check stopped, the
+crossing copy included (a page with 500 affected copies is stored with 201:
+nothing is scanned further to produce a total). `busy`, `changed` and `gone`
+write nothing: the page was not decided, and a row it had keeps its older
+`pass`. A new row's foreign-key check takes a key share lock on the page; if
+the page is held `FOR UPDATE` past the lock deadline the too-large checkpoint
+rolls back and is repeated as `busy`, and if the page is deleted meanwhile as
+`gone`. Lock order, extended at the end: … state row → page row → history
+rows → outcome row → coverage row.
+
+*List coverage* (`body_text_backfill_list_coverage`, one row). During a
+rolling upgrade, or with a replica left on an older version, a backend that
+does not know the tables can run a pass and writes only the state row: a
+listed page may since be repaired, and an empty list says nothing about the
+pages that backend refused. So every state write of this version (claim,
+every fenced transaction with the heartbeat, release) also stores the md5 of
+the state row it wrote, after the state write and under the same lock. The
+chain is intact when the stored md5 equals the md5 of the state row a
+transaction finds; a state write by anything else breaks it and is seen at
+the next read, not only at the next run. `since_pass` is the fresh pass whose
+claim began the unbroken series (kept by a later fresh claim of an intact
+series, cleared by any other write of a broken one); `scanned_pass` is the
+latest pass whose scan ended inside it. The list read reports `unknown` (no
+row, a broken chain, or no series: the list is historical; also the state
+after the upgrade until a pass of this version has run), `partial` (a series
+without a finished scan: a pass is rebuilding the list) or `complete`. Each
+row carries `current` = the chain is intact and `row.pass ≥ since_pass`; a
+row that is not current is shown as possibly out of date and is never deleted
+for that reason, so a partial pass cannot empty the list. A page that a pass
+of the series finds `busy` keeps its row: current if the row is from the
+series, marked if it is older.
+
+*Failed attempts* (`body_text_backfill_failed_attempts`, at most ten rows).
+An invocation has failed exactly when its terminal line says `failed`, in
+both queue modes. It then notes its process's clock (the time of that line,
+before any connection is asked for) and, after its release attempt and before
+it returns, stores the line's `code` and `failedPhase`, its id and that time
+in one transaction of its own: the recorders' transaction advisory lock
+(`BODY_TEXT_BACKFILL_FAILED_ATTEMPTS_LOCK_ID`), an insert that does nothing
+for an id already stored, and a delete of every row beyond the ten with the
+latest `failed_at`. The lock makes recorders run one after the other, so the
+table never holds more than ten rows after a commit. `failed_at` is stored as
+the process gave it and `recorded_at` is the database's clock beside it, so a
+record written late takes the place its failure time gives it and removes
+nothing later; either time can be the later one. The set and the routes use
+those reported times, also after a clock adjustment: the order is the order
+of the failures only where the reporting clocks are stable, advance and agree
+(one process is not enough if its clock is stepped back), nothing corrects
+for a difference, and two equal times have no known order (the attempt id
+only makes the kept one the same whoever records first). The record has no
+authority: it closes only its own open attempt and takes no state-row lock, so it
+is written while another session holds that row and when no state row exists,
+and nothing in the claim, the lease, the release, the coverage or a later
+pass reads it. Only a failed invocation writes a failure record. It is
+tried once: a record known not to be written (no connection, a deadline, a
+refused statement, a COMMIT answered with an error) is logged
+`failure_record_failed` with the SQLSTATE; a COMMIT that got no answer may
+have committed or not and is logged `failure_record_unconfirmed`; neither is
+retried or reconciled, and the invocation's result is what it was. The
+in-flight promise that a stop awaits includes this transaction.
+
+*Open attempts* (migration 170, #2186). In both scheduler modes and on
+manual restart, after the fast path and before claim, `BackfillWitness`
+opens a dedicated `pg.Client` (5 s connect, 10 s query limit). It sets the
+server statement deadline after connecting, not in the startup packet,
+and bounds shutdown even if the peer never confirms closure.
+It takes a nonblocking exclusive advisory session lock in the reserved
+two-integer namespace with a positive noncycling sequence key. Under the
+state-row lock, claim rechecks the lock and inserts the attempt in the
+lease transaction, retaining at most nine predecessors by database start
+time then id. Setup failure prevents claim. No transaction or pooled slot
+is held for observation. Use direct PostgreSQL or session pooling with
+`DISCARD ALL` on disconnect; transaction pooling breaks this invariant.
+
+```mermaid
+flowchart TD
+  W["Dedicated session lock"] --> C["Fenced claim + open attempt"]
+  C --> R["Normal fenced release: delete own marker"]
+  C --> F["Failure: keep marker through release"]
+  F --> A["Record failure + delete own marker atomically"]
+  C --> L["Lost session with marker still open"]
+  F --> L
+  L --> S["Status: recheck marker before reporting lost contact"]
+```
+
+The session closes on exit. A kill, lost ownership or refused failure-record
+write can leave a marker. Its missing lock means lost contact, **not**
+necessarily process death: the session alone may have ended. Neither
+evidence table authorizes takeover. Pre-claim failures and older workers
+can leave no evidence; older readers do not check locks or filter by age.
+
+*`GET /api/admin/body-text-backfill`* takes no row locks. First find markers
+without an exact `pg_locks` match (current database, granted exclusive
+advisory lock, namespace, key, `objsubid = 2`, PID). A lock-view error
+fails the read. Lock observations are not MVCC snapshots: a release can
+commit before the disconnect is observed. Recheck only those ids in a
+fresh snapshot with the state and failures, excluding closed markers and
+ids with a failure record. This detects a kill on the first such read after
+PostgreSQL sees the disconnect, independent of lease expiry. `condition` comes
+from the state row and its lease alone: `invalid` (the stored document does
+not validate; the row is never rewritten), `not_started` (no row, or `new`),
+`running` / `stalled` (a running row whose lease, `updated_at` + 15 min on
+the database clock, is live or has run out), `paused` (`idle` in the scan
+phase), `retrying` (`idle` in the retry phase), `waiting`, `done`.
+Return retained failures newest reported first when `recorded_at` is
+less than 168 h old, and missing-lock attempts newest start first when
+`started_at` is less than 168 h old (database time). The latter remain
+visible beyond that boundary only for the validated state's current owner,
+even if stalled. Supersession, including by a legacy writer, ends that
+exception. Age filters hide, not delete. `abnormalAttempts` contains only
+pass and start time and is omitted when empty. Neither array orders events
+against the state. No lease owner field, lock identity or digest is exposed.
+
+*`GET /api/admin/body-text-backfill/pages`* reads the coverage, the count of
+the filter, the rows after the cursor and the time in one `REPEATABLE READ
+READ ONLY` transaction, so one response is complete in itself and needs no
+other answer to be read. `total` counts the rows of the filter whatever the
+cursor: a page without rows beside a `total` above 0 means the rows after the
+cursor were repaired or purged since the cursor was issued. A title and
+space key are returned for pages that are not in the trash (the
+administrator-only, corpus-wide precedent of the analytics routes); a trashed
+page is listed by id with `trashed: true`.
+
+**Resolution paths (#2116).** No path corrects one copy alone and none adds a
+writer: every way out is an existing ordinary write of the page (a versioned
+save, a draft save, the retention sweep) or the job's own whole-page
+transaction on a later pass. No statement was added that writes `body_text`,
+`draft_body_text` or `page_versions.body_text`. Nothing here promises a
+repair: each row names what changes the page, and the next pass decides
+again on what it then finds.
+
+| Reason, and what it rests on | What changes the page | If nothing is done |
+|---|---|---|
+| `page_too_large` | No per-page remedy. Installation-wide retention may shrink history; the next pass decides again | Can stay listed permanently; daily recheck, no block on `done` |
+| `paired_exempt`, the witness is a baseline-linked snapshot | Nothing through the job. A published baseline cannot be deleted (`protect_page_baseline_row`), a newer baseline does not unlink the older snapshot, and retention never deletes a linked snapshot. For search, an ordinary save rewrites the published text with the current converter; the linked snapshot keeps its text by design. No unlink or delete action exists | stays as it is while the page exists |
+| `paired_exempt`, the witness is a text-only snapshot | Nothing to do. It ends if retention removes that row: the installation-wide count cap for any such row, the age window (#2118) only for a Local one, because a body-less Confluence row is age-exempt; there is no targeted deletion | stays as it is |
+| `paired_exempt`, the witness is a frozen published or draft field | No repair through the freeze. Thawing does not undo any existing baseline link or guarantee repair. The next pass reassesses the copies | Listed while the match blocks repair |
+| `paired_exempt`, the witness is another copy (a diverged, current or no-`&` copy, a copy whose html is over the ceiling), or two affected copies share one stored text | An ordinary write of that column, or retention of that history row | stays as it is |
+| `identity_conflict` (Confluence pages only) | Open the page and save it: the save makes the published text current and clears the local-edit marker, and the next pass corrects the rest. It also ends at the next sync overwrite | stays as it is |
+| `unindexable` | An ordinary edit that shortens the published text to what PostgreSQL can index | permanent |
+| `oversized`, `unevaluable` (single copies: counted, never listed per page) | Never repaired by the job. The copy changes only when an ordinary write replaces that column or retention removes that history row. This is not a claim that every `unevaluable` copy becomes repairable | permanent; the other copies of the page are repaired, and the state still reaches `done` |
+
+*The two limits are fixed*: 200 affected copies and 64 MiB of corrected text
+per page (`BODY_TEXT_BACKFILL_LIMITS` in `packages/contracts`, the one place
+the job and the admin panel read them from). There is no setting and no write
+route: a backend at the minimum container already peaks close to its memory
+limit on a page at these limits, so a raised limit has no measured budget.
+They count the copies the job would write: the published text, the draft and
+versions that are not baseline-linked. A baseline-linked version is never
+counted (the scan counts it `baseline_referenced`); it can only be the
+witness of a `paired_exempt` decision, which does not keep the state from
+`done`. Linked and frozen witnesses remain listed while they block repair;
+no actor gets a repair exception to rewrite linked history (#2185).
+The daily retention sweep keeps the
+newest `RETENTION_VERSIONS_MAX` versions of every page (default 50, minimum
+1) and, since #2118, also removes versions older than
+`page_versions_retention_days` (default 90 days, [7, 3650]; the later of
+`synced_at` and `edited_at` counts, there is no floor, and body-less
+Confluence rows are age-exempt). The age rule runs only in confirmed
+Community mode: an Enterprise, failed or not yet loaded loader, or an
+unreadable setting, leaves the count cap alone in force. Both rules spare
+baseline-linked versions, which still use up a rank, and every version of a
+page with a pending write intent; the sweep decides per page under the
+lifecycle try-lock, so a page whose lock is held (this job's closing
+transaction takes it) is left to the next sweep. The page is
+then repaired whole if its eligible copies are inside both limits and no
+other reason applies; otherwise it is listed again with the reason found
+then. What this does not reach: the count and the window are each one value
+for the whole installation, so lowering either can remove eligible versions
+on other pages, not just this one, and a page whose eligible copies are over a limit at the values
+in force (under the default count: over the byte limit with at most 52
+eligible copies) has no per-page remedy.
+
+*Requesting a pass.* So that "the next pass" is not up to 30 days away,
+`POST /api/admin/body-text-backfill/pass` (admin-only, the shared admin rate
+limit, audited) calls `requestBodyTextBackfillPass()`. It enqueues nothing:
+it starts one invocation with the job's explicit-restart option in the
+backend process that received the request, and answers what became of that
+invocation's own claim. BullMQ, Redis and job ids are not involved, so both
+queue modes behave the same and no queued request exists that another
+process could consume. There is no check before the claim: `started` comes
+only from the request's own claim transaction under the state row lock.
+
+| Result | Established by | Answer |
+|---|---|---|
+| `started` | the request's claim committed a fresh pass, also when its uncertain COMMIT was reconciled as its own | 202 `{ started: true, pass }` |
+| `not_started` | no claim of the request committed: `local_run_active` (this process is already inside a run of the job; no claim was attempted and no statement sent), `lease_held` (the claim found the job owned under a lease that had not run out when the claim's transaction began, and rolled back), `state_invalid`, `parent_heap_limit`, `claim_failed` | 409 `{ code: 'pass_not_started', reason }` |
+| `not_started` | the same, interrupted or refused: `stopped`, `pool_unavailable`, `state_timeout`, `connection_lost`, `claim_transaction_refused`, `claim_acknowledgment_lost` | 503 `{ code: 'pass_not_started', reason }` |
+| `unknown` | the claim wrote the state row and whether it committed is not known: `reconciliation_failed` (the reconciliation read ended without a verdict), `state_moved` (that read found a row that is neither this claim's nor the one it replaced), or `still_deciding` (the claim had not settled within 60 s) | 503 `{ code: 'pass_unknown', reason }` |
+
+No answer says who holds the lease now. `lease_held` is in the past tense on
+purpose: the claim judges the lease against the start of its own
+transaction, which precedes any wait for the row lock, so the answer is true
+also when the lease runs out during that wait; whether a pass is running now
+is the status read's to say. After `reconciliation_failed` the pass either
+was not claimed (state unchanged) or was claimed under the invocation's id
+while this process has ended the run: the lease then runs out and a later
+tick resumes that fresh pass, as after a crash. A claim answered
+`still_deciding` is not cancelled: when it settles, its run proceeds as if
+202 had been sent, or ends. The server repeats nothing. Every answer writes
+an audit row (`ADMIN_ACTION` / `body_text_backfill`, action
+`request_body_text_backfill_pass`, with a request id, the result and the
+pass number or the fixed reason); a claim that settles after a
+`still_deciding` answer writes a second one,
+`request_body_text_backfill_pass_settled`, with the same request id (absent
+if the process ends first). A stored future re-check is kept by the restart's
+existing carry rule; no schedule field and no state field was added.
+
+**Consequences of a write.** Published text: `content_revision + 1`, `tsv`
+rebuilt (169), relationship-dirty marker (111), summary and quality operation
+ids reset (144/145), the `embedding_ai_operations` row deleted (147), and on a
+row with a local edit migration 060 advances (Rule B) or sets (Rule A)
+`local_modified_at` (D2). Draft only: `content_revision + 1` and the three
+operation resets; `tsv`, the relationship marker and `local_modified_at`
+untouched. History only: no trigger effect. Never written: `body_html`, `title`,
+`version`, `remote_version`, `local_modified_*` (by the job's own statements),
+labels, `embedding_dirty`, status columns. An embedding in flight when its page
+is repaired is refused at its publication fence (row version, deleted operation
+row) and a dirty page is embedded again by the normal cycle; a force-embed of a
+clean page has to be run again by the operator (D1). The moved revision may make
+later summary/quality/sync work re-run for affected pages; no model call is
+scheduled by the job. The embedding coverage probe's `char_length(body_text)`
+reads the corrected length.
+
 ## Client-side Markdown → HTML (inline selection improve, #708)
 
 `markdownToHtml()` normally runs on the **backend** when an `/ai`-page
@@ -1014,16 +2038,64 @@ On `POST /llm/improvements/apply` the route:
    The rule is re-checked on the transaction client under the page fence.
 1. Re-derives the same token map from the **current** `body_html` stored in
    the DB (same deterministic order — no token map needs to be persisted).
-2. Calls `markdownToHtml(improvedMarkdown, { layoutSkeleton })` on the LLM
-   output, where the skeleton is re-derived from the same `body_html`
-   (#781, see "Skeleton-guided token recovery" below). An unrecoverable
-   layout throws and the apply is rejected with **422** — nothing is saved
-   or pushed.
-3. Calls `restoreMedia(html, media)` to replace tokens (and their
-   turndown-escaped variants `CQ\_MEDIA\_PLACEHOLDER\_N`) with the original
-   HTML verbatim.
-4. Appends any media entries whose HTML is still missing after restoration
-   (LLM dropped the token entirely) and logs a warning.
+2. Calls `markdownToHtml(improvedMarkdown, { layoutSkeleton, protectedMedia,
+   codeMeta })` on the LLM output, where the skeleton is re-derived from the
+   same `body_html` (#781, see "Skeleton-guided token recovery" below). An
+   unrecoverable layout throws and the apply is rejected with **422** —
+   nothing is saved or pushed. `codeMeta` (#1958) is the Accept's code
+   metadata state from `beginCodeMetaAccept(protectMedia(body_html), {
+   provenance })`, the provenance read from the stored Improve row the
+   request names by `improvementId` (see "Suggestions across the release");
+   a pre-#1958 row for a page with annotated code is refused (**422**) here,
+   before parsing.
+3. Calls `replayProtectedMedia(html, codeMeta)` (#1958; it replaced
+   `restoreMedia` plus the `includes` drop guard). On the **base path** it
+   writes exactly what `restoreMedia` plus the drop guard wrote; on the
+   **#1958 path** it replays as follows. The tokens of the media
+   entries and of the frozen code entries (and their turndown-escaped
+   variants `CQ\_MEDIA\_PLACEHOLDER\_N`) are located once
+   (`locateMediaTokens`, #1955, with the current grammar: a token ends before a
+   run of complete tokens or where no identifier character or escaped `\_`
+   follows, so none is read at the start of a longer one, reviews r7 CM7-1 and
+   r8 CM8-2, decided once per run of adjacent tokens so the work is linear in
+   the run, r9 CM9-1; the base path and every other caller keep the `(?![0-9])`
+   end of the release before, r8 CM8-1): a token is a placement only where it stands
+   as content, never inside an attribute value, a comment, raw text, a
+   `select`, SVG or MathML, a subtree the tree builder moved or an element
+   holding a start tag it ignored. Every placement is screened before
+   anything is counted (each context element evaluated once): a spelling
+   inside `pre`/`code`, or of a code-carrying entry inside a longer identifier
+   (`…_0_COUNT`), stays as written; one inside a container the reverse pass drops
+   (`isDroppingContext`: `div.figure-index`, `div.table-index`, `summary`,
+   `template`, the atomic macro placeholders, draw.io, a plain item of a task
+   list) is removed; for an entry holding an annotated code block (`code`),
+   one in a context that does not keep a spliced block intact (outside `p div
+   li ul ol blockquote table thead tbody tfoot tr td th details section
+   article span h1–h6`) is removed too. An entry without code goes to every
+   viable placement and, left without one, is **appended once** at the end
+   (logged `#723: re-appended media dropped during AI Improve`). A
+   code-carrying entry needs exactly one viable placement, where it goes
+   marked; with none or several the Accept is refused (**422**, coordinator
+   decision D26 item 3: refusal, never a duplicate or a silent loss). The
+   plan is charged from the originals' and markers' lengths before any
+   replacement string is built (`2 × Σ originals + 65,536` UTF-16 units,
+   else **422**; on the base path the upper bound of every placement plus
+   every entry without one, before the expansion). With no screened
+   placement, no code-carrying entry and every entry placed, the
+   result is byte-identical to the former `restoreMedia` + drop guard.
+4. Calls `finalizeCodeMetadata` (#1958, see "AI Improve code-block metadata"),
+   then derives `body_text`; the local exit judges the publication
+   projections before the write transaction, the remote exit judges the
+   storage `htmlToConfluence` returned before the intent is reserved. On the
+   remote exit the active actor and the page/space authority are validated
+   right after the page is resolved, before step 1 reads any stored-body
+   evidence (#1958 reviews r1/r2): in one transaction that locks the page
+   row (`FOR UPDATE`), the content and lifecycle revisions the route read are
+   compared (**409** `stale_content_revision` / `stale_lifecycle`), and the
+   readable spaces and page access are read uncached (**403**
+   `not_authorized`, **404** `page_not_found`), as the write transaction
+   does. A revoked grant still warm in the RBAC cache therefore answers 403
+   before anything body-dependent; the final fence before dispatch stays.
 
 ### Lossless confluence-drawio turndown rule
 
@@ -1044,6 +2116,322 @@ not checked yet.
 | Custom rule | HTML form | Markdown form |
 |-------------|-----------|---------------|
 | `confluenceDrawio` | `<div class="confluence-drawio" data-diagram-name="…">` | ` ```drawio\nNAME-or-JSON\n``` ` |
+
+## AI Improve code-block metadata (#1958)
+
+A code block's title and options (`data-title`, `data-macro-params`) have no
+Markdown carrier, so before #1958 every Improve Accept dropped them. They now
+travel in an echo token, are given back from the stored body on exact
+identity only, and the storage that is written is the authority.
+
+**Token and emission.** With `layoutTokens` only (the Improve main-page
+conversion), `htmlToMarkdown` writes a `token` block as
+`[[[CODE-META n=<N>[ title=<ENC>][ params=<ENC>]]]` on the line directly above
+its fence (turndown's own fence algorithm). `N` (0..999) is the block's index
+among the token blocks of the protected DOM in document order; `ENC` is the
+expand token's percent encoding (`[A-Za-z0-9%-]`). One canonical encoder and a
+strict parser (canonical re-encoding required).
+
+**Classification (`protectMedia`).** `plain`: no metadata, turndown's own fence,
+byte for byte. `token`: annotated, one `code` child without element children,
+not in `td`/`th`, not `drawio`, code not blank (`/^\s*$/`), title and options
+within the bounds, no placeholder spelling, and a lossless projection (the
+fence lexes back to exactly one fenced code token of that language; no CR).
+`frozen`: any other annotated block, and every token block past the first
+1,000. A frozen block travels as a **code entry** in its own namespace,
+`CQ_CODE_PLACEHOLDER_<nonce>_<N>` with its own ordinals (`frozenCode`); a media
+entry that holds annotated code (a code-carrying macro wrapper) is spelled
+`CQ_MACRO_PLACEHOLDER_<nonce>_<N>` at its media ordinal (its own prefix: no
+ordinary `CQ_MEDIA_PLACEHOLDER_<N>` is a prefix of it, review r7 CM7-1). The
+`<nonce>` is 64 random bits the generator makes per suggestion and stores on
+its row (coordinator decision D28): only a token spelled with the bound row's
+nonce can place a protected block, so nothing the page writes itself and
+nothing another generation wrote can. An Accept whose final HTML or text
+projection (`body_text`) still holds the bound nonce as one contiguous string
+(a placeholder the model quoted, in code, in an attribute, or split by inline
+markup) is refused (422, reviews r7 CM7-2 and r8 CM8-3); Apply publishes that
+checked text projection as `body_text` instead of projecting the same HTML
+again (r9 CM9-2). That is the whole guarantee: a rendering that joins text
+both projections keep apart can still reconstruct a nonce in a later prompt.
+Every other media entry keeps exactly the
+token, ordinal and HTML the release before #1958 wrote (`media`), and a
+frozen-class block that holds a media node is not frozen (its medium keeps
+its ordinal; the block loses its metadata as before). `protectMedia` also
+reports per entry `code` (its subtree holds an annotated `pre`)
+and `lineEndForm` (below), and `carried` (the stored body holds an annotated
+`pre` anywhere). A panel or task item that opens with a token block writes the
+token on its own line after the panel label or task marker, so it stays
+directly above its fence, and the whole block stays inside the item or panel:
+the task item's continuation lines are indented under its marker, every line of
+the panel body is quoted (`> `, an empty line `>`). Every other panel and task
+item is written as before.
+
+**Bounds (both ways).** Title ≤ 1,024 characters; options a plain JSON object
+of ≤ 16 own keys (`^[A-Za-z][A-Za-z0-9_.-]{0,63}$`, not `constructor` /
+`prototype`), every value a string ≤ 1,024 characters, the JSON ≤ 4,096 UTF-8
+bytes checked before parsing; neither may hold a character XML forbids; the
+encoded attributes ≤ 16,384 units. Out-of-bound stored metadata freezes the
+block (kept); an out-of-bound or otherwise invalid echo is dropped.
+
+**Identity (on marked's lexer tokens).** A standalone token is a paragraph or
+list-item text that is exactly one token line; it binds only to the fenced
+code token immediately after it in the same token list. It is valid when
+canonical, within the bounds and naming a token block whose stored title and
+options equal it exactly. An ordinal on two tokens voids both (G0). Per
+identity key (language + the fence's exact lexer text; the stored side is the
+projection of the block's text) the echoed fences take their tokens only when
+their sequence of valid ordinals equals the stored blocks' sequence element
+for element (G1–G3). A bound fence renders the **stored** code text; the
+stored values are set on it later, never the echoed ones. Token lines and
+three-bracket lookalikes are removed, also from inside a line of prose, a
+heading (a heading that is only a token is removed whole and binds nothing)
+and a table cell: each lookalike run (`[[[CODE-META` up to the next `]]]`) is
+removed on its own, so text between two runs stays; a page's own escaped
+spelling and a code span stay text. This analysis runs only on the #1958
+path. The analysis records each fence's position once and filters each token
+list once (linear in the tokens).
+
+**HTML stage (`finalizeCodeMetadata`).** Markers (`data-cq-code-fence`,
+`data-cq-code-replay`, value `<nonce>-<index>`, the nonce 128 random bits made
+at Accept) are authentic when they name a fence or a replayed entry of this
+Accept and occur once. Each replayed code-carrying original must come back
+exactly as written; the one allowed difference is that CR / CR LF in the text
+of its `code` elements reads as LF (one HTML parse does that; `lineEndForm`).
+Anything else (a line feed before the `code` of a `pre`, a CR in an attribute
+value) refuses with **422**, never a downgrade. Then: model-owned markup
+naming a code macro (`data-macro-name="code"` on a placeholder the writer
+names a macro from, i.e. a panel, `details`, `div.confluence-children-macro`,
+`div.confluence-macro-unknown` or `div.confluence-include-macro`; raw
+`*:structured-macro` / `*:macro` markup with a name-like attribute `code`)
+refuses the Accept with `unapproved-code-macro` before conversion; the same
+attribute on any other element is an inert annotation and stays; every other
+`pre` outside a verified original loses `data-title`/`data-macro-params`;
+forged `data-cq-*` attributes are removed; a marked fence still in marked's
+exact shape, outside every dropping container, gets the stored values.
+**Twin rule:** effective code blocks (every `pre` with a `code` descendant)
+with one key (the language the writer emits, the class or else a carried
+`language`, and the code text with XML line ends) keep metadata only when all
+carry identical metadata; otherwise every member loses it (content kept),
+verified originals included. Index-block, dropping-container and trusted-root
+membership is read in one walk per document. After one re-serialisation every
+fact is read from the document the returned string parses to; the markers are
+removed in one pass over the string.
+
+**Storage rule.** For trusted units (each bound `pre` and each verified
+original, from #1953-2 on also each admitted legacy block) and
+`R = htmlToConfluence(units, same options)`, read by the #1955 storage reader:
+(i) every element resembling a code macro (`macro` / `structured-macro` with
+any name-like attribute `code`, any prefix or case) is the writer's exact
+shape: `ac:structured-macro` in the Confluence namespace with exactly one
+attribute `ac:name="code"`, outside `style`, `script`, `xmp`, `iframe`,
+`noembed`, `noframes`, `noscript`, `plaintext`, `textarea`, `title`,
+`template`, holding only `ac:parameter` elements (one attribute `ac:name`,
+text only) and then one attribute-less text-only `ac:plain-text-body`; and
+every macro with one key (first `language` parameter, body) carries the same
+record, bare and annotated being different; (ii) the multiset of annotated
+records equals R's; (iii) no bare macro has the key of an approved record. A
+bounded walk charges every element (its local name and every attribute's
+local name and value, before they are compared), every text character and
+every record built to an 8,000,000-unit budget. Remote exit (`assertCodeMacroStorage`): the exact
+string `updatePage` receives; a string that cannot hold a start tag ending in
+`macro` (any prefix, no assumption about its alphabet) is not read and passes
+exactly when the units carry no record; otherwise a read failure refuses.
+Local exit (`assertLocalCodeMacroProjections`): no fast path; `P1 =
+htmlToConfluence(html, { previousStorage: body_storage })` (what version
+restore converts) and `P2 = htmlToConfluence(reserialise(html))` (what
+relocation converts) are both read and judged, each with its own options; the
+write transaction re-checks the `body_storage` used. A refusal is **422**
+(`unapproved-code-macro` or the read reason); nothing is reserved, uploaded,
+dispatched or stored.
+
+**Suggestions across the release.** A suggestion is Markdown the model
+returned, and nothing in it is evidence of which converter produced it
+(coordinator decisions D26, D27, D28). The Improve generator records its protocol
+on the row it stores (`llm_improvements.improve_protocol`, migration 161;
+`1` = CODE-META lines and nonce-bound placeholders) and its code nonce
+(`improve_code_nonce`). The Apply
+request names the improvement the user selected (`improvementId`); the
+route binds provenance and the `applied` status to that row only, once it
+is the caller's, for this page and `completed`. The text is never matched
+against stored rows. The Accept is classified once, from that row:
+
+- **#1958 path:** a row with protocol `1`, whose nonce places the protected
+  blocks; or no bound row (no id, as from a manual Apply or an older client,
+  or a row that fails the checks; no row then changes status) on a page
+  without protected code. Everything above applies; only CODE-META lines by
+  the exact grammar, standing alone directly above a fence, bind metadata.
+- **Refused (422,** "not an AI Improve suggestion stored for this page"): no
+  bound #1958 row with a nonce on a page with protected code (frozen blocks
+  or a code-carrying macro): nothing in the text can be told for them.
+- **Refused (422,** "made before an update … run AI Improve again"): a row
+  without a protocol (generated before #1958) for a page that holds annotated
+  code anywhere (`data-title`/`data-macro-params`, frozen blocks included).
+  That release wrote such blocks as editable Markdown without their title and
+  options; applying it would lose them or duplicate a frozen block. Nothing is
+  built or written; the row stays `completed`. This is the recorded release
+  limit for pending suggestions: regenerate them.
+- **Base path:** a row without a protocol for a page without annotated code:
+  the Accept of the release before #1958, byte for byte (`restoreMedia` at
+  every placement with that release's `(?![0-9])` token end, also in task-item
+  block detection, the `includes` drop guard, no CODE-META analysis; review r8
+  CM8-1 restored this after r7 had narrowed it). Such a
+  page has no code-carrying original. The trust boundary stays: `pre`
+  metadata in the suggestion is stripped, a code-named placeholder or raw code
+  macro markup is refused (**422** `unapproved-code-macro`), the storage rules
+  and R7/R8 apply.
+
+Byte parity with the previous release is promised only on the base path. A
+placeholder the page writes itself (`CQ_CODE_PLACEHOLDER_0`, split by markup
+or not) is plain text on every path. After a rollback to a release before
+#1958, a suggestion generated by #1958 shows its `[[[CODE-META …]]]` and
+placeholder lines as text and loses frozen blocks on Accept: regenerate
+suggestions after a rollback.
+
+**Improve cache.** The generator caches only an output its Accept would take:
+`canAcceptImproveOutput` runs `convertImproveOutput` (the conversion half the
+Apply route runs: protectMedia, layout skeleton, `beginCodeMetaAccept`,
+`markdownToHtml`, `replayProtectedMedia`, `finalizeCodeMetadata`) on the
+generator's input page as that generation's #1958 suggestion, then both
+exits' storage judges without a stored storage. The key also names the
+source HTML's SHA-256 and `IMPROVE_CONVERTER_VERSION`, so an entry another
+source with the same prompt, or another release's converter, wrote is never
+found; a hit is re-checked with `canAcceptImproveOutput` against the
+requesting page after its policy readmission and regenerated when the Accept
+would refuse it (a policy refusal stays a refusal). A page with protected
+code has a fresh nonce in every prompt, so its outputs are never cached.
+Not foreseen: what the page's state at Apply time adds (a changed body, its
+stored storage, #1955 link origins, R3), and nothing promises the provider
+returns a usable output. The nonce is not a secret: it is visible to the model
+and in the suggestion; it only tells this generation's placeholders apart.
+
+**#1953-2 interface.** The remote Apply's authorization point (above) precedes
+every evidence read; #1953-2 reads recovery evidence only after it.
+`beginCodeMetaAccept(…, { witnesses: true })` returns one witness per
+`codeBlockElements` element (every `pre` with a direct `code` child): the lexer
+text of an unchanged plain fence, else null. `admitLegacyCodeMetadata(allowance,
+ops)` runs once per finalized allowance and admits an op only on an uncarried
+page, for an in-range ordinal no earlier op named, string-or-null values (not
+both null), a witnessed, unannotated block with no twin; the storage rule then
+accounts for exactly the admitted units. It does not verify which HTML element
+received an op: two ordinals whose storage is identical (an empty options
+object) cannot be told apart in storage, so #1953-2 checks the attributes it
+actually applied per ordinal itself.
+
+**Recorded limits.** R1: blocks that end with the same language and code keep
+title and options only when all carry identical ones (a frozen block with an
+editable twin included). R2: model-written code markup that is not a fence
+or a plain `pre` is refused (a placeholder the writer names `code`, raw macro
+markup, macro text in raw text, a template or a comment the CDATA pass
+opens); raw markup Markdown writes as text, a fence showing macro syntax,
+escaped prose and `data-macro-name="code"` on an element the writer reads no
+macro name from are data. R3: a page whose own body yields a code macro
+outside the writer's shape cannot Accept. R4: on the #1958 path a frozen or
+code-carrying original without exactly one viable placement refuses the
+Accept (422), never appended or copied; a pre-#1958 suggestion for a page
+with annotated code refuses (see "Suggestions across the release").
+R5: a placeholder in `pre`/`code` is never replaced; a protected block is placed only at its generation's nonce
+token; an ordinary medium's token the page itself spells is replaced like any other, as before #1958 (D28 removed
+the authored-literal rules). R6: an original that does
+not verify refuses. R7 (Q8): a standalone Accept is refused when either
+projection is unreadable, with or without code: such a page cannot Accept an
+Improve result until it is edited. R8: on the remote exit a result whose
+storage may hold a macro start tag and is unreadable is refused. Q9
+(inference, not verified against a server): Confluence parses storage as XML,
+so it would reject such storage too. Q14: identity is language and code, not
+position; a block dropped by a container `isDroppingContext` does not know
+while an identical macro is written elsewhere passes as a move, carrying
+exactly the stored metadata. Edited code loses its title and options; a
+heading made of a token binds nothing; there is no UI warning. R6 (review r1):
+a frozen original one HTML parse cannot give back (a line feed before the
+`code` of a `pre`, a CR outside code text) refuses every Accept of that page
+until it is edited.
+
+## Carrier recovery on pages synced before v0.10.0 (#1953)
+
+Before v0.10.0, sync stored `body_html` without some Confluence carriers:
+code-block title and options, status and TOC macro parameters, internal page
+and attachment link destinations, and emoticons. The first save of such a page
+wrote the stored HTML back and dropped them in Confluence. The pure matcher
+(`confluence-carrier-reconcile.ts`, #1953-1) takes the stored HTML L, the
+stored storage S and the writer's target HTML T, re-renders S, pairs each
+carrier of L with the re-rendered one by its text and position, and writes a
+carrier into T only where that pairing is unambiguous; anything else is a
+counted skip (`no_element`, `ambiguous`, `changed`, …). It never reads the
+network or the database.
+
+The writers (#1953-2, `confluence-carrier-recovery.ts`) run it only while the
+row is in lockstep: a Confluence row with storage and HTML, no
+`local_modified_at`, no collaborative document, and no draw.io wrapper in L.
+Every length is checked first (§3.6 stage 0): when L, S or T is past
+2,097,152 UTF-16 units nothing is parsed or scanned and no exclusion is
+reported; PUT, draft publish and the seed log `bound`, and an Apply with any of
+them past the bound (T being its finalized HTML) runs nothing of #1953. Within the bound the
+wrapper test is structural: L is parsed once and excluded when an element's
+class list holds `confluence-drawio`, the selector `htmlToConfluence` and the
+draw.io preview writer use, so an entity-spelled class is a wrapper and prose
+naming the class is not. An excluded row writes T unchanged.
+
+| Writer | When | Eligibility at reservation |
+| --- | --- | --- |
+| PUT `/api/pages/:id` | after the content authorization and the stale-edit tests (version, and the `editBase` of #2175 when sent), before image planning; a refused save evaluates no carriers | 409 `stale_content_revision` |
+| Draft publish | before `assignTaskIds`, remote publish only | 409 `stale_content_revision` |
+| AI Improve Apply | after finalize, remote exit only; code via #1958 witnesses | 409 `stale_content_revision` |
+| Collaborative seed | writable load of a missing document, same transaction | no pending intent on the page |
+
+A version restore runs no recovery from the live row (D9 R1). It recovers
+from Confluence's own storage of the selected version (#2146): the snapshot's
+`source_storage_sha256` admits one bounded evidence read by content, the
+matcher runs with the snapshot as stored body and target, and
+`requireExplainedTarget` requires the snapshot's DOM to equal, node for node,
+the legacy projection of today's conversion of that storage (template content
+included; an empty snapshot is compared too). Anything else sends the
+snapshot as it was stored and answers a warning: `unverified` without kinds
+or counts, or `partial` with the count of skipped records per kind. On the
+110 legacy fixtures 52 of the 57 recoveries remain; a legacy page with a task
+list is among the five that do not (today's conversion gives its tasks ids).
+The restore pins its inputs with its intent (`pinned-inputs`; evidence and
+`restore-carriers` only when recovery changed the HTML), so a replay derives
+the same bytes and never reads the live row or Confluence for them. A changed result is re-checked under the reservation locks, so a
+row that moved since it was read refuses rather than writing carriers from
+another storage. On Apply, the legacy code metadata the matcher found is
+admitted through `admitLegacyCodeMetadata`, and the attributes actually
+applied per ordinal are compared with the reported operations
+(`legacyCodeApplicationHolds`); a mismatch refuses the Apply
+(`unapproved-code-macro`). When the recovery changed the HTML of an Apply
+bound to a #1958 suggestion, #1958's bound-nonce refusal runs again on that
+final HTML and its `htmlToText` projection, before the storage is derived:
+a recovered value spelling the nonce refuses the Apply (422, logged as
+`code-placement`) with nothing reserved or sent.
+
+Each writer logs `Confluence carriers reconciled (#1953)` with the page id,
+the writer, the outcome and per-kind counts, after the reservation commits.
+An excluded row logs the kinds its storage may carry, and a stale or refused
+write logs only its outcome. Lines never carry content, titles, link targets
+or the marker. Outcome `none` is not logged.
+
+Scoped exceptions (maintainer decision D9): version restore recovers nothing
+from the live row (R1; its own evidence is described above); a collaborative Save over a room without the `confluenceCarriers` key
+writes what the room holds and logs `collab.commit_carriers_unproven` (R2);
+an existing room lineage is never replaced (R3); a row or block without proof
+is skipped and counted (R4). Limits (design reductions R6-5, R6-6, R7-1 to
+R7-6): a page whose storage the two readers do not read alike anywhere
+recovers nothing; a container whose child blocks changed recovers nothing
+inside it, except the one trailing empty paragraph the editor appends; links
+of the #1955 kinds (blog post, space, shortcut, content entity, url) are not
+recovered; a page with a non-flat task list recovers nothing (`bound`); a
+reservation that finds a room or a local edit answers 409 and the retry writes
+without recovery; a seed under the page's own pending collaborative Save, or
+one that ends on a bound or a failure, writes no key; a kind with a skipped
+record stays out of the key, so later Saves of that room keep logging it.
+Re-sync restores the carriers to `body_html` while Confluence still holds
+them; after a save that wrote the page without them, only Confluence's page
+history does.
+
+No migration and no backfill: a row is reconciled only when one of these
+writers saves it. Rollback is a revert of the writer wiring; HTML already
+published with recovered carriers is the carried HTML every release since
+#1749/#1750 already reads and writes, and rooms that hold the
+`confluenceCarriers` key keep working (an older release ignores the key).
 
 ## AI Improve layout preservation — boundary tokens (#765)
 

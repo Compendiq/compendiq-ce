@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   isDbAvailable,
   setupTestDb,
@@ -13,6 +13,8 @@ import {
   waitForDatabaseCondition,
 } from '../../../test-db-helper.js';
 import { getPool, query } from '../../../core/db/postgres.js';
+import { getEnterprisePlugin } from '../../../core/enterprise/loader.js';
+import { setAiPolicyEnforcementForTest } from '../../../core/services/ai-policy-activation.js';
 import { ATTACHMENT_SNAPSHOT_LOCK_ID, NOTION_IMPORT_LOCK_KEY } from '../../../core/db/advisory-locks.js';
 import {
   exportPostgresSnapshot,
@@ -242,6 +244,37 @@ describe.skipIf(!dbAvailable)('runNotionImport (#1465)', () => {
     const result = await runNotionImport({ userId, client, pageIds: ['restricted'], visibility: 'private', overwriteExisting: true });
     expect(result[0]).toMatchObject({ status: 'fail', reason: expect.stringContaining('ai_policy_enforcement_unavailable') });
     expect((await query('SELECT id, title, body_html, labels, ai_policy, ai_policy_revision FROM pages')).rows).toEqual(before);
+  });
+
+  it.each([
+    { policy: 'none', label: 'no-ai', embedding: 'policy_blocked', analysis: 'policy_blocked', blockReason: 'policy_none' },
+    { policy: 'local_only', label: 'local-ai-only', embedding: 'not_embedded', analysis: 'pending', blockReason: null },
+  ] as const)('publishes the Notion body under the $policy creation default', async ({
+    policy, label, embedding, analysis, blockReason,
+  }) => {
+    await setAiPolicyEnforcementForTest(true);
+    onTestFinished(() => setAiPolicyEnforcementForTest(false));
+    const hook = vi.spyOn(getEnterprisePlugin(), 'resolveAiPolicyCreationDefault').mockResolvedValue(policy);
+    onTestFinished(() => { hook.mockRestore(); });
+    const sourceId = randomUUID();
+    const client = await start({
+      validToken: TOKEN,
+      pages: { [sourceId]: { object: 'page', id: sourceId, properties: titleProp('From Notion') } },
+      blockChildren: { [sourceId]: [paragraph('body', 'Imported body')] },
+    });
+
+    const items = await runNotionImport({ userId, client, pageIds: [sourceId], visibility: 'private' });
+    expect(items).toMatchObject([{ status: 'success', notionPageId: sourceId, localPageId: expect.any(Number) }]);
+    const pages = await query(
+      `SELECT id, notion_page_id, body_html, body_text, ai_policy, labels, embedding_status,
+              summary_status, quality_status, ai_policy_block_reason
+         FROM pages WHERE created_by_user_id = $1`, [userId],
+    );
+    expect(pages.rows).toEqual([{
+      id: items[0]!.localPageId, notion_page_id: sourceId, body_html: '<p>Imported body</p>', body_text: 'Imported body',
+      ai_policy: policy, labels: [label], embedding_status: embedding, summary_status: analysis,
+      quality_status: analysis, ai_policy_block_reason: blockReason,
+    }]);
   });
 
   it('keeps the selected Knowledge Base body and nests a wiki database before its rows regardless of input order', async () => {

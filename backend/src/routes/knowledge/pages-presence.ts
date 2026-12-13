@@ -120,9 +120,13 @@ export async function pagesPresenceRoutes(fastify: FastifyInstance) {
     const unsubscribe = subscribeToPage(id, sendEvent);
     let resolveClosed!: () => void;
     const disconnected = new Promise<void>((resolve) => { resolveClosed = resolve; });
+    // Assigned after registration; a registry that is already closing runs
+    // `onClose` before `register` returns, while this is still the no-op.
+    let unregisterShutdown: () => void = () => {};
     const onClose = (): void => {
       if (closed) return;
       closed = true;
+      unregisterShutdown();
       unsubscribe();
       unsubscribeLifecycle();
       try {
@@ -133,12 +137,15 @@ export async function pagesPresenceRoutes(fastify: FastifyInstance) {
       resolveClosed();
     };
     // Install cleanup before the first post-hijack await: a disconnect during
-    // the Redis snapshot must not retain either subscription.
+    // the Redis snapshot must not retain either subscription, and a shutdown
+    // (#2134) must be able to end the stream, which has no lifetime of its own.
     request.raw.once('close', onClose);
     if (request.raw.destroyed || reply.raw.destroyed) {
       onClose();
       return;
     }
+    unregisterShutdown = fastify.shutdownStreams.register(onClose);
+    if (closed) return;
     try {
       const initial = await getActiveViewers(id);
       sendEvent(initial);
@@ -153,8 +160,22 @@ export async function pagesPresenceRoutes(fastify: FastifyInstance) {
   // Modest per-user rate limit: nominal cadence is one heartbeat per 10s
   // (~6/min). 30/min gives ~3x headroom for reconnect jitter and page reloads
   // while still capping the ZADD + PUBLISH + fetchUserMeta trio against abuse.
+  //
+  // The bucket is keyed by the authenticated user (#2133), not the client
+  // address: it is shared by that user's tabs and pages, and users behind one
+  // address (NAT, a reverse proxy) no longer share it. `authenticate` is an
+  // onRequest hook of this plugin and runs before the route's rate-limit hook,
+  // so `request.userId` is set; `request.ip` is only a defensive fallback.
+  // This bucket replaces the global per-address one on this route, and is held
+  // per backend process (no shared store is configured).
   fastify.post('/pages/:id/presence/heartbeat', {
-    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    config: {
+      rateLimit: {
+        max: 30,
+        timeWindow: '1 minute',
+        keyGenerator: (request) => (request.userId ? `user:${request.userId}` : request.ip),
+      },
+    },
   }, async (request, reply) => {
     const { id } = IdParamSchema.parse(request.params);
     const { isEditing } = HeartbeatBodySchema.parse(request.body);

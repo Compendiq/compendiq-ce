@@ -11,6 +11,7 @@ import { useArticleViewStore } from '../../stores/article-view-store';
 import { useAiDockStore } from '../../stores/ai-dock-store';
 import { apiFetch, ApiError } from '../../shared/lib/api';
 import type * as ApiModule from '../../shared/lib/api';
+import type * as UsePagesModule from '../../shared/hooks/use-pages';
 import { toast } from 'sonner';
 import { getClientInferenceManager, resetClientInferenceManager } from '../../shared/lib/client-inference/client-inference-manager';
 import type { WorkerRequest, WorkerEvent } from '../../shared/lib/client-inference/worker-protocol';
@@ -311,7 +312,10 @@ const mockUnpinMutate = vi.fn();
 const mockDeleteMutateAsync = vi.fn().mockResolvedValue(undefined);
 const mockRefetchPage = vi.fn();
 
-vi.mock('../../shared/hooks/use-pages', () => ({
+// Only the hooks are replaced: the edit-base helpers the page uses at render
+// and around Save stay the real ones (#2175).
+vi.mock('../../shared/hooks/use-pages', async (importOriginal) => ({
+  ...(await importOriginal<typeof UsePagesModule>()),
   usePage: () => ({
     data: mockIsLoading ? undefined : currentMockPage,
     isLoading: mockIsLoading,
@@ -373,8 +377,11 @@ describe('PageViewPage', () => {
     mockRefetchPage.mockReset();
     capturedShortcuts = [];
     mockNavigate.mockReset();
-    // Mirrors useUpdatePage's contract: it resolves the version the PUT wrote.
-    mockUpdatePage.mockReset().mockResolvedValue({ version: mockPage.version + 1 });
+    // Mirrors useUpdatePage's contract: it resolves the version the PUT wrote
+    // and what the reply said about the next base (none: an older server).
+    mockUpdatePage.mockReset().mockResolvedValue({
+      version: mockPage.version + 1, editBase: { status: 'unprotected' },
+    });
     mockPinMutate.mockReset();
     mockUnpinMutate.mockReset();
     mockDeleteMutateAsync.mockReset().mockResolvedValue(undefined);
@@ -427,7 +434,7 @@ describe('PageViewPage', () => {
     vi.stubGlobal('Worker', InlineWorker);
     vi.mocked(apiFetch).mockImplementation(async (path, options) => {
       if (path === '/models/client-assets') return { enabled: true, activeModelId: 'qwen2.5-0.5b-instruct-q4', models: [] } as never;
-      if (path === '/client-inference/policy') return { active: false, mode: 'allowed', allowedModels: [] } as never;
+      if (path === '/client-inference/policy') return { active: false, mode: 'allowed', allowedModels: [], enforceWebGpuOnly: false } as never;
       if (path === '/llm/inline-completion/browser-authorization') {
         if (!canInfer) throw new ApiError(403, 'Forbidden');
         return { authorized: true, pageId: 42, aiPolicy: 'local_only', aiPolicyRevision: authorizationRevision } as never;
@@ -1679,6 +1686,41 @@ describe('PageViewPage', () => {
         expect(screen.queryByTestId('save-page-btn')).not.toBeInTheDocument();
         expect(screen.getByTestId('article-tags-readonly')).toHaveTextContent('tag1');
         expect(screen.queryByTestId('tag-popover')).not.toBeInTheDocument();
+      });
+    });
+
+    it('resets FeedbackWidget state when navigating to a different article', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      currentMockPage = { ...mockPage, id: 'page-a' };
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const router = createMemoryRouter(
+        [{ path: '/pages/:id', element: <PageViewPage /> }],
+        { initialEntries: ['/pages/page-a'] },
+      );
+      render(
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /Yes/i }));
+      await screen.findByText('Thanks for your feedback!');
+
+      currentMockPage = { ...mockPage, id: 'page-b' };
+      await act(async () => {
+        await router.navigate('/pages/page-b');
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByText('Thanks for your feedback!')).not.toBeInTheDocument();
+        expect(screen.getByText('Was this page helpful?')).toBeInTheDocument();
       });
     });
 

@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mockSetAuth = vi.fn();
 const mockClearAuth = vi.fn();
+const mockEndSessionLocally = vi.fn();
 let storeState: Record<string, unknown> = {};
 
 vi.mock('../../stores/auth-store', () => ({
@@ -11,6 +12,21 @@ vi.mock('../../stores/auth-store', () => ({
       getState: () => storeState,
     },
   ),
+  // The foreign-session rules (#2179) run against the real store in
+  // logout-account-binding.test.ts; here no other account is persisted.
+  readPersistedSignedInUserId: () => null,
+  isSessionBarrierUp: () => false,
+  endSessionLocally: () => mockEndSessionLocally(),
+}));
+
+/** Runs while the auth-cookie lock is being awaited, before `logoutApi`'s locked work. */
+let duringLockWait: (() => void) | null = null;
+vi.mock('./auth-cookie-lock', () => ({
+  withAuthCookieLock: async <T,>(work: () => Promise<T>): Promise<T> => {
+    await Promise.resolve();
+    duringLockWait?.();
+    return work();
+  },
 }));
 
 // Import after mocks are set up
@@ -420,6 +436,42 @@ describe('apiFetch', () => {
 
       await expect(apiFetch('/pages/7')).rejects.toBeInstanceOf(ApiError);
     });
+
+    it.each([
+      [200, 'application/json'],
+      [201, 'application/json'],
+      [206, 'application/json'],
+      [200, 'application/octet-stream'],
+      [201, 'application/octet-stream'],
+      [206, 'application/octet-stream'],
+    ])('preserves HTTP %s when reading a %s body fails after headers', async (status, contentType) => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new ReadableStream({
+        start(controller) { controller.error(new TypeError('Body connection lost')); },
+      }), { status, headers: { 'Content-Type': contentType } }));
+
+      await expect(apiFetch('/pages/7', { method: 'PUT' })).rejects.toMatchObject({
+        name: 'ApiError',
+        statusCode: status,
+        message: `The server returned an empty or malformed response (HTTP ${status}). Please try again.`,
+      });
+    });
+
+    it('still returns the binary bytes when the octet-stream body is readable', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+        new Uint8Array([0, 255, 17, 128]),
+        { headers: { 'Content-Type': 'application/octet-stream' } },
+      ));
+
+      const blob = await apiFetch<Blob>('/models/client-assets/model/weights.bin');
+      expect(new Uint8Array(await blob.arrayBuffer())).toEqual(new Uint8Array([0, 255, 17, 128]));
+    });
+
+    it('does not attach a successful status to a pre-response transport failure', async () => {
+      const failure = new TypeError('Failed to fetch');
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(failure);
+
+      await expect(apiFetch('/pages/7', { method: 'PUT' })).rejects.toBe(failure);
+    });
   });
 
   describe('error path', () => {
@@ -518,6 +570,7 @@ describe('logoutApi', () => {
     };
     mockSetAuth.mockClear();
     mockClearAuth.mockClear();
+    mockEndSessionLocally.mockClear();
   });
 
   afterEach(() => {
@@ -621,6 +674,111 @@ describe('logoutApi', () => {
     expect(headers.get('X-Compendiq-Client-Protocol')).toBe('1');
     expect(mockClearAuth).toHaveBeenCalled();
   });
+
+  // #2154: an attempt acts only while the tab still shows the account that
+  // asked. Another account can reach the tab while the lock is awaited or the
+  // response is read; nothing may then be sent or cleared for it.
+  describe('bound to the account that asked (#2154)', () => {
+    const ASKING = { id: '1', username: 'test', role: 'user' };
+    const OTHER = { id: '2', username: 'other', role: 'user' };
+    const showOtherAccount = () => {
+      storeState = { ...storeState, accessToken: 'other-token', user: OTHER };
+    };
+
+    beforeEach(() => {
+      localStorage.clear();
+      // The other account's local draft and recent search, as the tab holds them once it adopted it.
+      showOtherAccount();
+      const pending = beginDraftEdit('page-9');
+      if (!pending) throw new Error('expected a signed-in draft scope');
+      persistDraft(pending, () => '<p>other draft</p>');
+      rememberRecentSearch('other terms');
+      storeState = { ...storeState, accessToken: 'my-token', user: ASKING };
+    });
+
+    afterEach(() => {
+      duringLockWait = null;
+    });
+
+    function expectOtherAccountUntouched() {
+      expect(mockClearAuth).not.toHaveBeenCalled();
+      expect(storeState.user).toEqual(OTHER);
+      expect(readDraft('page-9')).toBe('<p>other draft</p>');
+      expect(readRecentSearches()).toEqual(['other terms']);
+    }
+
+    /** A response whose body is read asynchronously; the other account arrives during that read. */
+    function responseSwitchingAccountWhileRead(status: number, body: unknown): Response {
+      return {
+        status,
+        ok: status < 400,
+        json: async () => {
+          await Promise.resolve();
+          showOtherAccount();
+          if (body === undefined) throw new SyntaxError('Unexpected token <');
+          return body;
+        },
+      } as unknown as Response;
+    }
+
+    it('sends nothing and clears nothing when the other account arrived while the cookie lock was awaited', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+      duringLockWait = showOtherAccount;
+
+      await expect(logoutApi(ASKING.id)).resolves.toBe('account_changed');
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expectOtherAccountUntouched();
+    });
+
+    it('reports the attempt void, instead of the refusal, when the other account arrived while the marked 503 was read', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(responseSwitchingAccountWhileRead(503, {
+        statusCode: 503,
+        error: 'ServiceUnavailableError',
+        message: 'Sign-out did not complete. Please try again.',
+        code: 'logout_busy',
+      }));
+
+      await expect(logoutApi(ASKING.id)).resolves.toBe('account_changed');
+
+      expectOtherAccountUntouched();
+    });
+
+    it('clears nothing for the other account when it arrived while an unmarked 503 was read', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(responseSwitchingAccountWhileRead(503, undefined));
+
+      await expect(logoutApi(ASKING.id)).resolves.toBe('account_changed');
+
+      expectOtherAccountUntouched();
+    });
+
+    it('signs out when the tab still shows the account that asked, naming it in the request (#2179)', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+
+      await expect(logoutApi(ASKING.id)).resolves.toBe('signed_out');
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const init = fetchSpy.mock.calls[0]?.[1];
+      expect((init?.headers as Headers).get('Authorization')).toBe('Bearer my-token');
+      expect((init?.headers as Headers).get('Content-Type')).toBe('application/json');
+      expect(init?.body).toBe(JSON.stringify({ expectedUserId: ASKING.id }));
+      expect(mockClearAuth).toHaveBeenCalledTimes(1);
+      expect(mockEndSessionLocally).not.toHaveBeenCalled();
+    });
+
+    it('ends only this tab\'s session on the marked account-mismatch refusal (#2179)', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+        JSON.stringify({ statusCode: 409, error: 'Conflict', message: 'refused', code: 'logout_account_mismatch' }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } },
+      ));
+
+      await expect(logoutApi(ASKING.id)).resolves.toBe('signed_out_locally');
+
+      expect(mockEndSessionLocally).toHaveBeenCalledTimes(1);
+      expect(mockClearAuth).not.toHaveBeenCalled();
+      expect(localStorage.getItem('compendiq-draft-signout-epoch')).toBeNull();
+    });
+  });
 });
 
 // #1116 review r3: several admin routes answer {error: <human text>} rather
@@ -652,6 +810,41 @@ describe('failureMessage error-field fallback (#1116 r3)', () => {
       }),
     );
     await expect(apiFetch('/whatever')).rejects.toThrow(/Request failed \(HTTP 500\)/);
+  });
+
+  it('does not attempt token refresh on /auth/login or /auth/register 401 and preserves server message', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ message: 'Invalid username or password' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await expect(
+      apiFetch('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username: 'alice', password: 'wrong' }),
+      }),
+    ).rejects.toThrow('Invalid username or password');
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe('/api/auth/login');
+  });
+
+  it('does not force Content-Type: application/json for FormData bodies', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const formData = new FormData();
+    formData.append('name', 'test');
+
+    await apiFetch('/upload', { method: 'POST', body: formData });
+
+    const sentHeaders = fetchSpy.mock.calls[0]?.[1]?.headers as Headers;
+    expect(sentHeaders.has('Content-Type')).toBe(false);
   });
 });
 

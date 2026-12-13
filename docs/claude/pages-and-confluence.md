@@ -318,8 +318,18 @@ Recovery follows the same rule. A recovered Confluence delete
 the settlement transaction, so its 4404 `committed_delete` tombstone is the
 reconciler's `afterCommit` side effect: `reconcilePageWriteIntent` awaits it
 only after that COMMIT, never on rollback, and logs a failure instead of failing
-the settled recovery. An undispatched delete (`remoteEffectStartedAt === null`)
-restores `deleted_at` and leaves the rooms open.
+the settled recovery. A recovered local delete (`pages.delete.standalone`,
+`pages.delete.local`, `pages.bulk.delete.local`) does the same, never inside the
+settlement transaction (a writable room's final flush waits for the lifecycle
+lock it holds), and tombstones the deleted ids independently and concurrently
+with `Promise.allSettled`, logging each rejection, so one failing id cannot skip
+the rest. A rolled-back settlement sends no 4404 and keeps `collab:active`; the
+retry closes the room. A crash between COMMIT and the close, or a COMMIT whose
+acknowledgment is lost (the reconcile rejects without running `afterCommit`; the
+intent is already settled), is not retried and a later reconcile does not close
+the room: sockets close on disconnect and a fresh join answers 4404. An
+undispatched delete (`remoteEffectStartedAt === null`) restores `deleted_at` and
+leaves the rooms open.
 
 The frontend delete hook does not remove anything before the DELETE succeeds.
 After success it adjusts only paginated Library caches that actually contain
@@ -422,7 +432,75 @@ model: the divergence a standalone stretch produced is handled by the existing
 conflict path on the next sync (the `local_modified_at` marker, and a
 locally-deleted page re-imported by the sync upsert). `POST /pages/bulk/sync`
 takes the same path: it runs the scheduler's `decideConflictPolicyOnClient` on
-its own `withPageWriteTransaction` and never lowers `version` (#1779).
+its own page-write transaction and never lowers `version` (#1779).
+
+Sync and Re-sync record the observed provider `remote_version` in either
+direction. Outbound page PUTs send its successor and keep optimistic edit
+fences on `pages.version`. Held edits keep their title, body and local-edit
+markers. A frozen page defers an observation ahead of its local counter
+until the next fetch after thaw. A thawed page is fetched again after a later
+upstream edit brings it into the incremental walk or during a full walk.
+A queued manual-review conflict blocks all Confluence content publication and
+leaves local-mode saves available.
+
+Bulk Re-sync, scheduled version jumps and scheduled version-unchanged
+overwrites save overwritten edits in Local history under the same transaction
+and page row lock. Advance the live revision past a stored snapshot even when
+the provider version is lower. The version-unchanged path takes a savepoint
+after the decision's locks; a refused snapshot (also a SQL failure) rolls back
+only the snapshot, holds the page like `kept_local`, still commits the
+observation and AI policy, runs restriction sync, then fails the page with a
+fixed, content-free error (#2091). Without a local edit it stays a routine
+refresh with no history and a level version.
+
+**Editor save fence (#2175).** A routine refresh that keeps `version` level
+still replaces the title or body, so the version test alone would pass a save
+based on the replaced content. `GET /pages/:id` and a successful
+`PUT /pages/:id` answer `editBase` (`content_revision` and a SHA-256 of title
+and `body_html`, from the same row read as the body); the editor sends it
+back. The PUT answers the version test's 409 when the row's revision differs
+**and** its digest differs, so a label, icon, attachment or counter write is
+not a conflict and content changed back saves. It is tested where the version
+is: on the Confluence path before the AI-policy check, any derivation, intent
+or egress (the locked `content_revision` equality checks carry it to
+publication); on the local path under the row lock, only when authored content
+changes. With the field, page-level authority is decided first; without it
+every answer and its order are the previous ones. The digest is an optimistic
+check, never authority. Bulk Re-sync, draft publish, restore and AI Apply keep
+their own fences.
+
+The three inbound publications that replace the body of an existing page
+(scheduled version-jump upsert, scheduled conflict-policy update, bulk Re-sync
+`apply_incoming`) delete the page's `page_collaborative_docs` row in that same
+transaction, under the lifecycle lock it already holds, whether or not a room
+is live (#2034, amendment A8). Key the delete on the accepted publication
+decision and the exact row the statement updated, never on the presence of
+`SET body_html`: an unchanged bulk refresh, a fresh create and the
+creator-journal branch keep or have no lineage. After the COMMIT send
+`hintCollabDocRetired(pageId)`; it only prompts rooms to re-read their row and
+never fails the sync. There is no reset of a live room from HTML any more, and
+a failed delete rolls the publication back.
+
+Version History identifies rows by `(source, versionNumber)` (#1918). A synced
+live row is Confluence history only when both counters agree and there is no
+local edit marker. Otherwise the live identity is Local. Hide only the exact
+live identity from stored history, and never populate Confluence body data
+for a Local snapshot. Compare live bytes directly under the existing AI
+admission fence and pin historical comparisons to their saved snapshot IDs.
+
+Restoring a version titled exactly `vN` at version `N` keeps the live title (#2038).
+Confluence restore and recovery complete a body-less placeholder at the superseded live version with its title and body.
+
+A restore decides its mode once (`staysLocal`) and both of its Confluence
+reads follow that decision (#2146): the lazy fill of a body-less target and
+the evidence read happen only on the remote path, so a request that decided
+to stay local contacts nothing even when the integration is switched on
+before it finishes; such a target answers the ordinary unavailable-body
+error. On the remote path the restore reads the selected version's storage
+once to recover the details a version saved before v0.10.0 lost, and answers
+`carrierWarning` when it could not check or place them; the reply's other
+fields, the mode and authority rechecks and the #2038 title rule are
+unchanged. Gates, pin and replay: `docs/claude/content-pipeline.md`.
 
 **The mode changes where a write lands, never who may make it.** The toggle
 belongs to the caller, so it must not relax page authority. Every local write

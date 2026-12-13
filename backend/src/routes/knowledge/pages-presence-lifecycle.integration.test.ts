@@ -47,6 +47,7 @@ import {
   insertUser,
 } from './pages.test-helpers.js';
 import { pagesPresenceRoutes } from './pages-presence.js';
+import { createShutdownStreamRegistry } from '../../core/services/shutdown-streams.js';
 import { grantSpaceRole } from './page-restriction.test-helpers.js';
 
 const [dbAvailable, redisAvailable] = await Promise.all([
@@ -321,6 +322,7 @@ describe('page presence lifecycle SSE — real PostgreSQL and Redis', () => {
       }
       request.userId = authorization.slice('Bearer '.length);
     });
+    app.decorate('shutdownStreams', createShutdownStreamRegistry());
     await app.register(pagesPresenceRoutes, { prefix: '/api' });
     await app.listen({ host: '127.0.0.1', port: 0 });
     const address = app.server.address();

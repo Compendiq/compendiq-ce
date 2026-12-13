@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { getDocumentProxy, extractText, getResolvedPDFJS } from 'unpdf';
 import { generatePdf, closeBrowser } from './pdf-service.js';
+import { PdfCodeBudget } from './pdf-code-budget.js';
 import fontkit from '@pdf-lib/fontkit';
-import { readFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, decodePDFRawStream, type PDFObject } from 'pdf-lib';
 
@@ -50,6 +52,52 @@ describe('pdf-service (pdf-lib)', () => {
       const result = await generatePdf(html, {});
 
       expect(result).toBeInstanceOf(Buffer);
+    });
+
+    it('counts internal empty code rows, not trimmed edges or pre consumed as cell/list text', async () => {
+      const html = `<table><tr><td><pre>cell\n\ntext</pre></td></tr></table>
+        <ul><li><pre>list\n\ntext</pre></li></ul>
+        <pre> \n\t\n </pre><details><section><pre>\n  first\n\nlast   \n\n</pre></section></details>`;
+      const pdf = await generatePdf(html, { codeBudget: new PdfCodeBudget(3) });
+      const text = (await extractText(new Uint8Array(pdf), { mergePages: true })).text;
+      expect(text).toMatch(/cell\s+text.*list\s+text.*first.*last/s);
+      await expect(generatePdf(html, { codeBudget: new PdfCodeBudget(2) })).rejects.toMatchObject({ statusCode: 413 });
+    });
+
+    it('requires SC only when the ideographic space survives layout', async () => {
+      const fontDir = mkdtempSync(join(tmpdir(), 'pdf-base-faces-'));
+      try {
+        for (const name of ['NotoSans-Regular', 'NotoSans-Bold', 'NotoSans-Italic', 'NotoSansMono-Regular']) {
+          copyFileSync(join(import.meta.dirname, 'fonts', `${name}.ttf`), join(fontDir, `${name}.ttf`));
+        }
+        const html = '<pre>\u3000</pre><p>Plain\u3000words</p><pre>\u3000code\u3000</pre>';
+        const pdf = await generatePdf(html, { fontDir, title: 'A\u3000title', codeBudget: new PdfCodeBudget(1) });
+        const { text } = await extractText(new Uint8Array(pdf), { mergePages: true });
+        expect(text).toContain('A title');
+        expect(text).toMatch(/Plain words\s+code/);
+
+        for (const literal of ['<pre>a\u3000b</pre>', '<img alt="a\u3000b">']) {
+          await expect(generatePdf(literal, { fontDir })).rejects.toThrow(`PDF export font missing: ${join(fontDir, 'NotoSansSC-Regular.ttf')}`);
+        }
+      } finally {
+        rmSync(fontDir, { recursive: true, force: true });
+      }
+    });
+
+    it('admits exactly the remaining width-aware rows across multiple code blocks', async () => {
+      // Four spaces from the tab straddle the 83-cell boundary, so the first
+      // block prints two rows despite containing no newline.
+      const wrapped = `<custom-wrapper><pre>${'x'.repeat(82)}\tEND</pre></custom-wrapper>`;
+      for (const suffix of ['', '<pre>last</pre>']) { // cap−1 and cap
+        const pdf = await generatePdf(wrapped + suffix, { codeBudget: new PdfCodeBudget(3) });
+        const text = (await extractText(new Uint8Array(pdf), { mergePages: true })).text;
+        expect(text.replace(/\s/g, '')).toContain('x'.repeat(82) + 'END' + (suffix ? 'last' : ''));
+      }
+      await expect(generatePdf(wrapped + '<pre>last\nextra</pre>', { codeBudget: new PdfCodeBudget(3) }))
+        .rejects.toMatchObject({ statusCode: 413 });
+      // Many continuations of one unbroken line must hit the same limit.
+      await expect(generatePdf(`<pre>${'q'.repeat(3 * 83 + 1)}</pre>`, { codeBudget: new PdfCodeBudget(3) }))
+        .rejects.toMatchObject({ statusCode: 413 });
     });
 
     it('should handle tables', async () => {
@@ -312,6 +360,88 @@ describe('pdf-service (pdf-lib)', () => {
       expect(text).toBe('ItemQtyApples3Total3');
     });
 
+    it('keeps an empty bordered row between populated rows', async () => {
+      const { runs, verticals, horizontals } = await tableLayout(
+        '<table><tr><th>a</th><th>b</th></tr><tr></tr><tr><td>c</td><td>d</td></tr></table>',
+      );
+      const middle = verticals.filter((rule) => rule.top < runs[0]!.y && rule.bottom > runs[2]!.y);
+      expect(middle.map((rule) => +rule.x.toFixed(2))).toEqual([50, 297.64, 545.28]);
+      expect(horizontals).toHaveLength(6);
+    });
+
+    it('keeps the boxes even when no cell starts anywhere in the table', async () => {
+      const { verticals, horizontals } = await tableLayout('<table><tr></tr><tr></tr><tr></tr></table>');
+      expect(verticals.map((rule) => +rule.x.toFixed(2))).toEqual([50, 545.28, 50, 545.28, 50, 545.28]);
+      expect(horizontals).toHaveLength(6);
+    });
+
+    it('keeps words across inline marks and separates paragraphs, breaks, lists and nested tables', async () => {
+      const { runs } = await tableLayout(`<table><tr><td><p>a</p><p>b</p><div>x<br>y</div>
+        <ul><li>get<b>ting</b></li><li>started</li></ul>outer<table>
+        <tr><td>N1</td><td>N2</td></tr><tr><td>N3</td></tr></table>end</td></tr></table>`);
+      expect(runs.map((run) => run.str)).toEqual(['a b x y getting started outer N1 N2 N3 end']);
+    });
+
+    it('separates form labels and legacy blocks without source whitespace in imported tables', async () => {
+      const { runs } = await tableLayout('<table><caption>Place<center>Above</center>Grid</caption>'
+        + '<tr><td><fieldset><legend>Owner</legend>Alice</fieldset>'
+        + 'Before<form>get<b>ting</b></form>after</td></tr></table>');
+      expect(runs.map((run) => run.str)).toEqual(['Place Above Grid', 'Owner Alice Before getting after']);
+    });
+
+    it('wraps at the block separator and sizes the bordered row to both lines', async () => {
+      const word = 'W'.repeat(12);
+      const { runs, verticals } = await tableLayout(`<table><tr>
+        <td><p>${word}</p><p>${word}</p></td><td>beside</td></tr><tr><td>after</td></tr></table>`);
+      const words = runs.filter((run) => run.str === word);
+      expect(at(words)).toEqual([[word, 56], [word, 56]]);
+      expect(words[0]!.y - words[1]!.y).toBeCloseTo(14);
+      const border = verticals.find((rule) => rule.x === LEFT && rule.top > words[0]!.y)!;
+      expect(border.top - border.bottom).toBeCloseTo(40);
+      expect(runs.find((run) => run.str === 'after')!.y).toBeLessThan(border.bottom);
+    });
+
+    it('prints a direct caption once, above all bands, and leaves an external editor caption alone', async () => {
+      const { runs } = await tableLayout(`<table><caption>Quarter<b>ly</b> figures</caption>
+        <tr>${'<th>H</th>'.repeat(20)}</tr></table><div class="table-caption">Editor caption</div>`);
+      expect(runs.map((run) => run.str)).toEqual(['Quarterly figures', ...Array(20).fill('H'), 'Editor caption']);
+      expect(runs[0]!.x).toBeCloseTo(LEFT);
+      expect(runs[0]!.y).toBeGreaterThan(runs[1]!.y);
+    });
+
+    it('prints a caption even without rows, but an empty caption takes no space', async () => {
+      const { runs } = await tableLayout('<table><caption>Only caption</caption></table>');
+      expect(at(runs)).toEqual([['Only caption', LEFT]]);
+      const row = '<tr><td>Plain</td></tr>';
+      expect(await tableLayout(`<table><caption> </caption>${row}</table>`))
+        .toEqual(await tableLayout(`<table>${row}</table>`));
+    });
+
+    it('moves a wrapped caption and its entire fitting first row to the next page together', async () => {
+      const word = 'W'.repeat(32); // One word per line across the full content width.
+      const { runs } = await tableLayout(`${'<p>intro</p>'.repeat(22)}
+        <table><caption>${word} ${word}</caption><tr><td>${Array(6).fill(word).join(' ')}</td></tr></table>`);
+      const block = runs.filter((run) => run.str === word);
+      expect(block.map((run) => run.page)).toEqual(Array(8).fill(2));
+      expect(at(block).map(([, x]) => x)).toEqual([LEFT, LEFT, ...Array(6).fill(LEFT + PAD)]);
+      expect(block[1]!.y).toBeGreaterThan(block[2]!.y);
+    });
+
+    it('keeps the last line of a multi-page caption beside the first fragment of a near-page-high row', async () => {
+      const word = 'W'.repeat(32);
+      const { runs } = await tableLayout(`<table><caption>${Array(46).fill(word).join(' ')} ${word}END</caption>
+        <tr><td>${Array(50).fill(word).join(' ')}</td></tr></table>`);
+      const caption = runs.filter((run) => run.x === LEFT);
+      const row = runs.filter((run) => run.x === LEFT + PAD);
+      expect(caption).toHaveLength(47);
+      expect(caption.at(-1)!.str).toBe(`${word}END`);
+      expect(caption[0]!.page).toBeLessThan(caption.at(-1)!.page);
+      expect(caption.at(-1)!.page).toBe(row[0]!.page);
+      expect(caption.at(-1)!.y).toBeGreaterThan(row[0]!.y);
+      expect(row).toHaveLength(50);
+      expect(row.at(-1)!.page).toBeGreaterThan(row[0]!.page);
+    });
+
     it('takes only a row\'s own cells, so a nested table adds no columns and prints once', async () => {
       const { text, runs } = await tableLayout(
         '<table><tr><td>outer<table><tr><td>N1</td><td>N2</td></tr></table></td><td>RIGHT</td></tr></table>',
@@ -412,7 +542,7 @@ describe('pdf-service (pdf-lib)', () => {
         const { runs, pages } = await tableLayout(
           '<table><tr><th colspan="1000">Title</th></tr><tr><td>a</td><td>b</td></tr></table>',
         );
-        // 1000 columns → 72 bands of 14; only the first holds the start of a cell.
+        // No cell starts after the first band, even though the grid is 1000 columns wide.
         expect(runs.map((run) => run.str)).toEqual(['Title', 'a', 'b']);
         expect(pages).toBe(1);
       });
@@ -484,11 +614,29 @@ describe('pdf-service (pdf-lib)', () => {
         // 21 columns → bands of 11 and 10. The long cell's last piece shares the second band with `tail`:
         // the header row prints there for `tail`, and the long cell's piece stays blank.
         const words = Array.from({ length: 1000 }, (_, w) => `w${w}`).join(' ');
-        const { text, runs } = await tableLayout(`<table>
+        const { text, runs, verticals } = await tableLayout(`<table>
           <tr><th colspan="20">${words} HEADEREND</th><th>tail</th></tr>
           <tr>${Array.from({ length: 21 }, (_, c) => `<td>d${c}</td>`).join('')}</tr></table>`);
         expect(text.match(/HEADEREND|tail/g)).toEqual(['HEADEREND', 'tail']);
         expect(runs.filter((run) => /^d\d+$/.test(run.str))).toHaveLength(21);
+        const tail = runs.find((run) => run.str === 'tail')!;
+        expect(tail.x).toBeCloseTo(LEFT + 9 * (WIDTH / 11) + PAD);
+        expect(bordersAt(verticals, tail)).toEqual([50, 455.23, 500.25]);
+      });
+
+      it('repeats a fitting carried label beside a newly starting oversized header', async () => {
+        const { text } = await tableLayout(`<table><tr>
+          <th colspan="12">Label one</th><th colspan="8">${'wide '.repeat(1200)}HEADEREND</th></tr>
+          <tr>${'<td>x</td>'.repeat(20)}</tr></table>`);
+        expect(text.match(/Labelone/g)).toHaveLength(2);
+        expect(text.match(/HEADEREND/g)).toHaveLength(1);
+      });
+
+      it('treats a second thead row as an ordinary row even when its carried piece is oversized', async () => {
+        const { text } = await tableLayout(`<table><thead><tr><th colspan="20">Group</th></tr>
+          <tr><th colspan="15">${'wide '.repeat(1200)}HEADEREND</th><th colspan="5">next</th></tr></thead>
+          <tr>${'<td>x</td>'.repeat(20)}</tr></table>`);
+        expect(text.match(/HEADEREND/g)).toHaveLength(2);
       });
 
       it('drops each too-tall header share on its own and still prints a later fitting one', async () => {
@@ -863,6 +1011,16 @@ describe('pdf-service (pdf-lib)', () => {
     /** Each run as [text, font, x]. */
     const at = (runs: Run[]): Array<[string, string, number]> => runs.map((run) => [run.str, run.font, +run.x.toFixed(2)]);
 
+    it('uses the regular body face and its fallbacks for an imported table caption', async () => {
+      const { runs } = await drawn('<table><caption>Установка 手順</caption><tr><th>Header</th></tr></table>');
+      expect(runs.map(({ str, font }) => [str, font])).toEqual([
+        ['Установка', 'NotoSans-Regular'], ['手順', 'NotoSansSC-Regular'], ['Header', 'NotoSans-Bold'],
+      ]);
+      expect(runs[0]!.x).toBe(50);
+      expect(runs[1]!.y).toBe(runs[0]!.y);
+      expect(runs[2]!.y).toBeLessThan(runs[1]!.y);
+    });
+
     interface EmbeddedFont { name: string; bytes: number; glyphs: Array<{ char: string; inked: boolean; sameOutline: boolean }> }
 
     /** Every embedded font program, and per ToUnicode entry whether its glyph has the vendored font's outline for that character. */
@@ -967,11 +1125,11 @@ describe('pdf-service (pdf-lib)', () => {
       const { text, runs } = await drawn(
         `<table><tr><th>Параметр</th><th>手順</th></tr><tr><td>${ISSUE}</td><td>ع😀✔</td></tr></table>`,
       );
-      expect(text).toBe(`Параметр 手順 ${ISSUE} \uFFFD\uFFFD\uFFFD`);
+      expect(text).toBe(`Параметр 手順 ${ISSUE} \uFFFD\uFFFD✔`);
       expect(at(runs)).toEqual([
         ['Параметр', 'NotoSans-Bold', 56], ['手順', 'NotoSansSC-Regular', 303.64],
         ['ASCII Установка', 'NotoSans-Regular', 56], ['手順', 'NotoSansSC-Regular', 144.08], ['łść ğ', 'NotoSans-Regular', 168.94],
-        ['\uFFFD\uFFFD\uFFFD', 'NotoSans-Regular', 303.64],
+        ['\uFFFD\uFFFD', 'NotoSans-Regular', 303.64], ['✔', 'NotoSansSymbols2-Regular', 325.64],
       ]);
     });
 
@@ -982,12 +1140,105 @@ describe('pdf-service (pdf-lib)', () => {
         '<h3>عربي</h3><p>Arabic عربي Hebrew עברית Thai ไทย emoji 😀 check ✔</p><table><tr><td>हिन्दी</td></tr></table>',
       );
       const fffd = (word: string): string => '\uFFFD'.repeat([...word].length);
-      expect(text).toBe(`${fffd('عربي')} Arabic ${fffd('عربي')} Hebrew ${fffd('עברית')} Thai ${fffd('ไทย')} emoji \uFFFD check \uFFFD ${fffd('हिन्दी')}`);
+      expect(text).toBe(`${fffd('عربي')} Arabic ${fffd('عربي')} Hebrew ${fffd('עברית')} Thai ${fffd('ไทย')} emoji \uFFFD check ✔ ${fffd('हिन्दी')}`);
       expect(at(runs)).toEqual([
         [fffd('عربي'), 'NotoSans-Bold', 50],
-        [`Arabic ${fffd('عربي')} Hebrew ${fffd('עברית')} Thai ${fffd('ไทย')} emoji \uFFFD check \uFFFD`, 'NotoSans-Regular', 50],
+        [`Arabic ${fffd('عربي')} Hebrew ${fffd('עברית')} Thai ${fffd('ไทย')} emoji \uFFFD check`, 'NotoSans-Regular', 50],
+        ['✔', 'NotoSansSymbols2-Regular', 372.06],
         [fffd('हिन्दी'), 'NotoSans-Regular', 56],
       ]);
+    });
+
+    function allTextContexts(word: string): string {
+      return `<p>${word}</p><h2>${word}</h2><table><tr><td>${word}</td></tr></table><ul><li>${word}</li></ul><pre>${word}</pre><img alt="${word}">`;
+    }
+
+    it.each([
+      ['Հայաստան', 'Հայաստան', 'Armenian', 63.00],
+      ['ქართული ᲥᲐᲠᲗᲣᲚᲘ', 'ქართული', 'Georgian', 55.96],
+      ['✡ ⚕', '✡', 'Symbols', 8.51],
+      ['✔ ✘ ☑ ➜ ❤', '✔', 'Symbols2', 10.23],
+      ['⠓⠑⠇⠇⠕', '⠓⠑⠇⠇⠕', 'Symbols2', 38.5], // English Braille: hello
+    ] as const)('extracts and positions %s across article text contexts (#1970)', async (word, first, family, width) => {
+      const { text, runs, pdf } = await drawn(allTextContexts(word));
+      expect(text).toBe(`${word} ${word} ${word} • ${word} ${word} [Image: ${word}]`);
+      const face = `NotoSans${family}-Regular`;
+      const starts = runs.filter((run) => run.str === first && run.font === face);
+      expect(starts).toHaveLength(6);
+      expect(starts.slice(0, 5).map((run) => run.x)).toEqual([50, 50, 56, 70, 60]);
+      expect(starts[0]!.width).toBeCloseTo(width, 2);
+      const label = runs.filter((run) => run.y === starts[5]!.y);
+      expect(label[0]!.x).toBeCloseTo(595.28 - label.at(-1)!.x - label.at(-1)!.width);
+      // The document needs only this one optional face, subset to these words.
+      const fonts = await embeddedFonts(pdf);
+      expect(fonts.map((f) => f.name)).toEqual(['NotoSans-Regular', 'NotoSans-Bold', 'NotoSans-Italic', 'NotoSansMono-Regular', face]);
+      const glyphs = fonts.at(-1)!.glyphs;
+      expect(new Set(glyphs.map((glyph) => glyph.char))).toEqual(new Set(word.replaceAll(' ', '')));
+      expect(glyphs.every((glyph) => glyph.inked && glyph.sameOutline)).toBe(true);
+    });
+
+    it('keeps deferred emoji and scripts visible as placeholders even with Symbols and Symbols 2 embedded', async () => {
+      // 😐 and 📷 have outlines in the symbol fonts but are default emoji.
+      // ⚽ already had an SC outline before #1970; it must keep that face.
+      // Symbols 2 also contains the Arabic-script Rumi numeral U+10E60.
+      const { text, runs } = await drawn(allTextContexts('عאअไ😀📷😐𐹠✔✡⚽'));
+      const expected = `${'\uFFFD'.repeat(8)}✔✡⚽`;
+      expect(text).toBe(`${expected} ${expected} ${expected} • ${expected} ${expected} [Image: ${expected}]`);
+      expect(runs.filter((run) => run.str === '⚽').map((run) => run.font)).toEqual(Array(6).fill('NotoSansSC-Regular'));
+    });
+
+    it.each([
+      '<p>≶</p><p>&#x338;</p>',
+      '<table><tr><td>≶</td><td>&#x338;</td></tr></table>',
+      '<ul><li>≶</li><li>&#x338;</li></ul>',
+    ])('does not compose across independently drawn text: %s', async (html) => {
+      const { runs } = await drawn(html);
+      expect(runs.filter((run) => run.str !== '•').map(({ str, font }) => [str, font])).toEqual([
+        ['≶', 'NotoSansSC-Regular'], ['\u0338', 'NotoSans-Regular'],
+      ]);
+    });
+
+    it('composes adjacent inline text before choosing a fallback', async () => {
+      const { runs, pdf } = await drawn('<p><b>ᄒ</b>ᅡᆫ</p><p>≶<b>&#x338;</b></p>');
+      // 한 needs KR; NFC(≶ + U+0338) is ≸, unsupported, not SC's ≶.
+      expect(runs.map(({ str, font }) => [str, font])).toEqual([
+        ['한', 'NotoSansKR-Regular'], ['\uFFFD', 'NotoSans-Regular'],
+      ]);
+      expect((await embeddedFonts(pdf)).map((font) => font.name)).not.toContain('NotoSansSC-Regular');
+    });
+
+    it('requires SC only when the ideographic space survives layout', async () => {
+      const fontDir = mkdtempSync(join(tmpdir(), 'pdf-base-faces-'));
+      try {
+        for (const name of ['NotoSans-Regular', 'NotoSans-Bold', 'NotoSans-Italic', 'NotoSansMono-Regular']) {
+          copyFileSync(join(FONT_DIR, `${name}.ttf`), join(fontDir, `${name}.ttf`));
+        }
+        const html = '<pre>\u3000</pre><p>Plain\u3000words</p><table><tr><td>Table\u3000cell</td></tr></table><pre>\u3000code\u3000</pre>';
+        const pdf = await generatePdf(html, { fontDir, title: 'A\u3000title' });
+        const { text } = await extractText(new Uint8Array(pdf), { mergePages: true });
+        expect(text).toContain('A title');
+        expect(text).toMatch(/Plain words\s+Table cell\s+code/);
+
+        for (const literal of ['<pre>a\u3000b</pre>', '<img alt="a\u3000b">']) {
+          await expect(generatePdf(literal, { fontDir })).rejects.toThrow(`PDF export font missing: ${join(fontDir, 'NotoSansSC-Regular.ttf')}`);
+        }
+      } finally {
+        rmSync(fontDir, { recursive: true, force: true });
+      }
+    });
+
+    it('does not embed an optional face for image labels consumed as paragraph or cell text', async () => {
+      const { text, pdf } = await drawn('<p>Plain<img alt="Հայաստան"></p><table><tr><td>Cell<img alt="საქართველო"></td></tr></table>');
+      expect(text).toBe('Plain Cell');
+      expect((await embeddedFonts(pdf)).map((font) => font.name)).toEqual([
+        'NotoSans-Regular', 'NotoSans-Bold', 'NotoSans-Italic', 'NotoSansMono-Regular',
+      ]);
+    });
+
+    it('selects optional fonts needed only in an image label or on the cover', async () => {
+      const { runs } = await drawn('<img alt="Հայաստան">', { title: 'ᲥᲐᲠᲗᲣᲚᲘ' });
+      expect(runs.filter((run) => run.font === 'NotoSansGeorgian-Regular').map((run) => [run.str, run.page])).toEqual([['ᲥᲐᲠᲗᲣᲚᲘ', 1]]);
+      expect(runs.filter((run) => run.font === 'NotoSansArmenian-Regular').map((run) => [run.str, run.page])).toEqual([['Հայաստան', 2]]);
     });
 
     it('draws nothing for controls and other invisible code points', async () => {

@@ -2,11 +2,10 @@ import { useState } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { BarChart3, Compass, Keyboard, LogOut, Settings, User } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { toast } from 'sonner';
 import { useAuthStore } from '../../../stores/auth-store';
 import { useKeyboardShortcutsStore } from '../../../stores/keyboard-shortcuts-store';
+import { requestSignOut } from '../../../stores/sign-out-incomplete-store';
 import { useOnboardingActions } from '../../hooks/use-onboarding';
-import { logoutApi } from '../../lib/api';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { ShortcutHint } from '../ShortcutHint';
 
@@ -17,16 +16,6 @@ export function UserMenu({ align = 'end' }: { align?: 'start' | 'end' } = {}) {
   const { reopen: reopenOnboarding } = useOnboardingActions();
   const [signOutOpen, setSignOutOpen] = useState(false);
 
-  // A 503 means the server revoked nothing and kept the session: say so and
-  // offer a retry instead of pretending the user is signed out.
-  const signOut = () => {
-    logoutApi().catch((error: unknown) => {
-      toast.error(error instanceof Error ? error.message : 'Sign-out did not complete. Please try again.', {
-        action: { label: 'Retry', onClick: signOut },
-      });
-    });
-  };
-
   return (
     <>
       <DropdownMenu.Root>
@@ -34,6 +23,7 @@ export function UserMenu({ align = 'end' }: { align?: 'start' | 'end' } = {}) {
           <button
             type="button"
             className="nm-icon-button"
+            data-session-menu-trigger
             aria-label={user?.username ? `${user.username} menu` : 'Account menu'}
           >
             <div
@@ -120,7 +110,8 @@ export function UserMenu({ align = 'end' }: { align?: 'start' | 'end' } = {}) {
         confirmLabel="Sign out"
         onConfirm={() => {
           setSignOutOpen(false);
-          signOut();
+          // A refusal is shown by the notice in the banner slot (#2182).
+          requestSignOut(user?.id ?? null);
         }}
         onCancel={() => setSignOutOpen(false)}
       />

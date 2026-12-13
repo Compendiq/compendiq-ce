@@ -1,7 +1,9 @@
-import { JSDOM } from 'jsdom';
+import { randomBytes } from 'node:crypto';
+import { JSDOM as JsdomWithProcessConsole, VirtualConsole, type ConstructorOptions } from 'jsdom';
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
-import { Marked } from 'marked';
+import { Marked, Renderer, type Token, type Tokens } from 'marked';
+import { parseFragment, type DefaultTreeAdapterTypes } from 'parse5';
 import he from 'he';
 import {
   getAttachmentImageSource,
@@ -10,10 +12,56 @@ import {
 import { isConfluenceTaskId, MAX_CONFLUENCE_TASK_ID } from './confluence-task-id.js';
 import { logger } from '../utils/logger.js';
 import {
+  CONFLUENCE_LINK_KINDS_1748,
   confluenceLinkAnchor,
+  confluenceLinkCarrier,
+  confluenceLinkCarrierOf,
   confluenceLinkElement,
+  enforceConfluenceUrlLinkOrigin,
   escapeConfluenceLinkAttributes,
+  keepXmlLinkValues,
+  materializeConfluenceUrlLinks,
+  parseConfluenceLinkHref,
+  refuseConfluenceStorage,
+  storedLinkKeepsTarget,
+  type ConfluenceLinkKind,
 } from './confluence-link.js';
+import {
+  ConfluenceStorageRefusedError,
+  isStorageLimitStop,
+  isStorageName,
+  readConfluenceStorage,
+  resemblesStorageName,
+  storageElements,
+  STORAGE_READER_LIMITS,
+  type StorageElement,
+  type StorageReaderLimits,
+  type StorageReadFailure,
+  type StorageTree,
+} from './confluence-storage-reader.js';
+import {
+  ALL_STORAGE_DERIVATION_FEATURES,
+  assertStorageDerivationFeatures,
+  derivationHas,
+  type StorageDerivationFeatures,
+} from './storage-derivation.js';
+
+/**
+ * Where the parser diagnostics of a conversion go: nowhere (#2146). JSDOM's
+ * default console forwards to the process console, and a diagnostic quotes
+ * what was parsed (a stylesheet `@import` it cannot resolve is printed with its
+ * URL). The inputs of a conversion are page content, among them the evidence
+ * and the pinned inputs of a version restore. No listener is ever attached, so
+ * one instance serves every parse. Parsing itself does not depend on it.
+ */
+export const SILENT_PARSER_CONSOLE = new VirtualConsole();
+
+/** JSDOM for this module: silent unless a parse is given another console. */
+class JSDOM extends JsdomWithProcessConsole {
+  constructor(html?: string, options: ConstructorOptions = {}) {
+    super(html, { virtualConsole: SILENT_PARSER_CONSOLE, ...options });
+  }
+}
 
 // SECURITY: All innerHTML usage below is in server-side JSDOM context (Node.js),
 // NOT browser DOM. JSDOM is used purely as an HTML parser/transformer for
@@ -39,17 +87,18 @@ function stripCdata(xhtml: string): string {
 // void elements (br, img, hr, etc.) are. That means two adjacent
 // `<ri:user ... />` tags NEST: the second becomes a child of the first, and
 // text between them gets swallowed until the next matching close tag (often
-// end-of-body). See PR #314 finding #1.
+// end-of-body). See PR #314 finding #1. Every forward pass therefore rewrites
+// self-closing tags as a start and an end tag first.
 //
-// Fix: rewrite `<tag ... />` into `<tag ...></tag>` for the Confluence
-// namespaced elements that commonly appear in self-closing form and are NOT
-// meant to contain children (ri:user, ri:page, ri:attachment, ri:url,
-// ac:emoticon). This is narrow and surgical — it does not touch container
-// elements like ac:structured-macro, ac:rich-text-body, etc.
+// With the storage-derivation feature `empty-elements` (#2147) that is
+// {@link expandEmptyElements}: every non-void self-closing tag, lexed as the
+// HTML tokenizer lexes it, so the XML reader and the HTML parser read the
+// same empty elements. Without it (a restore recorded before #2147) it is
+// {@link legacyExpandLinear}, the expansion every release before wrote.
 //
 // `ac:parameter` CAN legitimately hold children (the
 // `<ac:parameter><ri:page/></ac:parameter>` that include / excerpt-include
-// use), and it is in the list anyway (#1222 review) because a *value-less*
+// use), and it is in the legacy list anyway (#1222 review) because a *value-less*
 // parameter is empty, so an XML serializer may normalise it to `<ac:parameter
 // ac:name="subtle"/>`. Unexpanded, that element swallows every following
 // parameter AND the ac:rich-text-body as its own children: the macro's
@@ -64,7 +113,7 @@ function stripCdata(xhtml: string): string {
 // written body-less and self-closing, `<ac:link ac:anchor="x" />`, and
 // unexpanded it swallowed the text after it. A link with a resource or a body
 // has children and is never written self-closing.
-const SELF_CLOSING_XHTML_TAGS = [
+const LEGACY_SELF_CLOSING_TAGS = [
   'ri:user',
   'ri:page',
   'ri:attachment',
@@ -74,23 +123,471 @@ const SELF_CLOSING_XHTML_TAGS = [
   'ac:link',
 ];
 
-function expandSelfClosingXhtmlTags(xhtml: string): string {
-  let out = xhtml;
-  for (const tag of SELF_CLOSING_XHTML_TAGS) {
-    // Match <tag ... /> (with optional whitespace before />) and rewrite into
-    // <tag ...></tag>. The attribute body is captured so attribute values
-    // containing `>` (rare for these tags) don't trip us up — Confluence
-    // attribute values are always quoted.
-    const re = new RegExp(`<${tag}((?:\\s+[^>/]*)?)\\s*/>`, 'g');
-    out = out.replace(re, `<${tag}$1></${tag}>`);
-  }
-  return out;
+/** Characters an expansion examined (#2147 work-bound seam, {@link measureStorageExpansion}). */
+interface ExpansionWork {
+  visited: number;
 }
+
+/** JavaScript's `\s`, which the legacy expression used. */
+const LEGACY_SPACE = /\s/;
+
+/**
+ * The expansion before #2147, made linear (#2147 r2 M9b). For each listed name
+ * in order it rewrites what `/<T((?:\s+[^>/]*)?)\s*\/>/g` matched into
+ * `<T$1></T>`, byte for byte: the match is the first `/` or `>` after `<T`
+ * when that is `/>`, and either nothing or white space follows the name. The
+ * expression backtracked over white space after the name (cubic in its
+ * length); here a pointer to the next `/` or `>` only moves forward, so each
+ * pass reads every character a bounded number of times. Not quote-, comment-
+ * or raw-text-aware: a `/>` inside a value ends the tag, as it always did.
+ */
+function legacyExpandLinear(xhtml: string, work?: ExpansionWork): string {
+  let s = xhtml;
+  for (const tag of LEGACY_SELF_CLOSING_TAGS) {
+    const open = `<${tag}`;
+    let out = '';
+    let copied = 0;
+    // The first `/` or `>` at or after the position last asked for (or s.length); it only moves forward.
+    let next = -1;
+    let from = 0;
+    let at = s.indexOf(open);
+    while (at >= 0) {
+      if (work) work.visited += at + open.length - from;
+      const after = at + open.length;
+      const c = s[after];
+      let end = -1;
+      if (c !== undefined && (c === '/' || LEGACY_SPACE.test(c))) {
+        if (next < after) {
+          next = after;
+          while (next < s.length && s[next] !== '/' && s[next] !== '>') next += 1;
+          if (work) work.visited += next - after + 1;
+        }
+        if (s[next] === '/' && s[next + 1] === '>') end = next;
+      }
+      if (end >= 0) {
+        out += `${s.slice(copied, end)}></${tag}>`;
+        copied = end + 2;
+        from = copied;
+      } else {
+        from = after;
+      }
+      at = s.indexOf(open, from);
+    }
+    if (work) work.visited += s.length - from;
+    s = out + s.slice(copied);
+  }
+  return s;
+}
+
+/** The HTML void elements, and the obsolete names HTML parses the same way: never expanded. */
+const HTML_VOID_ELEMENTS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr',
+  'basefont', 'bgsound', 'frame', 'keygen', 'param',
+]);
+
+/**
+ * Elements whose content the HTML parser reads as text: raw text and RCDATA.
+ * Script data also has escaped/double-escaped states. `noscript` is markup
+ * (JSDOM runs without scripting); `plaintext` stops the scan.
+ */
+const HTML_TEXT_CONTENT_ELEMENTS = new Set(['script', 'style', 'xmp', 'iframe', 'noembed', 'noframes', 'textarea', 'title']);
+
+/** The HTML tokenizer's states inside a tag, after its name. */
+type TagState = 'beforeName' | 'name' | 'afterName' | 'beforeValue' | 'unquoted' | 'afterQuoted' | 'selfClosing';
+
+function isHtmlSpace(c: number): boolean {
+  return c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+}
+
+function isAsciiAlpha(c: number): boolean {
+  return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+}
+
+/**
+ * A start or end tag from its name (`start`), lexed as the HTML tokenizer lexes
+ * it: quoted values hold `>` and `/>`, an unquoted value holds `/`. `close` is
+ * the index of its `>` and `slash` that of the `/` of a self-closing `/>`
+ * (else -1). Null when the string ends inside the tag.
+ */
+function lexHtmlTag(s: string, start: number, work: ExpansionWork): { nameEnd: number; close: number; slash: number } | null {
+  const n = s.length;
+  let j = start;
+  while (j < n) {
+    const c = s.charCodeAt(j);
+    if (isHtmlSpace(c) || c === 0x2f || c === 0x3e) break;
+    j += 1;
+  }
+  const nameEnd = j;
+  let state: TagState = 'beforeName';
+  while (j < n) {
+    const c = s.charCodeAt(j);
+    work.visited += 1;
+    switch (state) {
+      case 'beforeName':
+      case 'afterName':
+        if (c === 0x3e) return { nameEnd, close: j, slash: -1 };
+        if (c === 0x2f) state = 'selfClosing';
+        else if (c === 0x3d && state === 'afterName') state = 'beforeValue';
+        else if (!isHtmlSpace(c)) state = 'name';
+        j += 1;
+        break;
+      case 'name':
+        if (c === 0x3e) return { nameEnd, close: j, slash: -1 };
+        if (isHtmlSpace(c)) state = 'afterName';
+        else if (c === 0x2f) state = 'selfClosing';
+        else if (c === 0x3d) state = 'beforeValue';
+        j += 1;
+        break;
+      case 'beforeValue':
+        if (c === 0x3e) return { nameEnd, close: j, slash: -1 };
+        if (c === 0x22 || c === 0x27) {
+          const end = s.indexOf(c === 0x22 ? '"' : "'", j + 1);
+          if (end < 0) return null;
+          work.visited += end - j;
+          j = end + 1;
+          state = 'afterQuoted';
+          break;
+        }
+        if (!isHtmlSpace(c)) state = 'unquoted';
+        j += 1;
+        break;
+      case 'unquoted':
+        if (c === 0x3e) return { nameEnd, close: j, slash: -1 };
+        if (isHtmlSpace(c)) state = 'beforeName';
+        j += 1;
+        break;
+      case 'afterQuoted':
+        // Anything but white space, `/` or `>` starts the next attribute (a parse error HTML tolerates).
+        if (c === 0x3e) return { nameEnd, close: j, slash: -1 };
+        if (c === 0x2f) state = 'selfClosing';
+        else state = isHtmlSpace(c) ? 'beforeName' : 'name';
+        j += 1;
+        break;
+      case 'selfClosing':
+        if (c === 0x3e) return { nameEnd, close: j, slash: j - 1 };
+        // A `/` not followed by `>` is ignored: the character is read again before an attribute name.
+        state = 'beforeName';
+        break;
+    }
+  }
+  return null;
+}
+
+type ScriptState = 'data' | 'lessThan' | 'escapeStart' | 'escapeStartDash'
+  | 'escaped' | 'escapedDash' | 'escapedDashDash' | 'escapedLessThan'
+  | 'doubleEscapeStart' | 'doubleEscaped' | 'doubleEscapedDash' | 'doubleEscapedDashDash'
+  | 'doubleEscapedLessThan' | 'doubleEscapeEnd' | 'endTagName';
+
+/**
+ * Locate the actual script end tag without changing its data. In particular,
+ * `</script>` in double-escaped data only returns to escaped data. Each code
+ * unit is consumed once, or reconsumed once after a state transition; the
+ * temporary tokenizer word is compared to `script` without building a string.
+ */
+function findScriptEnd(s: string, from: number, work: ExpansionWork): number {
+  let state: ScriptState = 'data';
+  let endTagState: 'data' | 'escaped' = 'data';
+  let endTagStart = -1;
+  let wordLength = 0;
+  let wordMatches = true;
+  let i = from;
+  while (i < s.length) {
+    const c = s.charCodeAt(i);
+    work.visited += 1;
+    switch (state) {
+      case 'data':
+        if (c === 0x3c) { state = 'lessThan'; endTagStart = i; }
+        break;
+      case 'lessThan':
+        if (c === 0x2f) {
+          state = 'endTagName';
+          endTagState = 'data';
+          wordLength = 0;
+          wordMatches = true;
+        } else if (c === 0x21) state = 'escapeStart';
+        else { state = 'data'; continue; }
+        break;
+      case 'escapeStart':
+        if (c === 0x2d) state = 'escapeStartDash';
+        else { state = 'data'; continue; }
+        break;
+      case 'escapeStartDash':
+        if (c === 0x2d) state = 'escapedDashDash';
+        else { state = 'data'; continue; }
+        break;
+      case 'escaped':
+      case 'escapedDash':
+      case 'escapedDashDash':
+        if (c === 0x3c) { state = 'escapedLessThan'; endTagStart = i; }
+        else if (c === 0x2d) state = state === 'escaped' ? 'escapedDash' : 'escapedDashDash';
+        else if (c === 0x3e && state === 'escapedDashDash') state = 'data';
+        else state = 'escaped';
+        break;
+      case 'escapedLessThan':
+        if (c === 0x2f) {
+          state = 'endTagName';
+          endTagState = 'escaped';
+          wordLength = 0;
+          wordMatches = true;
+        } else if (isAsciiAlpha(c)) {
+          state = 'doubleEscapeStart';
+          wordLength = 0;
+          wordMatches = true;
+          continue;
+        } else { state = 'escaped'; continue; }
+        break;
+      case 'doubleEscaped':
+      case 'doubleEscapedDash':
+      case 'doubleEscapedDashDash':
+        if (c === 0x3c) state = 'doubleEscapedLessThan';
+        else if (c === 0x2d) state = state === 'doubleEscaped' ? 'doubleEscapedDash' : 'doubleEscapedDashDash';
+        else if (c === 0x3e && state === 'doubleEscapedDashDash') state = 'data';
+        else state = 'doubleEscaped';
+        break;
+      case 'doubleEscapedLessThan':
+        if (c === 0x2f) {
+          state = 'doubleEscapeEnd';
+          wordLength = 0;
+          wordMatches = true;
+        } else { state = 'doubleEscaped'; continue; }
+        break;
+      case 'endTagName':
+      case 'doubleEscapeStart':
+      case 'doubleEscapeEnd':
+        if (isAsciiAlpha(c)) {
+          wordMatches = wordMatches && (c | 0x20) === 'script'.charCodeAt(wordLength);
+          wordLength += 1;
+        } else {
+          const delimiter = isHtmlSpace(c) || c === 0x2f || c === 0x3e;
+          const scriptWord = wordMatches && wordLength === 6 && delimiter;
+          if (state === 'endTagName') {
+            if (scriptWord) return endTagStart;
+            state = endTagState;
+            continue;
+          }
+          state = state === 'doubleEscapeStart'
+            ? (scriptWord ? 'doubleEscaped' : 'escaped')
+            : (scriptWord ? 'escaped' : 'doubleEscaped');
+          if (!delimiter) continue;
+        }
+        break;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * #2147 (feature `empty-elements`): every self-closing tag the HTML parser
+ * would leave open, `<x A/>`, becomes `<x A></x>` — the element the XML reader
+ * reads as empty — in one linear pass that follows the HTML tokenizer, whose
+ * reading this feeds. Comments, bogus comments (`<?…>`, `<!…>`), end tags and
+ * the content of raw-text and RCDATA elements are copied as they are; a quoted
+ * value may hold `/>`. A void element is never expanded (`<br/>` stays one
+ * element); a self-closing raw-text or RCDATA tag is expanded and opens no
+ * text content, as XML reads it. `plaintext` is never expanded: HTML reads
+ * everything after its start tag as text, so the scan stops there, as it does
+ * inside an unterminated tag, comment or text content. Bytes outside rewritten
+ * tags are unchanged, and a listed tag the legacy expansion rewrote correctly
+ * is rewritten to the same bytes (the white space before `/` stays). Never
+ * throws. Equal trees with the XML reader are claimed only for the grammar of
+ * docs/architecture/11-content-pipeline.md (no svg/math/plaintext, HTML names
+ * only where their content model allows them); elsewhere it is best effort.
+ */
+function expandEmptyElements(s: string, work: ExpansionWork = { visited: 0 }): string {
+  const n = s.length;
+  let out = '';
+  let copied = 0;
+  let i = 0;
+  const skipTo = (needle: string, from: number): number => {
+    const at = s.indexOf(needle, from);
+    work.visited += (at < 0 ? n : at + needle.length) - from;
+    return at;
+  };
+  while (i < n) {
+    const lt = skipTo('<', i);
+    if (lt < 0) break;
+    i = lt + 1;
+    const c = s.charCodeAt(i);
+    if (c === 0x21 /* ! */ && s.startsWith('--', i + 1)) {
+      // A comment ends at `-->` or `--!>`; `<!-->` and `<!--->` end at once.
+      let p = i + 3;
+      if (s[p] === '>') { i = p + 1; continue; }
+      if (s.startsWith('->', p)) { i = p + 2; continue; }
+      let end = -1;
+      while (end < 0) {
+        const dashes = skipTo('--', p);
+        if (dashes < 0) break;
+        if (s[dashes + 2] === '>') end = dashes + 3;
+        else if (s.startsWith('!>', dashes + 2)) end = dashes + 4;
+        else p = dashes + 1;
+      }
+      if (end < 0) break;
+      i = end;
+      continue;
+    }
+    if (c === 0x21 /* ! */ || c === 0x3f /* ? */) {
+      // A doctype, a CDATA section in HTML content, an instruction: a bogus comment to the next `>`.
+      const end = skipTo('>', i);
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+    if (c === 0x2f /* / */) {
+      const d = s.charCodeAt(i + 1);
+      if (isAsciiAlpha(d)) {
+        const tag = lexHtmlTag(s, i + 1, work);
+        if (!tag) break;
+        i = tag.close + 1;
+      } else if (d === 0x3e) {
+        i += 2;
+      } else if (i + 1 < n) {
+        const end = skipTo('>', i + 1);
+        if (end < 0) break;
+        i = end + 1;
+      }
+      continue;
+    }
+    if (!isAsciiAlpha(c)) continue; // a `<` that opens no tag is text
+    const tag = lexHtmlTag(s, i, work);
+    if (!tag) break;
+    const name = s.slice(i, tag.nameEnd);
+    const lower = name.toLowerCase();
+    if (lower === 'plaintext') break;
+    i = tag.close + 1;
+    if (tag.slash >= 0) {
+      if (!HTML_VOID_ELEMENTS.has(lower)) {
+        out += `${s.slice(copied, tag.slash)}></${name}>`;
+        copied = i;
+      }
+      continue;
+    }
+    if (!HTML_TEXT_CONTENT_ELEMENTS.has(lower)) continue;
+    if (lower === 'script') {
+      const end = findScriptEnd(s, i, work);
+      if (end < 0) break;
+      i = end;
+      continue;
+    }
+    // Text content to `</name` followed by white space, `/` or `>`, the name in any case.
+    let end = -1;
+    let p = i;
+    while (end < 0) {
+      const candidate = skipTo('</', p);
+      if (candidate < 0) break;
+      const after = candidate + 2 + lower.length;
+      work.visited += lower.length + 1;
+      if (s.slice(candidate + 2, after).toLowerCase() === lower
+        && (after >= n || isHtmlSpace(s.charCodeAt(after)) || s[after] === '/' || s[after] === '>')) {
+        end = candidate;
+      } else {
+        p = candidate + 1;
+      }
+    }
+    if (end < 0) break;
+    i = end;
+  }
+  return copied === 0 ? s : out + s.slice(copied);
+}
+
+/**
+ * Test seam (#2147 r2 M9b): the characters each expansion examines for `s`,
+ * and the code units the divergence check compares. Every count is linear in
+ * the length of `s`; a backtracking expansion would not be.
+ */
+export function measureStorageExpansion(s: string): { newVisited: number; legacyVisited: number; compared: number } {
+  const fresh: ExpansionWork = { visited: 0 };
+  const legacy: ExpansionWork = { visited: 0 };
+  const a = expandEmptyElements(s, fresh);
+  const b = legacyExpandLinear(s, legacy);
+  return { newVisited: fresh.visited, legacyVisited: legacy.visited, compared: Math.min(a.length, b.length) + 1 };
+}
+
+/** Test seam (#2147): the two expansions, so a test can compare them with the expression they replace. */
+export const _storageExpansionsForTest = { expandEmptyElements, legacyExpandLinear } as const;
 
 // JSDOM 28 does not support CSS selectors with escaped colons for namespaced
 // elements (ac:structured-macro, ri:page, etc). getElementsByTagName works.
 function byTag(root: Document | Element, tag: string): Element[] {
   return [...root.getElementsByTagName(tag)];
+}
+
+// <table-cell-align:begin>
+// Table cell alignment (#1956). This block is byte-identical in backend collab-schema.ts, frontend
+// article-extensions.ts and backend content-converter.ts; collab-schema-parity.test.ts compares the text.
+// An inline style that mentions text-align decides; unless it is exactly one plain, lower-case
+// declaration the cell has no alignment. Without such a style the align attribute decides.
+const TABLE_CELL_ALIGNMENTS = ['left', 'center', 'right'] as const;
+type TableCellAlign = (typeof TABLE_CELL_ALIGNMENTS)[number];
+const TABLE_CELL_STYLE_MAX = 1024;
+function normalizeTableCellAlign(value: unknown): TableCellAlign | null {
+  const v = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return (TABLE_CELL_ALIGNMENTS as readonly string[]).includes(v) ? (v as TableCellAlign) : null;
+}
+/** null: the style does not mention text-align. 'other': it does, but not as one plain declaration. */
+function tableCellStyleAlign(style: string, cssTextAlign: string): TableCellAlign | 'other' | null {
+  if (style.length > TABLE_CELL_STYLE_MAX) return 'other';
+  const mentions = style.match(/text-align/gi);
+  if (!mentions) return null;
+  // A browser reads property names and priorities case-insensitively and the Node hosts disagree: only
+  // the exact lower-case property is read, and a `!` only as a lower-case `!important` ending its
+  // declaration (`!IMPORTANT`, `! important` are declined) before the CSSOM is asked.
+  if (mentions.length !== 1 || mentions[0] !== 'text-align' || /["'\\]|\/\*|--|url\(/i.test(style)) return 'other';
+  if (/!(?!important\s*(?:;|$))/.test(style)) return 'other';
+  // Brackets, braces or unbalanced parentheses make the hosts split the declarations differently.
+  let depth = 0;
+  for (const ch of style) {
+    if (ch === '(') depth += 1;
+    else if (ch === ')' && --depth < 0) return 'other';
+  }
+  if (depth !== 0 || /[{}[\]]/.test(style)) return 'other';
+  return normalizeTableCellAlign(cssTextAlign) ?? 'other';
+}
+// <table-cell-align:end>
+
+/** The alignment an element's inline style states (the shared block over its style and the host CSSOM). */
+function cellStyleAlign(cell: Element): TableCellAlign | 'other' | null {
+  return tableCellStyleAlign(cell.getAttribute('style') ?? '', (cell as HTMLElement).style.textAlign);
+}
+
+/**
+ * #1956, read direction: a stored `th`/`td` whose inline style is one plain
+ * `text-align: left|center|right` gains `align="…"`, appended last. The style
+ * is never touched, so the write-back returns the stored bytes.
+ */
+function addCellAlignFromStyle(doc: Document): void {
+  for (const cell of doc.querySelectorAll('th[style], td[style]')) {
+    if (cell.hasAttribute('align')) continue;
+    const align = cellStyleAlign(cell);
+    if (align !== null && align !== 'other') cell.setAttribute('align', align);
+  }
+}
+
+/**
+ * #1956, write direction (feature `cell-align`): `align` is not a storage
+ * attribute, so it is removed from every `th`/`td` and, when it holds one of
+ * the three values, written as `style="text-align: X;"`. An inline style that
+ * mentions text-align decides and is kept byte for byte (also when ambiguous);
+ * a style without it gets the declaration appended, kept only if the result
+ * reads back as exactly that alignment. Nothing is ever removed or rewritten.
+ */
+function cellAlignToStyle(doc: Document): void {
+  for (const cell of doc.querySelectorAll('th[align], td[align]')) {
+    const align = normalizeTableCellAlign(cell.getAttribute('align'));
+    cell.removeAttribute('align');
+    if (align === null) continue;
+    const style = cell.getAttribute('style') ?? '';
+    if (style.trim() === '') {
+      cell.setAttribute('style', `text-align: ${align};`);
+      continue;
+    }
+    if (cellStyleAlign(cell) !== null) continue;
+    const trimmed = style.trimEnd();
+    const candidate = `${trimmed}${trimmed.endsWith(';') ? ' ' : '; '}text-align: ${align};`;
+    const probe = doc.createElement('td');
+    probe.setAttribute('style', candidate);
+    if (cellStyleAlign(probe) === align) cell.setAttribute('style', candidate);
+  }
 }
 
 function getMacroName(el: Element): string {
@@ -103,7 +600,7 @@ function getMacroName(el: Element): string {
  * `ac:parameter` is a direct child of `ac:structured-macro` by storage-format
  * schema, so scoping the lookup loses nothing legitimate — but that guarantee
  * reaches the parsed DOM only because the tag is expanded out of self-closing
- * form first (SELF_CLOSING_XHTML_TAGS above). Unexpanded, one value-less
+ * form first (expandEmptyElements; LEGACY_SELF_CLOSING_TAGS above). Unexpanded, one value-less
  * parameter makes every parameter after it a grandchild, invisible here.
  *
  * A descendant search (what this did before) let a macro read the first match
@@ -290,6 +787,8 @@ interface ConfluenceConversionPass {
   html: string;
   macrosBefore: number;
   macrosAfter: number;
+  /** Whether this pass nested task lists (#1957): every later pass does the same. */
+  nestTasks: boolean;
 }
 
 /**
@@ -303,16 +802,376 @@ interface ConfluenceConversionPass {
  * macro count and a malformed/unhandled shape is never silently discarded.
  */
 export function confluenceToHtml(storageXhtml: string, pageId?: string, spaceKey?: string): string {
+  return confluenceToHtmlWith(storageXhtml, pageId, spaceKey, ALL_STORAGE_DERIVATION_FEATURES);
+}
+
+/**
+ * Test seam (#1957): {@link confluenceToHtml} with a stated feature set, so a
+ * test can compare a conversion with the one the empty set (the pre-#1957
+ * derivation) gives. `maxTaskListNesting` stands in for
+ * {@link MAX_TASK_LIST_NESTING}, so a test can check that its oracle catches
+ * a converter that decides the limit wrongly.
+ */
+export function _confluenceToHtmlWithForTest(
+  storageXhtml: string,
+  features: StorageDerivationFeatures,
+  maxTaskListNesting = MAX_TASK_LIST_NESTING,
+): string {
+  return confluenceToHtmlWith(storageXhtml, undefined, undefined, features, undefined, undefined, undefined, maxTaskListNesting);
+}
+
+/**
+ * {@link confluenceToHtml} with a stated set of storage-derivation features
+ * (#1953): every forward conversion says which set it derives with. A
+ * write-back that converts stored storage itself ({@link storedTasks}) passes
+ * its own set, so a restore recovered with the features it was reserved with
+ * reads the stored tasks as it read them then.
+ *
+ * #1957: whether task lists nest (`nested-tasks`) is decided once, by the
+ * first pass on the tree it parses, before anything is restructured (see
+ * confluenceToHtmlPass): a page whose subtask hierarchy nests deeper than
+ * {@link MAX_TASK_LIST_NESTING} converts exactly as without the feature, in
+ * every pass.
+ */
+function confluenceToHtmlWith(
+  storageXhtml: string,
+  pageId: string | undefined,
+  spaceKey: string | undefined,
+  features: StorageDerivationFeatures,
+  witness?: EmittedLinkWitness,
+  carriers?: CarrierMarkState,
+  trace?: ExpansionTrace,
+  maxTaskListNesting = MAX_TASK_LIST_NESTING,
+): string {
+  assertStorageDerivationFeatures(features);
+  let nestTasks: boolean | undefined;
   let input = storageXhtml;
   while (true) {
-    const pass = confluenceToHtmlPass(input, pageId, spaceKey);
+    // #1953: a marked conversion stops between passes at its pass count; nothing here bounds one pass.
+    if (carriers) {
+      if (carriers.passes >= carriers.limits.passes) throw new CarrierMarkStop('bound');
+      carriers.passes += 1;
+    }
+    const pass = confluenceToHtmlPass(
+      input, pageId, spaceKey, features, input === storageXhtml, witness, carriers, trace, nestTasks, maxTaskListNesting,
+    );
+    nestTasks = pass.nestTasks;
     if (pass.macrosAfter === 0) return pass.html;
     if (pass.macrosAfter >= pass.macrosBefore) {
       throw new Error(
         `Confluence macro conversion made no progress (${pass.macrosBefore} raw macros remain)`,
       );
     }
+    if (carriers && pass.html.length > carriers.limits.html) throw new CarrierMarkStop('bound');
     input = pass.html;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #1953: carrier marks for the recovery of pages synced before v0.10.0
+// ---------------------------------------------------------------------------
+
+/** The carrier kinds whose builders mark what they build from a proven storage source (#1953). */
+export type CarrierMarkKind = 'macro.code' | 'macro.status' | 'macro.toc' | 'emoticon' | 'link';
+
+/**
+ * What a builder writes, as JSON, into the marker attribute of the element it built from a proven source (#1953).
+ * `n` is the source's index among the elements of the storage reader's tree, in document order. A code block
+ * also records its `language` parameter; a link the `<a>` the converter before #1748 wrote for it: its `href`
+ * (`null`: no attribute), its text (`null` for a rich body, which stays markup) and its body element.
+ */
+export type CarrierMark =
+  | { k: 'macro.code'; n: number; l: string }
+  | { k: 'macro.status' | 'macro.toc' | 'emoticon'; n: number }
+  | { k: 'link'; n: number; h: string | null; x: string | null; b: 'none' | 'plain' | 'rich' };
+
+/** Limits of a marked conversion, each checked before the work it bounds (#1953). */
+export interface CarrierConversionLimits {
+  /** The most proven sources (stamps, and so marks). */
+  readonly marks: number;
+  /** The most conversion passes. */
+  readonly passes: number;
+  /** The longest HTML one pass hands to the next. */
+  readonly html: number;
+  /** The most events the reading agreement and the builders' source checks compare. */
+  readonly work: number;
+}
+
+/** The result of {@link confluenceToHtmlWithCarrierMarks}: numbers and the marked HTML, never storage content. */
+export type CarrierMarkedConversion =
+  | {
+    readonly ok: true;
+    /** The forward conversion's HTML with the marks of every proven source a builder took a value from. */
+    readonly html: string;
+    /** How many attributes link builders could not carry (they log nothing here). */
+    readonly droppedLinkAttributes: number;
+    /** Per kind, the proven sources a builder rejected because an earlier step changed their subtree (AA3). */
+    readonly unsupported: Readonly<Record<CarrierMarkKind, number>>;
+    readonly passes: number;
+    readonly work: number;
+  }
+  | { readonly ok: false; readonly reason: 'storage_reading_differs' | 'bound'; readonly passes: number; readonly work: number };
+
+interface CarrierSource {
+  readonly element: StorageElement;
+  /** The number of events of its subtree, itself included. */
+  readonly events: number;
+}
+
+interface CarrierMarkState {
+  readonly marker: string;
+  readonly root: StorageElement;
+  readonly limits: CarrierConversionLimits;
+  readonly sources: Map<number, CarrierSource>;
+  readonly unsupported: Record<CarrierMarkKind, number>;
+  work: number;
+  passes: number;
+  dropped: number;
+}
+
+/** A marked conversion stopped: the two readings differ, or a limit was reached. Caught by its entry point. */
+class CarrierMarkStop extends Error {
+  constructor(readonly reason: 'storage_reading_differs' | 'bound') {
+    super(reason);
+    this.name = 'CarrierMarkStop';
+  }
+}
+
+function chargeCarrierWork(state: CarrierMarkState, units: number): void {
+  state.work += units;
+  if (state.work > state.limits.work) throw new CarrierMarkStop('bound');
+}
+
+const CARRIER_TEXT_NODE = 3;
+
+/** A start event: the name as written (as the HTML parser keeps it) and the attributes, name-sorted. */
+function carrierStartEvent(name: string, attributes: Iterable<{ name: string; value: string }>, skip: string | null): string {
+  const pairs: Array<[string, string]> = [];
+  for (const { name: attr, value } of attributes) if (attr !== skip) pairs.push([attr, value]);
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  return `s${name}\u0000${JSON.stringify(pairs)}`;
+}
+
+/**
+ * The events of the storage reader's reading of `children`: a start, the events of the children and an end per
+ * element, and one text event per text between two tag events. The element of each start event comes with it.
+ */
+function* storageCarrierEvents(children: ReadonlyArray<StorageElement | string>): Generator<readonly [string, StorageElement | null]> {
+  let text = '';
+  for (const child of children) {
+    if (typeof child === 'string') {
+      text += child;
+      continue;
+    }
+    if (text !== '') yield [`t${text}`, null];
+    text = '';
+    yield [carrierStartEvent(child.name, child.attributes, null), child];
+    yield* storageCarrierEvents(child.children);
+    yield [`e${child.name}`, null];
+  }
+  if (text !== '') yield [`t${text}`, null];
+}
+
+/**
+ * The same events of the forward pass's HTML reading of `parent`'s children. Comments (and the processing
+ * instructions the HTML parser reads as comments) are skipped and do not split a text. The attribute `skip` (an
+ * unconsumed source stamp) is no attribute.
+ */
+function* domCarrierEvents(parent: ParentNode, skip: string | null): Generator<readonly [string, Element | null]> {
+  let text = '';
+  for (const child of parent.childNodes) {
+    if (child.nodeType === CARRIER_TEXT_NODE) {
+      text += (child as Text).data;
+      continue;
+    }
+    if (child.nodeType !== ELEMENT_NODE) continue;
+    const element = child as Element;
+    if (text !== '') yield [`t${text}`, null];
+    text = '';
+    yield [carrierStartEvent(element.localName, element.attributes, skip), element];
+    yield* domCarrierEvents(element, skip);
+    yield [`e${element.localName}`, null];
+  }
+  if (text !== '') yield [`t${text}`, null];
+}
+
+/** Whether a storage element is a source a carrier builder may take values from (#1953 §3.3 item 2). */
+function isCarrierSource(el: StorageElement): boolean {
+  if (isStorageName(el, 'ac', 'emoticon') || isStorageName(el, 'ac', 'link')) return true;
+  if (!isStorageName(el, 'ac', 'structured-macro')) return false;
+  const names = el.attributes.filter((attr) => isStorageName(attr, 'ac', 'name'));
+  return names.length === 1
+    && ['code', 'status', 'toc'].includes(names[0]!.value)
+    && !el.attributes.some((attr) => attr.name === 'data-macro-name');
+}
+
+/** The event count of every element's subtree, itself included, in one walk. */
+function carrierSubtreeEvents(root: StorageElement, into: Map<StorageElement, number>): number {
+  let events = 0;
+  let text = false;
+  for (const child of root.children) {
+    if (typeof child === 'string') {
+      text = true;
+      continue;
+    }
+    if (text) events += 1;
+    text = false;
+    const own = carrierSubtreeEvents(child, into) + 2;
+    into.set(child, own);
+    events += own;
+  }
+  return text ? events + 1 : events;
+}
+
+/**
+ * #1953 §3.3 items 1–2, at the start of the first pass, before any step changes the parsed document: the HTML
+ * reading of the whole body and the storage reader's tree must give the same events, start, end and text, from the
+ * first to the last; any difference and the page recovers nothing. Then every source is stamped with the marker
+ * and its index, after the mark cap was charged.
+ */
+function stampCarrierSources(body: Element, state: CarrierMarkState): void {
+  const xml = storageCarrierEvents(state.root.children);
+  const html = domCarrierEvents(body, null);
+  const pairs: Array<readonly [Element, StorageElement, number]> = [];
+  let index = 0;
+  while (true) {
+    const a = xml.next();
+    const b = html.next();
+    if (a.done || b.done) {
+      if (a.done && b.done) break;
+      throw new CarrierMarkStop('storage_reading_differs');
+    }
+    chargeCarrierWork(state, 1);
+    if (a.value[0] !== b.value[0]) throw new CarrierMarkStop('storage_reading_differs');
+    const element = a.value[1];
+    if (!element) continue;
+    if (isCarrierSource(element)) pairs.push([b.value[1]!, element, index]);
+    index += 1;
+  }
+  if (pairs.length > state.limits.marks) throw new CarrierMarkStop('bound');
+  if (pairs.length === 0) return;
+  const events = new Map<StorageElement, number>();
+  chargeCarrierWork(state, carrierSubtreeEvents(state.root, events));
+  for (const [element, source, n] of pairs) {
+    element.setAttribute(state.marker, String(n));
+    state.sources.set(n, { element: source, events: events.get(source)! });
+  }
+}
+
+/**
+ * #2147 (decision D3-B): with `empty-elements` a page whose two expansions of the first pass's input differ also
+ * recovers nothing when the legacy expansion's HTML reading differs from the storage reader's tree, so the abstain
+ * set stays the one of the release before. Charged like {@link stampCarrierSources}' own comparison.
+ */
+function assertLegacyCarrierReadingAgrees(legacyBody: Element, state: CarrierMarkState): void {
+  const xml = storageCarrierEvents(state.root.children);
+  const html = domCarrierEvents(legacyBody, null);
+  while (true) {
+    const a = xml.next();
+    const b = html.next();
+    if (a.done && b.done) return;
+    if (a.done || b.done) throw new CarrierMarkStop('storage_reading_differs');
+    chargeCarrierWork(state, 1);
+    if (a.value[0] !== b.value[0]) throw new CarrierMarkStop('storage_reading_differs');
+  }
+}
+
+/**
+ * #1953 §3.3 item 3: a builder that selected `el` takes its stamp first, before it reads anything else, so no
+ * value it builds can hold a stamp. A stamped element is a source only while its subtree is still the one the
+ * reader read (unconsumed stamps below it are no attributes); otherwise an earlier step changed a value the
+ * builder would read, nothing is marked and the kind counts one rejection. Returns the source's index, else null.
+ */
+function takeCarrierSource(el: Element, state: CarrierMarkState | undefined, kind: CarrierMarkKind): number | null {
+  if (!state) return null;
+  const raw = el.getAttribute(state.marker);
+  if (raw === null) return null;
+  el.removeAttribute(state.marker);
+  const source = /^\d+$/.test(raw) ? state.sources.get(Number(raw)) : undefined;
+  if (!source) return null;
+  chargeCarrierWork(state, source.events);
+  const xml = storageCarrierEvents([source.element]);
+  const dom = (function* own(): Generator<readonly [string, Element | null]> {
+    yield [carrierStartEvent(el.localName, el.attributes, state.marker), el];
+    yield* domCarrierEvents(el, state.marker);
+    yield [`e${el.localName}`, null];
+  })();
+  let seen = 0;
+  while (true) {
+    const a = xml.next();
+    const b = dom.next();
+    if (a.done && b.done) return Number(raw);
+    seen += 1;
+    if (a.done || b.done || seen > source.events || a.value[0] !== b.value[0]) {
+      state.unsupported[kind] += 1;
+      return null;
+    }
+  }
+}
+
+function markCarrier(el: Element, state: CarrierMarkState, mark: CarrierMark): void {
+  el.setAttribute(state.marker, JSON.stringify(mark));
+}
+
+/**
+ * The `<a>` the converter before #1748 wrote for an `<ac:link>` (`0944ced5^:content-converter.ts:433-463`): the
+ * first descendant `ri:page`, else `ri:attachment`, else no href; a rich body as markup (`x` null), else the plain
+ * body's text, else the title, the filename or nothing. Pure; read before the link builder moves the body.
+ */
+function legacyLinkShape(link: Element): { h: string | null; x: string | null; b: 'none' | 'plain' | 'rich' } {
+  const pageRef = byTag(link, 'ri:page')[0];
+  const attachRef = byTag(link, 'ri:attachment')[0];
+  const bodyEl = byTag(link, 'ac:link-body')[0] ?? byTag(link, 'ac:plain-text-link-body')[0];
+  const rich = bodyEl?.tagName.toLowerCase() === 'ac:link-body';
+  const b = !bodyEl ? 'none' : rich ? 'rich' : 'plain';
+  if (pageRef) {
+    const title = pageRef.getAttribute('ri:content-title') ?? '';
+    return { h: `#confluence-page:${title}`, x: rich ? null : bodyEl?.textContent ?? title, b };
+  }
+  if (attachRef) {
+    const filename = attachRef.getAttribute('ri:filename') ?? '';
+    return { h: `#confluence-attachment:${filename}`, x: rich ? null : bodyEl?.textContent ?? filename, b };
+  }
+  return { h: null, x: rich ? null : bodyEl?.textContent ?? '', b };
+}
+
+/**
+ * The forward conversion of `storage` with carrier marks (#1953 §3.3), for the carrier recovery of pages synced
+ * before v0.10.0 only. `tree` is the storage reader's reading of the same string; `marker` the caller's attribute
+ * name (`data-cq-` and 32 hexadecimal digits), which `storage` does not spell. `features` is the derivation set
+ * the caller converts with (#2147 r2 M4: the live writers pass every feature; a replay passes its recorded set);
+ * with every feature the HTML is {@link confluenceToHtml}'s, which does none of this. Throws what the ordinary
+ * conversion throws (a conversion that makes no progress).
+ */
+export function confluenceToHtmlWithCarrierMarks(
+  storage: string,
+  pageId: string | undefined,
+  spaceKey: string | undefined,
+  options: { tree: StorageTree; marker: string; limits: CarrierConversionLimits; features: StorageDerivationFeatures },
+): CarrierMarkedConversion {
+  const state: CarrierMarkState = {
+    marker: options.marker,
+    root: options.tree.root,
+    limits: options.limits,
+    sources: new Map(),
+    unsupported: { 'macro.code': 0, 'macro.status': 0, 'macro.toc': 0, emoticon: 0, link: 0 },
+    work: 0,
+    passes: 0,
+    dropped: 0,
+  };
+  try {
+    const html = confluenceToHtmlWith(storage, pageId, spaceKey, options.features, undefined, state);
+    return {
+      ok: true,
+      html,
+      droppedLinkAttributes: state.dropped,
+      unsupported: { ...state.unsupported },
+      passes: state.passes,
+      work: state.work,
+    };
+  } catch (error) {
+    if (error instanceof CarrierMarkStop) return { ok: false, reason: error.reason, passes: state.passes, work: state.work };
+    throw error;
   }
 }
 
@@ -336,6 +1195,35 @@ export interface HtmlToConfluenceOptions {
    * AI Improve apply never sets it.
    */
   legacyTasks?: boolean;
+  /**
+   * The storage-derivation features this write-back derives with (#1953;
+   * storage-derivation.ts). Only a version restore states them: the set its
+   * intent recorded, so its recovery writes what its reservation wrote. Every
+   * other writer omits the option and derives with every registered feature.
+   */
+  derivationFeatures?: StorageDerivationFeatures;
+  /**
+   * The page's stored storage as evidence for its `ri:url` links (#1955): a
+   * link to a value that is not a navigable URL is written only as an
+   * occurrence this storage already holds. Omitted, `previousStorage` is the
+   * evidence; a writer that keeps `previousStorage` for `assignTaskIds` alone
+   * (collaborative Save, draft publish) passes the stored storage here. An
+   * explicit `null` is no evidence, never a fallback to `previousStorage`.
+   */
+  linkOrigin?: string | null;
+  /**
+   * #2147 (DESIGN.md §3, writers without a stored storage): an explicit,
+   * conservative opt-in for the writers that re-send existing page HTML a
+   * pre-#2147 reading may have corrupted, with no storage that could prove
+   * it: page relocation, and a version restore (whose live storage may no
+   * longer hold the link). With `empty-elements`, an outgoing link to a page,
+   * an attachment or an anchor whose primary target holds its own element's
+   * closing tag (`></ri:page>`, `></ri:attachment>`, `></ac:link>`, what the
+   * legacy expansion injected) is refused (`unverified-link-target`) unless
+   * today's reading of `linkOrigin` emits that very link. A genuine target
+   * can hold those characters: it is refused too. Never set for creation.
+   */
+  refuseUnverifiedLinkTargets?: boolean;
 }
 
 /**
@@ -349,7 +1237,10 @@ export function hasOnlyUncarriedTasks(html: string | null | undefined): boolean 
   return items.length > 0 && items.every((li) => !isConfluenceTaskId(li.getAttribute('data-task-id') ?? ''));
 }
 
-/** A task item's own text, without its subtasks' text, whitespace collapsed (#1751). */
+/**
+ * A task item's own text, without its subtasks' text, whitespace collapsed
+ * (#1751). The raw ac:task-list branch reads body_html synced before #1957.
+ */
 function taskText(li: Element): string {
   const content = taskItemContent(li).cloneNode(true) as Element;
   for (const nested of [...content.querySelectorAll('ul[data-type="taskList"]'), ...byTag(content, 'ac:task-list')]) {
@@ -366,14 +1257,26 @@ interface StoredTasks {
 }
 
 /**
+ * The features a write-back derives with (#1953): the set its caller states,
+ * else every registered one.
+ */
+function writeBackFeatures(options: HtmlToConfluenceOptions): StorageDerivationFeatures {
+  if (options.derivationFeatures === undefined) return ALL_STORAGE_DERIVATION_FEATURES;
+  assertStorageDerivationFeatures(options.derivationFeatures);
+  return options.derivationFeatures;
+}
+
+/**
  * The tasks a storage body holds, as confluenceToHtml writes them: each id
  * once (its first task), in document order, with the task's own text (#1751).
+ * The conversion derives with the write-back's own `features` (#1953).
  */
-function storedTasks(storage: string | null | undefined): StoredTasks {
+function storedTasks(storage: string | null | undefined, features: StorageDerivationFeatures): StoredTasks {
   const tasks: Array<{ id: string; text: string }> = [];
   const textById = new Map<string, string>();
   if (storage) {
-    const doc = new JSDOM(`<body>${confluenceToHtml(storage)}</body>`, { contentType: 'text/html' }).window.document;
+    const html = confluenceToHtmlWith(storage, undefined, undefined, features);
+    const doc = new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document;
     for (const li of doc.querySelectorAll('li[data-type="taskItem"][data-task-id]')) {
       const id = li.getAttribute('data-task-id')!;
       if (textById.has(id)) continue;
@@ -416,11 +1319,15 @@ interface TaskIdAllocation {
  * An item the snapshot did not hold (a clone a re-parse made) is minted when
  * it is written.
  */
-function allocateTaskIds(doc: Document, options: HtmlToConfluenceOptions): TaskIdAllocation {
+function allocateTaskIds(
+  doc: Document,
+  options: HtmlToConfluenceOptions,
+  features: StorageDerivationFeatures,
+): TaskIdAllocation {
   const taken = new Set(byTag(doc, 'ac:task-id').map((el) => (el.textContent ?? '').trim()));
   const items = [...doc.querySelectorAll('ul[data-type="taskList"] li[data-type="taskItem"]')];
   let storedCache: StoredTasks | undefined;
-  const stored = (): StoredTasks => (storedCache ??= storedTasks(options.previousStorage));
+  const stored = (): StoredTasks => (storedCache ??= storedTasks(options.previousStorage, features));
   const texts = new Map<Element, string>();
   const textOf = (li: Element): string => {
     let text = texts.get(li);
@@ -513,7 +1420,8 @@ export function assignTaskIds(
   options: HtmlToConfluenceOptions = {},
 ): { html: string; taskIds: string[] } {
   const doc = new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document;
-  const { items, idFor } = allocateTaskIds(doc, options);
+  // The same profile htmlToConfluence writes this document with (#1957, D13a).
+  const { items, idFor } = allocateTaskIds(doc, options, writeBackProfile(doc, options));
   let changed = false;
   const taskIds = items.map((li) => {
     const id = idFor(li);
@@ -549,57 +1457,256 @@ function taskItemContent(li: Element): Element {
   return li;
 }
 
+/** A step inside the forward pass: the parsed storage and the features the pass derives with. */
+type ForwardDerivationStep = (doc: Document, features: StorageDerivationFeatures) => void;
+
+let forwardDerivationStepForTest: ForwardDerivationStep | undefined;
+
 /**
- * Run one static-snapshot conversion pass.
+ * Test seam (#1953). Runs `step` at the start of every forward pass, where a
+ * feature's gated step runs, with the set that pass derives with. No forward
+ * step is gated yet, so this is how a test sees which set reaches the pass a
+ * write-back runs on `previousStorage`. `undefined` removes the step.
  */
-function confluenceToHtmlPass(
-  storageXhtml: string,
-  pageId?: string,
-  spaceKey?: string,
-): ConfluenceConversionPass {
-  const preprocessed = expandSelfClosingXhtmlTags(stripCdata(storageXhtml));
-  const dom = new JSDOM(`<body>${preprocessed}</body>`, { contentType: 'text/html' });
-  const doc = dom.window.document;
-  const macrosAtPassStart = new Set(byTag(doc, 'ac:structured-macro'));
-  const macrosBefore = countRawStructuredMacros(doc.body);
+export function _setForwardDerivationStepForTest(step: ForwardDerivationStep | undefined): void {
+  forwardDerivationStepForTest = step;
+}
 
-  // Process code blocks: ac:structured-macro[name=code] -> <pre><code>
-  // #1749: `language` keeps its class and `title` the editor's existing
-  // `data-title` on <pre>; every other direct text parameter (linenumbers,
-  // collapse, firstline, theme, …) rides in `data-macro-params`, the #865
-  // carrier. A canonical attribute is written only for a value it gives back
-  // exactly (a non-empty title, a language that is one class token), and a
-  // parameter leaves the carrier only when its attribute was written, so an
-  // empty `language`/`title` stays carried: the #1227 rule for expand titles.
-  for (const macro of byTag(doc, 'ac:structured-macro')) {
-    if (getMacroName(macro) !== 'code') continue;
-    const language = getParamValue(macro, 'language') ?? '';
-    const title = getParamValue(macro, 'title') ?? '';
-    const params = collectDirectTextParams(macro);
-    const bodyEl = byTag(macro, 'ac:plain-text-body')[0];
-    const code = bodyEl?.textContent ?? '';
+/**
+ * The deepest task nesting #1957 converts as nested tasks: a subtask list
+ * inside a task body is one level below its parent's. Beyond it (coordinator
+ * decision D13) a page converts exactly as before #1957, on both passes — the
+ * pre-#1957 forward loop and write-back's pre-#1957 read of its stored tasks
+ * — so nothing is refused and no other hierarchy is published; such a page
+ * keeps the pre-#1957 duplicated shape. The bound is the write-back reverse
+ * pass, which re-serialises once per level: with a status and a toc macro in
+ * every task it writes 32 levels in about 0.2 s, 64 in about 1.5 s and 100 in
+ * 5–10 s, while both TipTap schemas and the collaborative document stay under
+ * 0.2 s at 100 (docs/architecture/11-content-pipeline.md).
+ */
+export const MAX_TASK_LIST_NESTING = 32;
 
-    const pre = doc.createElement('pre');
-    if (title !== '') {
-      pre.setAttribute('data-title', title);
-      delete params.title;
+/** The generated figure and table indexes write-back removes before export (#13). */
+const GENERATED_INDEXES = 'div.figure-index, div.table-index';
+
+/**
+ * How deep the task lists of a parsed page nest (#1957, decision D13b):
+ * editor lists (`ul[data-type="taskList"]`) and raw `ac:task-list` alike, by
+ * element ancestry, empty lists included, outside subtrees matching `skip`
+ * (write-back passes the generated indexes it removes; the forward pass
+ * skips nothing). Syntactic: task ownership, the body a task's content comes
+ * from and whether an enclosing macro later keeps, flattens or drops a list
+ * play no part, so this may overcount the converted hierarchy and never
+ * undercounts it. Comments and CDATA are not elements. One walk of the
+ * already-parsed page, before anything is restructured.
+ */
+function taskListNesting(doc: Document, skip?: string): number {
+  const depthOf = new Map<Element, number>();
+  const removed = new Set<Element>();
+  let deepest = 0;
+  // A static NodeList: spreading the live `getElementsByTagName('*')` re-walks
+  // the tree per index, which a 6,000-task page turned into seconds.
+  for (const el of doc.body.querySelectorAll('*')) {
+    const parent = el.parentElement;
+    if (skip !== undefined && ((parent && removed.has(parent)) || el.matches(skip))) {
+      removed.add(el);
+      continue;
     }
-    const codeEl = doc.createElement('code');
-    if (/^\S+$/.test(language)) {
-      codeEl.className = `language-${language}`;
-      delete params.language;
+    const outer = (parent && depthOf.get(parent)) ?? 0;
+    const isList = el.localName === 'ac:task-list'
+      || (el.localName === 'ul' && el.getAttribute('data-type') === 'taskList');
+    const depth = isList ? outer + 1 : outer;
+    depthOf.set(el, depth);
+    if (depth > deepest) deepest = depth;
+  }
+  return deepest;
+}
+
+/**
+ * The features one write-back of `doc` derives with (#1957, coordinator
+ * decisions D13a, D13b): the caller's set, without `nested-tasks` when the
+ * task lists of `doc` nest deeper than {@link MAX_TASK_LIST_NESTING}. Id
+ * assignment ({@link assignTaskIds}) and serialisation
+ * ({@link htmlToConfluence}) both take it, so every writer derives a page
+ * with the same profile, and a deep page gets the ids and bytes of before
+ * #1957. (Ids of tasks write-back drops can still differ between writers:
+ * `assignTaskIds` numbers them before the generated indexes are removed.)
+ */
+function writeBackProfile(doc: Document, options: HtmlToConfluenceOptions): StorageDerivationFeatures {
+  const features = writeBackFeatures(options);
+  if (!derivationHas(features, 'nested-tasks') || taskListNesting(doc, GENERATED_INDEXES) <= MAX_TASK_LIST_NESTING) return features;
+  return new Set([...features].filter((feature) => feature !== 'nested-tasks'));
+}
+
+/** The work one {@link convertTaskLists} run did: elements indexed and nodes moved. */
+export interface TaskListConversionWork {
+  depth: number;
+  visited: number;
+  moved: number;
+}
+
+/** Where an element sits: its nearest enclosing task list, task and task body. */
+interface TaskScope {
+  list?: Element;
+  task?: Element;
+  body?: Element;
+}
+
+/** The task lists of a parsed page as #1957 converts them (see {@link indexTaskLists}). */
+interface TaskListIndex {
+  lists: Element[];
+  scopeOf: Map<Element, TaskScope>;
+  bodyOf: Map<Element, Element>;
+  statusOf: Map<Element, Element>;
+  /** The kept list each list's tasks join. */
+  keptListOf: Map<Element, Element>;
+  /** The tasks of each kept list, in source order. */
+  tasksOf: Map<Element, Element[]>;
+  /** The deepest kept-list nesting the conversion writes (not the limit decision). */
+  deepest: number;
+  visited: number;
+}
+
+/**
+ * Index the task lists of a parsed page (#1957) in one preorder walk, before
+ * anything is restructured: each element's nearest enclosing task list, task
+ * and task body. A list inside the body of a task of its enclosing list is a
+ * subtask list: it is kept, one level below. Every other list inside a list (a
+ * list placed directly in a list, in a wrapper element, or in a task but
+ * outside its body) is not Confluence's nesting: its tasks join the nearest
+ * kept list in source order, as they always have, and it adds no depth. The
+ * walk sees elements only, so a comment or CDATA text spelling a task list
+ * counts for nothing. Placement only: the limit is decided by
+ * {@link taskListNesting}. The conversion indexes at its own step, after the
+ * code step. `null` when the page has no task list.
+ */
+function indexTaskLists(doc: Document): TaskListIndex | null {
+  if (doc.getElementsByTagName('ac:task-list').length === 0) return null;
+  const lists: Element[] = [];
+  const tasks: Element[] = [];
+  const scopeOf = new Map<Element, TaskScope>();
+  const bodyOf = new Map<Element, Element>();
+  const statusOf = new Map<Element, Element>();
+  const root: TaskScope = {};
+  // One static snapshot, in document order: a live collection re-walks the tree per index.
+  const elements = doc.body.querySelectorAll('*');
+  for (const el of elements) {
+    const parent = el.parentElement;
+    const scope = (parent && scopeOf.get(parent)) ?? root;
+    let inner = scope;
+    switch (el.localName) {
+      case 'ac:task-list':
+        lists.push(el);
+        inner = { ...scope, list: el };
+        break;
+      case 'ac:task':
+        tasks.push(el);
+        inner = { ...scope, task: el };
+        break;
+      case 'ac:task-body':
+        if (scope.task && !bodyOf.has(scope.task)) bodyOf.set(scope.task, el);
+        inner = { ...scope, body: el };
+        break;
+      case 'ac:task-status':
+        if (scope.task && !statusOf.has(scope.task)) statusOf.set(scope.task, el);
+        break;
+      default:
     }
-    if (Object.keys(params).length > 0) {
-      pre.setAttribute('data-macro-params', JSON.stringify(params));
-    }
-    codeEl.textContent = code;
-    pre.appendChild(codeEl);
-    macro.replaceWith(pre);
+    scopeOf.set(el, inner);
   }
 
-  // Process task lists: ac:task-list -> <ul data-type="taskList">. The task's
-  // own ac:task-id rides in data-task-id (#1751), so write-back keeps it; a
-  // value that is not a Confluence task id is not carried and the task is new.
+  // Preorder: an enclosing list is decided before the lists inside it.
+  const keptListOf = new Map<Element, Element>();
+  const depthOf = new Map<Element, number>();
+  let deepest = 0;
+  for (const list of lists) {
+    const { list: enclosing, task, body } = scopeOf.get(list.parentElement!) ?? root;
+    if (!enclosing) {
+      keptListOf.set(list, list);
+      depthOf.set(list, 1);
+    } else if (
+      task !== undefined
+      && body !== undefined
+      && bodyOf.get(task) === body
+      && scopeOf.get(task.parentElement!)?.list === enclosing
+    ) {
+      keptListOf.set(list, list);
+      depthOf.set(list, depthOf.get(keptListOf.get(enclosing)!)! + 1);
+    } else {
+      keptListOf.set(list, keptListOf.get(enclosing)!);
+    }
+    deepest = Math.max(deepest, depthOf.get(keptListOf.get(list)!)!);
+  }
+
+  const tasksOf = new Map<Element, Element[]>();
+  for (const task of tasks) {
+    const list = scopeOf.get(task.parentElement!)?.list;
+    if (!list) continue;
+    const kept = keptListOf.get(list)!;
+    const own = tasksOf.get(kept);
+    if (own) own.push(task);
+    else tasksOf.set(kept, [task]);
+  }
+  return { lists, scopeOf, bodyOf, statusOf, keptListOf, tasksOf, deepest, visited: elements.length };
+}
+
+/**
+ * Convert every ac:task-list of an indexed page to ul[data-type="taskList"]
+ * (#1957). Each task gets its li once, in the kept list it ends in; each body
+ * node and each li moves once. Nothing is re-serialised and no subtask is
+ * cloned beside its parent (the duplicate the outer-first loop wrote). A move
+ * is one DOM call, not constant time: JSDOM also walks the moved node's
+ * ancestors, so the runtime grows with the depth, which MAX_TASK_LIST_NESTING
+ * bounds before this step runs.
+ */
+function convertTaskLists(doc: Document, index: TaskListIndex | null, work?: TaskListConversionWork): void {
+  if (!index) return;
+  // Work on the page detached from the document: JSDOM walks the whole subtree
+  // of a node moved within a connected tree, which made moving each body into
+  // its li far more expensive in the nesting depth. The page goes back in one
+  // append, in the same order; the index holds the same elements.
+  const detached = doc.createDocumentFragment();
+  while (doc.body.firstChild) detached.appendChild(doc.body.firstChild);
+  const { lists, bodyOf, statusOf, keptListOf, tasksOf } = index;
+  if (work) work.visited += index.visited;
+
+  // Innermost first: a subtask list becomes a ul where it stands, inside its
+  // parent's body, before that body moves into the parent's li.
+  for (let i = lists.length - 1; i >= 0; i -= 1) {
+    const list = lists[i]!;
+    if (keptListOf.get(list) !== list) continue;
+    const ul = doc.createElement('ul');
+    ul.setAttribute('data-type', 'taskList');
+    for (const task of tasksOf.get(list) ?? []) {
+      // A direct child only (the #1222 rule): a subtask's id is not this task's.
+      const taskId = [...task.children]
+        .find((child) => child.localName === 'ac:task-id')
+        ?.textContent?.trim() ?? '';
+      const li = doc.createElement('li');
+      li.setAttribute('data-type', 'taskItem');
+      li.setAttribute('data-checked', statusOf.get(task)?.textContent === 'complete' ? 'true' : 'false');
+      if (isConfluenceTaskId(taskId)) li.setAttribute('data-task-id', taskId);
+      const body = bodyOf.get(task);
+      while (body?.firstChild) {
+        li.appendChild(body.firstChild);
+        if (work) work.moved += 1;
+      }
+      ul.appendChild(li);
+      if (work) work.moved += 1;
+    }
+    list.replaceWith(ul);
+  }
+  doc.body.appendChild(detached);
+  if (work) work.depth = index.deepest;
+}
+
+/**
+ * The task-list step before #1957, verbatim: the conversion a restore reserved
+ * without the `nested-tasks` feature reads its stored tasks with (#1953). It
+ * converts outer lists first and takes every descendant task, so a subtask is
+ * cloned into its parent's body and also listed beside it.
+ */
+function convertTaskListsBeforeNesting(doc: Document): void {
   for (const taskList of byTag(doc, 'ac:task-list')) {
     const ul = doc.createElement('ul');
     ul.setAttribute('data-type', 'taskList');
@@ -622,6 +1729,133 @@ function confluenceToHtmlPass(
     }
 
     taskList.replaceWith(ul);
+  }
+}
+
+/**
+ * Test seam (#1957): the elements the task-list step indexes and the moves it
+ * makes on `storageXhtml` — one destination per task and body node. A count
+ * of DOM calls, not of runtime (see convertTaskLists).
+ */
+export function measureTaskListConversion(storageXhtml: string): TaskListConversionWork {
+  const doc = new JSDOM(`<body>${expandEmptyElements(stripCdata(storageXhtml))}</body>`, {
+    contentType: 'text/html',
+  }).window.document;
+  const work: TaskListConversionWork = { depth: 0, visited: 0, moved: 0 };
+  convertTaskLists(doc, indexTaskLists(doc), work);
+  return work;
+}
+
+/**
+ * Run one static-snapshot conversion pass. Its task-list step is the #1957
+ * one only when nesting is on: `nestTasks` as an earlier pass decided it, or,
+ * when `undefined` (the first pass), decided here (see confluenceToHtmlWith).
+ * The other steps gated on a storage-derivation feature read `derivationHas`
+ * on this pass's set (#1953): the link kinds of #1955 are read only with
+ * `link-kinds`; `cell-align` (#1956); the expansion of self-closing tags is
+ * {@link expandEmptyElements} only with `empty-elements` (#2147).
+ */
+function confluenceToHtmlPass(
+  storageXhtml: string,
+  pageId: string | undefined,
+  spaceKey: string | undefined,
+  features: StorageDerivationFeatures,
+  firstPass: boolean,
+  witness: EmittedLinkWitness | undefined,
+  carriers: CarrierMarkState | undefined,
+  trace: ExpansionTrace | undefined,
+  nestTasks: boolean | undefined,
+  maxTaskListNesting: number,
+): ConfluenceConversionPass {
+  // #1955 (reviews r2 R12, r4 R21): with `link-kinds`, a link of a #1955 kind is read with the values XML reads.
+  // Only the storage itself is spelled so; a later pass reads this pass's HTML, whose values were read here.
+  // A witness (D20) has each stored link's start tag marked with its index in what the reader read. Owner decision
+  // D21 (review r7, R28): the reader reads the stored string itself, before its CDATA is turned into text.
+  const kept = firstPass && derivationHas(features, 'link-kinds') ? keepXmlLinkValues(storageXhtml, witness?.marker) : null;
+  if (kept && witness) witness.links = kept.links;
+  const stripped = stripCdata(kept ? kept.storage : storageXhtml);
+  const emptyElements = derivationHas(features, 'empty-elements');
+  const preprocessed = emptyElements ? expandEmptyElements(stripped) : legacyExpandLinear(stripped);
+  // #2147 r3 §3 (review r4 m4-1): this pass's input, as it is parsed, read with both expansions. JSDOM serialises a
+  // raw `>` in a value, so a later pass's input can spell `/>` where the stored string did not: checked every pass.
+  let legacyExpanded: string | undefined;
+  if (emptyElements && (trace || (carriers && firstPass))) {
+    legacyExpanded = legacyExpandLinear(stripped);
+    if (trace && legacyExpanded !== preprocessed) trace.divergentPasses.push(trace.passes);
+  }
+  if (trace) trace.passes += 1;
+  const dom = new JSDOM(`<body>${preprocessed}</body>`, { contentType: 'text/html' });
+  const doc = dom.window.document;
+  forwardDerivationStepForTest?.(doc, features);
+  // #1953: a marked conversion proves its sources on the first parse, before any step below changes it. With
+  // `empty-elements` (#2147 D3-B), also on the legacy expansion's parse when the two expansions differ.
+  if (carriers && firstPass) {
+    if (legacyExpanded !== undefined && legacyExpanded !== preprocessed) {
+      assertLegacyCarrierReadingAgrees(new JSDOM(`<body>${legacyExpanded}</body>`, { contentType: 'text/html' }).window.document.body, carriers);
+    }
+    stampCarrierSources(doc.body, carriers);
+  }
+  // #1957 (decisions D13a, D13b): the first pass decides on the tree it just
+  // parsed, before anything moves; later passes keep that decision. The count
+  // is syntactic (taskListNesting: every editor and raw task list by
+  // ancestry), so it may overcount the output (the page then converts as
+  // before #1957) and never undercounts it. The task index below only places
+  // tasks.
+  let nest = nestTasks;
+  if (nest === undefined) {
+    nest = derivationHas(features, 'nested-tasks') && taskListNesting(doc) <= maxTaskListNesting;
+  }
+  const macrosAtPassStart = new Set(byTag(doc, 'ac:structured-macro'));
+  const macrosBefore = countRawStructuredMacros(doc.body);
+
+  // Process code blocks: ac:structured-macro[name=code] -> <pre><code>
+  // #1749: `language` keeps its class and `title` the editor's existing
+  // `data-title` on <pre>; every other direct text parameter (linenumbers,
+  // collapse, firstline, theme, …) rides in `data-macro-params`, the #865
+  // carrier. A canonical attribute is written only for a value it gives back
+  // exactly (a non-empty title, a language that is one class token), and a
+  // parameter leaves the carrier only when its attribute was written, so an
+  // empty `language`/`title` stays carried: the #1227 rule for expand titles.
+  for (const macro of byTag(doc, 'ac:structured-macro')) {
+    if (getMacroName(macro) !== 'code') continue;
+    const source = takeCarrierSource(macro, carriers, 'macro.code');
+    const language = getParamValue(macro, 'language') ?? '';
+    const title = getParamValue(macro, 'title') ?? '';
+    const params = collectDirectTextParams(macro);
+    const bodyEl = byTag(macro, 'ac:plain-text-body')[0];
+    const code = bodyEl?.textContent ?? '';
+
+    const pre = doc.createElement('pre');
+    if (title !== '') {
+      pre.setAttribute('data-title', title);
+      delete params.title;
+    }
+    const codeEl = doc.createElement('code');
+    if (/^\S+$/.test(language)) {
+      codeEl.className = `language-${language}`;
+      delete params.language;
+    }
+    if (Object.keys(params).length > 0) {
+      pre.setAttribute('data-macro-params', JSON.stringify(params));
+    }
+    codeEl.textContent = code;
+    pre.appendChild(codeEl);
+    macro.replaceWith(pre);
+    if (source !== null) markCarrier(pre, carriers!, { k: 'macro.code', n: source, l: language });
+  }
+
+  // Process task lists: ac:task-list -> <ul data-type="taskList">. The task's
+  // own ac:task-id rides in data-task-id (#1751), so write-back keeps it; a
+  // value that is not a Confluence task id is not carried and the task is new.
+  // A subtask nests inside its parent's li (#1957) when `nest` (the
+  // `nested-tasks` feature, the page within MAX_TASK_LIST_NESTING); otherwise
+  // the pre-#1957 loop runs verbatim.
+  if (nest) {
+    // Indexed again here, after the code step: a task list inside a code
+    // macro went with it and must not come back from an earlier index.
+    convertTaskLists(doc, indexTaskLists(doc));
+  } else {
+    convertTaskListsBeforeNesting(doc);
   }
 
   // Process panels: native `panel` uses the existing info panel node for
@@ -711,6 +1945,8 @@ function confluenceToHtmlPass(
 
   // Process Confluence links: ac:link -> <a>
   for (const link of byTag(doc, 'ac:link')) {
+    // #1953: the stamp is taken before anything of the link is read.
+    const source = takeCarrierSource(link, carriers, 'link');
     // PR #314 finding #2: `<ac:link><ri:user .../></ac:link>` is the canonical
     // Confluence on-disk shape for a user mention — AND it is the shape
     // produced by our own `htmlToConfluence` reverse path. If we process this
@@ -724,18 +1960,24 @@ function confluenceToHtmlPass(
       continue;
     }
 
-    // #1748: a page, attachment or anchor link becomes an <a> whose href
+    // #1748, #1955: a link to a page, an attachment, an anchor, a blog post,
+    // a space, a shortcut, a content entity or a URL becomes an <a> that
     // carries the whole link (confluence-link.ts), since the editor keeps no
     // data-* attribute of a link.
-    const replacement = confluenceLinkAnchor(link);
+    const legacy = source !== null ? legacyLinkShape(link) : null;
+    const replacement = carriers
+      ? confluenceLinkAnchor(link, features, (count) => { carriers.dropped += count; })
+      : confluenceLinkAnchor(link, features);
     if (replacement) {
+      if (witness) witnessEmittedLink(witness, link, replacement[0] as Element);
+      if (trace?.emissions) traceEmittedLink(trace.emissions, link, replacement[0] as Element);
+      if (legacy) markCarrier(replacement[0] as Element, carriers!, { k: 'link', n: source!, ...legacy });
       link.replaceWith(...replacement);
       continue;
     }
 
-    // Any other link — another resource (ri:blog-post, ri:space, ri:url, …),
-    // or a title, filename or anchor that is missing or no href can carry:
-    // its text only.
+    // Any other link — another resource, or a primary value that is missing
+    // or that no href can carry: its text only.
     const bodyEl = byTag(link, 'ac:link-body')[0] ?? byTag(link, 'ac:plain-text-link-body')[0];
     const a = doc.createElement('a');
     if (bodyEl && bodyEl.tagName.toLowerCase() === 'ac:link-body') {
@@ -825,6 +2067,7 @@ function confluenceToHtmlPass(
   // Process status macros: ac:structured-macro[name=status] -> <span class="confluence-status">
   for (const macro of byTag(doc, 'ac:structured-macro')) {
     if (getMacroName(macro) !== 'status') continue;
+    const source = takeCarrierSource(macro, carriers, 'macro.status');
     const colour = (getParamValue(macro, 'colour') ?? 'Grey').toLowerCase();
     const title = getParamValue(macro, 'title') ?? '';
     const span = doc.createElement('span');
@@ -840,6 +2083,7 @@ function confluenceToHtmlPass(
     }
     span.textContent = title;
     macro.replaceWith(span);
+    if (source !== null) markCarrier(span, carriers!, { k: 'macro.status', n: source });
   }
 
   // Process table of contents macro -> placeholder, preserving key params
@@ -851,6 +2095,7 @@ function confluenceToHtmlPass(
   const tocParamNames = ['maxLevel', 'minLevel', 'outline', 'style', 'type', 'printable', 'absoluteUrl'];
   for (const macro of byTag(doc, 'ac:structured-macro')) {
     if (getMacroName(macro) !== 'toc') continue;
+    const source = takeCarrierSource(macro, carriers, 'macro.toc');
     const div = doc.createElement('div');
     div.className = 'confluence-toc';
     div.textContent = '[Table of Contents]';
@@ -866,6 +2111,7 @@ function confluenceToHtmlPass(
       div.setAttribute('data-macro-params', JSON.stringify(params));
     }
     macro.replaceWith(div);
+    if (source !== null) markCarrier(div, carriers!, { k: 'macro.toc', n: source });
   }
 
   // Process JIRA issue macro -> link placeholder (#300). Preserves the
@@ -1070,12 +2316,18 @@ function confluenceToHtmlPass(
   // open element and swallowed the content after it; that content moves back
   // out behind the placeholder instead of being deleted with the element.
   for (const el of byTag(doc, 'ac:emoticon')) {
-    el.replaceWith(emoticonPlaceholder(el), ...el.childNodes);
+    // #1953: the stamp is taken before emoticonPlaceholder copies the element's attributes.
+    const source = takeCarrierSource(el, carriers, 'emoticon');
+    const span = emoticonPlaceholder(el);
+    if (source !== null) markCarrier(span, carriers!, { k: 'emoticon', n: source });
+    el.replaceWith(span, ...el.childNodes);
   }
+
+  if (derivationHas(features, 'cell-align')) addCellAlignFromStyle(doc);
 
   const html = doc.body.innerHTML;
   const macrosAfter = countRawStructuredMacros(doc.body);
-  return { html, macrosBefore, macrosAfter };
+  return { html, macrosBefore, macrosAfter, nestTasks: nest };
 }
 
 /**
@@ -1086,8 +2338,13 @@ export function htmlToConfluence(html: string, options: HtmlToConfluenceOptions 
   const dom = new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' });
   const doc = dom.window.document;
 
+  // #1957: one profile per document, shared with assignTaskIds (coordinator
+  // decision D13a): a hierarchy reaching storage deeper than
+  // MAX_TASK_LIST_NESTING is written exactly as without nested-tasks.
+  const features = writeBackProfile(doc, options);
+
   // Strip auto-generated index blocks before export to Confluence (#13)
-  for (const div of doc.querySelectorAll('div.figure-index, div.table-index')) {
+  for (const div of doc.querySelectorAll(GENERATED_INDEXES)) {
     div.remove();
   }
 
@@ -1145,18 +2402,16 @@ export function htmlToConfluence(html: string, options: HtmlToConfluenceOptions 
   // sibling ac:task elements — the subtask shipped twice, once as a literal
   // <ul> inside the outer task body and once as a sibling. Innermost-first the
   // nested <ul> is already an ac:task-list by the time the outer runs, so the
-  // query no longer finds its items. The producer is the EDITOR, not the sync:
-  // TipTap's TaskItem runs `nested: true` (Editor.tsx, ArticleViewer.tsx), so
-  // Tab on a task creates exactly this HTML — which is what makes it the most
-  // reachable shape of the set. A subtask coming *from* Confluence never
-  // arrives here in this shape: the forward pass has the mirror-image
-  // stale-snapshot bug and hands over an already-duplicated list (pre-existing,
-  // unchanged by #1220, out of its scope).
+  // query no longer finds its items. The editor writes this shape (TipTap's
+  // TaskItem runs `nested: true` in Editor.tsx and ArticleViewer.tsx, so Tab on
+  // a task creates it), and since #1957 so does the forward pass for a subtask
+  // from Confluence (convertTaskLists): the outer-first forward loop used to
+  // hand over a duplicated list instead.
   //
   // #1751: each task keeps its carried id, takes a stored one or gets the next
   // free one (allocateTaskIds, decided in document order before this loop), and
   // its body is the task's content without the editor's checkbox (taskItemContent).
-  const { idFor: taskIdFor } = allocateTaskIds(doc, options);
+  const { idFor: taskIdFor } = allocateTaskIds(doc, options, features);
   for (const ul of [...doc.querySelectorAll('ul[data-type="taskList"]')].reverse()) {
     const taskList = doc.createElement('ac:task-list');
 
@@ -1617,12 +2872,79 @@ export function htmlToConfluence(html: string, options: HtmlToConfluenceOptions 
   // target, its attributes and when needed the body element
   // (confluence-link.ts); the body's nodes move, so the image loop below still
   // converts an image inside one. Runs after every loop that rebuilds a body
-  // by re-parsing, so it sees each link where it finally sits.
-  for (const a of doc.querySelectorAll('a[href^="#confluence-"]')) {
-    const acLink = confluenceLinkElement(a);
-    if (acLink) a.replaceWith(acLink);
+  // by re-parsing, so it sees each link where it finally sits. #1955: a
+  // navigable ri:url is a real href with its carrier in the class.
+  const linkKinds = derivationHas(options.derivationFeatures, 'link-kinds');
+  const linkAnchors = linkKinds
+    ? 'a[href^="#confluence-"], a[href][class^="#confluence-url:"]'
+    : 'a[href^="#confluence-"]';
+  const linkOrigin = options.linkOrigin === undefined ? options.previousStorage : options.linkOrigin;
+  // One forward pass over the stored storage, when something needs it: the D19 check and the D21 fallback's `shown`.
+  // It reads the stored page with this write-back's profile (`features`, writeBackProfile), as the task ids do: a
+  // document past MAX_TASK_LIST_NESTING is judged exactly as without `nested-tasks` (D13), so its links are the
+  // ones the pre-#1957 projection of the stored page shows (integration review r1, I1).
+  let stored: StoredLinkWitness | undefined;
+  const storedLinks = (): StoredLinkWitness => (stored ??= witnessStoredLinks(linkOrigin!, features));
+  /** The carriers of the outgoing links of the five #1955 kinds, checked at the end (D19). */
+  const carriers: string[] = [];
+  // #2147 r3: with `empty-elements`, every outgoing link carrier is checked against the stored storage's readings
+  // (`stale`); with the opt-in `refuseUnverifiedLinkTargets`, a #1748 target that holds its own element's closing
+  // tag is refused unless today's reading of the stored storage emits that very link.
+  const emptyElements = derivationHas(features, 'empty-elements');
+  const outgoing: string[] = [];
+  const signed: string[] = [];
+  for (const a of doc.querySelectorAll(linkAnchors)) {
+    const acLink = confluenceLinkElement(a, options.derivationFeatures);
+    if (!acLink) continue;
+    const carrier = linkKinds && linkOrigin ? confluenceLinkCarrierOf(a) : null;
+    const kind = carrier === null ? undefined : parseConfluenceLinkHref(carrier)?.kind;
+    if (carrier !== null && kind !== undefined && !CONFLUENCE_LINK_KINDS_1748.includes(kind)) carriers.push(carrier);
+    if (emptyElements && (linkOrigin || options.refuseUnverifiedLinkTargets)) {
+      const sent = confluenceLinkCarrierOf(a);
+      if (sent !== null && linkOrigin) outgoing.push(sent);
+      if (sent !== null && options.refuseUnverifiedLinkTargets && holdsClosingTagSignature(sent)) signed.push(sent);
+    }
+    a.replaceWith(acLink);
   }
+  const checkLinks = (): void => {
+    for (const carrier of carriers) storedLinks().check(carrier);
+    for (const carrier of outgoing) storedLinks().stale(carrier);
+    for (const carrier of signed) {
+      if (!linkOrigin || !storedLinks().emits(carrier)) refuseConfluenceStorage('unverified-link-target');
+    }
+  };
 
+  // #1956: `allocateTaskIds` above already validated `options.derivationFeatures`.
+  if (derivationHas(options.derivationFeatures, 'cell-align')) cellAlignToStyle(doc);
+
+  // Review r11, R34: the D19 check runs last (W5), so an error of a later step that is not a refusal (an
+  // attachment `src` `decodeURIComponent` cannot read) never stands in for D19's typed refusal of the same write.
+  let written: string;
+  try {
+    written = finishStorage(doc, linkOrigin, linkKinds, (element) => storedLinks().shown(element));
+  } catch (error) {
+    if (!(error instanceof ConfluenceStorageRefusedError)) checkLinks();
+    throw error;
+  }
+  // Owner decision D19, coordinator decision D20 (#1955, reviews r5 R24, r6 R25/R26): a link of a #1955 kind that
+  // carries a carrier the forward pass emitted from a stored link is written with that link's XML target, or the
+  // write is refused here, before any effect. It runs last so that every cheaper refusal, the work limit of the
+  // `ri:url` judgement first, is decided before the forward pass over the stored storage runs (W5). The #2147
+  // checks run at the same points, after D19.
+  checkLinks();
+  return written;
+}
+
+/**
+ * The last steps of {@link htmlToConfluence}: attachment images and emoticons written back, then, with
+ * `link-kinds`, the `ri:url` judgement on the serialised string.
+ */
+function finishStorage(
+  doc: Document,
+  linkOrigin: string | null | undefined,
+  linkKinds: boolean,
+  shown: (element: StorageElement) => boolean,
+): string {
   // Convert images with attachment references back
   for (const img of doc.querySelectorAll('img[src^="/api/attachments/"]')) {
     const src = img.getAttribute('src') ?? '';
@@ -1672,6 +2994,272 @@ export function htmlToConfluence(html: string, options: HtmlToConfluenceOptions 
     span.replaceWith(emoticonWriteBack(span));
   }
 
+  // #1955: every ri:url link is judged on the string that is written, read as
+  // XML (confluence-link.ts): a link to a value that is not a navigable URL
+  // stays only where the stored page holds that occurrence, and a string that
+  // would carry one past the check is refused. The check may change the
+  // document and serialise it again; nothing follows it but the D19 check.
+  if (!linkKinds) return serialiseStorage(doc);
+  return enforceConfluenceUrlLinkOrigin(doc.body, () => serialiseStorage(doc), linkOrigin, shown);
+}
+
+/**
+ * Coordinator decision D20, owner decision D21 (#1955, reviews r6 R25/R26, r7 R28/R29): what the forward pass
+ * emitted for the stored links of the five #1955 kinds. `links` is what the storage reader read from the stored
+ * string itself; each stored link's start tag carries the attribute `marker` with its index there, under a random
+ * name. Each `<a>` the link loop emits carries `marker` with its index in `emissions`, so the completed result
+ * tells which emitted links survived every later step and pass.
+ */
+interface EmittedLinkWitness {
+  readonly marker: string;
+  links: readonly StorageElement[] | StorageReadFailure;
+  /**
+   * Each emitted link of the five kinds: the carrier it was emitted with, whether that keeps its XML target, and
+   * the stored link the reader read at its tag, if any.
+   */
+  readonly emissions: Array<{ carrier: string; faithful: boolean; stored: StorageElement | undefined }>;
+}
+
+/**
+ * Record the link the forward pass emits as `a` for `acLink` and mark `a` (D20): faithful when the stored link the
+ * reader read at that tag is written back by its carrier with its XML target (`storedLinkKeepsTarget`), else
+ * unfaithful — an element the reader did not read as a link, and every link of storage the reader did not read,
+ * has no XML target to keep. The three #1748 kinds are not recorded.
+ */
+function witnessEmittedLink(witness: EmittedLinkWitness, acLink: Element, a: Element): void {
+  const built = confluenceLinkCarrier(acLink);
+  if (!built || CONFLUENCE_LINK_KINDS_1748.includes(built.kind)) return;
+  const { links } = witness;
+  const index = acLink.getAttribute(witness.marker);
+  const stored = typeof links === 'string' || index === null ? undefined : links[Number(index)];
+  a.setAttribute(witness.marker, String(witness.emissions.length));
+  witness.emissions.push({ carrier: built.carrier, faithful: stored !== undefined && storedLinkKeepsTarget(stored, built), stored });
+}
+
+/**
+ * #2147 r3: what a forward conversion records about its expansions. Every pass whose two expansions of its own
+ * input differ is listed in `divergentPasses` (counted from 0); this is checked only with `empty-elements`. With
+ * `emissions`, every link the link loop emits is recorded too.
+ */
+interface ExpansionTrace {
+  passes: number;
+  readonly divergentPasses: number[];
+  readonly emissions?: LinkEmissionTrace;
+}
+
+/** The links a forward conversion emitted, of every kind, each with the stored occurrence it was read from. */
+interface LinkEmissionTrace {
+  /** The attribute {@link markLinkOccurrences} put on each stored `ac:link` start tag. */
+  readonly occurrence: string;
+  /** The attribute each emitted `<a>` carries: its index in `tied`, so clones keep their emission. */
+  readonly marker: string;
+  /** Per emission, the index of its stored occurrence, or null when its `ac:link` carried no mark. */
+  readonly tied: Array<number | null>;
+}
+
+function emissionTrace(occurrence: string): ExpansionTrace & { emissions: LinkEmissionTrace } {
+  return { passes: 0, divergentPasses: [], emissions: { occurrence, marker: `data-cq-emitted-link-${randomBytes(8).toString('hex')}`, tied: [] } };
+}
+
+function traceEmittedLink(trace: LinkEmissionTrace, acLink: Element, a: Element): void {
+  const occurrence = acLink.getAttribute(trace.occurrence);
+  a.setAttribute(trace.marker, String(trace.tied.length));
+  trace.tied.push(occurrence !== null && /^\d+$/.test(occurrence) ? Number(occurrence) : null);
+}
+
+/** Each emitted link still in `result` (the D20 survival rule): the carrier it now carries and its occurrence. */
+function survivingLinks(result: Document, trace: LinkEmissionTrace): Array<readonly [carrier: string, occurrence: number | null]> {
+  const found: Array<readonly [string, number | null]> = [];
+  for (const a of result.querySelectorAll(`a[${trace.marker}]`)) {
+    const index = Number(a.getAttribute(trace.marker));
+    const carrier = confluenceLinkCarrierOf(a);
+    if (carrier === null || !Number.isInteger(index) || index < 0 || index >= trace.tied.length) continue;
+    found.push([carrier, trace.tied[index]!]);
+  }
+  return found;
+}
+
+/**
+ * #2147 r3 §1: `storage` with ` marker="k"` right after the name of the start tag of every `ac:link` the storage
+ * reader reads, `k` its index in document order — the mechanism {@link keepXmlLinkValues} marks a #1955 link with.
+ * Marked before either expansion, so the legacy rewrite cannot move a mark. The text holds no `<`, `>`, `/` or
+ * unbalanced quote and follows the name, so neither expansion reads the tag otherwise. Null when the reader cannot
+ * read the string (not well-formed, or past a limit): no occurrence can be told then.
+ */
+function markLinkOccurrences(storage: string, marker: string): string | null {
+  if (!/<ac:link\b/i.test(storage)) return storage;
+  const read = readConfluenceStorage(storage);
+  if (!read.ok) return null;
+  let out = '';
+  let at = 0;
+  let k = 0;
+  for (const element of storageElements(read.tree)) {
+    if (element.name.toLowerCase() !== 'ac:link') continue;
+    const cut = element.tag[0] + 1 + element.name.length;
+    out += `${storage.slice(at, cut)} ${marker}="${k}"`;
+    at = cut;
+    k += 1;
+  }
+  return out + storage.slice(at);
+}
+
+/** Test seam (#2147 r3 §4): {@link markLinkOccurrences}, for the inertness check over a corpus. */
+export const _markLinkOccurrencesForTest = markLinkOccurrences;
+
+/**
+ * #2147 r3 §1, the set U. Run only when some pass of today's reading of `storage` read its input otherwise with the
+ * legacy expansion (review r4 m4-1: otherwise every reading is today's and the guard is skipped). Every `ac:link`
+ * the reader reads is marked, and the marked string is read with `features` and with the same set without
+ * `empty-elements`. A surviving legacy emission is unsafe unless today's reading of its stored occurrence emits
+ * exactly that one carrier; one tied to no occurrence (an `ac:link` HTML reads inside a processing instruction,
+ * every emission of storage the reader cannot read) is unsafe. Clones keep their emission, so they keep their
+ * occurrence; one occurrence's carrier never vouches for another's.
+ */
+function unsafeLegacyCarriers(storage: string, features: StorageDerivationFeatures): Set<string> {
+  const occurrence = `data-cq-link-occurrence-${randomBytes(8).toString('hex')}`;
+  const marked = markLinkOccurrences(storage, occurrence);
+  const read = (input: string, set: StorageDerivationFeatures): Array<readonly [string, number | null]> => {
+    const trace = emissionTrace(occurrence);
+    const html = confluenceToHtmlWith(input, undefined, undefined, set, undefined, undefined, trace);
+    return survivingLinks(new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document, trace.emissions);
+  };
+  const unsafe = new Set<string>();
+  const legacy = read(marked ?? storage, new Set([...features].filter((feature) => feature !== 'empty-elements')));
+  if (marked === null) {
+    for (const [carrier] of legacy) unsafe.add(carrier);
+    return unsafe;
+  }
+  const today = new Map<number, Set<string>>();
+  for (const [carrier, at] of read(marked, features)) {
+    if (at === null) continue;
+    const set = today.get(at) ?? new Set<string>();
+    set.add(carrier);
+    today.set(at, set);
+  }
+  for (const [carrier, at] of legacy) {
+    const emitted = at === null ? undefined : today.get(at);
+    if (emitted?.size !== 1 || !emitted.has(carrier)) unsafe.add(carrier);
+  }
+  return unsafe;
+}
+
+/** The primary target of a #1748 kind that holds its own element's closing tag: what the legacy expansion injected. */
+const CLOSING_TAG_SIGNATURE: Partial<Record<ConfluenceLinkKind, string>> = {
+  page: '></ri:page>',
+  attachment: '></ri:attachment>',
+  anchor: '></ac:link>',
+};
+
+function holdsClosingTagSignature(carrier: string): boolean {
+  const link = parseConfluenceLinkHref(carrier);
+  if (!link) return false;
+  const signature = CLOSING_TAG_SIGNATURE[link.kind];
+  return signature !== undefined && link.value.includes(signature);
+}
+
+/** What the forward pass over a page's stored storage tells a write-back about its stored links. */
+interface StoredLinkWitness {
+  /** Refuse the write when an outgoing link carrying `carrier` would change a stored link's XML target (D19). */
+  check(carrier: string): void;
+  /** Whether the stored link-like element reached the editor as a link (D21 fallback, review r8 R32). */
+  shown(element: StorageElement): boolean;
+  /** #2147 r3: refuse the write when an outgoing link carries a carrier in U (`changed-link-target`). */
+  stale(carrier: string): void;
+  /** #2147: whether today's reading of the stored storage emits a link, still in its result, carrying `carrier`. */
+  emits(carrier: string): boolean;
+  /** Test seam: what the #2147 checks read, U computed as `stale` computes it. */
+  inspect(): StoredLinkReadings;
+}
+
+/** What the #2147 checks of a write-back read from its stored storage (test seam). */
+export interface StoredLinkReadings {
+  /** The passes of today's reading whose two expansions differ. */
+  divergentPasses: readonly number[];
+  /** U: the carriers a pre-#2147 reading gives that today's does not vouch for. */
+  unsafe: string[];
+  /** The carriers of the links today's reading emits that survive. */
+  emitted: string[];
+  /** How many times the legacy reading ran (0 or 1). */
+  legacyReadings: number;
+}
+
+/**
+ * Owner decisions D19/D21, coordinator decision D20 (#1955): run the forward pass itself over the page's stored
+ * storage, with the features of this write-back and a witness. Only an emitted link still in the completed result
+ * is an occurrence. For `check`, it is faithful when it still carries the carrier it was emitted with and that
+ * keeps its stored XML target. A carrier only faithful occurrences carry, or none (a new link, or a candidate the
+ * pass discarded), passes. One an unfaithful occurrence carries is refused (`changed-link-target`, or the limit the
+ * reader stopped at); when a faithful occurrence carries it too, which of them the outgoing link is cannot be told,
+ * and it is refused alike, logged `ambiguous`. Storage the reader knows is not well-formed is not checked. `shown`
+ * holds the stored links that have an occurrence (by their tag in the stored string): any other stored link, one
+ * a macro discarded with its parameter for instance, never was a link in the editor and is no source.
+ *
+ * #2147 r3: with `empty-elements` the same reading also records whether any pass's two expansions differ and the
+ * carriers it emits, of every kind; the D19 verdicts read neither. `stale` refuses a carrier in U
+ * ({@link unsafeLegacyCarriers}, computed the first time it is asked and only when some pass differed), logged
+ * `ambiguous` when today's reading emits that carrier too.
+ */
+function witnessStoredLinks(storage: string, features: StorageDerivationFeatures): StoredLinkWitness {
+  const marker = `data-cq-stored-link-${randomBytes(8).toString('hex')}`;
+  const witness: EmittedLinkWitness = { marker, links: [], emissions: [] };
+  const trace = derivationHas(features, 'empty-elements') ? emissionTrace(`data-cq-unmarked-${randomBytes(8).toString('hex')}`) : undefined;
+  const html = confluenceToHtmlWith(storage, undefined, undefined, features, witness, undefined, trace);
+  const { links } = witness;
+  const occurrences = new Map<string, { faithful: boolean; unfaithful: boolean }>();
+  const shown = new Set<number>();
+  let parsed: Document | undefined;
+  const result = (): Document => (parsed ??= new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document);
+  if (typeof links !== 'string' || isStorageLimitStop(links)) {
+    for (const a of result().querySelectorAll(`a[${marker}]`)) {
+      const emission = witness.emissions[Number(a.getAttribute(marker))];
+      const carrier = confluenceLinkCarrierOf(a);
+      if (!emission || carrier === null) continue;
+      if (emission.stored) shown.add(emission.stored.tag[0]);
+      const verdict = occurrences.get(carrier) ?? { faithful: false, unfaithful: false };
+      if (emission.faithful && emission.carrier === carrier) verdict.faithful = true;
+      else verdict.unfaithful = true;
+      occurrences.set(carrier, verdict);
+    }
+  }
+  const emitted = new Set<string>(trace ? survivingLinks(result(), trace.emissions).map(([carrier]) => carrier) : []);
+  let unsafe: Set<string> | undefined;
+  let legacyReadings = 0;
+  const unsafeCarriers = (): Set<string> => {
+    if (unsafe) return unsafe;
+    if (!trace || trace.divergentPasses.length === 0) return (unsafe = new Set());
+    legacyReadings += 1;
+    return (unsafe = unsafeLegacyCarriers(storage, features));
+  };
+  const reason = typeof links === 'string' ? links : 'changed-link-target';
+  return {
+    check: (carrier) => {
+      const verdict = occurrences.get(carrier);
+      if (verdict?.unfaithful) refuseConfluenceStorage(reason, verdict.faithful ? 'ambiguous' : undefined);
+    },
+    shown: (element) => shown.has(element.tag[0]),
+    stale: (carrier) => {
+      if (unsafeCarriers().has(carrier)) refuseConfluenceStorage('changed-link-target', emitted.has(carrier) ? 'ambiguous' : undefined);
+    },
+    emits: (carrier) => emitted.has(carrier),
+    inspect: () => ({
+      divergentPasses: trace?.divergentPasses ?? [],
+      unsafe: [...unsafeCarriers()],
+      emitted: [...emitted],
+      legacyReadings,
+    }),
+  };
+}
+
+/** Test seam (#2147 r3 §4): what the #2147 checks of a write-back over `storage` with `features` read. */
+export function _storedLinkReadingsForTest(storage: string, features: StorageDerivationFeatures): StoredLinkReadings {
+  return witnessStoredLinks(storage, features).inspect();
+}
+
+/**
+ * The storage string of a document every reverse loop of htmlToConfluence has
+ * run over: its HTML serialisation, made XHTML.
+ */
+function serialiseStorage(doc: Document): string {
   let result = doc.body.innerHTML;
   // #1748: escape `<`, `>`, tab, LF and CR in ac:link / ri:* attribute values,
   // before the void-element pass below can rewrite a `<br>` inside one.
@@ -1921,9 +3509,113 @@ function emoticonWriteBack(span: Element): Node {
   return emoticon;
 }
 
-export interface ProtectedMedia { token: string; html: string; }
+export interface ProtectedMedia {
+  token: string;
+  html: string;
+  /** #1958: the entry's subtree (root included) holds a `pre` with `data-title` or `data-macro-params`. */
+  code?: true;
+  /**
+   * #1958 (review r1 CM-3): the original with every CR / CR LF in the text of
+   * its `code` elements written as LF, when that differs from `html`. One HTML
+   * parse of a spliced original reads them so; this is the only difference a
+   * replayed original may show.
+   */
+  lineEndForm?: string;
+}
+
+/** What {@link protectMedia} returns. */
+export interface ProtectedBody {
+  /** The body with every protected node replaced by its token. */
+  html: string;
+  /** `CQ_MEDIA_PLACEHOLDER_<N>` entries: the same tokens and ordinals as before #1958. */
+  media: ProtectedMedia[];
+  /** #1958: frozen annotated code blocks, `CQ_CODE_PLACEHOLDER_<N>`, their own ordinal space. */
+  frozenCode: ProtectedMedia[];
+  /** #1958: the stored body holds a `pre` with `data-title` or `data-macro-params` anywhere. */
+  carried: boolean;
+}
 
 const MEDIA_TOKEN_PREFIX = 'CQ_MEDIA_PLACEHOLDER_';
+/** #1958: frozen annotated code blocks; never in the media ordinal space. */
+const CODE_TOKEN_PREFIX = 'CQ_CODE_PLACEHOLDER_';
+/**
+ * #1958 (D28, review r7 CM7-1): a media entry that holds annotated code, spelled with the generation's nonce as
+ * `CQ_MACRO_PLACEHOLDER_<nonce>_<N>` at its media ordinal: a prefix of no other token, nor any other token of it.
+ */
+const MACRO_TOKEN_PREFIX = 'CQ_MACRO_PLACEHOLDER_';
+/**
+ * Which grammar ends a token spelling. `legacy` is the matcher of the release before #1958 (`(?![0-9])`), kept
+ * byte for byte wherever that release's tokens are read: #1955's general locator and restoreMedia, and the D26
+ * base path of a pre-#1958 suggestion (review r8 CM8-1). `current` is the #1958 path's (review r7 CM7-1, r8
+ * CM8-2): a token ends where no identifier character and no escaped `\_` follows, or where a run of complete
+ * tokens (prefix, optional 16-hex nonce, ordinal) so ended begins, so no token matches the start of a longer one
+ * and `…_0CQ_MEDIA_PLACEHOLDER_COUNT` is not a token followed by a token. Review r9 CM9-1: the current grammar is
+ * decided by tokenMatches (currentTokenEnds), not by a lookahead that rescans the rest of a run at every token.
+ */
+export type MediaTokenGrammar = 'legacy' | 'current';
+const TOKEN_SEP = '(?:_|\\\\_)';
+/** One complete token, read at one offset (sticky) by currentTokenEnds. */
+const COMPLETE_TOKEN_AT = new RegExp(
+  `CQ${TOKEN_SEP}(?:MEDIA|CODE|MACRO)${TOKEN_SEP}PLACEHOLDER${TOKEN_SEP}(?:[0-9a-f]{16}${TOKEN_SEP})?[0-9]+`,
+  'y',
+);
+const IDENTIFIER_CHAR = /[0-9A-Za-z_]/;
+
+/**
+ * The pattern source matching `spellings` (raw, escaped here) under `grammar`. Legacy: each spelling followed by
+ * `(?![0-9])`, in the given order, as the release before #1958 wrote it. Current: the bare spellings, longest first
+ * (a spelling that is a prefix of another ends inside it, on an ordinal digit, so it never ends a token there);
+ * tokenMatches keeps the matches that end a token.
+ */
+function tokenSpellingPattern(spellings: readonly string[], grammar: MediaTokenGrammar): string {
+  if (grammar === 'legacy') return spellings.map((spelling) => `${escapeRegExp(spelling)}(?![0-9])`).join('|');
+  return [...spellings].sort((a, b) => b.length - a.length).map(escapeRegExp).join('|');
+}
+
+/**
+ * Review r9 CM9-1: under the current grammar, does a token spelling ending at offset `end` of `text` end a token?
+ * It does where no identifier character and no `\_` follows, or where a complete token begins whose own end does.
+ * Every offset of a chain is decided once and remembered, and each step consumes one complete token, so a run of
+ * n adjacent tokens costs O(n) work however many of its tokens are asked about. A complete token is read
+ * greedily: a shorter reading (fewer ordinal digits, no nonce) always ends before a digit, a hex letter or `_`.
+ */
+function currentTokenEnds(text: string): (end: number) => boolean {
+  const decided = new Map<number, boolean>();
+  return (end) => {
+    const chain: number[] = [];
+    let at = end;
+    let verdict: boolean;
+    for (;;) {
+      const known = decided.get(at);
+      if (known !== undefined) {
+        verdict = known;
+        break;
+      }
+      chain.push(at);
+      if (!IDENTIFIER_CHAR.test(text.charAt(at)) && !text.startsWith('\\_', at)) {
+        verdict = true;
+        break;
+      }
+      COMPLETE_TOKEN_AT.lastIndex = at;
+      if (COMPLETE_TOKEN_AT.exec(text) === null) {
+        verdict = false;
+        break;
+      }
+      at = COMPLETE_TOKEN_AT.lastIndex;
+    }
+    for (const offset of chain) decided.set(offset, verdict);
+    return verdict;
+  };
+}
+
+/** The matches of `pattern` (global, from tokenSpellingPattern) in `text` that end a token under `grammar`. */
+function tokenMatches(text: string, pattern: RegExp, grammar: MediaTokenGrammar): RegExpExecArray[] {
+  const matches = [...text.matchAll(pattern)];
+  if (grammar === 'legacy' || matches.length === 0) return matches;
+  const ends = currentTokenEnds(text);
+  return matches.filter((match) => ends(match.index + match[0].length));
+}
+
 // #765: legacy section/column wrappers are NO LONGER opaque-protected here
 // (with one exception — see below). #723 froze them whole (token swap), which
 // preserved them but made the prose inside uneditable by the LLM. They now
@@ -2251,8 +3943,25 @@ function isMacroParamsObject(raw: string): boolean {
  * HTML→Markdown→HTML round-trip used by AI Improve. Document order makes the
  * tokens deterministic, so the same source HTML re-protected at Accept time
  * yields the same tokens — no need to persist the map.
+ *
+ * #1958: an annotated code block that cannot travel as a CODE-META token
+ * (classifyCodeBlock `frozen`), and every token block past the first
+ * CODE_META_TOKENS_MAX, is frozen too, in its OWN token namespace
+ * (`frozenCode`): the media entries, their tokens and their ordinals are
+ * exactly what the release before #1958 wrote, so a suggestion it generated
+ * names the same media (review r1 CM-1). A frozen block holding a media node
+ * is not frozen (its media keeps its ordinal). A frozen entry's token is
+ * `CQ_CODE_PLACEHOLDER_<codeNonce>_<N>` (coordinator decision D28): the
+ * nonce is made per generated suggestion and stored on its row, so only a
+ * suggestion of that generation can spell it; text the page writes itself,
+ * or another generation's token, is plain text. Without a nonce the token is
+ * `CQ_CODE_PLACEHOLDER_<N>`, which the Accept never places (it refuses a
+ * page with frozen code when no row binds a nonce). Two facts are reported,
+ * each read from this DOM: an entry's `code` (its subtree holds an
+ * annotated `pre`) and `carried` (the stored body holds an annotated `pre`
+ * anywhere, before any replacement).
  */
-export function protectMedia(html: string): { html: string; media: ProtectedMedia[] } {
+export function protectMedia(html: string, options: { codeNonce?: string } = {}): ProtectedBody {
   const dom = new JSDOM(`<body>${html}</body>`);
   const doc = dom.window.document;
   const media: ProtectedMedia[] = [];
@@ -2290,16 +3999,285 @@ export function protectMedia(html: string): { html: string; media: ProtectedMedi
       if (hasFrozenExpandAncestor(n)) return false;
       return true;
     });
+  const carried = doc.body.querySelector(ANNOTATED_CODE_BLOCK_SELECTOR) !== null;
+  const frozen = carried ? frozenCodeBlocks(doc.body, nodes) : [];
+  // D28: an entry that holds annotated code (a code-carrying macro wrapper) is as mandatory as a frozen block, so
+  // with a nonce it is spelled `CQ_MACRO_PLACEHOLDER_<nonce>_<N>` at its media ordinal (r7 CM7-1: a prefix that no
+  // ordinary `CQ_MEDIA_PLACEHOLDER_<N>` shares); every other medium keeps the plain token.
+  const nonced = (prefix: string): string => (options.codeNonce === undefined ? prefix : `${prefix}${options.codeNonce}_`);
   for (const node of nodes) {
-    const token = `${MEDIA_TOKEN_PREFIX}${media.length}`;
-    media.push({ token, html: (node as Element).outerHTML });
+    const code = carried && holdsAnnotatedCodeBlock(node as Element);
+    const token = code && options.codeNonce !== undefined ? `${nonced(MACRO_TOKEN_PREFIX)}${media.length}` : `${MEDIA_TOKEN_PREFIX}${media.length}`;
+    const entry: ProtectedMedia = { token, html: (node as Element).outerHTML };
+    if (code) {
+      entry.code = true;
+      const lineEnds = codeTextLineEndForm(node as Element);
+      if (lineEnds !== null) entry.lineEndForm = lineEnds;
+    }
+    media.push(entry);
     node.replaceWith(doc.createTextNode(` ${token} `));
   }
-  return { html: doc.body.innerHTML, media };
+  const codePrefix = nonced(CODE_TOKEN_PREFIX);
+  const frozenCode: ProtectedMedia[] = frozen.map((pre, index) => {
+    const entry: ProtectedMedia = { token: `${codePrefix}${index}`, html: pre.outerHTML, code: true };
+    const lineEnds = codeTextLineEndForm(pre);
+    if (lineEnds !== null) entry.lineEndForm = lineEnds;
+    pre.replaceWith(doc.createTextNode(` ${entry.token} `));
+    return entry;
+  });
+  return { html: doc.body.innerHTML, media, frozenCode, carried };
 }
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** An element a media token stands in: what a consumer needs to decide whether a token there may be replaced. */
+export interface MediaTokenContext {
+  /** The element's tag name, lower case. */
+  readonly tagName: string;
+  /** Its attributes as the HTML parser read them (`class`, a marker attribute, …). */
+  readonly attributes: ReadonlyArray<{ readonly name: string; readonly value: string }>;
+  /** The element's range in the string, or null for one the parser supplied itself (`tbody`). */
+  readonly start: number | null;
+  readonly end: number | null;
+  /** The enclosing element; null at the top. A `template`'s content has that template as parent. */
+  readonly parent: MediaTokenContext | null;
+}
+
+/** One place of a string where a media token stands as content, and what replaces it. */
+export interface MediaTokenPlacement {
+  /** The media entry's token (its unescaped spelling). */
+  readonly token: string;
+  /** The range of the original string that the entry's HTML replaces. */
+  readonly start: number;
+  readonly end: number;
+  /** The range is a whole `<p>TOKEN</p>`, not the bare token. */
+  readonly wrapped: boolean;
+  /** The element holding the replaced range, with its ancestors. */
+  readonly context: MediaTokenContext | null;
+}
+
+/** Elements whose text the HTML tokenizer never reads as content. */
+const MEDIA_OPAQUE_PARENTS = new Set([
+  'script', 'style', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext', 'textarea', 'title',
+]);
+
+type Html5Node = DefaultTreeAdapterTypes.Node;
+
+/** A range of the source string. */
+interface SourceRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * The children the tree builder did not leave where their source stands
+ * (#1955): a child whose source lies outside `bounds`, the content of the
+ * nearest ancestor with a source range, and children whose ranges are not in
+ * source order one after the other. Of two that overlap, the one inside the
+ * other was moved (an element or text foster-parented out of a table, in
+ * front of it); when neither holds the other (misnested formatting rebuilt
+ * around a block), both are uncertain. Nothing under such a child is where
+ * the tree says it is. One pass: every child is compared with the kept
+ * children before it, and each of those is given up at most once.
+ */
+function displacedChildren(children: readonly Html5Node[], bounds: SourceRange | null): Set<Html5Node> {
+  const displaced = new Set<Html5Node>();
+  const kept: Array<SourceRange & { node: Html5Node }> = [];
+  for (const node of children) {
+    const location = node.sourceCodeLocation;
+    if (!location) continue;
+    const item = { node, start: location.startOffset, end: location.endOffset };
+    if (bounds && (item.start < bounds.start || item.end > bounds.end)) {
+      displaced.add(node);
+      continue;
+    }
+    let keep = true;
+    while (kept.length > 0) {
+      const last = kept[kept.length - 1]!;
+      if (item.start >= last.end) break;
+      if (last.start >= item.start && last.end <= item.end) {
+        // `last` was moved out of `item`, in front of it.
+        displaced.add(last.node);
+        kept.pop();
+        continue;
+      }
+      keep = false;
+      displaced.add(node);
+      if (item.start >= last.start && item.end <= last.end) break;
+      displaced.add(last.node);
+      kept.pop();
+    }
+    if (keep) kept.push(item);
+  }
+  return displaced;
+}
+
+/** The namespace of HTML elements; anything else (SVG, MathML) is foreign content. */
+const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
+
+/**
+ * Where the tree builder dropped a start tag (#1955, review r2 R14): the
+ * offsets of every stretch of `html` that no node accounts for (no start or
+ * end tag of an element, no text, no comment) and that holds a start tag. A
+ * start tag the tree builder ignores (a cell outside a table, a `div` in a
+ * `select`) has no node, so whatever it was written to hold stands in the
+ * tree under something else. An ignored end tag closes nothing and is not
+ * counted. Review r3, R18: a text node whose source holds `<` is text the tree
+ * builder joined across markup it dropped; it accounts for none of its
+ * source, so a start tag in it counts. Sorted.
+ */
+function ignoredStartTags(html: string, root: Html5Node): number[] {
+  const covered: Array<readonly [number, number]> = [];
+  const pending: Html5Node[] = [root];
+  while (pending.length > 0) {
+    const node = pending.pop()!;
+    if ('tagName' in node) {
+      const { startTag, endTag } = node.sourceCodeLocation ?? {};
+      if (startTag) covered.push([startTag.startOffset, startTag.endOffset]);
+      if (endTag) covered.push([endTag.startOffset, endTag.endOffset]);
+    } else if (node.sourceCodeLocation) {
+      const { startOffset, endOffset } = node.sourceCodeLocation;
+      if (node.nodeName !== '#text' || !html.slice(startOffset, endOffset).includes('<')) covered.push([startOffset, endOffset]);
+    }
+    if ('content' in node) pending.push(node.content);
+    if ('childNodes' in node) pending.push(...node.childNodes);
+  }
+  covered.sort((a, b) => a[0] - b[0]);
+  const ignored: number[] = [];
+  let at = 0;
+  // What no node accounts for after the last one is a tag the string ends in: it holds nothing.
+  for (const [start, end] of covered) {
+    if (start > at && /<[A-Za-z]/.test(html.slice(at, start))) ignored.push(at);
+    at = Math.max(at, end);
+  }
+  return ignored;
+}
+
+/** How many of the sorted `offsets` lie in `[start, end)`. */
+function countWithin(offsets: readonly number[], start: number, end: number): number {
+  const firstAtOrAfter = (value: number): number => {
+    let low = 0;
+    let high = offsets.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (offsets[middle]! < value) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+  return firstAtOrAfter(end) - firstAtOrAfter(start);
+}
+
+/**
+ * Where the tokens of `media` stand as content in `html` (#1955), in source
+ * order. The HTML tokenizer decides, not a scan for `<` and `>`: a placement
+ * is a token spelling (raw, or turndown-escaped with `\_`) inside the source
+ * range of one text node, or the whole `<p>TOKEN</p>` of an attribute-less
+ * paragraph that holds nothing else. Offsets are offsets of `html` itself.
+ *
+ * A spelling anywhere else is no placement: in an attribute value, a comment
+ * (with `>` or an unmatched quote inside), a tag name, the text of a
+ * `script`, `style`, `textarea` or `title`, text the tree builder joined
+ * across markup, and anything the tree builder moved, with all it holds: text
+ * or an element directly inside a table (foster-parented in front of it) and
+ * misnested formatting it rebuilt. There the tree and the source disagree
+ * about the place. Review r2, R14: nor anywhere a reparse would not keep what
+ * is spliced in where the placement says: in a `select` (it drops every
+ * element inserted into it), in SVG or MathML (an inserted image leaves it),
+ * and under an element whose own content holds a start tag the tree builder
+ * ignored (what that tag held stands under another element in the tree).
+ * Placements never overlap. Each carries the element it stands in with that
+ * element's attributes and ancestors, so a consumer can refuse the ones in a
+ * code sample or a discarded container without parsing the string a second
+ * way.
+ */
+export function locateMediaTokens(
+  html: string,
+  media: readonly ProtectedMedia[],
+  grammar: MediaTokenGrammar = 'legacy',
+): MediaTokenPlacement[] {
+  const tokenOf = new Map<string, string>();
+  for (const { token } of media) {
+    for (const spelling of [token, token.replace(/_/g, '\\_')]) tokenOf.set(spelling, token);
+  }
+  // Token N never matches N0…N9; under the current grammar (#1958 path) not `N_…`, `Nabc` or a longer identifier.
+  const pattern = tokenOf.size > 0 ? tokenSpellingPattern([...tokenOf.keys()], grammar) : '';
+  if (pattern === '' || !new RegExp(pattern).test(html)) return [];
+  const spellings = new RegExp(pattern, 'g');
+
+  const placements: MediaTokenPlacement[] = [];
+  const root = parseFragment(html, { sourceCodeLocationInfo: true });
+  const ignored = ignoredStartTags(html, root);
+  const pending: Array<{ node: Html5Node; context: MediaTokenContext | null; bounds: SourceRange | null }> = [
+    { node: root, context: null, bounds: null },
+  ];
+  while (pending.length > 0) {
+    const { node, context, bounds } = pending.pop()!;
+    if (!('childNodes' in node)) continue;
+    let own = context;
+    let content = bounds;
+    if ('tagName' in node) {
+      // Nothing spliced into a `select` or into foreign content stays where it was put.
+      if (node.namespaceURI !== HTML_NAMESPACE || node.tagName === 'select') continue;
+      const location = node.sourceCodeLocation;
+      own = {
+        tagName: node.tagName, attributes: node.attrs, parent: context,
+        start: location?.startOffset ?? null, end: location?.endOffset ?? null,
+      };
+      // What the element holds stands between its tags; an element the parser supplied has its parent's bounds.
+      if (location) {
+        content = { start: location.startTag?.endOffset ?? location.startOffset, end: location.endTag?.startOffset ?? location.endOffset };
+      }
+    }
+    // A template's children are its content fragment.
+    const children = 'content' in node ? node.content.childNodes : node.childNodes;
+    if (ignored.length > 0) {
+      // A start tag the tree builder ignored stands in this element's own content, not in one of its children.
+      const range = content ?? { start: 0, end: html.length };
+      let inChildren = 0;
+      // Only an element child is visited as a container of its own; what lies in a text child is this element's.
+      for (const child of children) {
+        const location = 'tagName' in child ? child.sourceCodeLocation : null;
+        if (location) inChildren += countWithin(ignored, location.startOffset, location.endOffset);
+      }
+      if (countWithin(ignored, range.start, range.end) > inChildren) continue;
+    }
+    // A child the tree builder moved is not at the place its ancestors name, and neither is anything in it.
+    const displaced = displacedChildren(children, content);
+    for (let index = children.length - 1; index >= 0; index -= 1) {
+      const child = children[index]!;
+      if (displaced.has(child)) continue;
+      if (child.nodeName !== '#text') {
+        pending.push({ node: child, context: own, bounds: content });
+        continue;
+      }
+      const location = child.sourceCodeLocation;
+      if (!location || (own && MEDIA_OPAQUE_PARENTS.has(own.tagName))) continue;
+      const source = html.slice(location.startOffset, location.endOffset);
+      // One run of text: a range that holds markup is text the tree builder joined across it.
+      if (source.includes('<')) continue;
+      // `<p>TOKEN</p>`: Markdown wrapped the lone token in a paragraph, which goes with it.
+      const paragraph = 'tagName' in node && node.tagName === 'p' && children.length === 1 && node.attrs.length === 0
+        ? node.sourceCodeLocation
+        : null;
+      const wrapped = paragraph?.endTag
+        ? /^<p>\s*([\s\S]*?)\s*<\/p>$/.exec(html.slice(paragraph.startOffset, paragraph.endOffset))?.[1]
+        : undefined;
+      if (wrapped !== undefined && tokenOf.has(wrapped)) {
+        placements.push({
+          token: tokenOf.get(wrapped)!, start: paragraph!.startOffset, end: paragraph!.endOffset, wrapped: true, context,
+        });
+        continue;
+      }
+      for (const match of tokenMatches(source, spellings, grammar)) {
+        const start = location.startOffset + match.index;
+        placements.push({ token: tokenOf.get(match[0])!, start, end: start + match[0].length, wrapped: false, context: own });
+      }
+    }
+  }
+  return placements.sort((a, b) => a.start - b.start);
 }
 
 /**
@@ -2308,52 +4286,1651 @@ function escapeRegExp(s: string): string {
  * Also handles the turndown-escaped form (underscores escaped as \_) so that
  * tokens survive a full htmlToMarkdown→markdownToHtml round-trip.
  *
+ * #1955: only a token that stands as content is replaced ({@link
+ * locateMediaTokens}). A spelling in an attribute value (a link's href or
+ * class), a comment, a tag name or raw text stays as written, so restoring
+ * media can never rewrite an attribute. `accept` lets a caller refuse further
+ * placements by the element they stand in; the default takes every one.
+ *
  * #723 correctness:
- * - Single combined pass via one alternation regex + a *function* replacer.
- *   Function replacers treat their return value literally, so original media
- *   HTML containing `$`, `$&`, `$1`, `` $` ``, `$'`, `$$` (legitimate in
- *   Confluence attachment URLs / encoded query strings) is injected verbatim
- *   rather than being reinterpreted as String.replace special patterns.
- * - One pass also makes restoration collision-safe: already-injected media is
- *   never re-scanned, so an earlier entry whose original HTML literally
- *   contains a *later* token (e.g. in an `alt` / `data-diagram-name`) can no
- *   longer be corrupted by a subsequent replacement.
- * - `<p>TOKEN</p>` is preferred over the bare token via alternation order so
- *   the wrapping paragraph is consumed too. A `(?![0-9])` boundary on the bare
- *   form stops `..._1` from matching the prefix of `..._10`.
+ * - One pass over the original string, replaced ranges spliced in source
+ *   order: an original holding `$`, `$&`, `$1` (legitimate in Confluence
+ *   attachment URLs / encoded query strings) is injected verbatim, and
+ *   already-injected media is never re-scanned, so an earlier entry whose
+ *   original HTML literally contains a *later* token (e.g. in an `alt` /
+ *   `data-diagram-name`) cannot be corrupted by a subsequent replacement.
+ * - `<p>TOKEN</p>` is consumed with its paragraph. The legacy token end
+ *   (`(?![0-9])`, MediaTokenGrammar) on the bare form stops `..._1` from
+ *   matching the prefix of `..._10`.
  */
-export function restoreMedia(html: string, media: ProtectedMedia[]): string {
+export function restoreMedia(
+  html: string,
+  media: ProtectedMedia[],
+  options: { accept?: (placement: MediaTokenPlacement) => boolean } = {},
+): string {
   if (media.length === 0) return html;
+  const placements = locateMediaTokens(html, media);
+  if (placements.length === 0) return html;
+  const originals = new Map(media.map((entry) => [entry.token, entry.html] as const));
+  return splicePlacements(html, placements, (placement) =>
+    (options.accept && !options.accept(placement) ? null : originals.get(placement.token)!));
+}
 
-  // Map every token spelling (raw + turndown-escaped) back to its original HTML.
-  const byMatch = new Map<string, string>();
-  const wrappedAlts: string[] = [];
-  const bareAlts: string[] = [];
-  for (const { token, html: original } of media) {
-    const escapedToken = token.replace(/_/g, '\\_'); // e.g. CQ\_MEDIA\_PLACEHOLDER\_0
-    for (const t of [token, escapedToken]) {
-      const pat = escapeRegExp(t);
-      // Paragraph-wrapped form is matched first (it consumes the wrapping <p>);
-      // the bare form ends on a non-digit so token N never matches token N0…N9.
-      wrappedAlts.push(`<p>\\s*${pat}\\s*</p>`);
-      bareAlts.push(`${pat}(?![0-9])`);
-      byMatch.set(t, original);
+/**
+ * The one splice of located media tokens (#1955 restoreMedia, #1958 replay):
+ * placements in source order, each replaced by what `replacementOf` returns
+ * (null keeps the spelling as written). One pass over the original string, so
+ * inserted HTML is never rescanned and `$` sequences stay verbatim.
+ */
+export function splicePlacements(
+  html: string,
+  placements: readonly MediaTokenPlacement[],
+  replacementOf: (placement: MediaTokenPlacement, index: number) => string | null,
+): string {
+  const parts: string[] = [];
+  let at = 0;
+  for (let index = 0; index < placements.length; index += 1) {
+    const placement = placements[index]!;
+    if (placement.start < at) continue;
+    const replacement = replacementOf(placement, index);
+    if (replacement === null) continue;
+    parts.push(html.slice(at, placement.start), replacement);
+    at = placement.end;
+  }
+  parts.push(html.slice(at));
+  return parts.join('');
+}
+
+// ---------------------------------------------------------------------------
+// #1958: code-block title and options through AI Improve.
+//
+// Markdown has no carrier for a code macro's `title` and other parameters
+// (`data-title` / `data-macro-params` on the <pre>). On the Improve path
+// (`layoutTokens`) an annotated block that can travel is written as a fence
+// with one echo token on the line directly above it:
+//
+//   [[[CODE-META n=0 title=Startup.cs params=%7B%22linenumbers%22...]]]
+//   ```csharp
+//   ...
+//   ```
+//
+// On Accept the token is bound to the pre-Improve body only on exact identity
+// (language + the exact text the fence lexes to, in equal per-key groups); a
+// bound block gets the STORED values back, never the echoed ones. Annotated
+// blocks that cannot travel are frozen as media entries. The HTML stage
+// (finalizeCodeMetadata) is not the authority: the written storage (or, for a
+// standalone page, its publication projections) is read as XML and every code
+// macro must be in the writer's shape and accounted for by the page, else the
+// Accept is refused before any effect.
+// ---------------------------------------------------------------------------
+
+export const CODE_META_TITLE_MAX = 1024;
+export const CODE_META_VALUE_MAX = 1024;
+export const CODE_META_KEY_MAX = 64;
+export const CODE_META_PARAMS_MAX_ENTRIES = 16;
+/** UTF-8 bytes of the `data-macro-params` JSON, checked before it is parsed. */
+export const CODE_META_PARAMS_MAX_BYTES = 4096;
+/** UTF-16 units of a token's attributes (`n=… title=… params=…`). */
+export const CODE_META_ATTRS_MAX = 16_384;
+/** Token blocks per page; the rest are frozen. */
+export const CODE_META_TOKENS_MAX = 1000;
+/** Replay budget: FACTOR × the page's frozen HTML + SLACK UTF-16 units. */
+export const MEDIA_REPLAY_FACTOR = 2;
+export const MEDIA_REPLAY_SLACK = 65_536;
+/** Work units of one storage judgement (elements, attributes, compared characters). */
+export const CODE_MACRO_WORK = 8_000_000;
+
+const ANNOTATED_CODE_BLOCK_SELECTOR = 'pre[data-title], pre[data-macro-params]';
+const CODE_META_PARAM_KEY = new RegExp(`^[A-Za-z][A-Za-z0-9_.-]{0,${CODE_META_KEY_MAX - 1}}$`);
+const PLACEHOLDER_SPELLING = /CQ(?:_|\\_)(?:MEDIA|CODE|MACRO)(?:_|\\_)PLACEHOLDER/;
+const CODE_META_ATTRS = /^n=(0|[1-9]\d{0,2})(?: title=([A-Za-z0-9%-]*))?(?: params=([A-Za-z0-9%-]*))?$/;
+const CODE_META_TOKEN_LINE = /^\[\[\[CODE-META ([^\]\n]*)\]\]\]$/;
+const CODE_META_MARKDOWN_HINT = /\[\[\[[ \t]*\/?[ \t]*CODE[-_ ]?META/i;
+
+/** The emitted Markdown starts with a CODE-META line (only the Improve conversion writes one unescaped). */
+function startsWithCodeMeta(markdown: string): boolean {
+  return markdown.startsWith('[[[CODE-META ');
+}
+const FENCE_MARKER = 'data-cq-code-fence';
+const REPLAY_MARKER = 'data-cq-code-replay';
+const ELEMENT_NODE = 1;
+
+/**
+ * `data-macro-params` of a code block, validated both ways (#1958, issue
+ * criterion 3): a plain JSON object of at most CODE_META_PARAMS_MAX_ENTRIES
+ * own keys (`^[A-Za-z][A-Za-z0-9_.-]{0,63}$`, never `constructor` or
+ * `prototype`), every value a string of at most CODE_META_VALUE_MAX characters
+ * that XML can hold, the whole at most CODE_META_PARAMS_MAX_BYTES UTF-8 bytes.
+ * Anything else is null.
+ */
+export function parseCodeMacroParams(raw: string): Record<string, string> | null {
+  if (raw.length > CODE_META_PARAMS_MAX_BYTES || Buffer.byteLength(raw, 'utf8') > CODE_META_PARAMS_MAX_BYTES) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+  const entries = Object.entries(parsed);
+  if (entries.length > CODE_META_PARAMS_MAX_ENTRIES) return null;
+  for (const [key, value] of entries) {
+    if (!CODE_META_PARAM_KEY.test(key) || key === 'constructor' || key === 'prototype') return null;
+    if (typeof value !== 'string' || value.length > CODE_META_VALUE_MAX || XML_FORBIDDEN_CHAR.test(value)) return null;
+  }
+  return parsed as Record<string, string>;
+}
+
+/** A code block title the token may carry: at most CODE_META_TITLE_MAX characters XML can hold. */
+export function isCodeMetaTitle(title: string): boolean {
+  return title.length <= CODE_META_TITLE_MAX && !XML_FORBIDDEN_CHAR.test(title);
+}
+
+/** The one canonical token attribute string: `n=<ordinal>[ title=…][ params=…]`. */
+export function encodeCodeMetaAttrs(n: number, title: string | null, params: string | null): string {
+  let attrs = `n=${n}`;
+  if (title !== null) attrs += ` title=${encodeTokenValue(title)}`;
+  if (params !== null) attrs += ` params=${encodeTokenValue(params)}`;
+  return attrs;
+}
+
+/** Decodes a token value only when it is the canonical encoding of what it decodes to. */
+function decodeCanonicalTokenValue(encoded: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(encoded);
+  } catch {
+    return null;
+  }
+  return encodeTokenValue(decoded) === encoded ? decoded : null;
+}
+
+export interface CodeMetaAttrs {
+  readonly n: number;
+  readonly title: string | null;
+  readonly params: string | null;
+}
+
+/** The strict inverse of {@link encodeCodeMetaAttrs}; null for anything it would not write. */
+export function parseCodeMetaAttrs(attrs: string): CodeMetaAttrs | null {
+  if (attrs.length > CODE_META_ATTRS_MAX) return null;
+  const match = CODE_META_ATTRS.exec(attrs);
+  if (!match) return null;
+  const title = match[2] === undefined ? null : decodeCanonicalTokenValue(match[2]);
+  const params = match[3] === undefined ? null : decodeCanonicalTokenValue(match[3]);
+  if ((match[2] !== undefined && title === null) || (match[3] !== undefined && params === null)) return null;
+  return { n: Number(match[1]), title, params };
+}
+
+/** Turndown's fenced-code algorithm (`codeBlockStyle: 'fenced'`), shared by the emitter and the projection. */
+function fenceFor(code: string, language: string): string {
+  let size = 3;
+  for (const match of code.matchAll(/^`{3,}/gm)) {
+    if (match[0].length >= size) size = match[0].length + 1;
+  }
+  const fence = '`'.repeat(size);
+  return `${fence}${language}\n${code.replace(/\n$/, '')}\n${fence}`;
+}
+
+/** The exact text the Markdown lexer gives a fence: identity on both sides is this text, never rendered bytes. */
+export type LexerCodeText = string & { readonly __lexerCodeText: unique symbol };
+
+/** Echo side: the lexer's own text of a fenced code token. */
+export function lexerCodeTextOf(token: Tokens.Code): LexerCodeText {
+  return token.text as LexerCodeText;
+}
+
+/** One block's identity: its language and its lexer text. */
+export function codeBlockIdentityKey(language: string, text: LexerCodeText): string {
+  return `${language}\u0000${text}`;
+}
+
+/** The first word of a fence's info string, as marked writes it into the class. */
+function fenceLanguage(lang: string | undefined): string {
+  return /^\S*/.exec(lang ?? '')?.[0] ?? '';
+}
+
+/**
+ * Source side: what the fence of a stored block lexes to, with the Marked
+ * configuration of markdownToHtml. Null when the text holds a CR or the fence
+ * does not lex to exactly one fenced code token of that language (lossy).
+ */
+export function projectSourceCodeText(raw: string, language: string): LexerCodeText | null {
+  if (raw.includes('\r')) return null;
+  const blocks = EDITOR_MARKED.lexer(fenceFor(raw, language)).filter((token) => token.type !== 'space');
+  const token = blocks.length === 1 ? blocks[0]! : null;
+  if (token?.type !== 'code' || token.codeBlockStyle === 'indented') return null;
+  if (fenceLanguage(token.lang as string | undefined) !== language) return null;
+  return lexerCodeTextOf(token as Tokens.Code);
+}
+
+/** The `code` element a `pre` holds as its only child node, itself without element children; else null. */
+function onlyCodeChild(pre: Element): Element | null {
+  if (pre.childNodes.length !== 1) return null;
+  const code = pre.firstChild as Element | null;
+  if (!code || code.nodeType !== ELEMENT_NODE || code.nodeName !== 'CODE') return null;
+  for (let index = 0; index < code.childNodes.length; index += 1) {
+    if (code.childNodes[index]!.nodeType === ELEMENT_NODE) return null;
+  }
+  return code;
+}
+
+function codeLanguageOf(code: Element): string {
+  return (code.getAttribute('class') ?? '').match(CODE_LANGUAGE_CLASS)?.[1] ?? '';
+}
+
+/**
+ * The `pre` elements of `root` that stand inside a `td` / `th`, in one
+ * iterative walk (works on JSDOM and on turndown's DOM).
+ */
+function preInTableCells(root: Node): Set<Node> {
+  const inCell = new Set<Node>();
+  const pending: Array<{ node: Node; cell: boolean }> = [{ node: root, cell: false }];
+  while (pending.length > 0) {
+    const { node, cell } = pending.pop()!;
+    if (cell && node.nodeName === 'PRE') inCell.add(node);
+    const below = cell || node.nodeName === 'TD' || node.nodeName === 'TH';
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === ELEMENT_NODE) pending.push({ node: child, cell: below });
+    }
+  }
+  return inCell;
+}
+
+function isAnnotatedCodeBlock(pre: Element): boolean {
+  return pre.hasAttribute('data-title') || pre.hasAttribute('data-macro-params');
+}
+
+/**
+ * #1958: how an Improve carries a `pre`. `plain`: no metadata, turndown's own
+ * fence. `token`: annotated and representable: one `code` child without
+ * element children, outside a table cell, not draw.io, non-blank code, title
+ * and options within the bounds, no placeholder spelling, a lossless
+ * projection. `frozen`: annotated otherwise (travels as a media entry).
+ * Works on JSDOM and on turndown's own DOM.
+ */
+function classifyCodeBlock(
+  pre: Element,
+  inCell: ReadonlySet<Node>,
+  projections?: Map<Element, LexerCodeText>,
+): 'plain' | 'token' | 'frozen' {
+  const title = pre.getAttribute('data-title');
+  const params = pre.getAttribute('data-macro-params');
+  if (title === null && params === null) return 'plain';
+  const code = onlyCodeChild(pre);
+  if (!code || inCell.has(pre)) return 'frozen';
+  const language = codeLanguageOf(code);
+  const text = code.textContent ?? '';
+  if (language === 'drawio' || /^\s*$/.test(text) || PLACEHOLDER_SPELLING.test(text)) return 'frozen';
+  if (title !== null && (!isCodeMetaTitle(title) || PLACEHOLDER_SPELLING.test(title))) return 'frozen';
+  if (params !== null && (parseCodeMacroParams(params) === null || PLACEHOLDER_SPELLING.test(params))) return 'frozen';
+  if (encodeCodeMetaAttrs(CODE_META_TOKENS_MAX - 1, title, params).length > CODE_META_ATTRS_MAX) return 'frozen';
+  const projected = projectSourceCodeText(text, language);
+  if (projected === null) return 'frozen';
+  projections?.set(pre, projected);
+  return 'token';
+}
+
+/** The `token` blocks of a (protected) DOM in document order, at most CODE_META_TOKENS_MAX: ordinal = index. */
+function codeMetaTokenBlocks(
+  root: Node & { querySelectorAll(selector: string): ArrayLike<Element> },
+  projections?: Map<Element, LexerCodeText>,
+): Element[] {
+  const blocks: Element[] = [];
+  const pres = root.querySelectorAll('pre');
+  const inCell = pres.length > 0 ? preInTableCells(root) : new Set<Node>();
+  for (let index = 0; index < pres.length && blocks.length < CODE_META_TOKENS_MAX; index += 1) {
+    if (classifyCodeBlock(pres[index]!, inCell, projections) === 'token') blocks.push(pres[index]!);
+  }
+  return blocks;
+}
+
+/**
+ * protectMedia's code freeze, in one walk in document order: every `frozen`
+ * block, and every `token` block past the first CODE_META_TOKENS_MAX. A block
+ * inside a media node travels with it; a block holding a media node is not
+ * frozen, so that node keeps the media ordinal it had before #1958.
+ */
+function frozenCodeBlocks(body: Element, media: readonly Element[]): Element[] {
+  const mediaNodes = new Set<Element>(media);
+  const holdsMedia = new Set<Element>();
+  for (const node of media) {
+    for (let el = node.parentElement; el && !holdsMedia.has(el); el = el.parentElement) holdsMedia.add(el);
+  }
+  const inCell = preInTableCells(body);
+  const frozen: Element[] = [];
+  let tokens = 0;
+  const pending: Array<{ el: Element; skip: boolean }> = [{ el: body, skip: false }];
+  while (pending.length > 0) {
+    const { el, skip } = pending.pop()!;
+    let below = skip || mediaNodes.has(el);
+    if (!below && el.tagName === 'PRE') {
+      const kind = classifyCodeBlock(el, inCell);
+      if (kind === 'token') tokens += 1;
+      if ((kind === 'frozen' || (kind === 'token' && tokens > CODE_META_TOKENS_MAX)) && !holdsMedia.has(el)) {
+        frozen.push(el);
+        below = true;
+      }
+    }
+    for (let child = el.lastElementChild; child; child = child.previousElementSibling) {
+      pending.push({ el: child, skip: below });
+    }
+  }
+  return frozen;
+}
+
+function holdsAnnotatedCodeBlock(el: Element): boolean {
+  return el.matches(ANNOTATED_CODE_BLOCK_SELECTOR) || el.querySelector(ANNOTATED_CODE_BLOCK_SELECTOR) !== null;
+}
+
+/**
+ * `el`'s outerHTML with CR / CR LF in the text of its `code` elements as LF;
+ * null when that changes nothing. One walk of the copy (review r2 CM2-8): a
+ * text node is normalised when it has a `code` ancestor, each node once.
+ */
+function codeTextLineEndForm(el: Element): string | null {
+  if (!el.outerHTML.includes('\r')) return null;
+  const copy = el.cloneNode(true) as Element;
+  let changed = false;
+  const pending: Array<{ node: Node; insideCode: boolean }> = [{ node: copy, insideCode: false }];
+  while (pending.length > 0) {
+    const { node, insideCode } = pending.pop()!;
+    if (insideCode && node.nodeType === 3 && node.nodeValue?.includes('\r')) {
+      node.nodeValue = node.nodeValue.replace(/\r\n?/g, '\n');
+      changed = true;
+    }
+    const below = insideCode || node.nodeName === 'CODE';
+    for (let child = node.firstChild; child; child = child.nextSibling) pending.push({ node: child, insideCode: below });
+  }
+  return changed ? copy.outerHTML : null;
+}
+
+/** `llm_improvements.improve_code_nonce`: 64 random bits, lowercase hex (D28). */
+export const IMPROVE_CODE_NONCE_PATTERN = /^[0-9a-f]{16}$/;
+
+/** One `pre` of the pre-Improve (protected) body whose only child is `code`, in document order. */
+export interface CodeMetaSkeletonBlock {
+  /** {@link codeBlockIdentityKey}, or a key nothing matches when the projection is lossy. */
+  readonly key: string;
+  /** The stored code text, as the DOM holds it. */
+  readonly original: string;
+  readonly language: string;
+  /** The block's token ordinal; null for a plain block. */
+  readonly token: number | null;
+  readonly title: string | null;
+  readonly params: string | null;
+}
+
+/**
+ * Every `pre` of `protectedHtml` whose only child is `code` (draw.io fences
+ * excluded), with its identity key. Empty, without any projection, when the
+ * body has no token block.
+ */
+export function extractCodeMetaSkeleton(protectedHtml: string): CodeMetaSkeletonBlock[] {
+  if (!/<pre[\s>]/i.test(protectedHtml)) return [];
+  const doc = new JSDOM(`<body>${protectedHtml}</body>`).window.document;
+  const projections = new Map<Element, LexerCodeText>();
+  const tokens = codeMetaTokenBlocks(doc.body, projections);
+  if (tokens.length === 0) return [];
+  const ordinal = new Map(tokens.map((pre, n) => [pre, n] as const));
+  const blocks: CodeMetaSkeletonBlock[] = [];
+  for (const pre of doc.body.querySelectorAll('pre')) {
+    if (pre.childNodes.length !== 1 || pre.firstChild?.nodeName !== 'CODE') continue;
+    const code = pre.firstChild as Element;
+    const language = codeLanguageOf(code);
+    if (language === 'drawio') continue;
+    const original = code.textContent ?? '';
+    const n = ordinal.get(pre) ?? null;
+    const projected = projections.get(pre) ?? projectSourceCodeText(original, language);
+    blocks.push({
+      key: projected === null ? `\u0001${blocks.length}` : codeBlockIdentityKey(language, projected),
+      original,
+      language,
+      token: n,
+      title: n === null ? null : pre.getAttribute('data-title'),
+      params: n === null ? null : pre.getAttribute('data-macro-params'),
+    });
+  }
+  return blocks;
+}
+
+/** What markdownToHtml recorded for one fenced code token of the echo (draw.io and indented code excluded). */
+export interface CodeMetaFence {
+  /** The lexer's text: the witness of an unchanged plain fence. */
+  readonly text: LexerCodeText;
+  readonly language: string;
+  /** The skeleton block it is bound to, or null. */
+  readonly bound: number | null;
+  /** The class marked writes on its `code`, or null. */
+  readonly className: string | null;
+}
+
+/** Counts only (#1958 log): never content. */
+export interface CodeMetaReport {
+  bound: number;
+  orphan: number;
+  malformed: number;
+  invalid: number;
+  duplicate: number;
+  mismatch: number;
+  debris: number;
+  stripped: number;
+  forged: number;
+  twins: number;
+  appended: number;
+  screened: number;
+  literal: number;
+}
+
+/** Route-local state of one Accept; never serialised, logged or stored. */
+export interface CodeMetaAccept {
+  /** The stored body holds an annotated `pre` anywhere (#1953 admits nothing then). */
+  readonly carried: boolean;
+  readonly witnesses: boolean;
+  readonly skeleton: readonly CodeMetaSkeletonBlock[];
+  /** 128 random bits, created at Accept, after the model's text exists. */
+  readonly nonce: string;
+  /** The media entries, then the frozen code entries (`CQ_CODE_PLACEHOLDER_<N>`); replay indexes this list. */
+  readonly entries: readonly ProtectedMedia[];
+  /** How many of `entries` are frozen code entries (at the end). */
+  readonly frozenCode: number;
+  /**
+   * D26 item 2, fixed at the start of the Accept from the suggestion's provenance: `meta`, the #1958 path (a row
+   * the #1958 generator wrote, or Markdown no stored row matches); `base`, the Accept of the release before #1958
+   * for a pre-#1958 row on a page without annotated code.
+   */
+  readonly mode: 'meta' | 'base';
+  /** Filled by markdownToHtml, in document order. */
+  readonly fences: CodeMetaFence[];
+  /** Entry indices of the code-carrying originals inserted with a marker. */
+  readonly replayed: Set<number>;
+  readonly report: CodeMetaReport;
+}
+
+/** `llm_improvements.improve_protocol` the #1958 generator writes on every row it stores (migration 161). */
+export const IMPROVE_CODE_META_PROTOCOL = 1;
+
+/**
+ * #1958 (review r6 CM6-2, D28): the version of the Improve Accept's conversion
+ * (`convertImproveOutput`), part of the Improve cache key with the source
+ * HTML's digest, so an entry another release's converter admitted is never
+ * served. Change it whenever what the Accept takes changes.
+ */
+export const IMPROVE_CONVERTER_VERSION = '1958-r8';
+
+/**
+ * Where an applied suggestion comes from (D26 item 2), decided by the route
+ * from the stored row its exact text matches, never from the text itself:
+ * `code-meta`, a row with {@link IMPROVE_CODE_META_PROTOCOL}; `legacy`, a row
+ * written before #1958 (no protocol); `unmatched`, no row (a direct or
+ * user-edited Apply).
+ */
+export type ImproveSuggestionProvenance = 'code-meta' | 'legacy' | 'unmatched';
+
+/**
+ * Starts one Accept's code-metadata state from protectMedia's whole return
+ * value. `witnesses` asks finalizeCodeMetadata for the lexer text of every
+ * unchanged plain fence (#1953). `provenance` (default `unmatched`) fixes the
+ * mode; a `legacy` suggestion for a page holding annotated code throws
+ * ImproveSuggestionFormatError before anything is parsed (D26 item 2(b)).
+ */
+export function beginCodeMetaAccept(
+  protectedBody: ProtectedBody,
+  options: { witnesses?: boolean; provenance?: ImproveSuggestionProvenance } = {},
+): CodeMetaAccept {
+  const legacy = options.provenance === 'legacy';
+  if (legacy && (protectedBody.carried || protectedBody.frozenCode.length > 0)) throw new ImproveSuggestionFormatError();
+  return {
+    carried: protectedBody.carried,
+    witnesses: options.witnesses === true,
+    skeleton: extractCodeMetaSkeleton(protectedBody.html),
+    nonce: randomBytes(16).toString('hex'),
+    entries: [...protectedBody.media, ...protectedBody.frozenCode],
+    frozenCode: protectedBody.frozenCode.length,
+    mode: legacy ? 'base' : 'meta',
+    fences: [],
+    replayed: new Set(),
+    report: {
+      bound: 0, orphan: 0, malformed: 0, invalid: 0, duplicate: 0, mismatch: 0, debris: 0,
+      stripped: 0, forged: 0, twins: 0, appended: 0, screened: 0, literal: 0,
+    },
+  };
+}
+
+function needsCodeMetaAnalysis(accept: CodeMetaAccept, markdown: string): boolean {
+  return accept.witnesses || accept.skeleton.some((block) => block.token !== null) || CODE_META_MARKDOWN_HINT.test(markdown);
+}
+
+const CODE_RENDERER = new Renderer();
+
+/** marked's escaping of code text (`escape(text, true)`). */
+function escapeCodeText(text: string): string {
+  return text.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
+}
+
+/** marked's own `<pre><code…>` opening for a fence of `lang`, with the marker on the `pre`. */
+function markedFenceOpen(lang: string | undefined, marker: string): string {
+  const empty = CODE_RENDERER.code({ type: 'code', raw: '', text: '', lang, escaped: false } as Tokens.Code);
+  const open = empty.slice(0, empty.indexOf('>', '<pre><code'.length) + 1);
+  return open.replace('<pre>', `<pre ${FENCE_MARKER}="${marker}">`);
+}
+
+interface EchoToken {
+  readonly attrs: CodeMetaAttrs | null;
+  adjacent: boolean;
+}
+
+const CODE_META_INLINE_LOOKALIKE = /\[\[\[[ \t]*\/?[ \t]*CODE[-_ ]?META\b[^\]\n]*\]\]\]/gi;
+
+/**
+ * A token spelling inside a line of prose, a heading or a table cell (a
+ * panel's `**INFO**: ` prefix, a model that merged lines or made the token a
+ * heading) binds nothing and is removed, so no token text reaches the page.
+ * An escaped spelling the page writes itself is an escape token, never one
+ * text run, and stays; a code span is not a text token and stays too.
+ */
+function stripInlineCodeMetaLookalikes(inline: Token[] | undefined, report: CodeMetaReport): void {
+  for (const token of inline ?? []) {
+    if (token.type === 'text') {
+      const text = token as Tokens.Text;
+      const found = text.text.match(CODE_META_INLINE_LOOKALIKE)?.length ?? 0;
+      if (found > 0) {
+        report.debris += found;
+        text.text = text.text.replace(CODE_META_INLINE_LOOKALIKE, '');
+        text.raw = text.raw.replace(CODE_META_INLINE_LOOKALIKE, '');
+      }
+    }
+    if ('tokens' in token && Array.isArray(token.tokens)) stripInlineCodeMetaLookalikes(token.tokens as Token[], report);
+  }
+}
+
+/**
+ * #1958 (review r2 CM2-5): how many token spellings `text` holds when it holds
+ * nothing else but white space; 0 otherwise. Each run is matched on its own
+ * (`[^\]\n]*` never crosses a `]`), so prose between two runs is never taken
+ * for one long token.
+ */
+function debrisOnlyRuns(text: string): number {
+  const runs = text.match(CODE_META_INLINE_LOOKALIKE)?.length ?? 0;
+  return runs > 0 && text.replace(CODE_META_INLINE_LOOKALIKE, '').trim() === '' ? runs : 0;
+}
+
+/**
+ * #1958: the echo analysis on marked's lexer tokens (after layout recovery):
+ * standalone tokens, adjacency, validity, duplicates (G0), equal per-key
+ * groups (G1–G3); bound fences render the stored text (G4) with a marker;
+ * token and lookalike lines are removed. Fills `accept.fences`. Linear in the
+ * number of tokens (review r1 CM-6): positions are recorded once, groups are
+ * appended to, and each token list is filtered once. With `full` false (the
+ * base path of D25 1(b)) no token is read, removed or bound: fences are only
+ * recorded (and marked for witnesses), so the rendered bytes are marked's own.
+ */
+function analyseCodeMetaEcho(tokens: Token[], accept: CodeMetaAccept, full: boolean): void {
+  const report = accept.report;
+  const echo = new Map<Token, EchoToken>();
+  const removals = new Map<Token[], Set<Token>>();
+  const remove = (array: Token[], token: Token): void => {
+    const set = removals.get(array);
+    if (set) set.add(token);
+    else removals.set(array, new Set([token]));
+  };
+  const fences: Array<{ array: Token[]; at: number; token: Tokens.Code; key: string; language: string; meta: EchoToken | null }> = [];
+  const walk = (array: Token[]): void => {
+    for (let index = 0; index < array.length; index += 1) {
+      const token = array[index]!;
+      if (!full && (token.type === 'paragraph' || token.type === 'text' || token.type === 'heading' || token.type === 'table')) {
+        continue;
+      }
+      if (token.type === 'paragraph' || token.type === 'text') {
+        const line = (token as Tokens.Paragraph).text;
+        const match = CODE_META_TOKEN_LINE.exec(line);
+        if (match) {
+          echo.set(token, { attrs: parseCodeMetaAttrs(match[1]!), adjacent: false });
+          remove(array, token);
+        } else if (debrisOnlyRuns(line) > 0) {
+          report.debris += debrisOnlyRuns(line);
+          remove(array, token);
+        } else if (line.includes('[[[')) {
+          stripInlineCodeMetaLookalikes((token as Tokens.Paragraph).tokens, report);
+        }
+        continue;
+      }
+      if (token.type === 'heading') {
+        // CM-7: a heading never carries metadata; a token made a heading is debris.
+        const heading = token as Tokens.Heading;
+        if (debrisOnlyRuns(heading.text) > 0) {
+          report.debris += debrisOnlyRuns(heading.text);
+          remove(array, token);
+        } else if (heading.text.includes('[[[')) {
+          stripInlineCodeMetaLookalikes(heading.tokens, report);
+        }
+        continue;
+      }
+      if (token.type === 'table') {
+        const table = token as Tokens.Table;
+        for (const cell of table.header) stripInlineCodeMetaLookalikes(cell.tokens, report);
+        for (const row of table.rows) for (const cell of row) stripInlineCodeMetaLookalikes(cell.tokens, report);
+        continue;
+      }
+      if (token.type === 'code' && (token as Tokens.Code).codeBlockStyle !== 'indented') {
+        const code = token as Tokens.Code;
+        const language = fenceLanguage(code.lang);
+        if (language === 'drawio') continue;
+        const meta = index > 0 ? echo.get(array[index - 1]!) ?? null : null;
+        if (meta) meta.adjacent = true;
+        fences.push({ array, at: index, token: code, key: codeBlockIdentityKey(language, lexerCodeTextOf(code)), language, meta });
+        continue;
+      }
+      if (token.type === 'blockquote') walk((token as Tokens.Blockquote).tokens);
+      else if (token.type === 'list') for (const item of (token as Tokens.List).items) walk(item.tokens);
+    }
+  };
+  walk(tokens);
+
+  // G0 and validity: canonical, bounded, and naming a token block with identical stored values.
+  const ordinalCount = new Map<number, number>();
+  for (const { attrs } of echo.values()) if (attrs) ordinalCount.set(attrs.n, (ordinalCount.get(attrs.n) ?? 0) + 1);
+  const blockOf = new Map<number, number>();
+  accept.skeleton.forEach((block, index) => {
+    if (block.token !== null) blockOf.set(block.token, index);
+  });
+  const validOrdinal = (meta: EchoToken | null): number | null => {
+    const attrs = meta?.attrs;
+    if (!attrs || (ordinalCount.get(attrs.n) ?? 0) > 1) return null;
+    if (attrs.title !== null && !isCodeMetaTitle(attrs.title)) return null;
+    if (attrs.params !== null && parseCodeMacroParams(attrs.params) === null) return null;
+    const index = blockOf.get(attrs.n);
+    const block = index === undefined ? undefined : accept.skeleton[index];
+    if (!block || block.title !== attrs.title || block.params !== attrs.params) return null;
+    return attrs.n;
+  };
+  for (const meta of echo.values()) {
+    if (!meta.adjacent) report.orphan += 1;
+    else if (!meta.attrs) report.malformed += 1;
+    else if ((ordinalCount.get(meta.attrs.n) ?? 0) > 1) report.duplicate += 1;
+    else if (validOrdinal(meta) === null) report.invalid += 1;
+  }
+
+  // G1–G3: a group of equal fences takes its tokens only when it equals the skeleton's group element for element.
+  const appendTo = <V>(groups: Map<string, V[]>, key: string, value: V): void => {
+    const group = groups.get(key);
+    if (group) group.push(value);
+    else groups.set(key, [value]);
+  };
+  const expected = new Map<string, Array<number | null>>();
+  for (const block of accept.skeleton) appendTo(expected, block.key, block.token);
+  const echoed = new Map<string, Array<number | null>>();
+  const ordinals = fences.map((fence) => validOrdinal(fence.meta));
+  fences.forEach((fence, index) => appendTo(echoed, fence.key, ordinals[index]!));
+  const settled = new Set<string>();
+  for (const [key, got] of echoed) {
+    const want = expected.get(key) ?? [];
+    if (want.length === got.length && want.every((value, index) => value === got[index])) settled.add(key);
+    else report.mismatch += got.filter((value) => value !== null).length;
+  }
+
+  fences.forEach((fence, index) => {
+    const n = settled.has(fence.key) ? ordinals[index]! : null;
+    const bound = n === null ? null : blockOf.get(n)!;
+    const className = fence.language === '' ? null : `language-${fence.language}`;
+    const j = accept.fences.push({ text: lexerCodeTextOf(fence.token), language: fence.language, bound, className }) - 1;
+    const marker = `${accept.nonce}-${j}`;
+    let html: string | null = null;
+    if (bound !== null) {
+      html = `${markedFenceOpen(fence.token.lang, marker)}${escapeCodeText(accept.skeleton[bound]!.original)}</code></pre>\n`;
+    } else if (accept.witnesses) {
+      html = CODE_RENDERER.code(fence.token).replace('<pre>', `<pre ${FENCE_MARKER}="${marker}">`);
+    }
+    if (html === null) return;
+    // Token lists are not changed before this point, so the recorded position still names the fence.
+    fence.array[fence.at] = { type: 'html', block: true, pre: false, raw: fence.token.raw, text: html } as Tokens.HTML;
+  });
+  for (const [array, removed] of removals) {
+    let kept = 0;
+    for (const token of array) if (!removed.has(token)) array[kept++] = token;
+    array.length = kept;
+  }
+}
+
+/** An element of a placement's context chain, or of an element's ancestor chain. */
+interface ContextElement {
+  readonly tagName: string;
+  readonly attributes: ReadonlyArray<{ readonly name: string; readonly value: string }>;
+}
+
+function attributeOf(el: ContextElement, name: string): string | null {
+  return el.attributes.find((attribute) => attribute.name === name)?.value ?? null;
+}
+
+function hasClass(el: ContextElement, ...names: string[]): boolean {
+  const classes = (attributeOf(el, 'class') ?? '').split(/\s+/);
+  return names.some((name) => classes.includes(name));
+}
+
+const DROPPING_DIV_CLASSES = [
+  'figure-index', 'table-index', 'confluence-toc', 'confluence-children-macro', 'confluence-attachments-macro',
+  'confluence-labels-macro', 'confluence-include-macro',
+];
+const DROPPING_SPAN_CLASSES = ['confluence-jira-issue', 'confluence-user-mention', 'confluence-status', 'confluence-emoticon'];
+
+/** One element (with its parent) is a container whose children htmlToConfluence removes or flattens. */
+function isDroppingElement(el: ContextElement, parent: ContextElement | undefined): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'summary' || tag === 'template' || hasClass(el, 'confluence-drawio')) return true;
+  if (tag === 'div' && hasClass(el, ...DROPPING_DIV_CLASSES)) return true;
+  if (tag === 'span' && hasClass(el, ...DROPPING_SPAN_CLASSES)) return true;
+  return tag === 'li' && attributeOf(el, 'data-type') !== 'taskItem'
+    && parent?.tagName.toLowerCase() === 'ul' && attributeOf(parent, 'data-type') === 'taskList';
+}
+
+/**
+ * #1958: does the chain (innermost first) hold a container whose children
+ * htmlToConfluence removes or flattens? Index blocks, atomic macro
+ * placeholders, draw.io, a summary, a template, and a plain item of a task
+ * list (only task items are rebuilt).
+ */
+export function isDroppingContext(chain: Iterable<ContextElement>): boolean {
+  const elements = [...chain];
+  return elements.some((el, index) => isDroppingElement(el, elements[index + 1]));
+}
+
+/** Where a code-carrying original may be spliced and still parse as one subtree in place. */
+const CODE_REPLAY_CONTEXT: Readonly<Record<string, true>> = {
+  p: true, div: true, li: true, ul: true, ol: true, blockquote: true, table: true, thead: true, tbody: true,
+  tfoot: true, tr: true, td: true, th: true, details: true, section: true, article: true, span: true,
+  h1: true, h2: true, h3: true, h4: true, h5: true, h6: true,
+};
+
+interface ContextFlags {
+  /** The chain holds `pre` or `code`. */
+  readonly code: boolean;
+  readonly dropping: boolean;
+  /** The chain holds an element outside CODE_REPLAY_CONTEXT. */
+  readonly unsafe: boolean;
+}
+
+const TOP_CONTEXT: ContextFlags = { code: false, dropping: false, unsafe: false };
+
+/**
+ * The screens of a placement's context chain, each element computed once
+ * (review r1 CM-6): flags are inherited from the parent, so the work is
+ * linear in the number of distinct context elements, not placements × depth.
+ */
+function contextFlags(context: MediaTokenContext | null, cache: Map<MediaTokenContext, ContextFlags>): ContextFlags {
+  if (!context) return TOP_CONTEXT;
+  const missing: MediaTokenContext[] = [];
+  let base = TOP_CONTEXT;
+  for (let el: MediaTokenContext | null = context; el; el = el.parent) {
+    const known = cache.get(el);
+    if (known) {
+      base = known;
+      break;
+    }
+    missing.push(el);
+  }
+  for (let index = missing.length - 1; index >= 0; index -= 1) {
+    const el = missing[index]!;
+    base = {
+      code: base.code || el.tagName === 'pre' || el.tagName === 'code',
+      dropping: base.dropping || isDroppingElement(el, el.parent ?? undefined),
+      unsafe: base.unsafe || CODE_REPLAY_CONTEXT[el.tagName] !== true,
+    };
+    cache.set(el, base);
+  }
+  return base;
+}
+
+/** The replay plan exceeded its budget: nothing was built (#1958). */
+export class ImproveReplayBudgetError extends Error {
+  constructor() {
+    super('The AI response repeats this page\'s protected content too often to be applied. The page is unchanged — run AI Improve again.');
+    this.name = 'ImproveReplayBudgetError';
+  }
+}
+
+/** A protected original did not come back intact (#1958): the Accept is refused, never downgraded. */
+export class ImproveReplayError extends Error {
+  constructor() {
+    super('The AI response could not be applied without changing protected content on this page. The page is unchanged — run AI Improve again.');
+    this.name = 'ImproveReplayError';
+  }
+}
+
+/**
+ * #1958 (coordinator decision D26 item 2(b)): the suggestion is bound to a
+ * stored Improve row written before #1958 (no `improve_protocol`), and the
+ * page holds annotated code. That release wrote such blocks as editable
+ * Markdown without their title and options, so the suggestion cannot be
+ * applied without losing them or duplicating a frozen block. Refused before
+ * anything is built or written.
+ */
+export class ImproveSuggestionFormatError extends Error {
+  constructor() {
+    super('This AI suggestion was made before an update and cannot keep the code block titles and options of this page. The page is unchanged — run AI Improve again.');
+    this.name = 'ImproveSuggestionFormatError';
+  }
+}
+
+/**
+ * #1958 (D26 item 3): on the #1958 path a frozen or code-carrying original has
+ * no single placement it can take: the suggestion dropped, repeated or moved
+ * its placeholder into code or a context that cannot hold a block.
+ * Appending it could duplicate the block, so the Accept is refused instead.
+ */
+export class ImproveCodePlacementError extends Error {
+  constructor() {
+    super('This AI suggestion dropped, repeated or moved a protected code block of this page, so it cannot be applied without losing or duplicating it. The page is unchanged — run AI Improve again, or edit the page directly.');
+    this.name = 'ImproveCodePlacementError';
+  }
+}
+
+/**
+ * #1958 (coordinator decision D28): the page has frozen code blocks and the
+ * Apply names no stored #1958 suggestion with its code nonce (manual or edited
+ * Markdown, an older client): no placeholder in it can be told for one of
+ * this page's frozen blocks. Refused before parsing.
+ */
+export class ImproveSuggestionUnboundError extends Error {
+  constructor() {
+    super('This text is not an AI Improve suggestion stored for this page, so the protected code blocks of this page cannot be placed. The page is unchanged — run AI Improve again and apply its result.');
+    this.name = 'ImproveSuggestionUnboundError';
+  }
+}
+
+/** A frozen code token's spelling inside a longer identifier (`…_0_COUNT`, `xCQ_CODE_PLACEHOLDER_…`): plain text. */
+function isIdentifierPart(html: string, placement: MediaTokenPlacement): boolean {
+  if (placement.wrapped) return false;
+  return /[A-Za-z0-9_]/.test(html[placement.start - 1] ?? '')
+    || /[A-Za-z0-9_]/.test(html[placement.end] ?? '') || html.startsWith('\\_', placement.end);
+}
+
+/**
+ * #1958: re-inject protected media and frozen code blocks, by the mode
+ * beginCodeMetaAccept took from the suggestion's provenance (D26 item 2).
+ *
+ * `base` (a pre-#1958 row on a page without annotated code): what the
+ * release before #1958 wrote, restoreMedia at every placement and the
+ * `includes` drop guard. Such a page has no code-carrying entry.
+ *
+ * `meta` (a #1958 row): one locator pass; every placement screened before
+ * counting: a spelling in `pre`/`code`, or of a frozen code token inside a
+ * longer identifier, stays as written; one in a container the reverse pass drops, or
+ * a code-carrying entry's one in a context that does not keep a block intact,
+ * is removed. An entry without code goes to every viable placement and is
+ * appended once when it has none; a code-carrying entry needs exactly one
+ * viable placement, where it goes marked, else ImproveCodePlacementError
+ * (D26 item 3: refusal, never a duplicate). Media entries keep the tokens and
+ * ordinals of the release before #1958; frozen code entries have their own.
+ *
+ * Both: the work is charged against the budget before anything is built (on
+ * `base` an upper bound: every placement plus every entry without one), then
+ * one splice.
+ */
+export function replayProtectedMedia(
+  html: string,
+  codeMeta: CodeMetaAccept,
+  options: { replayBudget?: number } = {},
+): { html: string; dropped: number } {
+  const entries = codeMeta.entries;
+  if (entries.length === 0) return { html, dropped: 0 };
+  // Review r8 CM8-1: the D26 base path reads the tokens as the release before #1958 did.
+  const placements = locateMediaTokens(html, entries, codeMeta.mode === 'base' ? 'legacy' : 'current');
+  const entryOf = new Map(entries.map((entry, index) => [entry.token, index] as const));
+  const budget = options.replayBudget
+    ?? MEDIA_REPLAY_FACTOR * entries.reduce((sum, entry) => sum + entry.html.length, 0) + MEDIA_REPLAY_SLACK;
+  const report = codeMeta.report;
+  if (codeMeta.mode === 'base') {
+    const placed = new Set(placements.map((placement) => entryOf.get(placement.token)!));
+    const cost = placements.reduce((sum, placement) => sum + entries[entryOf.get(placement.token)!]!.html.length, 0)
+      + entries.reduce((sum, entry, k) => sum + (placed.has(k) ? 0 : entry.html.length + 1), 0);
+    if (cost > budget) throw new ImproveReplayBudgetError();
+    const spliced = splicePlacements(html, placements, (placement) => entries[entryOf.get(placement.token)!]!.html);
+    const appended = entries.filter((entry) => !spliced.includes(entry.html));
+    report.appended += appended.length;
+    return {
+      html: appended.length > 0 ? spliced + appended.map((entry) => entry.html).join('\n') : spliced,
+      dropped: appended.length,
+    };
+  }
+  const cache = new Map<MediaTokenContext, ContextFlags>();
+  const verdicts = placements.map((placement): 'keep' | 'remove' | 'viable' => {
+    const k = entryOf.get(placement.token)!;
+    const entry = entries[k]!;
+    const flags = contextFlags(placement.context, cache);
+    if (flags.code) return 'keep';
+    if (entry.code && isIdentifierPart(html, placement)) return 'keep';
+    if (flags.dropping) return 'remove';
+    if (entry.code && flags.unsafe) return 'remove';
+    return 'viable';
+  });
+  const viable = entries.map(() => 0);
+  placements.forEach((placement, index) => {
+    if (verdicts[index] === 'viable') viable[entryOf.get(placement.token)!]! += 1;
+  });
+  if (entries.some((entry, k) => entry.code && viable[k] !== 1)) throw new ImproveCodePlacementError();
+  const markerText = (k: number): string => ` ${REPLAY_MARKER}="${codeMeta.nonce}-${k}"`;
+  const lengthOf = (k: number): number => entries[k]!.html.length + (entries[k]!.code ? markerText(k).length : 0);
+  const appended = entries.flatMap((_entry, k) => (viable[k] === 0 ? [k] : []));
+
+  // Budget from the plan's lengths alone (marker text included), before any replacement string is built.
+  let cost = appended.reduce((sum, k) => sum + lengthOf(k) + 1, 0);
+  placements.forEach((placement, index) => {
+    if (verdicts[index] === 'viable') cost += lengthOf(entryOf.get(placement.token)!);
+  });
+  if (cost > budget) throw new ImproveReplayBudgetError();
+
+  const marked = entries.map((entry, k) => {
+    if (!entry.code) return entry.html;
+    const at = entry.html.search(/[\s/>]/);
+    return `${entry.html.slice(0, at)}${markerText(k)}${entry.html.slice(at)}`;
+  });
+  report.screened += verdicts.filter((verdict) => verdict === 'remove').length;
+  report.literal += verdicts.filter((verdict) => verdict === 'keep').length;
+  report.appended += appended.length;
+  entries.forEach((entry, k) => {
+    if (entry.code) codeMeta.replayed.add(k);
+  });
+  const spliced = splicePlacements(html, placements, (placement, index) => {
+    if (verdicts[index] === 'keep') return null;
+    if (verdicts[index] === 'remove') return '';
+    return marked[entryOf.get(placement.token)!]!;
+  });
+  return {
+    html: appended.length > 0 ? spliced + appended.map((k) => marked[k]!).join('\n') : spliced,
+    dropped: appended.length,
+  };
+}
+
+/** Every `pre` with a direct `code` child, in document order: the ordinals of witnesses and #1953 ops. */
+export function codeBlockElements(root: ParentNode): Element[] {
+  return Array.from(root.querySelectorAll('pre')).filter((pre) =>
+    Array.from(pre.children).some((child) => child.tagName === 'CODE'));
+}
+
+/**
+ * The key a `pre` has as an effective code block (what htmlToConfluence turns
+ * into a code macro: a `pre` with a descendant `code`): the language the
+ * writer emits (the class, else a carried `language` parameter) and the code
+ * text with XML line ends.
+ */
+function effectiveCodeBlockKey(pre: Element, code: Element): string {
+  let language = (code.className.match(CODE_LANGUAGE_CLASS) ?? [])[1] ?? '';
+  if (!language) {
+    try {
+      const carried: unknown = JSON.parse(pre.getAttribute('data-macro-params') ?? '');
+      if (carried && typeof carried === 'object' && 'language' in carried && typeof carried.language === 'string') {
+        language = carried.language;
+      }
+    } catch {
+      // No carried language.
+    }
+  }
+  return JSON.stringify([language, (code.textContent ?? '').replace(/\r\n?/g, '\n')]);
+}
+
+/** Facts of one HTML document, each read in a single walk (review r1 CM-6). */
+interface DomFacts {
+  /** Elements under a `div.figure-index` / `div.table-index` (htmlToConfluence removes those). */
+  readonly inIndex: ReadonlySet<Element>;
+  /** Elements that are, or stand under, a container htmlToConfluence drops or flattens. */
+  readonly dropping: ReadonlySet<Element>;
+  /** Elements that are, or stand under, a verified replayed original. */
+  readonly trusted: ReadonlySet<Element>;
+}
+
+/** {@link isDroppingElement} on a DOM element. */
+function isDroppingDomElement(el: Element): boolean {
+  const tag = el.tagName;
+  if (tag === 'SUMMARY' || tag === 'TEMPLATE' || el.classList.contains('confluence-drawio')) return true;
+  if (tag === 'DIV' && DROPPING_DIV_CLASSES.some((name) => el.classList.contains(name))) return true;
+  if (tag === 'SPAN' && DROPPING_SPAN_CLASSES.some((name) => el.classList.contains(name))) return true;
+  const parent = el.parentElement;
+  return tag === 'LI' && el.getAttribute('data-type') !== 'taskItem'
+    && parent?.tagName === 'UL' && parent.getAttribute('data-type') === 'taskList';
+}
+
+function domFacts(body: Element, roots: ReadonlySet<Element>): DomFacts {
+  const inIndex = new Set<Element>();
+  const dropping = new Set<Element>();
+  const trusted = new Set<Element>();
+  const pending: Array<{ el: Element; index: boolean; drop: boolean; trust: boolean }> = [];
+  for (let child = body.lastElementChild; child; child = child.previousElementSibling) {
+    pending.push({ el: child, index: false, drop: false, trust: false });
+  }
+  while (pending.length > 0) {
+    const { el, index, drop, trust } = pending.pop()!;
+    if (index) inIndex.add(el);
+    const ownDrop = drop || isDroppingDomElement(el);
+    const ownTrust = trust || roots.has(el);
+    if (ownDrop) dropping.add(el);
+    if (ownTrust) trusted.add(el);
+    const below = index || (el.tagName === 'DIV' && (el.classList.contains('figure-index') || el.classList.contains('table-index')));
+    for (let child = el.lastElementChild; child; child = child.previousElementSibling) {
+      pending.push({ el: child, index: below, drop: ownDrop, trust: ownTrust });
+    }
+  }
+  return { inIndex, dropping, trusted };
+}
+
+/** Every effective code block outside the index blocks htmlToConfluence removes, with its key. */
+function effectiveCodeBlocks(body: Element, facts: DomFacts): Array<{ pre: Element; key: string }> {
+  const blocks: Array<{ pre: Element; key: string }> = [];
+  for (const pre of body.querySelectorAll('pre')) {
+    const code = pre.querySelector('code');
+    if (!code || facts.inIndex.has(pre)) continue;
+    blocks.push({ pre, key: effectiveCodeBlockKey(pre, code) });
+  }
+  return blocks;
+}
+
+/**
+ * The placeholders whose `data-macro-name` htmlToConfluence writes as the
+ * macro's `ac:name`: panels, expands, children, unknown and include macros.
+ * A `data-macro-name` on any other element is an inert annotation (review r1
+ * CM-5): the writer reads nothing from it.
+ */
+const NAMED_MACRO_PLACEHOLDER_SELECTOR = [
+  '.panel-info', '.panel-warning', '.panel-note', '.panel-tip', 'details',
+  'div.confluence-children-macro', 'div.confluence-macro-unknown', 'div.confluence-include-macro',
+].join(', ');
+
+/**
+ * Y2: model-owned markup that names a code macro outside a fence or a plain
+ * `pre`: a placeholder the writer turns into a macro named by its
+ * `data-macro-name` with the value `code`, or raw macro markup
+ * (`*:structured-macro` / `*:macro`) with a name-like attribute `code`.
+ */
+function isCodeNamedMarkup(el: Element): boolean {
+  const name = el.getAttribute('data-macro-name');
+  if (name !== null && name.trim().toLowerCase() === 'code' && el.matches(NAMED_MACRO_PLACEHOLDER_SELECTOR)) return true;
+  const tag = el.tagName.toLowerCase();
+  const local = tag.slice(tag.lastIndexOf(':') + 1);
+  if (local !== 'structured-macro' && local !== 'macro') return false;
+  return Array.from(el.attributes).some((attribute) =>
+    attribute.name.slice(attribute.name.lastIndexOf(':') + 1).toLowerCase() === 'name'
+    && attribute.value.trim().toLowerCase() === 'code');
+}
+
+function parseBody(html: string): Document {
+  return new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' }).window.document;
+}
+
+/** The element's outerHTML with one attribute left out, the element itself untouched. */
+function outerHtmlWithout(el: Element, attribute: string): string {
+  const copy = el.cloneNode(true) as Element;
+  copy.removeAttribute(attribute);
+  return copy.outerHTML;
+}
+
+/** Elements carrying `attribute="<nonce>-<i>"` exactly once, by `i`, for the indices `known` accepts. */
+function authenticMarkers(doc: Document, attribute: string, nonce: string, known: (index: number) => boolean): Map<number, Element> {
+  const pattern = new RegExp(`^${nonce}-(0|[1-9]\\d*)$`);
+  const byValue = new Map<string, Element[]>();
+  for (const el of doc.body.querySelectorAll(`[${attribute}]`)) {
+    const value = el.getAttribute(attribute)!;
+    const elements = byValue.get(value);
+    if (elements) elements.push(el);
+    else byValue.set(value, [el]);
+  }
+  const authentic = new Map<number, Element>();
+  for (const [value, elements] of byValue) {
+    const match = pattern.exec(value);
+    if (match && elements.length === 1 && known(Number(match[1]))) authentic.set(Number(match[1]), elements[0]!);
+  }
+  return authentic;
+}
+
+/** One effective code block of the returned HTML, by ordinal of {@link codeBlockElements}. */
+interface CodeBlockRecord {
+  readonly key: string;
+  readonly witness: LexerCodeText | null;
+  readonly annotated: boolean;
+  readonly className: string | null;
+  readonly text: string;
+}
+
+/**
+ * What the storage judgement may approve (#1958, design §3.5.1): the trusted
+ * units (bound blocks, verified code-carrying originals, from #1953-2 on the
+ * admitted legacy blocks) and the facts #1953's admission needs. Opaque.
+ */
+export interface CodeMacroAllowance {
+  readonly carried: boolean;
+  readonly units: readonly string[];
+  readonly blocks: readonly CodeBlockRecord[];
+}
+
+interface CodeMacroAllowanceState extends CodeMacroAllowance {
+  readonly units: string[];
+  readonly keyCount: ReadonlyMap<string, number>;
+  readonly references: Map<string, CodeMacroInventory>;
+  /** admitLegacyCodeMetadata ran on this allowance. */
+  admitted: boolean;
+}
+
+function allowanceState(allowance: CodeMacroAllowance): CodeMacroAllowanceState {
+  return allowance as CodeMacroAllowanceState;
+}
+
+/** What {@link convertImproveOutput} returns: the finalized Accept and how many media were re-appended. */
+export interface ConvertedImproveOutput extends FinalizedCodeMetadata {
+  readonly dropped: number;
+  readonly entries: number;
+  /**
+   * Review r9 CM9-2: `htmlToText(html)` when the bound-nonce check computed it (a code nonce was given), so the
+   * Apply route publishes it without parsing the same HTML again. A caller that changes `html` derives its own.
+   */
+  readonly text?: string;
+}
+
+/**
+ * #1958 (review r5 CM5-2, D28): the conversion half of an Improve Accept, from
+ * the page's body and the model's Markdown to the finalized HTML, shared by the
+ * Apply route and by the Improve generator's cache rule, so an output the
+ * Accept refuses is never cached: protectMedia(codeNonce) → layout skeleton →
+ * beginCodeMetaAccept(provenance) → markdownToHtml → replayProtectedMedia →
+ * finalizeCodeMetadata. `codeNonce` is the bound row's
+ * `improve_code_nonce`: the code-carrying originals are placed only at
+ * tokens spelled with it. A page with code-carrying originals and no nonce
+ * refuses (ImproveSuggestionUnboundError). Throws what those throw
+ * (LayoutRecoveryError, ImproveSuggestionFormatError,
+ * ImproveSuggestionUnboundError, ImproveCodePlacementError,
+ * ImproveReplayError, ImproveReplayBudgetError,
+ * ConfluenceStorageRefusedError). The storage judges of the two exits run
+ * after it, on the page state of the exit. Reviews r7 CM7-2 / r8 CM8-3: a
+ * result whose final HTML or its text projection (`htmlToText`, the page's
+ * `body_text`) holds this generation's nonce as one contiguous string (a
+ * placeholder the model quoted, in code, in an attribute, or split by inline
+ * markup) is refused too (ImproveCodePlacementError). Narrower than "never
+ * reaches a later prompt": a rendering that joins text the two projections
+ * keep apart (block boundaries, entities in another renderer) can still
+ * reconstruct it; the nonce is no secret. A foreign nonce is page text.
+ * `witnesses: 'uncarried'` (#1953-2, §3.7 step 1) asks for witnesses only when
+ * the stored body is not carried, decided on this call's own protectMedia
+ * result, so a caller never protects the body a second time to learn it.
+ */
+export async function convertImproveOutput(
+  bodyHtml: string,
+  improvedMarkdown: string,
+  options: { provenance?: ImproveSuggestionProvenance; witnesses?: boolean | 'uncarried'; codeNonce?: string } = {},
+): Promise<ConvertedImproveOutput> {
+  const protectedBody = protectMedia(bodyHtml, { codeNonce: options.codeNonce });
+  const layoutSkeleton = extractLayoutSkeleton(protectedBody.html);
+  const witnesses = options.witnesses === 'uncarried' ? !protectedBody.carried : options.witnesses === true;
+  const codeMeta = beginCodeMetaAccept(protectedBody, { provenance: options.provenance, witnesses });
+  if (options.codeNonce === undefined && codeMeta.entries.some((entry) => entry.code)) throw new ImproveSuggestionUnboundError();
+  const html = await markdownToHtml(improvedMarkdown, { layoutSkeleton, protectedMedia: protectedBody.media, codeMeta });
+  const replay = replayProtectedMedia(html, codeMeta);
+  const finalized = finalizeCodeMetadata(replay.html, codeMeta);
+  const nonce = options.codeNonce;
+  if (nonce === undefined) return { ...finalized, dropped: replay.dropped, entries: codeMeta.entries.length };
+  if (finalized.html.includes(nonce)) throw new ImproveCodePlacementError();
+  const text = htmlToText(finalized.html);
+  if (text.includes(nonce)) throw new ImproveCodePlacementError();
+  return { ...finalized, dropped: replay.dropped, entries: codeMeta.entries.length, text };
+}
+
+/**
+ * #1958 (reviews r5 CM5-2, r6 CM6-2): would an Accept of `improvedMarkdown`
+ * for a page with body `bodyHtml`, as the #1958 suggestion generated with
+ * `codeNonce`, succeed? The Improve generator caches only such an output, and
+ * re-checks a cache hit against the requesting page before serving it. It runs
+ * {@link convertImproveOutput}, the function the Apply route runs, then both
+ * exits' storage judges on the result without a stored storage (remote: the
+ * string htmlToConfluence writes; local: both publication projections). Any
+ * refusal, or any error, answers false. What the page's state at Apply time
+ * adds (a changed body, its stored storage, #1955 link origins, R3) is not
+ * foreseen.
+ */
+export async function canAcceptImproveOutput(bodyHtml: string, improvedMarkdown: string, codeNonce?: string): Promise<boolean> {
+  try {
+    const converted = await convertImproveOutput(bodyHtml, improvedMarkdown, { provenance: 'code-meta', codeNonce });
+    assertCodeMacroStorage(htmlToConfluence(converted.html), converted.allowance);
+    assertLocalCodeMacroProjections(converted.html, converted.allowance, { body_storage: null });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** What {@link finalizeCodeMetadata} returns. */
+export interface FinalizedCodeMetadata {
+  /** The HTML to store or convert, markers removed. */
+  readonly html: string;
+  /** One entry per {@link codeBlockElements} element of `html`; empty unless witnesses were asked for. */
+  readonly witnesses: ReadonlyArray<LexerCodeText | null>;
+  readonly allowance: CodeMacroAllowance;
+  readonly report: CodeMetaReport;
+}
+
+/**
+ * #1958 HTML stage, after media replay: authenticate markers, verify replayed
+ * originals, strip metadata from every model-owned `pre`, bind verified
+ * fences to their stored values, apply the twin rule, then read every fact
+ * from the document the returned string parses to and remove the markers.
+ * Throws ImproveReplayError (an original not intact), or
+ * ConfluenceStorageRefusedError('unapproved-code-macro') for model-owned
+ * markup naming a code macro, before any of it reaches a writer.
+ */
+export function finalizeCodeMetadata(html: string, codeMeta: CodeMetaAccept): FinalizedCodeMetadata {
+  const report = codeMeta.report;
+  const { nonce, fences, skeleton } = codeMeta;
+  let doc = parseBody(html);
+
+  // 1–2. Authentic markers; every marked original verified before anything changes: exactly as written,
+  // or with nothing but the CR / CR LF of its code text read as LF (review r1 CM-3). Anything else refuses.
+  const fenceMarkers = authenticMarkers(doc, FENCE_MARKER, nonce, (j) => j < fences.length);
+  const replayMarkers = authenticMarkers(doc, REPLAY_MARKER, nonce, (k) => codeMeta.replayed.has(k));
+  for (const k of codeMeta.replayed) {
+    const root = replayMarkers.get(k);
+    const entry = codeMeta.entries[k]!;
+    const marked = root ? outerHtmlWithout(root, REPLAY_MARKER) : null;
+    if (marked === null || (marked !== entry.html && marked !== entry.lineEndForm)) throw new ImproveReplayError();
+  }
+  const trusted = new Set(replayMarkers.values());
+  const facts = domFacts(doc.body, trusted);
+  const fenceElements = new Set(fenceMarkers.values());
+  const authentic = (el: Element, name: string): boolean =>
+    (name === FENCE_MARKER && fenceElements.has(el)) || (name === REPLAY_MARKER && trusted.has(el));
+
+  // Y2, then 3: model-owned markup.
+  let changed = false;
+  for (const el of doc.body.querySelectorAll('*')) {
+    if (facts.trusted.has(el)) continue;
+    if (isCodeNamedMarkup(el)) throw new ConfluenceStorageRefusedError('unapproved-code-macro');
+    for (const { name } of Array.from(el.attributes)) {
+      if (name.startsWith('data-cq-') && !authentic(el, name)) {
+        el.removeAttribute(name);
+        report.forged += 1;
+        changed = true;
+      }
+    }
+    if (el.tagName === 'PRE' && isAnnotatedCodeBlock(el)) {
+      el.removeAttribute('data-title');
+      el.removeAttribute('data-macro-params');
+      report.stripped += 1;
+      changed = true;
     }
   }
 
-  // All wrapped alternatives precede all bare ones so a `<p>TOKEN</p>` is never
-  // partially matched by a bare-token alternative.
-  const combined = new RegExp([...wrappedAlts, ...bareAlts].join('|'), 'g');
-  return html.replace(combined, (matched) => {
-    // Recover the token spelling from the (possibly <p>-wrapped, whitespace-
-    // padded) match, then return the original literally (function replacers do
-    // not interpret `$`-sequences).
-    const inner = matched
-      .replace(/^<p>\s*/, '')
-      .replace(/\s*<\/p>$/, '')
-      .trim();
-    return byMatch.get(inner) ?? matched;
+  // 4. Bind: the marked fence still in the exact shape marked rendered, outside every dropping container.
+  const boundFences = new Map<number, Element>();
+  for (const [j, pre] of fenceMarkers) {
+    const fence = fences[j]!;
+    if (fence.bound === null) continue;
+    const block = skeleton[fence.bound]!;
+    const code = onlyCodeChild(pre);
+    if (pre.attributes.length !== 1 || !code || code.getAttribute('class') !== fence.className
+      || code.attributes.length !== (fence.className === null ? 0 : 1) || code.textContent !== block.original
+      || facts.dropping.has(pre)) continue;
+    if (block.title !== null) pre.setAttribute('data-title', block.title);
+    if (block.params !== null) pre.setAttribute('data-macro-params', block.params);
+    boundFences.set(j, pre);
+    report.bound += 1;
+    changed = true;
+  }
+
+  // 5. Twin rule: equal effective blocks keep metadata only when all carry identical metadata.
+  const groups = new Map<string, Element[]>();
+  for (const { pre, key } of effectiveCodeBlocks(doc.body, facts)) {
+    const members = groups.get(key);
+    if (members) members.push(pre);
+    else groups.set(key, [pre]);
+  }
+  for (const members of groups.values()) {
+    if (members.length < 2) continue;
+    const metadata = (pre: Element): string => JSON.stringify([pre.getAttribute('data-title'), pre.getAttribute('data-macro-params')]);
+    const first = metadata(members[0]!);
+    if (members.every((pre) => metadata(pre) === first)) continue;
+    for (const pre of members) {
+      if (!isAnnotatedCodeBlock(pre)) continue;
+      pre.removeAttribute('data-title');
+      pre.removeAttribute('data-macro-params');
+      report.twins += 1;
+      changed = true;
+    }
+  }
+  for (const [j, pre] of boundFences) if (!isAnnotatedCodeBlock(pre)) boundFences.delete(j);
+  // Y3: what each trusted root must read after the intentional changes above.
+  const expectedRoots = new Map([...replayMarkers].map(([k, root]) => [k, outerHtmlWithout(root, REPLAY_MARKER)] as const));
+
+  // 6. One re-serialisation; every fact below is read from the document the returned string parses to.
+  let out = html;
+  let finalFences = fenceMarkers;
+  let finalRoots = replayMarkers;
+  if (changed) {
+    out = doc.body.innerHTML;
+    doc = parseBody(out);
+    finalFences = authenticMarkers(doc, FENCE_MARKER, nonce, (j) => fenceMarkers.has(j));
+    finalRoots = authenticMarkers(doc, REPLAY_MARKER, nonce, (k) => replayMarkers.has(k));
+    if (finalFences.size !== fenceMarkers.size || finalRoots.size !== replayMarkers.size) throw new ImproveReplayError();
+    for (const [k, root] of finalRoots) {
+      if (outerHtmlWithout(root, REPLAY_MARKER) !== expectedRoots.get(k)) throw new ImproveReplayError();
+    }
+    for (const j of boundFences.keys()) {
+      const pre = finalFences.get(j)!;
+      if (!onlyCodeChild(pre) || !isAnnotatedCodeBlock(pre)) throw new ImproveReplayError();
+    }
+  }
+
+  // 7. Facts, then the markers' exact text removed in one pass.
+  const roots = new Set(finalRoots.values());
+  const finalFacts = changed ? domFacts(doc.body, roots) : facts;
+  const boundElements = new Set([...boundFences.keys()].map((j) => finalFences.get(j)!));
+  const witnessOf = new Map<Element, LexerCodeText>();
+  for (const [j, pre] of finalFences) {
+    const fence = fences[j]!;
+    const code = onlyCodeChild(pre);
+    if (fence.bound !== null || pre.attributes.length !== 1 || !code || finalFacts.trusted.has(pre)
+      || code.getAttribute('class') !== fence.className || code.attributes.length !== (fence.className === null ? 0 : 1)
+      || code.textContent !== `${fence.text.replace(/\n$/, '')}\n`
+      || finalFacts.dropping.has(pre)) continue;
+    witnessOf.set(pre, fence.text);
+  }
+  const keyCount = new Map<string, number>();
+  for (const { key } of effectiveCodeBlocks(doc.body, finalFacts)) keyCount.set(key, (keyCount.get(key) ?? 0) + 1);
+  const blocks = codeBlockElements(doc.body).map((pre): CodeBlockRecord => {
+    const code = pre.querySelector('code')!;
+    return {
+      key: effectiveCodeBlockKey(pre, code),
+      witness: codeMeta.witnesses ? witnessOf.get(pre) ?? null : null,
+      annotated: isAnnotatedCodeBlock(pre),
+      className: code.getAttribute('class'),
+      text: code.textContent ?? '',
+    };
   });
+  const units = [
+    ...[...boundElements].map((pre) => outerHtmlWithout(pre, FENCE_MARKER)),
+    ...[...roots].map((root) => outerHtmlWithout(root, REPLAY_MARKER)),
+  ];
+  out = removeMarkerTexts(out, nonce, [
+    ...[...finalFences.keys()].map((j) => ` ${FENCE_MARKER}="${nonce}-${j}"`),
+    ...[...finalRoots.keys()].map((k) => ` ${REPLAY_MARKER}="${nonce}-${k}"`),
+  ]);
+  const allowance: CodeMacroAllowanceState = {
+    carried: codeMeta.carried, units, blocks, keyCount, references: new Map(), admitted: false,
+  };
+  return { html: out, witnesses: codeMeta.witnesses ? blocks.map((block) => block.witness) : [], allowance, report };
+}
+
+/**
+ * Removes each of `texts` (authentic marker attributes, values `[0-9a-f-]`)
+ * from `html` in one pass; each must occur exactly once (review r1 CM-6:
+ * not one split and join of the whole string per marker).
+ */
+function removeMarkerTexts(html: string, nonce: string, texts: readonly string[]): string {
+  if (texts.length === 0) return html;
+  const seen = new Map<string, number>(texts.map((text) => [text, 0] as const));
+  const out = html.replace(new RegExp(` (?:${FENCE_MARKER}|${REPLAY_MARKER})="${nonce}-\\d+"`, 'g'), (text) => {
+    const count = seen.get(text);
+    if (count === undefined) return text;
+    seen.set(text, count + 1);
+    return '';
+  });
+  for (const count of seen.values()) if (count !== 1) throw new ImproveReplayError();
+  return out;
+}
+
+/** One #1953 legacy operation: metadata for the block at `ordinal` of {@link codeBlockElements}. */
+export interface LegacyCodeMetadataOp {
+  ordinal: number;
+  title: string | null;
+  macroParams: string | null;
+}
+
+/**
+ * #1953-2's third source of code metadata (design §4). An op is admitted only
+ * when the page is not carried; its ordinal is a safe in-range integer no
+ * earlier op named; `title` and `macroParams` are each a string or null, not
+ * both null; the block has a witness (an unchanged plain fence), was not
+ * annotated, and no other effective code block has its key. The admitted
+ * unit is built from this block's record and the op's values. Returns the
+ * number admitted; the storage judgement then accounts for exactly these.
+ */
+export function admitLegacyCodeMetadata(allowance: CodeMacroAllowance, ops: ReadonlyArray<LegacyCodeMetadataOp>): number {
+  const state = allowanceState(allowance);
+  // Once per finalized allowance (review r1): a second call would admit against units it already changed.
+  if (state.admitted) throw new Error('admitLegacyCodeMetadata: already called for this allowance');
+  state.admitted = true;
+  if (state.carried) return 0;
+  const named = new Set<number>();
+  let admitted = 0;
+  const doc = parseBody('');
+  for (const op of ops) {
+    if (!Number.isSafeInteger(op.ordinal) || op.ordinal < 0 || op.ordinal >= state.blocks.length) continue;
+    if (named.has(op.ordinal)) continue;
+    named.add(op.ordinal);
+    const { title, macroParams } = op;
+    if (!(typeof title === 'string' || title === null) || !(typeof macroParams === 'string' || macroParams === null)) continue;
+    if (title === null && macroParams === null) continue;
+    const block = state.blocks[op.ordinal]!;
+    if (block.witness === null || block.annotated || (state.keyCount.get(block.key) ?? 0) !== 1) continue;
+    const pre = doc.createElement('pre');
+    if (title !== null) pre.setAttribute('data-title', title);
+    if (macroParams !== null) pre.setAttribute('data-macro-params', macroParams);
+    const code = doc.createElement('code');
+    if (block.className !== null) code.setAttribute('class', block.className);
+    code.textContent = block.text;
+    pre.appendChild(code);
+    state.units.push(pre.outerHTML);
+    admitted += 1;
+  }
+  return admitted;
+}
+
+// --- storage stage -----------------------------------------------------------
+
+/** Elements whose content an HTML consumer keeps as text or inert: a code macro there is never the writer's. */
+const STORAGE_INERT_LOCALS = [
+  'style', 'script', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext', 'textarea', 'title', 'template',
+];
+
+/**
+ * Y1: a sound over-approximation of "this string may hold a start tag whose
+ * local name is `macro` or `structured-macro`", with no assumption about the
+ * prefix (any run of characters an XML name may hold, non-ASCII included).
+ */
+const CODE_MACRO_START_TAG = /<[^<> \t\r\n/]*macro[ \t\r\n\f/>]/i;
+
+interface CodeMacroInventory {
+  /** The record of every annotated canonical code macro, sorted: [parameters, body] as JSON. */
+  readonly records: readonly string[];
+  /** The keys of those records. */
+  readonly recordKeys: ReadonlySet<string>;
+  readonly bareKeys: readonly string[];
+}
+
+function refuseCodeMacro(): never {
+  throw new ConfluenceStorageRefusedError('unapproved-code-macro');
+}
+
+/**
+ * One bounded walk of a storage reading (design §3.5.1): every element that
+ * resembles a code macro must be the writer's exact canonical shape in the
+ * Confluence namespace outside every inert context; all macros with one key
+ * (language, body) must carry identical records, bare and annotated being
+ * different (Y1). Every element, attribute and compared character is charged
+ * to `work` first. Throws the refusal.
+ */
+function inventoryCodeMacros(tree: StorageTree, work: number): CodeMacroInventory {
+  let budget = work;
+  const charge = (units: number): void => {
+    budget -= units;
+    if (budget < 0) refuseCodeMacro();
+  };
+  const textOnly = (el: StorageElement): string | null => {
+    let text = '';
+    for (const child of el.children) {
+      if (typeof child !== 'string') return null;
+      charge(child.length);
+      text += child;
+    }
+    return text;
+  };
+  // Review r1 CM-6: an element costs its local name and every attribute's local name and value, which the
+  // candidate test lower-cases, trims and compares, before any of that is inspected.
+  const chargeElement = (el: StorageElement): void => {
+    let units = 1 + el.local.length;
+    for (const attribute of el.attributes) units += 1 + attribute.local.length + attribute.value.length;
+    charge(units);
+  };
+  const records: string[] = [];
+  const recordKeys = new Set<string>();
+  const bareKeys: string[] = [];
+  const recordByKey = new Map<string, string>();
+  const pending: Array<{ el: StorageElement; inert: boolean }> = [{ el: tree.root, inert: false }];
+  while (pending.length > 0) {
+    const { el, inert } = pending.pop()!;
+    chargeElement(el);
+    const isRoot = el === tree.root;
+    const candidate = !isRoot
+      && (resemblesStorageName(el, 'structured-macro') || resemblesStorageName(el, 'macro'))
+      && el.attributes.some((attribute) =>
+        resemblesStorageName(attribute, 'name') && attribute.value.trim().toLowerCase() === 'code');
+    if (candidate) {
+      const name = el.attributes[0];
+      if (inert || !isStorageName(el, 'ac', 'structured-macro') || el.attributes.length !== 1
+        || !isStorageName(name!, 'ac', 'name') || name!.value !== 'code') refuseCodeMacro();
+      const parameters: Array<[string, string]> = [];
+      let body: string | null = null;
+      for (const child of el.children) {
+        if (typeof child === 'string' || body !== null) refuseCodeMacro();
+        chargeElement(child);
+        const text = textOnly(child);
+        if (text === null) refuseCodeMacro();
+        if (isStorageName(child, 'ac', 'parameter') && child.attributes.length === 1
+          && isStorageName(child.attributes[0]!, 'ac', 'name')) {
+          parameters.push([child.attributes[0]!.value, text]);
+        } else if (isStorageName(child, 'ac', 'plain-text-body') && child.attributes.length === 0) {
+          body = text;
+        } else {
+          refuseCodeMacro();
+        }
+      }
+      if (body === null) refuseCodeMacro();
+      const key = JSON.stringify([parameters.find(([parameter]) => parameter === 'language')?.[1] ?? '', body]);
+      const record = JSON.stringify([parameters, body]);
+      // The record and its key are built from charged text; comparing them costs their length once more.
+      charge(record.length + key.length);
+      const prior = recordByKey.get(key);
+      if (prior !== undefined && prior !== record) refuseCodeMacro();
+      recordByKey.set(key, record);
+      const bare = parameters.length === 0 || (parameters.length === 1 && parameters[0]![0] === 'language');
+      if (bare) {
+        bareKeys.push(key);
+      } else {
+        records.push(record);
+        recordKeys.add(key);
+      }
+      // A canonical code macro holds only text below its children.
+      continue;
+    }
+    const below = inert || (!isRoot && STORAGE_INERT_LOCALS.some((local) => resemblesStorageName(el, local)));
+    for (let index = el.children.length - 1; index >= 0; index -= 1) {
+      const child = el.children[index]!;
+      if (typeof child !== 'string') pending.push({ el: child, inert: below });
+    }
+  }
+  return { records: records.sort(), recordKeys, bareKeys };
+}
+
+/**
+ * The storage judgement's own reading of `storage` (review r1 CM-8: the
+ * differential against the independent XML oracle compares this record for
+ * record). `records`: every annotated canonical code macro as
+ * `[[[name, text]…], body]` JSON, sorted; `bareKeys`: `[language, body]` JSON
+ * of every bare one, in document order. Throws the refusal the judgement
+ * would throw (read failure or `unapproved-code-macro`). Reads only.
+ */
+export function readCodeMacroInventory(storage: string, work: number = CODE_MACRO_WORK): { records: string[]; bareKeys: string[] } {
+  const read = readConfluenceStorage(storage);
+  if (!read.ok) throw new ConfluenceStorageRefusedError(read.reason);
+  const inventory = inventoryCodeMacros(read.tree, work);
+  return { records: [...inventory.records], bareKeys: [...inventory.bareKeys] };
+}
+
+const EMPTY_CODE_MACRO_INVENTORY: CodeMacroInventory = { records: [], recordKeys: new Set(), bareKeys: [] };
+
+/** What the trusted units carry, converted with the same writer options and read by the same reader; cached per options. */
+function referenceInventory(allowance: CodeMacroAllowance, options: HtmlToConfluenceOptions): CodeMacroInventory {
+  const state = allowanceState(allowance);
+  if (state.units.length === 0) return EMPTY_CODE_MACRO_INVENTORY;
+  const cacheKey = JSON.stringify([
+    state.units.length, options.previousStorage, options.linkOrigin === undefined ? '\u0000' : options.linkOrigin,
+    options.legacyTasks === true, options.derivationFeatures ? [...options.derivationFeatures].sort() : null,
+  ]);
+  const cached = state.references.get(cacheKey);
+  if (cached) return cached;
+  const read = readConfluenceStorage(htmlToConfluence(state.units.join('\n'), options));
+  if (!read.ok) refuseCodeMacro();
+  const inventory = inventoryCodeMacros(read.tree, CODE_MACRO_WORK);
+  state.references.set(cacheKey, inventory);
+  return inventory;
+}
+
+/**
+ * #1958 storage rule on one reading (design §3.5.1, Y1): (i) every code macro
+ * candidate canonical, one record per key; (ii) the multiset of annotated
+ * records equals the one the trusted units yield under the same writer
+ * options; (iii) no bare macro shares the key of an approved record. Throws
+ * ConfluenceStorageRefusedError('unapproved-code-macro').
+ */
+export function judgeCodeMacros(
+  tree: StorageTree,
+  allowance: CodeMacroAllowance,
+  options: HtmlToConfluenceOptions = {},
+  work: number = CODE_MACRO_WORK,
+): void {
+  const written = inventoryCodeMacros(tree, work);
+  const reference = referenceInventory(allowance, options);
+  if (written.records.length !== reference.records.length
+    || written.records.some((record, index) => record !== reference.records[index])) refuseCodeMacro();
+  if (written.bareKeys.some((key) => reference.recordKeys.has(key))) refuseCodeMacro();
+}
+
+/**
+ * Remote exit: judges the exact storage `updatePage` receives, after
+ * htmlToConfluence (its link stage included) and before the intent. A string
+ * that cannot hold a macro start tag in any reading is not read: it passes
+ * exactly when the units carry no record. Otherwise a read failure refuses.
+ */
+export function assertCodeMacroStorage(
+  storage: string,
+  allowance: CodeMacroAllowance,
+  options: HtmlToConfluenceOptions = {},
+): void {
+  if (!CODE_MACRO_START_TAG.test(storage)) {
+    if (referenceInventory(allowance, options).records.length > 0) refuseCodeMacro();
+    return;
+  }
+  const read = readConfluenceStorage(storage);
+  if (!read.ok) throw new ConfluenceStorageRefusedError(read.reason);
+  judgeCodeMacros(read.tree, allowance, options);
+}
+
+/**
+ * Local (standalone) exit, before the write transaction (X2, Q8 as ruled): no
+ * fast path. P1 is the stored HTML converted as a version restore converts
+ * it; P2 the HTML after the one re-serialisation relocation applies before
+ * converting without stored storage. P2 is skipped only when both its input
+ * and its options equal P1's. Every read failure, conversion refusal and rule
+ * violation refuses.
+ */
+export function assertLocalCodeMacroProjections(
+  html: string,
+  allowance: CodeMacroAllowance,
+  row: { body_storage: string | null },
+  limits: StorageReaderLimits = STORAGE_READER_LIMITS,
+): void {
+  const judge = (storage: string, options: HtmlToConfluenceOptions): void => {
+    const read = readConfluenceStorage(storage, limits);
+    if (!read.ok) throw new ConfluenceStorageRefusedError(read.reason);
+    judgeCodeMacros(read.tree, allowance, options);
+  };
+  const p1Options: HtmlToConfluenceOptions = { previousStorage: row.body_storage };
+  judge(htmlToConfluence(html, p1Options), p1Options);
+  const reserialised = parseBody(html).body.innerHTML;
+  if (reserialised !== html || row.body_storage !== null) judge(htmlToConfluence(reserialised), {});
 }
 
 export interface HtmlToMarkdownOptions {
@@ -2369,6 +5946,44 @@ export interface HtmlToMarkdownOptions {
    * page's output and build layout that never existed on the parent.
    */
   layoutTokens?: boolean;
+  /**
+   * #1954: write inline code that a link holds and that itself holds a
+   * backtick as escaped link text (escapeLinkedCodeText). Opt-in, set only by
+   * callers whose Markdown never reaches an AI Improve prompt (quality score,
+   * auto-tagging, version-compare summaries, diagram context). Extracted
+   * document text is not one of them: it can be Improve reference material.
+   * Everything that can feed Improve (the page itself and its sub-page
+   * context, built by assembleContextIfNeeded / assembleSubPageContext) keeps
+   * the Markdown it had before #1954 (D24).
+   */
+  linkedCodeAsText?: boolean;
+}
+
+/**
+ * #1954: the Markdown of inline code that a link holds and that itself holds a
+ * backtick. marked's link label admits only a code span without a backtick
+ * (`[^`]*`), so `[``a`b``](href)` is not read as a link and its destination
+ * would show as text. The code is written as link text instead: line breaks
+ * become spaces (as turndown's code rule does) and every ASCII punctuation
+ * character, CommonMark's backslash-escapable set, is escaped, so no raw HTML,
+ * entity, emphasis, autolink, image or nested link can form from it. The link
+ * and the characters are kept; the code formatting is not.
+ *
+ * Turndown puts the node's flanking white space around the replacement, so the
+ * text is trimmed here and each boundary is written once.
+ *
+ * Only with `linkedCodeAsText` (D24): every Markdown that reaches an AI Improve
+ * prompt, parent or sub-page, writes such code exactly as before #1954.
+ */
+function escapeLinkedCodeText(text: string): string {
+  return text.trim().replace(/\r\n|\r|\n/g, ' ').replace(/[!-/:-@[-`{-~]/g, '\\$&');
+}
+
+/** #1954: inline code that a link holds and that itself holds a backtick (escapeLinkedCodeText). */
+function isLinkedBacktickCode(node: Node): boolean {
+  if (node.nodeName !== 'CODE') return false;
+  const element = node as Element;
+  return !element.closest('pre') && element.closest('a[href]') !== null && (element.textContent ?? '').includes('`');
 }
 
 /**
@@ -2388,7 +6003,15 @@ export function htmlToMarkdown(html: string, options?: HtmlToMarkdownOptions): s
     filter: (node) => node.nodeName === 'LI' && node.getAttribute('data-type') === 'taskItem',
     replacement: (content, node) => {
       const checked = (node as HTMLElement).getAttribute('data-checked') === 'true';
-      return `${checked ? '- [x]' : '- [ ]'} ${content.trim()}\n`;
+      const body = content.trim();
+      // #1958 (review r1 CM-4, r2 CM2-4): an item that opens with a CODE-META line keeps its whole body inside
+      // the item: the token stays on the marker line and every following line is indented to the item's content
+      // column, so the fence (and what follows it) stays in this task item, directly below its token. Every other
+      // item is written exactly as before.
+      if (startsWithCodeMeta(body)) {
+        return `${checked ? '- [x]' : '- [ ]'} ${body.replace(/\n(?!\n)/g, '\n  ')}\n`;
+      }
+      return `${checked ? '- [x]' : '- [ ]'} ${body}\n`;
     },
   });
 
@@ -2401,7 +6024,57 @@ export function htmlToMarkdown(html: string, options?: HtmlToMarkdownOptions): s
     },
   });
 
+  // #1954: inline code inside a link that holds a backtick (escapeLinkedCodeText); never for an Improve prompt (D24).
+  if (options?.linkedCodeAsText === true) {
+    turndownService.addRule('linkedCodeWithBacktick', {
+      filter: (node) => isLinkedBacktickCode(node),
+      replacement: (_content, node) => escapeLinkedCodeText((node as HTMLElement).textContent ?? ''),
+    });
+  }
+
   if (layoutTokens) {
+    // #1958: an annotated code block that can travel (classifyCodeBlock
+    // `token`) is written as its fence with the CODE-META echo token on the
+    // line directly above it. `n` is the block's index among the token blocks
+    // of this DOM in document order, the list the Accept's skeleton reads too;
+    // nothing counts emissions. Plain blocks keep turndown's own rule.
+    let codeMetaOrdinals: Map<Node, number> | null = null;
+    const codeMetaOrdinal = (node: Node): number | undefined => {
+      if (!codeMetaOrdinals) {
+        let root: Node = node;
+        while (root.parentNode) root = root.parentNode;
+        // turndown's own DOM (domino): a document node with querySelectorAll.
+        const blocks = codeMetaTokenBlocks(root as Node & { querySelectorAll(selector: string): ArrayLike<Element> });
+        codeMetaOrdinals = new Map(blocks.map((pre, n) => [pre as Node, n] as const));
+      }
+      return codeMetaOrdinals.get(node);
+    };
+    turndownService.addRule('codeBlockMeta', {
+      filter: (node) => node.nodeName === 'PRE' && isAnnotatedCodeBlock(node) && codeMetaOrdinal(node) !== undefined,
+      replacement: (_content, node) => {
+        const pre = node as Element;
+        const code = pre.firstChild as Element;
+        const attrs = encodeCodeMetaAttrs(
+          codeMetaOrdinal(pre)!, pre.getAttribute('data-title'), pre.getAttribute('data-macro-params'),
+        );
+        return `\n\n[[[CODE-META ${attrs}]]]\n${fenceFor(code.textContent ?? '', codeLanguageOf(code))}\n\n`;
+      },
+    });
+
+    // #1955: Markdown keeps only a link's destination, so a navigable ri:url
+    // (a real href with its carrier in the class) writes the carrier there
+    // and markdownToHtml restores the pair (materializeConfluenceUrlLinks).
+    // Improve only: every other caller (embeddings, diffs, tagging, quality,
+    // sub-page context) keeps the real URL it gets from the stock link rule.
+    turndownService.addRule('confluenceUrlLink', {
+      filter: (node) =>
+        node.nodeName === 'A' && !(node.getAttribute('href') ?? '').startsWith('#') && confluenceLinkCarrierOf(node) !== null,
+      replacement: (content, node) => {
+        const title = ((node as Element).getAttribute('title') ?? '').replace(/(\n+\s*)+/g, '\n');
+        return `[${content}](${confluenceLinkCarrierOf(node as Element)}${title ? ` "${title.replace(/"/g, '\\"')}"` : ''})`;
+      },
+    });
+
     // #765: layout containers — emit boundary tokens as standalone lines so the
     // wrapper structure survives the markdown round-trip while the prose inside
     // stays editable by the LLM. markdownToHtml() rebuilds the divs from the
@@ -2531,7 +6204,13 @@ export function htmlToMarkdown(html: string, options?: HtmlToMarkdownOptions): s
     },
     replacement: (content, node) => {
       const type = (node as HTMLElement).className.replace('panel-', '').toUpperCase();
-      return `\n> **${type}**: ${content.trim()}\n\n`;
+      const body = content.trim();
+      // #1958 (review r1 CM-4, r2 CM2-4): a panel that opens with a CODE-META line quotes every line of its body,
+      // so the token and its fence stay inside the quote the panel becomes; every other panel is unchanged.
+      if (startsWithCodeMeta(body)) {
+        return `\n> **${type}**:\n>\n${body.split('\n').map((line) => (line === '' ? '>' : `> ${line}`)).join('\n')}\n\n`;
+      }
+      return `\n> **${type}**: ${body}\n\n`;
     },
   });
 
@@ -3632,31 +7311,37 @@ const DIV_START_TAG = /<div[\s/>]/i;
 /**
  * #1752: either spelling (turndown escapes `_`) of every protectMedia token
  * whose original HTML holds a `<div>` — the tokens the caller's restoreMedia
- * turns back into a div. `_1` never matches `_10`. Null when there are none,
- * or when nothing will restore the tokens (no media given).
+ * turns back into a div, read by the replay's grammar (tokenMatches,
+ * MediaTokenGrammar; `_1` never matches `_10`). Null when there are none, or
+ * when nothing will restore the tokens (no media given).
  */
-function blockMediaTokenPattern(media: readonly ProtectedMedia[] | undefined): RegExp | null {
+function blockMediaTokenTest(
+  media: readonly ProtectedMedia[] | undefined,
+  grammar: MediaTokenGrammar,
+): ((body: string) => boolean) | null {
   const spellings = (media ?? [])
     .filter((entry) => DIV_START_TAG.test(entry.html))
-    .flatMap(({ token }) => [token, token.replace(/_/g, '\\_')])
-    .map(escapeRegExp);
-  return spellings.length > 0 ? new RegExp(`(?:${spellings.join('|')})(?![0-9])`) : null;
+    .flatMap(({ token }) => [token, token.replace(/_/g, '\\_')]);
+  if (spellings.length === 0) return null;
+  const pattern = new RegExp(tokenSpellingPattern(spellings, grammar), 'g');
+  return (body) => tokenMatches(body, pattern, grammar).length > 0;
 }
 
 /**
  * #1752: does this rendered task-item body hold a `<div>`, or something that
  * becomes one — a draw.io fence (markdownToHtml turns it into
  * `div.confluence-drawio` after parsing) or a block-media token
- * (blockMediaTokenPattern)? TipTap's TaskItem parses its content from the
- * first descendant `div` (`contentElement` in @tiptap/extension-list
- * task-item.ts), so a task item holding one would lose all content outside
- * that div in the editor. Inline placeholders (image, mention, status, Jira)
- * hold no div, so their task items stay tasks.
+ * (blockMediaTokenTest)? Such a task item stays a plain item. The rule
+ * dates from TipTap's stock TaskItem, which parsed its content from the first
+ * descendant `div` and dropped the rest; since #1957 both schemas keep a block
+ * in a task (`task-item-content`), and the fallback is kept unchanged so this
+ * path's output does not change. Inline placeholders (image, mention, status,
+ * Jira) hold no div, so their task items stay tasks.
  */
-function breaksTaskItemParse(body: string, blockMediaToken: RegExp | null): boolean {
+function breaksTaskItemParse(body: string, holdsBlockMediaToken: ((body: string) => boolean) | null): boolean {
   return DIV_START_TAG.test(body)
     || body.includes('<code class="language-drawio">')
-    || (blockMediaToken !== null && blockMediaToken.test(body));
+    || (holdsBlockMediaToken !== null && holdsBlockMediaToken(body));
 }
 
 /**
@@ -3684,14 +7369,14 @@ function breaksTaskItemParse(body: string, blockMediaToken: RegExp | null): bool
  * once. A list without a task item returns `false`: marked's own rendering,
  * byte for byte.
  */
-function createEditorMarked(blockMediaToken: RegExp | null): Marked {
+function createEditorMarked(holdsBlockMediaToken: ((body: string) => boolean) | null): Marked {
   return new Marked({
     renderer: {
       list(token) {
         if (!token.items.some((item) => item.task)) return false;
         const items = token.items.map((item) => {
           const body = this.parser.parse(item.tokens, item.loose);
-          if (item.task && !breaksTaskItemParse(body, blockMediaToken)) {
+          if (item.task && !breaksTaskItemParse(body, holdsBlockMediaToken)) {
             return {
               task: true,
               html: `<li data-type="taskItem" data-checked="${item.checked ? 'true' : 'false'}">${body}</li>\n`,
@@ -3745,6 +7430,14 @@ export interface MarkdownToHtmlOptions {
    * plain text, because nothing restores them (import, eval seeders).
    */
   protectedMedia?: readonly ProtectedMedia[];
+  /**
+   * #1958: the Accept's code-metadata state (beginCodeMetaAccept). When the
+   * page has a token block, witnesses are asked for, or the Markdown holds a
+   * CODE-META lookalike, the echo is analysed on the lexer tokens: bound
+   * fences render the stored code with a marker, token lines are removed, and
+   * `codeMeta.fences` is filled. Otherwise the parse is unchanged.
+   */
+  codeMeta?: CodeMetaAccept;
 }
 
 /**
@@ -3801,9 +7494,19 @@ export async function markdownToHtml(markdown: string, options?: MarkdownToHtmlO
     segment.replace(tokenLine, '\n\n$1\n\n'),
   );
 
-  const blockMediaToken = blockMediaTokenPattern(options?.protectedMedia);
-  const parser = blockMediaToken ? createEditorMarked(blockMediaToken) : EDITOR_MARKED;
-  let html = await parser.parse(normalized) as string;
+  const codeMeta = options?.codeMeta;
+  // Review r8 CM8-1: the #1958 path's grammar only there; the base path and every other caller keep the legacy one.
+  const holdsBlockMediaToken = blockMediaTokenTest(options?.protectedMedia, codeMeta?.mode === 'meta' ? 'current' : 'legacy');
+  const parser = holdsBlockMediaToken ? createEditorMarked(holdsBlockMediaToken) : EDITOR_MARKED;
+  let html: string;
+  if (codeMeta && needsCodeMetaAnalysis(codeMeta, markdown)) {
+    const tokens = parser.lexer(normalized);
+    // D26: the #1958 analysis runs in full on the #1958 path; on the base path only fences are recorded (#1953).
+    analyseCodeMetaEcho(tokens, codeMeta, codeMeta.mode === 'meta');
+    html = parser.parser(tokens);
+  } else {
+    html = await parser.parse(normalized) as string;
+  }
 
   // Older authored fences contain just a name; exported wrappers also carry
   // their source and preview attributes in a single JSON line.
@@ -3853,7 +7556,7 @@ export async function markdownToHtml(markdown: string, options?: MarkdownToHtmlO
     // skips them), so no masking is needed. Nothing else is touched: any
     // remaining [[[…]]] text is prose the strictness ladder deliberately kept,
     // and it now reaches the page verbatim instead of being stripped.
-    return rebuildLayoutFromSentinels(html, sentinelPrefix, sentinelTokens);
+    return materializeConfluenceUrlLinks(rebuildLayoutFromSentinels(html, sentinelPrefix, sentinelTokens));
   }
 
   html = transformOutsideHtmlCode(html, (segment) => {
@@ -3872,7 +7575,30 @@ export async function markdownToHtml(markdown: string, options?: MarkdownToHtmlO
     return out;
   });
 
-  return html;
+  // #1955: a link whose destination is the carrier of a navigable ri:url
+  // becomes the real link again, on parsed anchors only.
+  return materializeConfluenceUrlLinks(html);
+}
+
+/**
+ * The page's text as the reader sees it, before any whitespace handling: the
+ * HTML parser's `body.textContent`. Every character reference is decoded once
+ * by the parser and nothing decodes it again (#1735). `virtualConsole` lets a
+ * caller that parses untrusted stored HTML keep JSDOM diagnostics (for example
+ * a CSS `@import` it cannot parse) out of the process console; omitted, the
+ * JSDOM default applies, which the `body_text` backfill's control relies on.
+ */
+export function htmlTextContent(html: string, virtualConsole?: VirtualConsole): string {
+  const dom = new JsdomWithProcessConsole(`<body>${html}</body>`, {
+    contentType: 'text/html',
+    ...(virtualConsole ? { virtualConsole } : {}),
+  });
+  return dom.window.document.body.textContent ?? '';
+}
+
+/** Whitespace runs (including `&nbsp;`) collapse to one space; the result is trimmed. */
+export function collapseBodyText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -3883,12 +7609,13 @@ export async function markdownToHtml(markdown: string, options?: MarkdownToHtmlO
  * is already the text the reader sees. Never decode it again: a documented
  * example written as `&amp;lt;br&amp;gt;` must store `&lt;br&gt;`, not `<br>`
  * (#1735). Whitespace runs (including `&nbsp;`) collapse to one space and the
- * result is trimmed — `embedding-chunking.test.ts` depends on that.
+ * result is trimmed — `embedding-chunking.test.ts` depends on that. The
+ * `body_text` backfill (#1965) classifies stored rows with the same two halves.
+ * `virtualConsole` as for {@link htmlTextContent}; a version restore passes
+ * {@link SILENT_PARSER_CONSOLE} (#2146).
  */
-export function htmlToText(html: string): string {
-  const dom = new JSDOM(`<body>${html}</body>`, { contentType: 'text/html' });
-  const text = dom.window.document.body.textContent ?? '';
-  return text.replace(/\s+/g, ' ').trim();
+export function htmlToText(html: string, virtualConsole?: VirtualConsole): string {
+  return collapseBodyText(htmlTextContent(html, virtualConsole));
 }
 
 /**

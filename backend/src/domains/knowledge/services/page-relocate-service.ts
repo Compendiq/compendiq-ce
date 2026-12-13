@@ -93,6 +93,7 @@ import {
   withPageHierarchyWriteTransaction,
   reservePageWriteIntentInTransaction,
   runPageWriteIntentEffect,
+  type ConfluenceBinding,
   type PageWriteIntent,
   type PageWriteIntentReconciler,
 } from '../../../core/services/page-write-admission.js';
@@ -138,6 +139,7 @@ export interface RelocatablePage {
   body_storage: string | null;
   body_text: string | null;
   version: number;
+  remote_version: number | null;
   inherit_perms: boolean;
   local_modified_at: Date | null;
   local_modified_by: string | null;
@@ -157,7 +159,7 @@ export interface RelocatablePage {
 
 export const RELOCATABLE_COLUMNS =
   'id, title, source, space_key, confluence_id, notion_page_id, visibility, created_by_user_id, ' +
-  'body_html, body_storage, body_text, version, inherit_perms, local_modified_at, ' +
+  'body_html, body_storage, body_text, version, remote_version, inherit_perms, local_modified_at, ' +
   'local_modified_by, embedding_dirty, image_analysis_dirty, embedding_status, embedded_at, ' +
   'content_revision::text, lifecycle_revision::text';
 
@@ -195,6 +197,7 @@ interface ProviderAttachmentReceipt {
 
 interface RelocationPreparation extends PreMoveSnapshot {
   intentId: string;
+  publishedLocalVersion: number | null;
   direction: 'to_confluence' | 'to_local';
   actorId: string;
   targetSpaceKey: string | null;
@@ -776,7 +779,7 @@ async function persistRelocationPreparation(
              original_image_analysis_dirty, original_embedding_status, original_embedded_at,
              original_key, child_ids, access_control_entries, attachments,
              expected_remote_title_sha256, expected_remote_body_storage_sha256, parent_confluence_id,
-             original_notion_page_id
+             original_notion_page_id, original_remote_version
            ) VALUES (
              $1, $2, $3, $4, $5, $6,
              $7, $8, $9, $10,
@@ -785,7 +788,7 @@ async function persistRelocationPreparation(
              $18, $19, $20,
              $21, $22, $23,
              $24, $25, $26::jsonb, $27::jsonb,
-             $28, $29, $30, $31
+             $28, $29, $30, $31, $32
            )`,
           [
             intent.id,
@@ -819,11 +822,13 @@ async function persistRelocationPreparation(
             input.expectedRemoteBodyStorageSha256,
             input.parentConfluenceId,
             page.notion_page_id,
+            page.source === 'confluence' ? (page.remote_version ?? page.version) : null,
           ],
         );
         return {
           ...page,
           intentId: intent.id,
+          publishedLocalVersion: null,
           direction: input.direction,
           actorId: input.actorId,
           targetSpaceKey: input.targetSpaceKey,
@@ -865,6 +870,8 @@ async function loadRelocationPreparation(
     original_body_storage: string | null;
     original_body_text: string | null;
     original_version: number;
+    original_remote_version: number | null;
+    published_local_version: number | null;
     original_visibility: string;
     original_created_by_user_id: string | null;
     original_inherit_perms: boolean;
@@ -926,6 +933,7 @@ async function loadRelocationPreparation(
     body_storage: row.original_body_storage,
     body_text: row.original_body_text,
     version: row.original_version,
+    remote_version: row.original_source === 'confluence' ? (row.original_remote_version ?? row.original_version) : null,
     inherit_perms: row.original_inherit_perms,
     local_modified_at: row.original_local_modified_at,
     local_modified_by: row.original_local_modified_by,
@@ -936,6 +944,7 @@ async function loadRelocationPreparation(
     embedding_status: row.original_embedding_status,
     embedded_at: row.original_embedded_at,
     intentId: row.intent_id,
+    publishedLocalVersion: row.published_local_version,
     direction: row.direction,
     actorId: row.actor_id,
     targetSpaceKey: row.target_space_key,
@@ -1342,6 +1351,11 @@ async function lockAndReload(txClient: PoolClient, pageId: number): Promise<Relo
   return row;
 }
 
+function requireRelocationPin(binding: ConfluenceBinding | undefined, confluenceId: string): void {
+  if (binding?.kind !== 'relocate' || binding.confluenceId !== confluenceId) {
+    throw new PageWriteError(409, 'intent_local_evidence_mismatch', 'The relocation no longer matches the pinned binding');
+  }
+}
 
 async function publishToConfluenceOnClient(
   client: PoolClient,
@@ -1351,7 +1365,9 @@ async function publishToConfluenceOnClient(
   observed: { title: string; bodyStorage: string; version: number },
   userId: string,
   warnings: string[],
+  binding: ConfluenceBinding | undefined,
 ): Promise<RelocatePageResponse> {
+  requireRelocationPin(binding, confluenceId);
   await client.query('SELECT pg_advisory_xact_lock($1)', [PAGE_MOVE_ADVISORY_LOCK_ID]);
   await client.query('SELECT pg_advisory_xact_lock_shared($1)', [ATTACHMENT_SNAPSHOT_LOCK_ID]);
   const fresh = await lockAndReload(client, prep.id);
@@ -1377,7 +1393,7 @@ async function publishToConfluenceOnClient(
     confluenceToHtml(observed.bodyStorage, confluenceId, prep.targetSpaceKey ?? ''), confluenceId,
   )).html;
   const finalText = htmlToText(finalHtml);
-  await client.query(
+  const publication = await client.query<{ version: number }>(
     `UPDATE pages SET
        title = $2,
        source = 'confluence',
@@ -1388,13 +1404,14 @@ async function publishToConfluenceOnClient(
        body_storage = $6,
        body_text = $7,
        visibility = 'shared',
-       version = $8,
+       version = GREATEST(version, $8),
+       remote_version = $8,
        last_synced = NOW(),
        embedding_dirty = TRUE,
        image_analysis_dirty = TRUE,
        embedding_status = 'not_embedded',
        embedded_at = NULL
-     WHERE id = $1`,
+     WHERE id = $1 RETURNING version`,
     [
       prep.id,
       observed.title,
@@ -1405,6 +1422,10 @@ async function publishToConfluenceOnClient(
       finalText,
       observed.version,
     ],
+  );
+  await client.query(
+    'UPDATE page_relocation_preparations SET published_local_version = $2 WHERE intent_id = $1',
+    [intentId, publication.rows[0]!.version],
   );
   await invalidateCollabDocAfterBodyWrite(prep.id, client);
   let childrenRepointed = 0;
@@ -1477,7 +1498,8 @@ async function relocateToConfluence(opts: {
     `/api/attachments/${encodeURIComponent(oldKey)}/`,
     true,
   );
-  const storageBody = htmlToConfluence(normalisedHtml);
+  // #2147: this HTML may hold a link target a pre-#2147 reading corrupted, and no stored storage can prove it.
+  const storageBody = htmlToConfluence(normalisedHtml, { refuseUnverifiedLinkTargets: true });
   const targetByLocal = new Map(refs.map((ref) => [ref.local, ref.target]));
   const payloads: Array<RelocationAttachmentPreparation & { data: Buffer }> = [];
   const claimedTargets = new Map<string, string>();
@@ -1690,7 +1712,7 @@ async function relocateToConfluence(opts: {
   const result = await runPageWriteIntentEffect(
     intent,
     { kind: 'local' },
-    () => advancePageWriteIntent(intent, (txClient) =>
+    () => advancePageWriteIntent(intent, (txClient, binding) =>
       publishToConfluenceOnClient(
         txClient,
         intent.id,
@@ -1699,8 +1721,9 @@ async function relocateToConfluence(opts: {
         observed,
         userId,
         warnings,
+        binding,
       ),
-    ),
+    { assignConfluenceId: remote.createdConfluenceId }),
   );
   await completePageWriteIntent(intent, (txClient) =>
     deleteRelocationPreparation(txClient, intent.id),
@@ -1742,6 +1765,7 @@ async function publishToLocalOnClient(
   await client.query(
     `UPDATE pages SET
        source = 'standalone',
+       remote_version = NULL,
        confluence_id = NULL,
        notion_page_id = NULL,
        space_key = $2,
@@ -1810,6 +1834,7 @@ async function publishToLocalOnClient(
 async function restorePreMoveStateOnClient(
   client: PoolClient,
   prep: RelocationPreparation,
+  binding: ConfluenceBinding | undefined,
 ): Promise<void> {
   await client.query('SELECT pg_advisory_xact_lock($1)', [PAGE_MOVE_ADVISORY_LOCK_ID]);
   await client.query('SELECT pg_advisory_xact_lock_shared($1)', [ATTACHMENT_SNAPSHOT_LOCK_ID]);
@@ -1832,6 +1857,7 @@ async function restorePreMoveStateOnClient(
     throw new PageWriteError(409, 'intent_local_evidence_mismatch', 'The local relocation state cannot be restored exactly');
   }
   if (!isOriginal) {
+    if (prep.confluence_id !== null) requireRelocationPin(binding, prep.confluence_id);
     // Only the still-empty ACL produced by cutover may be restored. A later
     // grant is intervening authority, not relocation state to overwrite.
     const currentAces = await client.query<PageAce>(
@@ -1867,7 +1893,8 @@ async function restorePreMoveStateOnClient(
          image_analysis_dirty = $16,
          embedding_status = $17,
          embedded_at = $18,
-         notion_page_id = $19
+         notion_page_id = $19,
+         remote_version = $20
        WHERE id = $1`,
       [
         prep.id,
@@ -1889,6 +1916,7 @@ async function restorePreMoveStateOnClient(
         prep.embedding_status,
         prep.embedded_at,
         prep.notion_page_id,
+        prep.remote_version,
       ],
     );
     await invalidateCollabDocAfterBodyWrite(prep.id, client);
@@ -2056,9 +2084,8 @@ async function relocateToLocal(opts: {
     await runPageWriteIntentEffect(
       intent,
       { kind: 'local' },
-      () => advancePageWriteIntent(intent, (txClient) =>
-        restorePreMoveStateOnClient(txClient, prep),
-      ),
+      () => advancePageWriteIntent(intent, (txClient, binding) =>
+        restorePreMoveStateOnClient(txClient, prep, binding), { assignConfluenceId: prep.confluence_id }),
     );
     await completePageWriteIntent(intent, (txClient) =>
       deleteRelocationPreparation(txClient, intent.id),
@@ -2172,7 +2199,8 @@ async function verifyLocalToConfluencePublication(
     current.body_storage !== observed.bodyStorage ||
     current.body_html !== expectedHtml ||
     current.body_text !== htmlToText(expectedHtml) ||
-    current.version !== observed.version ||
+    current.version !== (prep.publishedLocalVersion ?? observed.version) ||
+    (current.remote_version ?? current.version) !== observed.version ||
     current.embedding_dirty !== true ||
     current.image_analysis_dirty !== true ||
     current.embedding_status !== 'not_embedded' ||
@@ -2246,6 +2274,7 @@ async function verifyLocalPublicationState(
     current.body_storage !== prep.body_storage ||
     current.body_text !== prep.body_text ||
     current.version !== prep.version ||
+    current.remote_version !== null ||
     current.inherit_perms !== true ||
     current.local_modified_at === null ||
     current.local_modified_by !== prep.actorId ||
@@ -2374,7 +2403,7 @@ async function assertUnchangedToConfluenceSource(
 }
 
 
-const reconcileRelocate: PageWriteIntentReconciler = async (client, intent) => {
+const reconcileRelocate: PageWriteIntentReconciler = async (client, intent, binding) => {
   const effect = intent.effect;
   const pageId = typeof effect.pageId === 'number' ? effect.pageId : null;
   if (
@@ -2488,7 +2517,7 @@ const reconcileRelocate: PageWriteIntentReconciler = async (client, intent) => {
         throw new PageWriteError(409, 'intent_actor_credentials_unavailable', 'The original writer credentials are unavailable for relocation recovery');
       }
       await verifyOriginalProviderState(confluence, prep);
-      await restorePreMoveStateOnClient(client, prep);
+      await restorePreMoveStateOnClient(client, prep, binding);
     } else {
       if (
         prep.createdConfluenceId !== null ||
@@ -2617,6 +2646,7 @@ const reconcileRelocate: PageWriteIntentReconciler = async (client, intent) => {
         verified.observed,
         prep.actorId,
         [],
+        binding,
       );
     } else {
       await verifyLocalToConfluencePublication(
@@ -2666,7 +2696,7 @@ const reconcileRelocate: PageWriteIntentReconciler = async (client, intent) => {
   }
   if (terminal.outcome === 'live') {
     await verifyOriginalProviderState(confluence, prep);
-    await restorePreMoveStateOnClient(client, prep);
+    await restorePreMoveStateOnClient(client, prep, binding);
     await deleteRelocationPreparation(client, intent.id);
     return {
       outcome: 'not_applied',

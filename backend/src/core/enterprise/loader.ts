@@ -4,6 +4,12 @@ import { logger } from '../utils/logger.js';
 
 let cached: EnterprisePlugin | null = null;
 let loaded = false;
+let loadState: 'unloaded' | 'community' | 'enterprise' | 'failed' = 'unloaded';
+
+/** Package eligibility, independent of the licence and the noop fallback. */
+export function getEnterpriseLoadState(): typeof loadState {
+  return loadState;
+}
 
 // Module-level license reference populated by `setCurrentLicense()` from
 // `app.ts` during bootstrap. Needed so non-Fastify callers (background
@@ -45,10 +51,12 @@ export async function loadEnterprisePlugin(): Promise<EnterprisePlugin> {
     const candidate = mod?.default as Partial<EnterprisePlugin> | undefined;
     if (candidate && typeof candidate === 'object' && typeof candidate.validateLicense === 'function') {
       cached = candidate as EnterprisePlugin;
+      loadState = 'enterprise';
       logger.info({ version: candidate.version }, 'Enterprise plugin loaded');
     } else {
       logger.warn('Enterprise package found but its default export is not a plugin');
       cached = null;
+      loadState = 'failed';
     }
   } catch (err) {
     // Only genuine package-absence is silent (normal for community edition).
@@ -61,6 +69,7 @@ export async function loadEnterprisePlugin(): Promise<EnterprisePlugin> {
       e?.code === 'ERR_MODULE_NOT_FOUND' &&
       typeof e.message === 'string' &&
       e.message.includes("'@compendiq/enterprise'");
+    loadState = packageMissing ? 'community' : 'failed';
 
     if (!packageMissing) {
       logger.error(
@@ -115,5 +124,6 @@ export function isFeatureEnabled(feature: string): boolean {
 export function _resetForTesting(): void {
   cached = null;
   loaded = false;
+  loadState = 'unloaded';
   currentLicense = null;
 }

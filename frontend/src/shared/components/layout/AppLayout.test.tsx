@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { StrictMode } from 'react';
 import { render, screen, fireEvent, act, waitFor, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { LazyMotion, domAnimation } from 'framer-motion';
 import { AppLayout } from './AppLayout';
@@ -9,7 +9,16 @@ import { useAiContext } from '../../../features/ai/AiContext';
 import { useCommandPaletteStore } from '../../../stores/command-palette-store';
 import { useUiStore } from '../../../stores/ui-store';
 import { useAiDockStore } from '../../../stores/ai-dock-store';
+import { useAuthStore } from '../../../stores/auth-store';
+import { dismissSignOutNotice, requestSignOut } from '../../../stores/sign-out-incomplete-store';
+import { ApiError } from '../../lib/api';
 import * as keyboardShortcutsModule from '../../hooks/use-keyboard-shortcuts';
+
+// The sign-out request of the notice test below: refused with the marked 503.
+vi.mock('../../lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/api')>()),
+  logoutApi: vi.fn(() => Promise.reject(new ApiError(503, 'Sign-out did not complete.', 'logout_busy'))),
+}));
 
 // Mock SidebarTreeView to isolate AppLayout tests. It renders a couple of
 // focusable controls so the mobile slide-over focus-trap can be exercised.
@@ -217,7 +226,7 @@ describe('AppLayout', () => {
     expect(screen.getByRole('img', { name: 'Compendiq' })).toBeInTheDocument();
   });
 
-  it('header sits on the chassis grey, outside the brighter workspace card', () => {
+  it('header sits on the chassis grey, outside the brighter workspace card', async () => {
     render(
       <AppLayout>
         <div>article</div>
@@ -233,7 +242,7 @@ describe('AppLayout', () => {
     const header = chassis.querySelector('header');
     expect(header).toBeTruthy();
     expect(workspace.contains(header!)).toBe(false);
-    expect(workspace.contains(screen.getByTestId('article-right-pane'))).toBe(true);
+    expect(workspace.contains(await screen.findByTestId('article-right-pane'))).toBe(true);
     expect(header!.contains(screen.getByTestId('header-session-cluster'))).toBe(true);
   });
 
@@ -419,7 +428,7 @@ describe('AppLayout', () => {
     });
   });
 
-  it('shows the tree sidebar on /pages, swaps to the settings sidebar on /settings', () => {
+  it('shows the tree sidebar on /pages, swaps to the settings sidebar on /settings', async () => {
     // Pages root — Pages tree visible
     const { unmount } = render(
       <AppLayout>
@@ -440,7 +449,7 @@ describe('AppLayout', () => {
       { wrapper: createWrapper('/settings') },
     );
     expect(screen.queryByTestId('sidebar-tree-view')).not.toBeInTheDocument();
-    expect(screen.getByTestId('settings-sidebar')).toBeInTheDocument();
+    expect(await screen.findByTestId('settings-sidebar')).toBeInTheDocument();
   });
 
   // #1361: the Pages tree leaves /ai entirely. Page navigation there is the
@@ -639,13 +648,24 @@ describe('AppLayout', () => {
       <AppLayout>
         <div>content</div>
       </AppLayout>,
-      { wrapper: createWrapper('/') },
+      { wrapper: createWrapper('/trash') },
     );
     const scrollContainers = container.querySelectorAll('[data-scroll-container]');
     expect(scrollContainers).toHaveLength(1);
 
     const scrollEl = scrollContainers[0] as HTMLElement;
     expect(scrollEl.className).toContain('overflow-y-auto');
+  });
+
+  it('delegates scrolling to the Library route so its bottom status bar stays fixed', () => {
+    const { container } = render(
+      <AppLayout>
+        <div>content</div>
+      </AppLayout>,
+      { wrapper: createWrapper('/') },
+    );
+    const scrollEl = container.querySelector('[data-scroll-container]') as HTMLElement;
+    expect(scrollEl.className).toContain('overflow-hidden');
   });
 
   it('stops outer scrolling at the chassis without clipping the workspace shadow', () => {
@@ -1069,6 +1089,57 @@ describe('AppLayout', () => {
       window.innerWidth = 1024;
       render(<AppLayout><div>article</div></AppLayout>, { wrapper: createWrapper('/pages/123') });
       expect(screen.queryByLabelText('Open page inspector')).not.toBeInTheDocument();
+    });
+  });
+  // #2182: the "sign-out did not complete" state lives in the chassis banner
+  // slot, so it is on every authenticated route and survives navigation.
+  describe('sign-out did not complete notice', () => {
+    afterEach(() => {
+      act(() => {
+        dismissSignOutNotice();
+        useAuthStore.getState().clearAuth();
+      });
+    });
+
+    it('mounts an empty status node between the header and the workspace, with the layout', () => {
+      render(<AppLayout><div>content</div></AppLayout>, { wrapper: createWrapper('/') });
+      const status = screen.getByTestId('sign-out-incomplete-status');
+      expect(status).toHaveAttribute('role', 'status');
+      expect(status).toBeEmptyDOMElement();
+
+      const chassis = screen.getByTestId('app-chassis');
+      const header = chassis.querySelector('header')!;
+      const shell = screen.getByTestId('app-shell');
+      expect(header.compareDocumentPosition(status)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(status.compareDocumentPosition(shell) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(header.contains(status)).toBe(false);
+      expect(screen.getByTestId('app-workspace').contains(status)).toBe(false);
+    });
+
+    it('shows the notice with Retry and Dismiss on every route and keeps it across a route change', async () => {
+      act(() => useAuthStore.getState().setAuth('token-a', { id: 'user-a', username: 'alice', role: 'user' }));
+      render(
+        <AppLayout>
+          <Link to="/settings">to settings</Link>
+        </AppLayout>,
+        { wrapper: createWrapper('/') },
+      );
+      act(() => requestSignOut('user-a'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const status = screen.getByTestId('sign-out-incomplete-status');
+      await waitFor(() =>
+        expect(status).toHaveTextContent('Sign-out did not complete. You are still signed in.'),
+      );
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('link', { name: 'to settings' }));
+      expect(screen.getByTestId('sign-out-incomplete-status')).toBe(status);
+      expect(status).toHaveTextContent('Sign-out did not complete. You are still signed in.');
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
     });
   });
 });

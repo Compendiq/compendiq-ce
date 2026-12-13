@@ -53,14 +53,17 @@ sequenceDiagram
             CL-->>S: page
             S->>CC: confluenceToHtml(XHTML)
             CC-->>S: body_html + body_text
-            opt existing row behind the upstream version (#35;1772)
-                S->>DB: BEGIN#59; AI-policy lock + SELECT … FOR UPDATE (source = 'confluence')<br/>conflict policy + local_modified_at > last_synced
+            opt incoming number exceeds pages.remote_version (#35;1772)
+                S->>DB: BEGIN#59; lifecycle + AI-policy locks + SELECT … FOR UPDATE (source = 'confluence')<br/>stale if counter or binding generation moved since the pre-GET read (ee#35;354)<br/>conflict policy + local_modified_at > last_synced
                 alt local edit under compendiq-wins / manual-review
-                    S->>DB: manual-review only: INSERT pending_sync_versions,<br/>SET conflict_pending#59; COMMIT
+                    opt manual-review
+                        S->>DB: INSERT pending_sync_versions (title, bodies, binding_generation), SET conflict_pending
+                    end
+                    S->>DB: Set remote_version and advance local counter if needed#59; COMMIT
                     S->>DB: audit SYNC_CONFLICT_DETECTED (kept_local / queued_for_review)
                     Note over S,DB: no attachment cleanup, download, snapshot or upsert#59;<br/>restriction sync still runs
                 else incoming wins (confluence-wins, or no local edit)
-                    S->>DB: COMMIT (nothing written)#59; cleanup + download follow,<br/>then a snapshot of the locked row and the upsert below
+                    S->>DB: COMMIT (nothing written)#59; cleanup + download follow,<br/>then the row is rechecked in the upsert transaction
                 end
             end
             S->>AH: downloadAttachments(page)
@@ -68,9 +71,25 @@ sequenceDiagram
             AH->>CF: GET attachments
             AH->>AH: write to ATTACHMENTS_DIR
             AH->>DB: on a real DOWNLOAD only:<br/>SET image_analysis_dirty = true (ADR-027 D4)
-            S->>DB: version jump: INSERT page_versions (snapshot of the locked row)
-            S->>DB: INSERT/UPDATE pages<br/>SET embedding_dirty = true, image_analysis_dirty = true
-            S->>DB: version jump: audit SYNC_OVERWROTE_LOCAL_EDITS<br/>only if a local edit was overwritten (#35;1772)
+            S->>DB: BEGIN + recheck current row FOR UPDATE
+            alt row moved since version-jump decision
+                S->>DB: COMMIT AI-policy publication only
+            else local edit cannot be snapshotted (#35;2037)
+                S->>DB: ROLLBACK
+                Note over S,DB: Count a page failure and retry on the next walk
+            else publication proceeds
+                opt version jump overwrites a local edit
+                    S->>DB: Store local edit in page_versions with source=local
+                end
+                opt routine version jump
+                    S->>DB: Try saving history within a savepoint
+                end
+                S->>DB: INSERT/UPDATE pages<br/>SET remote_version = incoming<br/>SET version = GREATEST(version + snapshot increment, incoming)<br/>SET embedding_dirty = true, image_analysis_dirty = true
+                S->>DB: COMMIT
+                opt local edit overwritten
+                    S->>DB: Audit SYNC_OVERWROTE_LOCAL_EDITS
+                end
+            end
             S->>R: HSET sync:status:{user} progress
         end
 
@@ -79,8 +98,11 @@ sequenceDiagram
         CL->>CF: GET /rest/api/content?spaceKey=… (ids only, no expand)
         CF-->>CL: authoritative live id set
         CL-->>S: liveIds
-        S->>DB: UPDATE pages SET deleted_at = NULL<br/>WHERE source='confluence' AND deleted_at older than grace window AND id ∈ liveIds
-        Note over S,DB: revival cross-check (#35;766) — a trash-restored page is live again<br/>but never re-upserted by incremental sync (no new version)#59;<br/>grace window protects in-flight delete intents
+        S->>DB: Select expired Confluence tombstones in this space that are in liveIds
+        loop per listed tombstone
+            S->>DB: Pin raw ID, admit exact page, recheck binding and grace under lock
+            S->>DB: Restore with pending AI policy as sync user, or leave hidden
+        end
         S->>DB: SELECT confluence_id FROM pages<br/>WHERE space_key=… AND source='confluence' AND deleted_at IS NULL
         loop per candidate (local row absent from liveIds)
             S->>CL: getPage(confluenceId) — confirm gone
@@ -93,9 +115,14 @@ sequenceDiagram
                 Note over S: leave row in place (shared-space safe)
             end
         end
-        opt EE rag_permission_enforcement — once at the end of the run, also after a failed space walk (#35;859, #35;1771)
-            Note over S,DB: each page syncPage re-read mirrored its effective read restriction:<br/>source='confluence' ACEs (synced_at = run start) + pages.restrictions_synced_at = run start
-            S->>DB: DELETE stale source='confluence' page ACEs (synced_at older than run start)<br/>only on pages with restrictions_synced_at at/after run start, in the run's spaces
+        opt EE rag_permission_enforcement with successfully walked spaces (#35;1919)
+            S->>DB: SELECT up to 100 overdue restricted Confluence pages<br/>in those spaces, applying the sync user's retry delays
+            S->>CL: Re-read restrictions and required ancestors, bypassing audit skip
+            CL->>CF: GET page restrictions via rate limiter
+            S->>DB: Mirror successful reads with pass start stamp, or record failed refresh for user and page
+        end
+        opt EE rag_permission_enforcement — once per run, including failed walks (#35;859, #35;1771)
+            S->>DB: DELETE source='confluence' page ACEs older than their last successful mirror stamp<br/>in the run's spaces, including unfinished sweeps from earlier runs
         end
 
         S->>R: DEL sync:worker:lock if still owned, in finally (API: the finally of the detached run)
@@ -184,9 +211,9 @@ sequenceDiagram
   and explicit thaw are independent of the user's current integration mode;
   re-enabling the integration does not auto-thaw or remove evidence.
 - **Conflict policy on an upstream version jump (#1772).** When an existing
-  `source = 'confluence'` row is behind the fetched upstream version, `syncPage`
+  `source = 'confluence'` row's `remote_version` is behind the fetched number, `syncPage`
   applies the sync-conflict policy *before* it cleans the page's attachment
-  cache or downloads anything. One short transaction takes the AI-policy lock and
+  cache or downloads anything. One short transaction takes the lifecycle and AI-policy locks and
   `SELECT … FOR UPDATE` (`decideConflictPolicyOnClient`). A local edit
   (`local_modified_at > last_synced`) counts when the local body differs from
   Confluence's new version, and also when the bodies are equal but the local
@@ -194,29 +221,37 @@ sequenceDiagram
   Confluence's new version is routine. With a local edit, `compendiq-wins` keeps
   the row (`SYNC_CONFLICT_DETECTED`, `kept_local`) and `manual-review` queues
   the incoming version (`pending_sync_versions`, `conflict_pending`,
-  `queued_for_review`). The queue stores bodies, not titles, so a rename-only
-  conflict is an entry with an empty body diff: *Keep local* keeps the local
-  title, and *Take Confluence* applies the (equal) body, Confluence's version
-  number and cleared markers but not Confluence's title, which reaches the page
-  only with Confluence's next edit of it; nothing is lost. Neither policy
+  `queued_for_review`). Each queued row records the incoming title and bodies
+  and the page's binding generation (ee#354, below). A rename-only conflict
+  has an empty body diff. Showing the title difference requires the
+  Enterprise API to return the queued title; *Take Confluence* writes it in
+  the admitted page-write transaction, and a row with a NULL title keeps the
+  local title. Neither policy
   cleans, downloads, snapshots, upserts or resets collaborative state, and
   restriction sync still runs. Otherwise (`confluence-wins`, or no local edit,
   which is a routine update with no audit) the cache is cleaned and
-  re-downloaded, the locked row is saved to `page_versions`, and the upsert
-  replaces it with Confluence's version number, which is above the saved local
-  one. `SYNC_OVERWROTE_LOCAL_EDITS` is written after the commit, and before the
-  collaborative document is reconciled, only if a local edit was overwritten.
-  The snapshot uses `ON CONFLICT DO NOTHING`: if that version number is already
-  taken in the history (for example by a body-less row that opening Version
-  History imported), no entry is added. Two checks leave the page to the next
-  walk. The upsert re-reads the row under `FOR UPDATE` and writes no content if
-  its `version` or `local_modified_at` moved since the decision (for example a
-  local save during the download); it still publishes the AI policy this walk
-  observed, as every exit does. The decision itself stops if the locked row is
-  no longer behind upstream, so a concurrent newer write is never moved back. A
-  kept or queued row keeps its older version, so
-  every walk of the page re-enters this branch: `compendiq-wins` audits again
-  and `manual-review` queues another version on each such run. Incremental runs
+  re-downloaded before the upsert. The upsert re-reads the row under
+  `FOR UPDATE` and skips the content write and snapshot if the row moved
+  since the decision (for example, a local save during the download). It
+  still publishes the AI policy observed on this walk. The gate fences the
+  provider counter across the fetch. A concurrent sync or publishing intent
+  leaves content and counter maintenance to the current writer.
+  When Confluence wins over a local edit (#2037), the upsert transaction must
+  store the locked row in `page_versions`. Scheduled sync and bulk Re-sync
+  use the same helper: it can claim a body-less placeholder unless a baseline
+  references it, and accepts an identical snapshot already stored. A conflicting
+  snapshot or storage error rolls back the overwrite, counts the page as failed,
+  and leaves it for the next walk. The same transaction deletes the page's
+  `page_collaborative_docs` row (#2034): the publication and the end of the
+  collaborative lineage commit together. `SYNC_OVERWROTE_LOCAL_EDITS` is
+  written after commit and before the retire hint. The superseded version
+  appears in Version History when its source and number differ from the live
+  identity. Routine updates
+  save history on a best-effort basis, including when a local save left the
+  title and body equal to the incoming version.
+  A kept or queued row records the upstream number. While the bodies differ,
+  `compendiq-wins` audits again and `manual-review` queues another version
+  on each fetch, through the version-unchanged branch if the counter stayed level. Incremental runs
   re-fetch pages modified upstream in the last 24 hours, and the
   missing-attachment retry re-walks a draw.io page on every incremental run
   (its stored storage renders differently from the kept local body), so such a
@@ -241,13 +276,18 @@ sequenceDiagram
 - **Distributed live collab rooms (#1448/#276).** `collab:active:{pageId}` is
   only liveness advice. Inbound sync — the scheduled run and the bulk refresh
   alike — skips snapshot-HTML drift unless the remote version is ahead of the
-  local one; a remote version ahead of it applies the inbound HTML (unless the
-  conflict policy keeps or queues a local edit, see above), rebuilds
-  BYTEA, sends `doc_reset` and closes sockets **1001**. Collaborative commit
+  last recorded `remote_version`; an advance applies the inbound HTML (unless the
+  conflict policy keeps or queues a local edit, see above) and deletes the
+  page's `page_collaborative_docs` row in that same transaction, ending the
+  document lineage (`doc_epoch`, #2034) whether or not a room is live. From that
+  COMMIT a room of the previous generation cannot write `body_html` again; the
+  retire hint sent after the COMMIT makes it close its sockets with `doc_reset`
+  / **1001** right away, and the next writable join seeds a new lineage from the
+  published body (see `12-realtime-collaboration.md`). Collaborative commit
   instead takes durable lifecycle admissions, gathers a freshly correlated
   state dump from every PostgreSQL-recorded `collab_room` owner, and fences the
   Redis transport generation before publishing. For a Confluence-sourced page
-  with integration on it still GETs the remote version first; a moved version
+  with integration on it GETs the remote version and compares it with `remote_version`. A mismatch
   is 409 `{ code: 'confluence_modified' }` with the room left live. With
   integration explicitly off, the same page commits locally and performs no
   Confluence call.
@@ -260,7 +300,7 @@ sequenceDiagram
   instances, and the miss was permanent because the bound only advances forward.
   The 24h margin provably covers the full real-world offset range (−12h…+14h);
   over-fetching is a no-op because the `version` idempotency guard above skips
-  any re-fetched page whose stored version is already current.
+  the version-jump branch when the incoming number matches the recorded provider counter.
 - **Relocate exclusion (#1123)** — `POST /api/pages/:id/relocate` refuses with
   `409` while `sync:worker:lock` is held, by a scheduled run or (since #1775) a
   manual one. It mutates `source` / `confluence_id`, which the upsert and
@@ -285,25 +325,29 @@ the configured policy (`getSyncConflictPolicy()`, **Settings → Knowledge →
 Spaces & Sync → Conflict policy**) decides through one function,
 `decideConflictPolicyOnClient` in `sync-service.ts`, for the three writers
 listed below. The function runs on the writer's own open transaction (the writer
-owns `BEGIN`/`COMMIT`), takes the AI-policy lock, re-reads the row
+owns `BEGIN`/`COMMIT`), takes the lifecycle and AI-policy locks, re-reads the row
 `FOR UPDATE` (`source = 'confluence'` only) and returns one outcome, first
 match wins:
 
 | Outcome | When | What happens |
 |---|---|---|
+| `stale_observation` | another writer advanced or healed the provider counter, the page's binding generation moved since the pre-GET observation, or a Confluence PUT intent is pending | publish observed AI policy and defer content and version; nothing is queued and no flag is set |
+| `frozen_hold` | live baseline attached | record an observation at or below the local version |
 | `unchanged` | stored `body_html` and `body_text` equal the incoming ones | nothing to resolve |
-| `live_collab_hold` | live collab room, upstream version not ahead of the local one | row untouched: snapshot-HTML drift is a false conflict |
+| `live_collab_hold` | live collab room, upstream number at or below `remote_version` | counter-only observation for snapshot-HTML drift |
 | `queued_for_review` | `manual-review` + local edit | incoming version queued in `pending_sync_versions`, `conflict_pending = TRUE`; `SYNC_CONFLICT_DETECTED` (`queued_for_review`) |
-| `kept_local` | `compendiq-wins` + local edit | row untouched; `SYNC_CONFLICT_DETECTED` (`kept_local`) |
+| `kept_local` | `compendiq-wins` + local edit | keep authored content and record observed counters; `SYNC_CONFLICT_DETECTED` (`kept_local`) |
 | `apply_incoming` | `confluence-wins`, or no local edit | the writer stores the incoming body and clears the local-edit markers; `SYNC_OVERWROTE_LOCAL_EDITS` only when a local edit was overwritten |
 
 The decision never writes the body, publishes the AI policy or audits by
 itself; its only writes are the manual-review queue row and flags. The writer
 publishes the policy once on the same transaction for every outcome, writes
-the body for `apply_incoming`, and after COMMIT calls
-`recordConflictPolicyAudit` and — only when it replaced the body —
-`reconcileCollabAfterInboundBodyWrite` (a live room is reset from the new
-HTML, otherwise the stored collab document is dropped). Repeated runs
+the body for `apply_incoming` and, in that same transaction, deletes the page's
+`page_collaborative_docs` row (#2034, keyed on the accepted publication and
+the exact row it updated, so the unchanged bulk refresh keeps the row). After
+COMMIT it calls `recordConflictPolicyAudit` and, only when it replaced the
+body, `hintCollabDocRetired`, which prompts the page's rooms to re-read their
+row and retire; the hint never fails the sync. Repeated runs
 re-evaluate on purpose: a kept page is re-audited and a queued page stacks
 another `pending_sync_versions` row on every run.
 
@@ -311,7 +355,19 @@ Callers:
 
 - **Scheduled sync, version-unchanged branch**
   (`applyConflictPolicyForExistingPage`, its own transaction): `apply_incoming`
-  overwrites without a `page_versions` snapshot and leaves `version` alone.
+  with a local edit first stores the locked local version in the Local
+  namespace through the shared helper (a `SAVEPOINT` taken after the decision's
+  lifecycle, AI-policy and row locks), then sets `remote_version = incoming` and
+  `version = GREATEST(version + 1, incoming)`; local 6, remote 5, incoming 5
+  ends at version 7 with `local:6` in history. Without a local edit it keeps
+  `GREATEST(version, incoming)` and writes no history.
+  - A refusal (collision with different content, baseline-linked placeholder,
+    or a SQL failure of the snapshot while the connection lives) rolls back
+    only the savepoint. The page is held like `kept_local`: content, title,
+    version, markers and history stay, the observation and tighten-only AI
+    policy are committed, no audit is written, restriction sync still runs,
+    and then the page counts as failed. The log carries a fixed `reason` and
+    at most a SQLSTATE, never the database error.
 - **Bulk refresh** (`POST /api/pages/bulk/sync`: a page's **Re-sync** and
   **Force re-sync**): inside `withPageWriteTransaction`, after
   `lockAiPolicyForPages` and `loadAuthorizedContentWriteState` re-checked the
@@ -321,73 +377,134 @@ Callers:
     title-only rename) is left alone, as in the scheduled version-unchanged
     branch.
   - Before it overwrites a local edit (`confluence-wins`), the route stores the
-    local version as a `page_versions` snapshot on the same transaction. A
-    body-less row that opening Version History imported at that number is
-    claimed for the snapshot; a row that already holds other content (title or
-    body) refuses the page instead: it is reported in `errors` (HTTP 200,
-    `failed` + 1) and nothing is written.
-  - Every write sets `version = GREATEST(version, upstream)`: Confluence's
-    number, or the local one when that is higher, so it never decreases.
-    When Confluence is ahead of the local number the snapshot is ordinary
-    history below the live version. When Confluence is behind or at the same
-    number, the snapshot shares the live version number, and Version History
-    — which shows that number as the current version — does not list or serve
-    it until the page's version moves on. The row stays readable in
-    `page_versions` meanwhile; listing it needs a separate upstream-version
-    column (deferred follow-up, user decision on #1779 review r2).
+    local version in the Local namespace on the same transaction. It can
+    claim an unlinked body-less Local row. A collision with different content
+    refuses the page and appears in `errors` (HTTP 200, `failed` + 1).
+  - The replacement sets `remote_version = incoming` and uses
+    `GREATEST(version + 1, incoming)` when the edit was snapshotted.
+    Otherwise it uses `GREATEST(version, incoming)`.
   - One `sync_run_id` per request stamps queued rows and audit metadata, and
     the audits carry the requesting user. Every committed outcome — kept,
     queued and held included — counts as `succeeded`; the
     `{ succeeded, failed, errors }` shape is unchanged.
 - **Scheduled sync, version-jump branch** (Confluence's version ahead of the
-  local row; `gateVersionJumpByConflictPolicy`, #1772): decides in its own short
+  recorded provider counter; `gateVersionJumpByConflictPolicy`, #1772): decides in its own short
   transaction *before* the page's attachment cache is cleaned or anything is
   downloaded. On this branch a local edit whose body equals the incoming one
   but whose title differs (a local rename) is decided like a diverged body,
   and a locked row that is no longer behind upstream is left to the newer write.
   - `queued_for_review`, `kept_local` and held rows skip cleanup, download,
     snapshot and upsert; restriction sync still runs.
-  - `apply_incoming`, and `unchanged` unless it is a local rename, clean and
-    download, save the locked local version to `page_versions` with
-    `ON CONFLICT DO NOTHING`, and upsert Confluence's version number, which is
-    above the saved local one, so the snapshot is ordinary history. The upsert
-    first re-reads the row `FOR UPDATE` and writes no content if its `version`
-    or `local_modified_at` moved since the decision; it still publishes the AI
-    policy the walk observed.
-  - The overwrite audit is written before the collab reconcile; counts change
-    only after a committed upsert.
+  - When incoming content wins, sync cleans and downloads attachments. The
+    upsert transaction rechecks the page under `FOR UPDATE`. If the row moved,
+    sync only publishes the observed AI policy. To overwrite a local edit,
+    sync calls `snapshotLocalVersionBeforeOverwrite` on that transaction.
+    If it cannot store the edit, sync rolls back and reports a page failure.
+    Routine version jumps save best-effort history with a savepoint inside the
+    transaction. A failed insert or history collision leaves that row untouched.
+    The upsert records the incoming provider version and advances the local
+    revision when a snapshot was preserved, using the same rule as bulk refresh.
+  - The overwrite audit is written after the committed upsert and before the
+    retire hint; counts change only after a committed upsert. A failed delete
+    of the collaborative row rolls the whole publication back.
 
-**Snapshot asymmetry.** The scheduled version-unchanged branch is the only
-writer that overwrites a local edit without a `page_versions` snapshot. The
-bulk refresh snapshots it on the overwrite's own transaction, claiming a
-body-less imported row or refusing the page when that number holds other
-content. The scheduled version-jump branch saves the locked local version with
-`ON CONFLICT DO NOTHING`, so it skips the snapshot silently when that number
-is already taken in history, for example by a row imported from Confluence.
+**Binding generation fence (ee#354, migration 163).** A page keeps its
+primary key through relocation, trash is a soft delete, and the same textual
+Confluence id can recur after a rebind, so equal ids do not prove which
+binding a queued version belongs to. `pages.confluence_binding_generation`
+(`BIGINT`, insert seed 0) is owned by the row-local trigger
+`pages_confluence_binding_generation_guard`: any UPDATE that changes
+`source` or `confluence_id` sets it to the old value plus one; any other
+UPDATE naming it keeps the old value. It is not a protected column, so it
+never moves `content_revision` by itself. Every enqueue is fenced to the
+fetch it came from:
 
-**Version alignment.** A local edit made while the integration was off moves
-`pages.version` ahead of Confluence's version, and a Re-sync no longer moves
-it back (the version never decreases). Until Confluence's version catches up:
+- The scheduled sync's pre-GET observation in `syncPage` reads the generation
+  as text beside the provider counter. `decideConflictPolicyOnClient`
+  compares it with the locked row before both queue-producing branches (the
+  body branch and the version-jump title-only branch); a mismatch is
+  `stale_observation`. Ordinary edits do not move the generation.
+- Bulk refresh passes no observation: its `loadAuthorizedContentWriteState`
+  recheck of `content_revision` and `lifecycle_revision` already fails when
+  `source` or `confluence_id` changed during its GET.
+- `queueIncomingVersionOnClient` stores the locked, matched generation in
+  `pending_sync_versions.binding_generation`. NULL means the binding is
+  unknown (queued before migration 163 or by an older process).
 
-- Publishing from Compendiq fails and fences the page. The editor push (and a
-  Confluence-mode version restore) sends `pages.version + 1` without reading
-  Confluence's version first, and Confluence accepts only its current version
-  plus one [per Atlassian's REST documentation; not run against a real DC].
-  The refused write leaves a pending page-write intent, which blocks every
-  later writer of the page, Re-sync included, until a system administrator
-  resolves it through page-write recovery. The collaborative commit refuses a
-  mismatch up front (409 `confluence_modified`) without leaving an intent.
-- The scheduled sync decides "Confluence moved" by comparing version numbers,
-  so a newer Confluence version at or below the local number takes the
-  version-unchanged branch: its content is applied through the conflict
-  policy, cached attachments are only fetched when missing (a changed
-  attachment under the same file name is not refreshed), and a live
-  collaborative session holds the change back as "not newer".
+Generations are compared as canonical text or in SQL, never as JavaScript
+numbers.
 
-Once Confluence's version passes the local one, the scheduled sync's
-version-jump branch realigns `pages.version` when the conflict policy lets
-Confluence's version in; under `compendiq-wins` and `manual-review` a kept or
-queued local edit keeps the local number until it is resolved.
+**Take Confluence (Enterprise resolver, ee#354).** Inside its admitted
+page-write transaction the resolver locks the queue row and the live page row,
+then refuses with 409 and writes nothing when the page is trashed
+(`page_in_trash`), no longer a Confluence page (`page_source_changed`), the
+queued generation is NULL (`conflict_binding_unknown`) or differs from the
+live one (`conflict_binding_changed`). Otherwise, if the page has a local edit
+(`local_modified_at > last_synced`), it stores that edit with
+`snapshotLocalVersionBeforeOverwrite` (a collision answers
+`local_edit_snapshot_conflict` and rolls everything back), then sets
+`remote_version = incoming` and
+`version = GREATEST(version + snapshot increment, incoming)` together with the
+body and title. **Keep local** and discard are unchanged and remain the way to
+drain refused rows. Conflicts queued before migration 163 stay refused for
+Take Confluence.
+
+**Local edit snapshots.** Bulk refresh, scheduled version jumps and scheduled version-unchanged overwrites use
+the same transactional snapshot helper (#2037, #1918). A baseline-linked
+placeholder is ineligible for reuse. Local edits saved by this helper appear
+as non-current Local history immediately, even when Confluence is at or below
+the edit's version number. The scheduled version-unchanged branch uses it too
+(#2091), with the hold-and-fail refusal described above; a refused version jump
+rolls back instead.
+
+**Editor save fence (#2175).** An inbound write that saves no snapshot leaves
+the local `version` level whenever it is already at or above the incoming
+number: Bulk Re-sync and the scheduled version-unchanged write without a local
+edit, and a scheduled version jump whose routine snapshot finds its history
+slot taken. The version test of `PUT /api/pages/:id` cannot see such a write.
+The editor therefore returns the `editBase` it read with the page
+(`content_revision` plus a SHA-256 of title and `body_html`), and the save is
+refused with the same 409 when the revision moved and the digest differs.
+A write that moved only the revision (labels, icon, attachments, a
+counter-only observation) is not a conflict. A request without `editBase`
+keeps the version test alone.
+
+### Counter-only observations for held and frozen pages (#1918)
+
+The editor, Version History and stale-edit guards use the monotonic local
+`pages.version`. Sync and Re-sync record Confluence's last observed
+`pages.remote_version` in either direction, including unchanged content and
+legacy rows backfilled with a too-high provider counter. An inbound number
+above `remote_version` is a version jump even if it equals the local number.
+
+For an editable page whose content the policy keeps or queues, one statement
+under the row lock sets `remote_version = incoming` and
+`version = GREATEST(version, incoming)`. Title, body and unpublished edit
+markers stay in place. The write creates no history and leaves the embeddings
+and collaborative document intact. A local counter advance still moves
+`content_revision`, so a save based on the older local number gets the
+normal stale-edit 409. The embedding publication fence compares title and
+body when the revision changed.
+
+A frozen page records observations at or below its local counter without
+moving its content revision. It defers an ahead observation until the next
+fetch after thaw. The Enterprise resolver keeps the same remote-counter rule
+for **Take Confluence** (ee#354, above): frozen pages stay refused by
+admission, and an applied entry records its queued number while the local
+counter stays monotonic.
+
+### Publish and recovery (#1918)
+
+The editor, draft publish, Confluence version restore, collaborative commit
+and Apply improvement send `remote_version + 1`. An acknowledgment advances
+the local counter to `GREATEST(version + 1, acknowledged)` and records the
+acknowledged provider number. A local-first draft already advanced the local
+counter, so its receipt uses `GREATEST(version, acknowledged)`. New intents
+carry both expected numbers. A manual-review queue blocks all five publishers
+with `sync_conflict_pending` before provider work or intent reservation.
+Compendiq wins permits the next publish to replace the observed upstream
+version with the kept local edit. Recovery still accepts legacy single-counter
+intents.
 
 ## Transport retries (#1776)
 
@@ -397,12 +514,12 @@ directly: up to `maxAttempts` (default 3) attempts with exponential backoff,
 where a 429's `Retry-After` replaces the computed delay. Whether a failed
 attempt is re-sent depends on the HTTP method (`isTransientError(err, method)`):
 
-| Method | 429 | 502 / 503 / 504 | `ECONNRESET`, `ETIMEDOUT`, `UND_ERR_CONNECT_TIMEOUT` |
+| Method | 429 | 502 / 503 / 504 | `ECONNRESET`, `ETIMEDOUT`, `UND_ERR_CONNECT_TIMEOUT`, `UND_ERR_SOCKET`, `ECONNREFUSED` |
 |---|---|---|---|
 | GET / HEAD, including `downloadAttachment` | retry | retry | retry |
 | POST / PUT / DELETE: `createPage`, `updatePage`, `deletePage`, `addLabels`, `removeLabel` | retry | **one attempt** | **one attempt** |
 
-**Note on transport error matching:** Transport errors are recognised by message via `isTransientError(err, method)` in `confluence-client.ts:1243-1249`. Undici's `ConnectTimeoutError` carries `code: 'UND_ERR_CONNECT_TIMEOUT'` but its message is `'Connect Timeout Error …'`, which does not match the message comparison; a real connect timeout is not retried on GETs today (pre-existing, deferred).
+The client checks transport codes on the error, its cause and individual connection attempts in an `AggregateError`. It also recognises legacy messages containing `ECONNRESET`, `ETIMEDOUT` or `UND_ERR_CONNECT_TIMEOUT`.
 
 - **A 429 is re-sent for every method.** Confluence (or its proxy) refused the
   request before processing it, so re-sending is safe; the Notion client
@@ -490,12 +607,28 @@ surface within a normal sync cycle rather than lingering until a rare full run.
   trash is revived locally by the reconciliation revival cross-check (below).
 - **Revival cross-check (#766 review).** Restoring a page from the Confluence trash
   creates **no new version** (`lastmodified` is unchanged), so the incremental
-  sync's `lastmodified >=` CQL window never re-upserts it — the upsert path
-  (`deleted_at = NULL` on `ON CONFLICT … DO UPDATE`) revives a row only when the
-  page is *also modified upstream* or a full sync (≥24h-stale `last_synced`) runs.
-  `detectDeletedPages` therefore cross-checks the already-fetched live id listing
-  against locally soft-deleted rows for the space and clears `deleted_at` for
-  matches, so a trash-restore converges within one reconciliation cycle.
+  sync's `lastmodified >=` CQL window can miss it. After a successful live-ID
+  listing, `detectDeletedPages` selects only expired Confluence tombstones for
+  that space. Each restoration pins the opaque ID and locks and revalidates
+  the original page and binding generation in a separate READ COMMITTED
+  page-write transaction. With no active policy observations it only clears
+  `deleted_at`. Otherwise the sync user must be able to publish the required
+  policy: restoration, policy, derived-state purge and evidence commit
+  together. A refused candidate stays hidden; other candidates still run.
+  A later eligible listing can restore it without a modified page or a GET.
+  If already strict enough, the row can be restored while activation is
+  closed, but its observation is not consumed.
+  Scheduled unchanged and version-jump decisions also use READ COMMITTED.
+  A restrictive preflight pins the same key before reading journals or
+  recording an observation. A closed refusal on the same live binding does
+  not reopen a consumed observation; loss of the original binding records
+  only the labels in this successful GET. If either policy-setter check denies
+  a tightening during content revival, the transaction undoes content, history
+  and collaborative changes before retaining that observation. A denial during
+  listing leaves that candidate hidden without blocking the others. Neither
+  path borrows the observer's credentials. The walk that deferred the content
+  neither advances its cursor nor emits `sync.completed`, even if reconciliation
+  later restores the row safely.
   **Grace window**: the delete routes record their delete *intent* as a soft-delete
   *before* calling Confluence — until that upstream DELETE lands, the page is still
   in the live listing, and a concurrent reconciliation would otherwise resurrect a
@@ -595,7 +728,7 @@ against a `next` link that never advances), and `getPageVersions` keeps its
 endpoint caps its page size in practice has not been verified against a real
 instance; the rule is correct either way.
 
-## Page restriction mirror and the stale-ACE sweep (EE, #859, #1771)
+## Page restriction mirror and the stale-ACE sweep (EE, #859, #1771, #1919)
 
 Only with the Enterprise `rag_permission_enforcement` flag; CE and unflagged
 EE skip all of it (`syncPageRestrictions` and the sweep both short-circuit).
@@ -605,30 +738,30 @@ EE skip all of it (`syncPageRestrictions` and the sweep both short-circuit).
   It resolves the page's effective read restriction — its own, else the
   nearest restricted ancestor, ancestors cached per run — and writes one
   `access_control_entries` row per mapped principal (`source='confluence'`,
-  `synced_at` = run start; unmapped principals are skipped, implicit deny),
-  with `pages.inherit_perms = FALSE` and `pages.restrictions_synced_at` = run
-  start in the same transaction. An effectively public page gets
+  `synced_at` = content walk or periodic pass start; unmapped principals are
+  skipped, implicit deny), with `pages.inherit_perms = FALSE` and
+  `pages.restrictions_synced_at` = the same stamp in one transaction. An effectively public page gets
   `inherit_perms = TRUE` and the same stamp.
 - **Walked is not always re-read.** The audit-log fast path (no `Permissions`
   event for the page in the covered window) and a failed restriction fetch
-  leave `restrictions_synced_at` alone and only bump the page's existing rows'
-  `synced_at`.
+  leave `restrictions_synced_at` alone and only bump `synced_at` on entries
+  belonging to the last confirmed mirror. An older overlapping run preserves
+  a newer ACE timestamp during either path.
 - **Sweep set (#1771).** Once at the end of the run,
   `sweepStaleConfluenceAces` deletes `source='confluence'` page rows whose
-  `synced_at` is older than the run start — only on pages whose
-  `restrictions_synced_at` is at or after the run start, i.e. the pages this
-  run re-read. There a de-listed principal, or every row of a page that is no
-  longer restricted, goes.
+  `synced_at` is older than their page's last successful mirror. This removes
+  de-listed principals and the Confluence ACEs of pages that returned to
+  inherited space permissions.
 - **A failed walk still sweeps.** When the walk throws (a revoked PAT, a
   failed listing, in the same space or a later one), `syncUser` runs the
   sweep before rethrowing, so the de-listings of the pages the run already
   re-read are applied; a sweep error after a failed walk is logged and the
-  walk error stays the run's outcome. A process that dies between a re-read
-  and the sweep, or a sweep that itself fails, loses them: such a page is only
-  swept again by the next run that re-reads it.
-- **Everything else keeps its last mirror:** unmodified pages of an
-  incremental walk, pages the syncing principal cannot list, pages whose fetch
-  failed or was deferred, and pages removed upstream (soft-deleted, so hidden
+  walk error stays the run's outcome. The next successful sweep for the space
+  uses the stored mirror stamp to recover from an interrupted or failed sweep
+  without another restriction read.
+- **Everything else keeps its last mirror:** pages whose fetch failed or was
+  deferred, pages outside the content walk and refresh pass, and pages removed
+  upstream (soft-deleted, so hidden
   on every read surface; their rows grant nothing). Before #1771 the sweep aged
   out every stale row in the run's spaces, so the first incremental run after a
   full walk hid every unmodified restricted page from its readers.
@@ -636,17 +769,16 @@ EE skip all of it (`syncPageRestrictions` and the sweep both short-circuit).
   one user's run cannot touch another user's spaces.
 - **Mode per space, scope per page.** One run can walk one space fully and
   another incrementally; eligibility follows each page, never a run-level flag.
-- **Latency.** A restriction change is applied when a run next re-reads the
-  page. An incremental run re-reads a page while it is inside the
-  modified-pages window (edited since the cursor, widened by the 24 h overlap
-  of #858); a full walk re-reads every listed page, but a space only takes the
-  full branch on its first sync or after ≥24 h without a successful sync. A
-  restriction-only change on a page nobody edits therefore waits for the next
-  full walk or edit — a new restriction, a flip to public and, now that the
-  sweep no longer deletes every reader, a de-listed principal alike. On a
-  healthy schedule, where every run advances the cursor, the full branch never
-  comes back on its own: a de-listed user keeps access to an unedited
-  restricted page until the page is edited.
+- **Periodic refresh and latency.** The restriction-only pass attempts at
+  most 100 due restricted pages across successfully walked spaces. It selects
+  oldest first using the later of the last successful mirror and that sync
+  user's last failed attempt for the page (migration 156). It bypasses the
+  audit skip and requires a successful restrictions response. Failed ancestor
+  reads are shared across the batch. With readable restrictions
+  and capacity under the cap, changes on these pages propagate within
+  `RESTRICTION_REFRESH_INTERVAL_HOURS` (default 24 h) plus `SYNC_INTERVAL_MIN`
+  (default 15 min). New restrictions on previously unrestricted pages still
+  depend on the content walk.
 - **No cache code.** ACE inserts and deletes are fenced in the database by the
   migration-129 trigger (page cache invalidation queue).
 
@@ -657,8 +789,10 @@ during the regular sync — only the latest body and version number are written.
 Full version list import is **lazy-on-open**: when a user opens the Version History
 dialog, `GET /api/pages/:id/versions` calls `backfillVersionHistory` which hits
 `GET /rest/experimental/content/{id}/version?expand=by,message` and upserts each row
-into `page_versions` via `upsertVersionMetadata` (idempotent ON CONFLICT DO UPDATE
-with COALESCE). The experimental path is the only one Confluence **Data Center**
+into the `confluence` namespace of `page_versions` via `upsertVersionMetadata`. A new row has a `vN` title
+and no body. On conflict, the import fills missing edit time, author, and
+message fields while preserving the existing title and body (#2038).
+The experimental path is the only one Confluence **Data Center**
 serves for the version list — on DC, `/rest/api/content/{id}/version` has no GET
 collection (only DELETE of a single version), which used to 404 every backfill and
 collapse the dialog to just the current version (#780). A 404/405 on the
@@ -666,7 +800,7 @@ experimental path falls back to the Cloud-style stable path for forward
 compatibility; whichever path answers is reused for the remaining pagination pages,
 which follow `_links.next` and advance by the number of versions each page
 returned (see [Listing pagination](#listing-pagination-903-1777)). The historical body (`body_html`) for each old version is fetched even
-more lazily — only when a user previews or compares that specific version
+lazily when a user previews, compares, or restores that version
 (`GET /api/pages/:id/versions/:version` triggers `getHistoricalBody` when
 `body_html IS NULL`). Both calls are best-effort: failures never fail the request,
 so the dialog still opens. Since #763 the list endpoint additionally reports the
@@ -685,6 +819,61 @@ The `edited_at` column holds the real Confluence edit timestamp; the existing
 `synced_at` column records when Compendiq last ingested the row. The frontend
 shows `edited_at` directly when present, and falls back to "Synced <syncedAt>"
 to make clear the displayed time is a sync time, not the author's edit time (#724).
+
+Version History shows the current row first, then snapshots in descending
+`COALESCE(edited_at, synced_at)` order, with version number descending and
+source ascending as tie-breakers. The live identity is `(confluence,
+remote_version)` when both counters match and `local_modified_at` is NULL on
+a Confluence page. Other live rows use `(local, version)`. The list hides
+only a stored snapshot with the exact live identity.
+
+Use `?source=local` or `?source=confluence` on detail and restore requests.
+Confluence pages require it, and standalone pages default to Local. A
+semantic diff takes two `{ source, versionNumber }` references as `v1` and
+`v2`. It compares live bytes directly under the AI admission fence and pins
+historical inputs to their saved snapshot IDs and digests. A Confluence
+restore journals the selected source for crash recovery. Legacy pending
+intents still look up the earlier numeric target.
+
+A restore keeps the live title when the stored title is exactly `vN` for
+the target's version number `N`. This applies to local restores and to the
+title used for the Confluence PUT, its durable intent digest, and local
+publication. Publication and crash recovery complete a body-less placeholder
+at the superseded live version with the live title and body. Restore checks
+the stored target title and body again before
+dispatch. Other snapshot titles are restored along with the body. Older
+rows already labeled `vN` use this same rule, since their original titles
+are unavailable.
+
+**Restore to Confluence: evidence, pin, replay (#2146).** A restore decides
+its mode once. A local one contacts nothing, the lazy fill of a body-less
+target included. A remote one runs in this order: lazy fill if the target has
+no body (the fill stores the digest of the storage it converted); read the
+snapshot and the live row (a moved `content_revision` answers 409); for a
+snapshot stored with `source_storage_sha256`, one bounded
+`readStorageEvidence` of exactly that version with the actor's client, before
+any lock; admit it by digest and by the matcher's whole-version comparison,
+recover carriers, derive the storage; in ONE transaction reserve the intent
+and insert its `page_restore_recovery_inputs` row; recheck actor, revisions,
+target row (digest included) and, when evidence was used, the connection's
+destination under the lifecycle lock; PUT; read back through a connection to
+the same destination; publish from the snapshot and the pin, which the
+settlement trigger then removes. Any gate that does not hold sends the
+version as saved and the reply carries `carrierWarning`. No request of a
+remote restore follows a redirect (the evidence read, the lazy fill, the PUT,
+the readback, the observations of recovery): a 3xx is not an answer of the
+checked destination. Before the reservation it refuses the restore (409,
+nothing reserved, no update sent): on the lazy fill, on the evidence read, or on the
+one probe of the PUT's resource that a restore makes when it sent neither.
+After it, on the PUT it is no receipt, and on a readback or an observation no
+observation, so the intent stays pending and nothing is sent anywhere else.
+Recovery of a
+dispatched restore reads no evidence from Confluence: it derives from the
+pin, and refuses a missing recovered pin or another destination before it
+observes the provider. Age retention (#2118) and a restore serialise on the
+page lifecycle lock: a pending restore intent makes the sweep skip the page;
+a sweep that removes the target first makes the locked recheck answer 409
+`restore_target_changed` before dispatch.
 
 ## Page relocate across the boundary (#1123)
 
@@ -1167,7 +1356,7 @@ selective:
 
 | Set | Read from | Effect |
 |---|---|---|
-| **incoming** | the new upstream `body_storage`: `getExpectedAttachmentFilenames` (image refs, draw.io `<name>.png`) plus `<name>.drawio` and `<name>.drawio.png` for every diagram | removed **on purpose**: the downloaders skip a file already on disk and cached names carry no version, so a same-name attachment changed upstream would otherwise be served stale |
+| **incoming** | the new upstream `body_storage`: all `<ac:image>` references regardless of extension, draw.io `<name>.png` plus `<name>.drawio` and `<name>.drawio.png` for every diagram | removed **on purpose**: the downloaders skip a file already on disk and cached names carry no version, so a same-name attachment changed upstream would otherwise be served stale |
 | **localKeep** | this page's `body_html`, `draft_body_html`, `body_storage`, `draft_body_storage` and its `page_versions.body_html` rows: `/api/attachments/…` URLs (`collectAttachmentUrlReferences`), draw.io wrappers' `data-diagram-name` (HTML written before 2026-10-28 has no `<name>.drawio` locator, Markdown-converted HTML no URL at all) and storage refs (`getExpectedAttachmentFilenames`); a diagram any of them names keeps all three files | kept, unless also incoming |
 
 A cached file is removed when it is in *incoming* or not in *localKeep*; every
@@ -1270,6 +1459,16 @@ runs on the INSERT transaction of every fresh Confluence row:
   `observedConfluenceId` that is a JSON number `880001` or JSON `null` does
   not match the string command id `'880001'` (strict TS inequality), and
   `version` must be a JSON number numerically equal to `expectedVersion`.
+  Foreground completion also compares the locked receipt with the actual
+  returned ID/version and the title and storage it will publish. A compact
+  success need not echo storage; a contradictory supplied fingerprint keeps
+  the intent pending without a local publication, label debt or second POST.
+  For a fresh journal-backed walk, the provider-key pin precedes discovery
+  of parent lock hints. The walker takes the child's and all hinted parents'
+  lifecycle locks in numeric order, then locks those parent tuples FOR SHARE
+  without waiting. Only then does it read the ordered journal cohort and
+  validate revisions and creator authority. A blocked tuple or an uncovered
+  parent defers the walk; neither a hint nor a lock grants permission.
 - **Unbound intents** (dispatched, no terminal result, a NULL
   `remote_terminal_result`, or a receipt that fails the validation above)
   are a GLOBAL fence: a fresh import whose resolved policy is WEAKER than
@@ -1299,6 +1498,26 @@ runs on the INSERT transaction of every fresh Confluence row:
   principal cannot advance it either; the run does not emit `sync.completed`.
   The next walk re-attempts the row; once the operator settles or recovery
   binds the intent, the import proceeds with the bound statement.
+- If closed rollout refuses a restriction on the same live binding, the
+  walker commits an ordinary deferred observation before reporting deferral,
+  even when preflight passed before an administrator relaxed the policy.
+  No refused content is published. A consumed observation at the same
+  revision and policy stays consumed; it cannot undo that relaxation.
+  If restrictive preflight cannot pin the provider ID, reread pending policy
+  under that pin, or verify the binding on a closed refusal, the walk stops.
+  The same applies after admission: an indeterminate provider pin at either
+  conflict decision, final child/parent binding plan, or observation savepoint
+  stops the walk before listing, cursor advance or `sync.completed`. No
+  evidence is inferred and the GET is not repeated. A known busy creator parent
+  still defers; ordinary page and attachment failures retain per-page isolation.
+- If the exact binding disappears after a successful provider read, this
+  walk also holds its cursor and emits no completion webhook. A fresh
+  restrictive label is committed as a pending source observation even if
+  the same tuple was previously consumed. Content-only loss records no
+  policy. A later authorized visit enforces the pending restriction even if
+  the label is gone. This is not a global space hold: without an unbound
+  publication a different principal's empty walk can advance the shared
+  cursor. Rediscovery of an unchanged page on the next walk is not guaranteed.
 
 **Availability cost, by design:** a lost OR invalid acknowledgment holds
 every weaker fresh import across all spaces until the pending intent is

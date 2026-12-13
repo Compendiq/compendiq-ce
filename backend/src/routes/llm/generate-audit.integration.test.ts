@@ -1,24 +1,20 @@
-import { createServer, type Server } from 'node:http';
-import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { createHash } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { setupTestDb, teardownTestDb, isDbAvailable, waitForDatabaseCondition } from '../../test-db-helper.js';
+import { isDbAvailable, waitForDatabaseCondition } from '../../test-db-helper.js';
 import { query } from '../../core/db/postgres.js';
-import { buildApp } from '../../app.js';
-import { generateAccessToken } from '../../core/plugins/auth.js';
+import { AuthenticatedChatFixture } from './__fixtures__/test-authenticated-chat.js';
 import { buildLlmCacheKey, LlmCache } from '../../domains/llm/services/llm-cache.js';
 
 const available = await isDbAvailable();
 
 describe.skipIf(!available)('Generate prompt audit fingerprint', () => {
+  const fixture = new AuthenticatedChatFixture();
   let app: FastifyInstance;
-  let provider: Server;
   let userId: string;
   let providerId: string;
   let token: string;
-  let priorAssignment: { provider_id: string | null; model: string | null } | undefined;
   let nextProviderResponse: string | undefined;
   const received: Array<Array<{ role: string; content: string }>> = [];
   let controlledPrompt = '';
@@ -33,8 +29,7 @@ describe.skipIf(!available)('Generate prompt audit fingerprint', () => {
   });
 
   beforeAll(async () => {
-    await setupTestDb();
-    provider = createServer((req, res) => {
+    await fixture.start((req, res) => {
       let body = '';
       req.setEncoding('utf8');
       req.on('data', (chunk: string) => { body += chunk; });
@@ -62,49 +57,15 @@ describe.skipIf(!available)('Generate prompt audit fingerprint', () => {
         nextProviderResponse = undefined;
       });
     });
-    provider.listen(0, '127.0.0.1');
-    await once(provider, 'listening');
-    const port = (provider.address() as AddressInfo).port;
-    const name = `audit-${Date.now()}`;
-    const user = await query<{ id: string }>(
-      `INSERT INTO users (username, password_hash, role) VALUES ($1, 'fakehash', 'admin') RETURNING id`, [name],
-    );
-    userId = user.rows[0]!.id;
-    await query('INSERT INTO user_settings (user_id) VALUES ($1)', [userId]);
-    token = await generateAccessToken({ sub: userId, username: name, role: 'admin' });
-    const p = await query<{ id: string }>(
-      `INSERT INTO llm_providers (name, base_url, auth_type, default_model) VALUES ($1, $2, 'none', 'synthetic') RETURNING id`,
-      [name, `http://127.0.0.1:${port}/v1`],
-    );
-    providerId = p.rows[0]!.id;
-    priorAssignment = (await query<{ provider_id: string | null; model: string | null }>(
-      `SELECT provider_id, model FROM llm_usecase_assignments WHERE usecase = 'chat'`,
-    )).rows[0];
-    await query(`INSERT INTO llm_usecase_assignments (usecase, provider_id, model) VALUES ('chat', $1, 'synthetic')
-      ON CONFLICT (usecase) DO UPDATE SET provider_id = EXCLUDED.provider_id, model = EXCLUDED.model`, [providerId]);
-    app = await buildApp();
-    await app.listen({ host: '127.0.0.1', port: 0 });
+    ({ app, providerId } = fixture);
+    ({ userId, token } = await fixture.createUser());
   }, 60_000);
 
-  afterAll(async () => {
-    await app?.close();
-    if (provider) {
-      const closed = once(provider, 'close');
-      provider.close();
-      await closed;
-    }
-    if (providerId) {
-      if (priorAssignment) {
-        await query(`UPDATE llm_usecase_assignments SET provider_id = $1, model = $2 WHERE usecase = 'chat' AND provider_id = $3`,
-          [priorAssignment.provider_id, priorAssignment.model, providerId]);
-      } else {
-        await query(`DELETE FROM llm_usecase_assignments WHERE usecase = 'chat' AND provider_id = $1`, [providerId]);
-      }
-      await query('DELETE FROM llm_providers WHERE id = $1', [providerId]);
-    }
-    if (userId) await query('DELETE FROM users WHERE id = $1', [userId]);
-    await teardownTestDb();
-  });
+  afterAll(() => fixture.close(received.flatMap(([system, user]) => {
+    if (typeof system?.content !== 'string' || typeof user?.content !== 'string') return [];
+    const key = buildLlmCacheKey('synthetic', system.content, user.content, providerId);
+    return [key, `llm:lock:${key}`];
+  })));
 
   async function waitForProviderCalls(expected: number): Promise<void> {
     const deadline = Date.now() + 5_000;

@@ -49,9 +49,14 @@ Provider reasoning is removed with `think-blocks.ts` (`stripThinkBlocks`, or
 `<think>` expression. A conversation title cut inside reasoning keeps the
 question-derived title.
 
-The vision probe matches visible text only (reasoning never counts as having
-read the image); a reply cut inside reasoning or by the token limit without an
-in-order answer is `null`, never `false`.
+The vision probe matches visible text only. An in-order match wins even on
+truncation: tagless reasoning from a host-supplied opener is indistinguishable
+from an answer. Without a match, unclosed reasoning, the token limit, or
+inline reasoning stripped to whitespace/empty text gives `null`, in that
+order. An empty `stop` reply without inline markers stays `false`, even if the
+host sent out-of-band `reasoning_content` that the client discarded. Keep the
+512-token budget and send no thinking hint. Reads retry a `null` verdict after
+five minutes; existing booleans remain cached for 30 days unless re-probed.
 
 **Legacy env vars** (`OLLAMA_BASE_URL`, `OPENAI_*`, `LLM_BEARER_TOKEN`, `DEFAULT_LLM_MODEL`, `SUMMARY_MODEL`, `QUALITY_MODEL`, `LLM_MAX_CONCURRENT_STREAMS_PER_USER`, `COMPENDIQ_LICENSE_KEY`, `RAG_EF_SEARCH`) are **deprecated bootstrap fallbacks** — consulted only on fresh install when the DB row / `admin_settings` value is absent. `EMBEDDING_MODEL` is one rung further gone: it is **fully inert** since migration 054 (#1114) — `llm-provider-bootstrap.ts` keeps it in `DEPRECATED_VARS` only so that setting it logs a notice, and nothing reads its value, so a fresh install resolves the `embedding` use case to the default provider's `default_model` until an admin assigns it. (`EMBEDDING_DIMENSIONS` is unaffected — it is still the fallback for a missing `admin_settings.embedding_dimensions` row.) Don't add new env-driven LLM config; extend the providers table or `admin_settings` instead.
 

@@ -1,4 +1,5 @@
 import { query, getPool } from '../../../core/db/postgres.js';
+import { rethrowWithoutRowContent } from '../../../core/db/sanitized-database-error.js';
 import type { PoolClient } from 'pg';
 import { resolveUsecase } from '../../llm/services/llm-provider-resolver.js';
 import { chat, type TransportContext } from '../../llm/services/openai-compatible-client.js';
@@ -6,11 +7,19 @@ import { asRevision, loadProviderMetadata } from '../../llm/services/ai-policy-a
 import { admitArticleStage, ArticleStageRefusedError, historicalVersionDigest } from '../../llm/services/article-stage-admission.js';
 import { isAiPolicy } from '../../../core/services/ai-policy-service.js';
 import { newAiOperation } from '../../../core/enterprise/ai-policy-hooks.js';
-import { htmlToMarkdown, htmlToText } from '../../../core/services/content-converter.js';
+import { htmlToMarkdown, htmlToText, SILENT_PARSER_CONSOLE } from '../../../core/services/content-converter.js';
 import { sanitizeLlmInput } from '../../../core/utils/sanitize-llm-input.js';
 import { getHistoricalBody } from '../../confluence/services/version-backfill.js';
 import type { ConfluenceClient } from '../../confluence/services/confluence-client.js';
 import { PageWriteError } from '../../../core/services/page-write-admission.js';
+import {
+  coResidentStorageDigest,
+  isVersionPlaceholderTitle,
+  livePageVersion,
+  type PageVersionSource,
+} from '../../../core/services/version-snapshot.js';
+
+import type { PageVersionRef } from '@compendiq/contracts';
 
 // Re-export from core so existing consumers keep working
 export { saveVersionSnapshot, saveVersionSnapshotByPageId } from '../../../core/services/version-snapshot.js';
@@ -20,14 +29,20 @@ interface PageVersion {
   pageId: number;
   confluenceId: string | null;
   versionNumber: number;
+  source: PageVersionSource;
   title: string;
   bodyHtml: string | null;
   bodyText: string | null;
+  /** #2146: the digest of the storage this snapshot's HTML was stored with; null when none was recorded. */
+  sourceStorageSha256: string | null;
   syncedAt: Date;
   editedAt: Date | null;
   author: string | null;
   message: string | null;
 }
+
+// The internal legacy lookup prefers the page provenance for callers without a source.
+const PREFERRED_VERSION_SOURCE = `CASE WHEN p.source = 'confluence' THEN 'confluence' ELSE 'local' END`;
 
 /**
  * Get version history for a page, keyed by the internal integer `page_id`.
@@ -39,25 +54,26 @@ interface PageVersion {
  */
 export async function getVersionHistory(
   pageId: number,
-): Promise<Omit<PageVersion, 'bodyHtml' | 'bodyText'>[]> {
+): Promise<Omit<PageVersion, 'bodyHtml' | 'bodyText' | 'sourceStorageSha256'>[]> {
   const result = await query<{
     id: string;
     page_id: number;
     confluence_id: string | null;
     version_number: number;
+    source: PageVersionSource;
     title: string;
     synced_at: Date;
     edited_at: Date | null;
     author: string | null;
     message: string | null;
   }>(
-    `SELECT pv.id, pv.page_id, p.confluence_id, pv.version_number, pv.title, pv.synced_at,
+    `SELECT pv.id, pv.page_id, p.confluence_id, pv.version_number, pv.source, pv.title, pv.synced_at,
             pv.edited_at, pv.author, pv.message
      FROM page_versions pv
      JOIN pages p ON pv.page_id = p.id
      WHERE pv.page_id = $1
        AND p.deleted_at IS NULL
-     ORDER BY pv.version_number DESC`,
+     ORDER BY COALESCE(pv.edited_at, pv.synced_at) DESC NULLS LAST, pv.version_number DESC, pv.source ASC`,
     [pageId],
   );
 
@@ -66,6 +82,7 @@ export async function getVersionHistory(
     pageId: row.page_id,
     confluenceId: row.confluence_id,
     versionNumber: row.version_number,
+    source: row.source,
     title: row.title,
     syncedAt: row.synced_at,
     editedAt: row.edited_at ?? null,
@@ -81,28 +98,34 @@ export async function getVersionHistory(
 export async function getVersion(
   pageId: number,
   versionNumber: number,
+  { source, client }: { source?: PageVersionSource; client?: PoolClient } = {},
 ): Promise<PageVersion | null> {
-  const result = await query<{
+  const readQuery: typeof query = client ? client.query.bind(client) : query;
+  const result = await readQuery<{
     id: string;
     page_id: number;
     confluence_id: string | null;
     version_number: number;
+    source: PageVersionSource;
     title: string;
     body_html: string | null;
     body_text: string | null;
+    source_storage_sha256: string | null;
     synced_at: Date;
     edited_at: Date | null;
     author: string | null;
     message: string | null;
   }>(
-    `SELECT pv.id, pv.page_id, p.confluence_id, pv.version_number, pv.title, pv.body_html, pv.body_text,
-            pv.synced_at, pv.edited_at, pv.author, pv.message
+    `SELECT pv.id, pv.page_id, p.confluence_id, pv.version_number, pv.source, pv.title, pv.body_html, pv.body_text,
+            pv.source_storage_sha256, pv.synced_at, pv.edited_at, pv.author, pv.message
      FROM page_versions pv
      JOIN pages p ON pv.page_id = p.id
      WHERE pv.page_id = $1
        AND p.deleted_at IS NULL
-       AND pv.version_number = $2`,
-    [pageId, versionNumber],
+       AND pv.version_number = $2
+       AND ($3::text IS NULL OR pv.source = $3)
+     ORDER BY (pv.source = ${PREFERRED_VERSION_SOURCE}) DESC LIMIT 1`,
+    [pageId, versionNumber, source ?? null],
   );
 
   if (result.rows.length === 0) return null;
@@ -113,9 +136,11 @@ export async function getVersion(
     pageId: row.page_id,
     confluenceId: row.confluence_id,
     versionNumber: row.version_number,
+    source: row.source,
     title: row.title,
     bodyHtml: row.body_html,
     bodyText: row.body_text,
+    sourceStorageSha256: row.source_storage_sha256,
     syncedAt: row.synced_at,
     editedAt: row.edited_at ?? null,
     author: row.author ?? null,
@@ -133,6 +158,7 @@ export interface RestoreResult {
 }
 
 export interface RestoreVersionOptions {
+  source?: PageVersionSource;
   /**
    * A caller-owned transaction which already holds the page lifecycle fence.
    * When supplied, this function never begins, commits, rolls back, or releases
@@ -185,11 +211,14 @@ export async function restoreVersion(
     // this row lock; the locally-owned form remains for focused service tests.
     const liveRes = await txClient.query<{
       version: number;
+      remote_version: number | null;
+      local_modified_at: Date | null;
       title: string;
       body_html: string | null;
       body_text: string | null;
+      source: string;
     }>(
-      `SELECT version, title, body_html, body_text
+      `SELECT version, remote_version, local_modified_at, title, body_html, body_text, source
        FROM pages WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
       [pageId],
     );
@@ -207,24 +236,21 @@ export async function restoreVersion(
       );
     }
 
-    const targetRes = await txClient.query<{
-      title: string;
-      body_html: string | null;
-      body_text: string | null;
-    }>(
-      `SELECT title, body_html, body_text
-       FROM page_versions WHERE page_id = $1 AND version_number = $2`,
-      [pageId, targetVersion],
-    );
-    if (targetRes.rows.length === 0) {
+    const liveIdentity = livePageVersion(live);
+    if (targetVersion === liveIdentity.versionNumber && options.source === liveIdentity.source) {
+      throw new PageWriteError(400, 'current_version', 'Cannot restore the current version');
+    }
+    const target = await getVersion(pageId, targetVersion, {
+      client: txClient, ...(options.source === undefined ? {} : { source: options.source }),
+    });
+    if (!target) {
       if (ownsTransaction) await txClient.query('ROLLBACK');
       return null;
     }
-    const target = targetRes.rows[0]!;
 
     // Backfilled rows are metadata-only until lazily fetched. Never blank a
     // live page or push an empty body upstream.
-    if (target.body_html === null) {
+    if (target.bodyHtml === null) {
       if (ownsTransaction) await txClient.query('ROLLBACK');
       throw new Error(
         `Cannot restore version ${targetVersion} of page ${pageId}: historical body is unavailable (not yet fetched from Confluence).`,
@@ -233,15 +259,21 @@ export async function restoreVersion(
 
     // Ordinary history only. Never overwrite a same-version row: it may differ
     // from the current payload, and the immutable baseline remains authoritative.
+    // #2146: a Confluence-identity row is stored with the digest of its storage.
+    const storageDigest = liveIdentity.source === 'confluence' && live.body_html !== null
+      ? await coResidentStorageDigest(txClient, pageId, live.body_html)
+      : null;
     await txClient.query(
-      `INSERT INTO page_versions (page_id, version_number, title, body_html, body_text, synced_at)
-       VALUES ($1, $2, $3, $4, $5, NOW())
-       ON CONFLICT (page_id, version_number) DO NOTHING`,
-      [pageId, live.version, live.title, live.body_html, live.body_text],
-    );
+      `INSERT INTO page_versions
+         (page_id, source, version_number, title, body_html, body_text, synced_at, source_storage_sha256)
+       VALUES ($1, $6, $2, $3, $4, $5, NOW(), $7)
+       ON CONFLICT (page_id, source, version_number) DO NOTHING`,
+      [pageId, live.version, live.title, live.body_html, live.body_text, liveIdentity.source, storageDigest],
+    ).catch(rethrowWithoutRowContent);
 
     const newVersion = live.version + 1;
-    const restoredBodyText = target.body_text ?? htmlToText(target.body_html);
+    const restoredTitle = isVersionPlaceholderTitle(target.title, targetVersion) ? live.title : target.title;
+    const restoredBodyText = target.bodyText ?? htmlToText(target.bodyHtml, SILENT_PARSER_CONSOLE);
     await txClient.query(
       `UPDATE pages SET
          title = $2, body_html = $3, body_text = $4,
@@ -258,8 +290,8 @@ export async function restoreVersion(
        WHERE id = $1`,
       [
         pageId,
-        target.title,
-        target.body_html,
+        restoredTitle,
+        target.bodyHtml,
         restoredBodyText,
         newVersion,
         options.actorId ?? null,
@@ -269,9 +301,9 @@ export async function restoreVersion(
     if (ownsTransaction) await txClient.query('COMMIT');
     return {
       pageId,
-      title: target.title,
+      title: restoredTitle,
       newVersion,
-      bodyHtml: target.body_html,
+      bodyHtml: target.bodyHtml,
       bodyText: restoredBodyText,
     };
   } catch (err) {
@@ -298,7 +330,7 @@ async function resolveVersionBodyHtml(
   client?: ConfluenceClient | null,
 ): Promise<string | null> {
   if (version.bodyHtml !== null) return version.bodyHtml;
-  if (!confluenceId || !client) return version.bodyHtml;
+  if (version.source !== 'confluence' || !confluenceId || !client) return version.bodyHtml;
   try {
     const fetched = await getHistoricalBody(pageId, confluenceId, version.versionNumber, client);
     return fetched.bodyHtml;
@@ -317,35 +349,53 @@ async function resolveVersionBodyHtml(
  */
 export async function getSemanticDiff(
   pageId: number,
-  v1: number,
-  v2: number,
+  v1: PageVersionRef,
+  v2: PageVersionRef,
   model?: string,
   confluenceId?: string | null,
   client?: ConfluenceClient | null,
   userId?: string,
 ): Promise<string> {
   if (!userId) throw new ArticleStageRefusedError();
-  const [version1, version2] = await Promise.all([
-    getVersion(pageId, v1),
-    getVersion(pageId, v2),
-  ]);
+  const current = await query<{
+    source: string; version: number; remote_version: number | null; local_modified_at: Date | null;
+    title: string; body_html: string | null; body_text: string | null;
+    ai_policy: string; ai_policy_revision: string; content_revision: string;
+  }>(
+    `SELECT source, version, remote_version, local_modified_at, title, body_html, body_text,
+            ai_policy, ai_policy_revision, content_revision
+       FROM pages WHERE id = $1 AND deleted_at IS NULL`,
+    [pageId],
+  );
+  const row = current.rows[0];
+  if (!row) throw new ArticleStageRefusedError();
+  const identity = livePageVersion(row);
+  const liveDigest = historicalVersionDigest(row.title, row.body_html, row.body_text);
 
-  if (!version1) throw new Error(`Version ${v1} not found for page ${pageId}`);
-  if (!version2) throw new Error(`Version ${v2} not found for page ${pageId}`);
-
-  // #722/#724: backfilled rows are metadata-only (body_html IS NULL) until a
-  // version is previewed. Without this, a never-previewed version would diff as
-  // an empty string and the LLM would report "all content removed". Lazily fetch
-  // (and persist) both bodies from Confluence first — same helper as the restore
-  // path — so the diff compares real content.
-  const [body1, body2] = await Promise.all([
-    resolveVersionBodyHtml(pageId, version1, confluenceId, client),
-    resolveVersionBodyHtml(pageId, version2, confluenceId, client),
-  ]);
+  const resolve = async (reference: PageVersionRef) => {
+    if (reference.source === identity.source && reference.versionNumber === identity.versionNumber) {
+      if (row.body_html === null && row.body_text === null) throw new ArticleStageRefusedError();
+      return { ...reference, title: row.title, bodyHtml: row.body_html, bodyText: row.body_text, history: null };
+    }
+    const version = await getVersion(pageId, reference.versionNumber, { source: reference.source });
+    if (!version) throw new PageWriteError(404, 'version_not_found', `Version ${reference.versionNumber} not found`);
+    const bodyHtml = await resolveVersionBodyHtml(pageId, version, confluenceId, client);
+    // A lazy fill can race an import or retention. Use only the exact bytes
+    // and snapshot identity captured in the provenance.
+    const saved = await getVersion(pageId, reference.versionNumber, { source: reference.source });
+    if (!saved || saved.id !== version.id || saved.title !== version.title || saved.bodyHtml !== bodyHtml
+      || (bodyHtml === null && saved.bodyText !== version.bodyText)
+      || (saved.bodyHtml === null && saved.bodyText === null)) throw new ArticleStageRefusedError();
+    return { ...saved, history: { pageId, versionId: saved.id, ...reference,
+      digest: historicalVersionDigest(saved.title, saved.bodyHtml, saved.bodyText) } };
+  };
+  const [version1, version2] = await Promise.all([resolve(v1), resolve(v2)]);
+  const { bodyHtml: body1 } = version1;
+  const { bodyHtml: body2 } = version2;
 
   // Convert to markdown for LLM consumption
-  const text1 = body1 ? htmlToMarkdown(body1) : (version1.bodyText ?? '');
-  const text2 = body2 ? htmlToMarkdown(body2) : (version2.bodyText ?? '');
+  const text1 = body1 ? htmlToMarkdown(body1, { linkedCodeAsText: true }) : (version1.bodyText ?? '');
+  const text2 = body2 ? htmlToMarkdown(body2, { linkedCodeAsText: true }) : (version2.bodyText ?? '');
 
   // Truncate to prevent excessive LLM input
   const maxLen = 8000;
@@ -363,40 +413,30 @@ export async function getSemanticDiff(
 
 Format your response as a clear bullet-point list. Be specific about what changed.`;
 
-  const userPrompt = `## Version ${v1} (Title: "${version1.title}")
+  const userPrompt = `## Version ${v1.versionNumber} [${v1.source}] (Title: "${version1.title}")
 ${sanitized1}
 
 ---
 
-## Version ${v2} (Title: "${version2.title}")
+## Version ${v2.versionNumber} [${v2.source}] (Title: "${version2.title}")
 ${sanitized2}`;
 
   const { config, model: resolvedModel } = await resolveUsecase('chat');
-  const current = await query('SELECT ai_policy, ai_policy_revision, content_revision FROM pages WHERE id = $1 AND deleted_at IS NULL', [pageId]);
-  const row = current.rows[0];
-  const policyRevision = asRevision(row?.ai_policy_revision);
-  const contentRevision = asRevision(row?.content_revision);
+  const policyRevision = asRevision(row.ai_policy_revision);
+  const contentRevision = asRevision(row.content_revision);
   const provider = await loadProviderMetadata({ query }, config.providerId);
-  if (!row || !isAiPolicy(row.ai_policy) || policyRevision === null || contentRevision === null
+  if (!isAiPolicy(row.ai_policy) || policyRevision === null || contentRevision === null
     || !provider || provider.configRevision !== config.configRevision) throw new ArticleStageRefusedError();
-  // Reload after lazy fill and verify that the exact historical bytes used to
-  // compose the prompt are still the saved snapshot. The dispatch repeats this
-  // check after queue waits; live revisions alone cannot certify old versions.
-  const historical = await Promise.all([getVersion(pageId, v1), getVersion(pageId, v2)]);
-  const inputs = [{ version: version1, body: body1 }, { version: version2, body: body2 }];
-  const historicalVersions = inputs.map(({ version, body }, index) => {
-    const saved = historical[index];
-    if (!saved || saved.id !== version.id || saved.title !== version.title || saved.bodyHtml !== body
-      || (body === null && saved.bodyText !== version.bodyText)
-      || (saved.bodyHtml === null && saved.bodyText === null)) throw new ArticleStageRefusedError();
-    return { pageId, versionId: saved.id, versionNumber: saved.versionNumber,
-      digest: historicalVersionDigest(saved.title, saved.bodyHtml, saved.bodyText) };
-  });
+  const historicalVersions = [version1.history, version2.history].filter((version) => version !== null);
+  const liveVersion = version1.history === null || version2.history === null
+    ? { pageId, ...identity, digest: liveDigest }
+    : undefined;
   const transportContext: TransportContext = { kind: 'article', stage: {
     provenance: { version: 1, providerId: config.providerId, configRevision: provider.configRevision,
       locality: provider.effectiveLocality, pages: [{ pageId, policy: row.ai_policy, policyRevision, contentRevision }] },
     userId, usecase: 'chat', context: { operation: newAiOperation('semantic_diff', { kind: 'user', id: userId }),
       stage: 'semantic_diff', attempt: 1, historicalVersions,
+      ...(liveVersion === undefined ? {} : { liveVersion }),
       modelSelection: model ? { kind: 'explicit', model } : { kind: 'assigned' } },
   } };
   await admitArticleStage(transportContext.stage.provenance, userId, 'chat', undefined, transportContext.stage.context);

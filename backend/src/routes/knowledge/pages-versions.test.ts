@@ -11,7 +11,20 @@ import {
   reconcilePageWriteIntent,
 } from '../../core/services/page-write-admission.js';
 import { setRedisClient } from '../../core/services/redis-cache.js';
+import {
+  ALL_STORAGE_DERIVATION_FEATURES,
+  encodeStorageDerivationFeatures,
+} from '../../core/services/storage-derivation.js';
+import { STORAGE_DERIVATION_BASE_CORPUS } from '../../core/services/__fixtures__/storage-derivation-base-corpus.js';
+import { LEGACY_CARRIER_FIXTURES } from '../../core/services/__fixtures__/confluence-carrier-legacy.js';
 import { encryptPat } from '../../core/utils/crypto.js';
+import { confluenceToHtml } from '../../core/services/content-converter.js';
+import { oracleUrlLinks } from '../../core/services/__fixtures__/storage-oracle.js';
+import {
+  AS_SAVED_RESTORE_DERIVATION_FEATURES,
+  confluencePagePutDigest,
+  deriveVersionRestoreStorage,
+} from '../../domains/confluence/services/page-put-intent-reconciler.js';
 import { bumpProviderCacheVersion } from '../../domains/llm/services/cache-bus.js';
 import {
   isDbAvailable,
@@ -62,7 +75,7 @@ async function waitForRowLockWaiter(blockerPid: number): Promise<void> {
           WHERE datname = current_database()
             AND wait_event_type = 'Lock'
             AND $1 = ANY(pg_blocking_pids(pid))
-            AND query LIKE '%SELECT version, title, body_html, body_text%'
+            AND query LIKE '%FROM pages WHERE id = $1 AND deleted_at IS NULL FOR UPDATE%'
        ) AS waiting`,
       [blockerPid],
     );
@@ -112,6 +125,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
   }> = [];
   let compactPutReply = false;
   let readbackStatus = 200;
+  let historicalStorage: string | null = null;
+  let strictProviderVersion: number | null = null;
   let providerPage: {
     id: string;
     type: string;
@@ -149,6 +164,10 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
           authorization: request.headers.authorization,
           body,
         });
+        if (strictProviderVersion !== null && body.version.number !== strictProviderVersion + 1) {
+          sendJson(response, 409, { message: 'Confluence requires its next version' });
+          return;
+        }
         providerPage = {
           id,
           type: 'page',
@@ -169,7 +188,15 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
           url: request.url,
           authorization: request.headers.authorization,
         });
-        if (readbackStatus !== 200) {
+        if (historicalStorage !== null && request.url.includes('status=historical')) {
+          // The one historical version, with the identity Confluence answers it with.
+          const requested = new URL(request.url, confluenceBaseUrl);
+          sendJson(response, 200, {
+            id: requested.pathname.split('/').at(-1),
+            version: { number: Number(requested.searchParams.get('version')) },
+            body: { storage: { value: historicalStorage } },
+          });
+        } else if (readbackStatus !== 200) {
           sendJson(response, readbackStatus, { message: 'readback refused by fixture' });
         } else if (providerPage) {
           sendJson(response, 200, providerPage);
@@ -195,11 +222,11 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
 
     app = Fastify({ logger: false });
     await app.register(sensible);
-    app.setErrorHandler((error: Error & { statusCode?: number }, _request, reply) => {
+    app.setErrorHandler((error: Error & { statusCode?: number; reason?: string }, _request, reply) => {
       if (error instanceof ZodError) {
         return reply.status(400).send({ error: 'Validation failed' });
       }
-      return reply.status(error.statusCode ?? 500).send({ error: error.message });
+      return reply.status(error.statusCode ?? 500).send({ error: error.message, reason: error.reason });
     });
     app.decorate('authenticate', async (request: FastifyRequest, reply: FastifyReply) => {
       const identity = request.headers['x-test-user'];
@@ -221,7 +248,9 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     confluenceRequests = [];
     compactPutReply = false;
     readbackStatus = 200;
+    historicalStorage = null;
     providerPage = null;
+    strictProviderVersion = null;
     afterConfluencePut = null;
     ownedRedisKeys.clear();
     ownedUserIds.clear();
@@ -268,9 +297,9 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     const result = await query<{ id: number }>(
       `INSERT INTO pages
          (confluence_id, source, space_key, title, body_storage, body_html, body_text,
-          version, visibility, created_by_user_id, last_modified_at,
+          version, remote_version, visibility, created_by_user_id, last_modified_at,
           embedding_dirty, embedding_status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, FALSE, 'not_embedded')
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $12, $9, $10, $11, FALSE, 'not_embedded')
        RETURNING id`,
       [
         options.confluenceId ?? null,
@@ -284,6 +313,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
         options.visibility ?? 'private',
         options.ownerId === undefined ? userId : options.ownerId,
         options.lastModifiedAt === undefined ? new Date('2026-03-01T12:00:00Z') : options.lastModifiedAt,
+        source === 'confluence' ? (options.version ?? 3) : null,
       ],
     );
     return result.rows[0]!.id;
@@ -295,12 +325,12 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     title: string,
     bodyHtml: string | null,
     bodyText: string | null,
-    metadata: { editedAt?: Date | null; author?: string | null; message?: string | null } = {},
+    metadata: { editedAt?: Date | null; author?: string | null; message?: string | null; source?: 'local' | 'confluence' } = {},
   ): Promise<void> {
     await query(
       `INSERT INTO page_versions
-         (page_id, version_number, title, body_html, body_text, synced_at, edited_at, author, message)
-       VALUES ($1, $2, $3, $4, $5, '2026-03-02T12:00:00Z', $6, $7, $8)`,
+         (page_id, source, version_number, title, body_html, body_text, synced_at, edited_at, author, message)
+       VALUES ($1, COALESCE($9, (SELECT CASE WHEN source = 'confluence' THEN 'confluence' ELSE 'local' END FROM pages WHERE id = $1)), $2, $3, $4, $5, '2026-03-02T12:00:00Z', $6, $7, $8)`,
       [
         pageId,
         versionNumber,
@@ -310,6 +340,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
         metadata.editedAt ?? null,
         metadata.author ?? null,
         metadata.message ?? null,
+        metadata.source ?? null,
       ],
     );
   }
@@ -393,6 +424,72 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     expect(response.json().backfillStatus).toBeUndefined();
   });
 
+  it('orders both namespaces and hides only the exact live identity', async () => {
+    await configureConfluence('OPS');
+    await query('UPDATE user_settings SET confluence_enabled = FALSE WHERE user_id = $1', [userId]);
+    const pageId = await seedPage({
+      source: 'confluence', confluenceId: 'namespace-order', spaceKey: 'OPS', visibility: 'shared',
+      ownerId: null, version: 6,
+    });
+    await query('UPDATE pages SET remote_version = 5 WHERE id = $1', [pageId]);
+    await seedVersion(pageId, 6, 'Shadowed local', '<p>Shadow</p>', 'Shadow', { source: 'local' });
+    await seedVersion(pageId, 6, 'Confluence six', '<p>Confluence six</p>', 'Confluence six');
+    await seedVersion(pageId, 4, 'Local four', '<p>Local four</p>', 'Local four', { source: 'local' });
+    await seedVersion(pageId, 4, 'Confluence four', '<p>Confluence four</p>', 'Confluence four');
+    await seedVersion(pageId, 2, 'Most recently edited', '<p>Two</p>', 'Two', {
+      editedAt: new Date('2026-03-03T12:00:00Z'),
+    });
+    const headers = { 'x-test-user': userId };
+    const url = `/api/pages/${pageId}/versions`;
+    const list = await app.inject({ url, headers });
+    expect(list.statusCode, list.body).toBe(200);
+    expect(list.json().versions.map(({ source, versionNumber, isCurrent }: {
+      source: string; versionNumber: number; isCurrent: boolean;
+    }) => [source, versionNumber, isCurrent])).toEqual([
+      ['local', 6, true],
+      ['confluence', 2, false],
+      ['confluence', 6, false],
+      ['confluence', 4, false],
+      ['local', 4, false],
+    ]);
+    expect((await app.inject({ url: `${url}/4`, headers })).statusCode).toBe(400);
+    expect((await app.inject({ url: `${url}/4?source=other`, headers })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'POST', url: `${url}/4/restore`, headers })).statusCode).toBe(400);
+    for (const [ref, title, current] of [
+      ['6?source=local', 'Current title', true],
+      ['6?source=confluence', 'Confluence six', false],
+      ['4?source=local', 'Local four', false],
+      ['4?source=confluence', 'Confluence four', false],
+    ] as const) {
+      const detail = await app.inject({ url: `${url}/${ref}`, headers });
+      expect(detail.statusCode, detail.body).toBe(200);
+      expect(detail.json()).toMatchObject({ title, isCurrent: current });
+    }
+    expect(confluenceRequests).toEqual([]);
+  });
+
+  it.each([true, false])('restores the sibling of the live version at the same number (integration on: %s)', async (enabled) => {
+    await configureConfluence('OPS');
+    await query('UPDATE user_settings SET confluence_enabled = $2 WHERE user_id = $1', [userId, enabled]);
+    const pageId = await seedPage({
+      source: 'confluence', confluenceId: 'namespace-restore', spaceKey: 'OPS', visibility: 'shared',
+      ownerId: null, version: 6,
+    });
+    await seedVersion(pageId, 6, 'Local six', '<p>Local six</p>', 'Local six', { source: 'local' });
+    const headers = { 'x-test-user': userId };
+    const url = `/api/pages/${pageId}/versions/6/restore`;
+    const refused = await app.inject({ method: 'POST', url: `${url}?source=confluence`, headers, payload: { version: 6 } });
+    expect(refused.statusCode, refused.body).toBe(400);
+    const restored = await app.inject({ method: 'POST', url: `${url}?source=local`, headers, payload: { version: 6 } });
+    expect(restored.statusCode, restored.body).toBe(200);
+    expect(restored.json()).toMatchObject({ title: 'Local six', version: 7, pushedToConfluence: enabled });
+    // #2146: a snapshot without a digest asks once whether the address redirects, then sends the PUT.
+    expect(confluenceRequests.map(({ method }) => method)).toEqual(enabled ? ['GET', 'PUT'] : []);
+    expect((await query(
+      'SELECT source, title FROM page_versions WHERE page_id = $1 AND version_number = 6 ORDER BY source', [pageId],
+    )).rows).toEqual([{ source: 'confluence', title: 'Current title' }, { source: 'local', title: 'Local six' }]);
+  });
+
   it('answers an unreadable private or out-of-space page exactly like a missing one', async () => {
     const privatePageId = await seedPage();
     await query(
@@ -463,9 +560,12 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     expect(missing.statusCode).toBe(404);
   });
 
-  it('produces a semantic diff through the configured external HTTP provider and snapshots the live version', async () => {
+  it('compares historical and live content through the configured HTTP provider without snapshotting the live row', async () => {
     const pageId = await seedPage({ version: 3, bodyHtml: '<p>Expanded introduction</p>', bodyText: 'Expanded introduction' });
     await seedVersion(pageId, 1, 'First title', '<p>Short introduction</p>', 'Short introduction');
+    await seedVersion(pageId, 1, 'Provider title', '<p>Different provider text</p>', 'Different provider text', {
+      source: 'confluence',
+    });
     const provider = await query<{ id: string }>(
       `INSERT INTO llm_providers
          (name, base_url, auth_type, verify_ssl, is_default, default_model)
@@ -485,24 +585,47 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
       method: 'POST',
       url: `/api/pages/${pageId}/versions/semantic-diff`,
       headers: { 'x-test-user': userId },
-      payload: { v1: 1, v2: 3 },
+      payload: { v1: { versionNumber: 1, source: 'local' }, v2: { versionNumber: 3, source: 'local' } },
     });
 
     expect(response.statusCode, response.body).toBe(200);
     expect(response.json()).toEqual({
       diff: '- The introduction was expanded.',
-      v1: 1,
-      v2: 3,
+      v1: { versionNumber: 1, source: 'local' },
+      v2: { versionNumber: 3, source: 'local' },
       pageId: String(pageId),
     });
     expect(llmRequests).toHaveLength(1);
     expect(llmRequests[0]).toMatchObject({ model: 'diff-model' });
     expect(JSON.stringify(llmRequests[0])).toContain('Short introduction');
     expect(JSON.stringify(llmRequests[0])).toContain('Expanded introduction');
+    const siblings = await app.inject({
+      method: 'POST', url: `/api/pages/${pageId}/versions/semantic-diff`,
+      headers: { 'x-test-user': userId },
+      payload: { v1: { versionNumber: 1, source: 'local' }, v2: { versionNumber: 1, source: 'confluence' } },
+    });
+    expect(siblings.statusCode, siblings.body).toBe(200);
+    expect(JSON.stringify(llmRequests[1])).toContain('Short introduction');
+    expect(JSON.stringify(llmRequests[1])).toContain('Different provider text');
+
     expect((await query(
       'SELECT version_number, body_html FROM page_versions WHERE page_id = $1 AND version_number = 3',
       [pageId],
-    )).rows).toEqual([{ version_number: 3, body_html: '<p>Expanded introduction</p>' }]);
+    )).rows).toEqual([]);
+  });
+
+  it('returns version_not_found when semantic diff names the wrong source for an existing number', async () => {
+    const pageId = await seedPage({ version: 3 });
+    await seedVersion(pageId, 1, 'Local history', '<p>Local history</p>', 'Local history');
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/pages/${pageId}/versions/semantic-diff`,
+      headers: { 'x-test-user': userId },
+      payload: { v1: { versionNumber: 1, source: 'confluence' }, v2: { versionNumber: 3, source: 'local' } },
+    });
+    expect(response.statusCode, response.body).toBe(404);
+    expect(response.json()).toMatchObject({ reason: 'version_not_found' });
+    expect(llmRequests).toHaveLength(0);
   });
 
   it('restores a standalone snapshot transactionally and records the superseded state and audit', async () => {
@@ -654,6 +777,170 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     }]);
   });
 
+  it('keeps the live title when restoring placeholder-titled history locally', async () => {
+    const title = 'Current roadmap';
+    const pageId = await seedPage({ version: 7, title });
+    await seedVersion(pageId, 6, 'v6', '<p>Historical body</p>', 'Historical body');
+
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/pages/${pageId}/versions/6/restore`,
+      headers: { 'x-test-user': userId },
+      payload: { version: 7 },
+    });
+
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({ title, version: 8, pushedToConfluence: false });
+    expect((await query('SELECT title, body_html FROM pages WHERE id = $1', [pageId])).rows)
+      .toEqual([{ title, body_html: '<p>Historical body</p>' }]);
+    expect(confluenceRequests).toEqual([]);
+  });
+
+  it.each([
+    ['a real title', 'Earlier roadmap', false, 'Earlier roadmap'],
+    ['a placeholder with a local body', 'v4', false, 'Current roadmap'],
+    ['a placeholder with a lazy body', 'v4', true, 'Current roadmap'],
+  ] as const)('publishes the correct title through the durable intent for %s', async (_label, historyTitle, lazy, title) => {
+    await configureConfluence('OPS');
+    const confluenceId = 'restore-title';
+    const pageId = await seedPage({
+      source: 'confluence', confluenceId, spaceKey: 'OPS', visibility: 'shared',
+      ownerId: null, version: 6, title: 'Current roadmap',
+      bodyHtml: '<p>Live body</p>', bodyText: 'Live body',
+    });
+    const storage = '<p>Historical body</p>';
+    await seedVersion(pageId, 4, historyTitle, lazy ? null : storage, lazy ? null : 'Historical body');
+    await seedVersion(pageId, 6, 'v6', null, null, { author: 'Confluence author' });
+    await query('UPDATE pages SET remote_version = 5 WHERE id = $1', [pageId]);
+    strictProviderVersion = 5;
+    if (lazy) historicalStorage = storage;
+
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/pages/${pageId}/versions/4/restore?source=confluence`,
+      headers: { 'x-test-user': userId },
+      payload: { version: 6 },
+    });
+
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({ title, version: 7, pushedToConfluence: true });
+    // #2146: a row filled in this request is stored with the digest of its storage, so the restore
+    // then reads that version once more as evidence, and has nothing to warn about. A row that was
+    // stored before the feature has no digest and is sent as saved without an evidence read; its one
+    // GET is the redirect probe.
+    expect(confluenceRequests.map(({ method }) => method)).toEqual(lazy ? ['GET', 'GET', 'PUT'] : ['GET', 'PUT']);
+    expect(response.json().carrierWarning).toEqual(lazy
+      ? undefined
+      : { status: 'unverified', reason: 'no_provenance', details: [] });
+    expect(confluenceRequests.at(-1)?.body).toMatchObject({ title, version: { number: 6 }, body: { storage: { value: storage } } });
+    expect((await query('SELECT title, body_html, version, remote_version FROM pages WHERE id = $1', [pageId])).rows)
+      .toEqual([{ title, body_html: storage, version: 7, remote_version: 6 }]);
+    expect((await query(
+      `SELECT title, body_html, body_text, author FROM page_versions
+        WHERE page_id = $1 AND version_number = 6 AND source = 'local'`,
+      [pageId],
+    )).rows).toEqual([{
+      title: 'Current roadmap', body_html: '<p>Live body</p>', body_text: 'Live body', author: null,
+    }]);
+    const intent = await query(
+      `SELECT status, effect->>'intendedStateDigest' AS digest FROM page_write_intents
+        WHERE kind = 'page.version_restore' AND page_ids = ARRAY[$1]::integer[]`,
+      [pageId],
+    );
+    expect(intent.rows).toEqual([{
+      status: 'completed',
+      digest: confluencePagePutDigest({ pageId, confluenceId, title, bodyStorage: storage, expectedRemoteVersion: 5 }),
+    }]);
+  });
+
+  it('blocks a queued manual-review conflict before lazy restore reads or a provider PUT', async () => {
+    await configureConfluence('OPS');
+    const pageId = await seedPage({
+      source: 'confluence', confluenceId: 'restore-conflict-pending', spaceKey: 'OPS', visibility: 'shared',
+      ownerId: null, version: 6,
+    });
+    await query('UPDATE pages SET conflict_pending = TRUE WHERE id = $1', [pageId]);
+    await seedVersion(pageId, 4, 'v4', null, null);
+    historicalStorage = '<p>Can be fetched</p>';
+    const response = await app.inject({
+      method: 'POST', url: `/api/pages/${pageId}/versions/4/restore?source=confluence`,
+      headers: { 'x-test-user': userId }, payload: { version: 6 },
+    });
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error).toContain('Resolve the pending Confluence sync conflict');
+    expect(confluenceRequests).toEqual([]);
+    expect((await query(
+      'SELECT id FROM page_write_intents WHERE page_ids = ARRAY[$1]::int[] AND status = $2', [pageId, 'pending'],
+    )).rows).toEqual([]);
+  });
+
+  it('uses the local revision to reject a stale Confluence restore before the provider PUT', async () => {
+    await configureConfluence('OPS');
+    const pageId = await seedPage({
+      source: 'confluence', confluenceId: 'restore-stale-local', spaceKey: 'OPS', visibility: 'shared',
+      ownerId: null, version: 6, title: 'Current roadmap',
+    });
+    await query('UPDATE pages SET remote_version = 5 WHERE id = $1', [pageId]);
+    await seedVersion(pageId, 4, 'Earlier roadmap', '<p>Historical body</p>', 'Historical body');
+
+    const stale = await app.inject({
+      method: 'POST',
+      url: `/api/pages/${pageId}/versions/4/restore?source=confluence`,
+      headers: { 'x-test-user': userId },
+      payload: { version: 5 },
+    });
+
+    expect(stale.statusCode).toBe(409);
+    // Only the redirect probe (#2146), which precedes the reservation: no PUT.
+    expect(confluenceRequests.map(({ method }) => method)).toEqual(['GET']);
+    expect((await query('SELECT version, remote_version FROM pages WHERE id = $1', [pageId])).rows)
+      .toEqual([{ version: 6, remote_version: 5 }]);
+  });
+
+  it('refuses a history row that changed while a placeholder restore waited for admission', async () => {
+    await configureConfluence('OPS');
+    const title = 'Current roadmap';
+    const pageId = await seedPage({
+      source: 'confluence', confluenceId: 'restore-title-changed', spaceKey: 'OPS', visibility: 'shared',
+      ownerId: null, version: 7, title,
+    });
+    await seedVersion(pageId, 6, 'v6', '<p>Historical body</p>', 'Historical body');
+    const blocker = await getPool().connect();
+    try {
+      await blocker.query('BEGIN');
+      await lockPageLifecycle(blocker, [pageId]);
+      const pending = app.inject({
+        method: 'POST',
+        url: `/api/pages/${pageId}/versions/6/restore?source=confluence`,
+        headers: { 'x-test-user': userId },
+        payload: { version: 7 },
+      });
+      await waitForBlockedLifecycleLock();
+      // The changed stored title would give the same effective title.
+      await blocker.query('UPDATE page_versions SET title = $2 WHERE page_id = $1 AND version_number = 6', [pageId, title]);
+      await blocker.query('COMMIT');
+
+      const response = await pending;
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({
+        error: 'Historical version changed before restore could begin',
+        reason: 'restore_target_changed',
+      });
+      // Only the redirect probe (#2146), which precedes the reservation: no PUT.
+      expect(confluenceRequests.map(({ method }) => method)).toEqual(['GET']);
+      expect((await query(
+        `SELECT status, remote_effect_started_at FROM page_write_intents
+          WHERE kind = 'page.version_restore' AND page_ids = ARRAY[$1]::integer[]`,
+        [pageId],
+      )).rows).toEqual([{ status: 'cancelled', remote_effect_started_at: null }]);
+    } catch (err) {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      blocker.release();
+    }
+  });
+
   it('publishes a large Confluence restore exactly, records history, and keeps terminal metadata bounded', async () => {
     await configureConfluence('OPS');
     const pageId = await seedPage({
@@ -672,7 +959,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
 
     const response = await app.inject({
       method: 'POST',
-      url: `/api/pages/${pageId}/versions/1/restore`,
+      url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
       headers: { 'x-test-user': userId },
       payload: { version: 3 },
     });
@@ -714,7 +1001,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     expect(intent.rows[0]?.status).toBe('completed');
     expect(Buffer.byteLength(JSON.stringify(intent.rows[0]?.remote_terminal_result))).toBeLessThan(1024);
     expect(JSON.stringify(intent.rows[0]?.remote_terminal_result)).not.toContain(restoredText.slice(0, 128));
-    expect(confluenceRequests.map((entry) => entry.method)).toEqual(['PUT']);
+    expect(confluenceRequests.map((entry) => entry.method)).toEqual(['GET', 'PUT']);
   });
 
   it('restores a Confluence version that holds new tasks (#1751)', async () => {
@@ -746,7 +1033,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
 
     const response = await app.inject({
       method: 'POST',
-      url: `/api/pages/${pageId}/versions/1/restore`,
+      url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
       headers: { 'x-test-user': userId },
       payload: { version: 3 },
     });
@@ -759,8 +1046,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
       [pageId],
     );
     expect(intent.rows.map((row) => row.status)).toEqual(['completed']);
-    expect(confluenceRequests.map((entry) => entry.method)).toEqual(['PUT']);
-    expect(confluenceRequests[0]?.body?.body.storage.value).toBe(
+    expect(confluenceRequests.map((entry) => entry.method)).toEqual(['GET', 'PUT']);
+    expect(confluenceRequests[1]?.body?.body.storage.value).toBe(
       '<ac:task-list>'
       + '<ac:task><ac:task-id>1</ac:task-id><ac:task-status>complete</ac:task-status>'
       + '<ac:task-body><p>Ship it</p></ac:task-body></ac:task>'
@@ -768,6 +1055,42 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
       + '<ac:task-body><p>Write docs</p></ac:task-body></ac:task>'
       + '</ac:task-list>',
     );
+  });
+
+  it('D9 R1 (#1953, #2146): restores a legacy version saved before its storage was recorded byte for byte; today\'s carriers are not copied onto it', async () => {
+    await configureConfluence('OPS');
+    const pageId = await seedPage({
+      source: 'confluence',
+      confluenceId: 'restore-legacy-carriers',
+      spaceKey: 'OPS',
+      visibility: 'shared',
+      ownerId: null,
+      version: 3,
+      title: 'Legacy',
+      bodyHtml: LEGACY_CARRIER_FIXTURES.code.legacyHtml,
+      bodyText: 'Intro class A {}',
+    });
+    // Today's storage holds the code block's title and options; the historical version's HTML lacks them.
+    await query('UPDATE pages SET body_storage = $2 WHERE id = $1', [pageId, LEGACY_CARRIER_FIXTURES.code.storage]);
+    await seedVersion(pageId, 1, 'Legacy', LEGACY_CARRIER_FIXTURES.code.legacyHtml, 'Intro class A {}');
+
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
+      headers: { 'x-test-user': userId },
+      payload: { version: 3 },
+    });
+
+    expect(response.statusCode, response.body).toBe(200);
+    // The live row is never evidence for another version, and this snapshot has none of its own:
+    // no evidence is read (the GET is the redirect probe), the version is sent as saved, and the
+    // answer says it was not verified.
+    expect(confluenceRequests.map(({ method }) => method)).toEqual(['GET', 'PUT']);
+    expect(confluenceRequests[1]?.body?.body.storage.value).toBe(
+      '<p>Intro</p><ac:structured-macro ac:name="code"><ac:parameter ac:name="language">java</ac:parameter>'
+      + '<ac:plain-text-body><![CDATA[class A {}]]></ac:plain-text-body></ac:structured-macro>',
+    );
+    expect(response.json().carrierWarning).toEqual({ status: 'unverified', reason: 'no_provenance', details: [] });
   });
 
   it('restores a version saved before task ids were carried with the ids Confluence has (#1751)', async () => {
@@ -801,14 +1124,14 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
 
     const response = await app.inject({
       method: 'POST',
-      url: `/api/pages/${pageId}/versions/1/restore`,
+      url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
       headers: { 'x-test-user': userId },
       payload: { version: 3 },
     });
 
     // Publication re-derives the storage with the same stored storage, so the digests match.
     expect(response.statusCode, response.body).toBe(200);
-    const sent = confluenceRequests[0]?.body?.body.storage.value ?? '';
+    const sent = confluenceRequests[1]?.body?.body.storage.value ?? '';
     expect([...sent.matchAll(/<ac:task-id>([^<]*)<\/ac:task-id>/g)].map((match) => match[1])).toEqual(['794464', '794465']);
   });
 
@@ -843,14 +1166,14 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
 
       const response = await app.inject({
         method: 'POST',
-        url: `/api/pages/${pageId}/versions/1/restore`,
+        url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
         headers: { 'x-test-user': userId },
         payload: { version: 3 },
       });
 
       // The publication decides as the request did, so the digests match.
       expect(response.statusCode, response.body).toBe(200);
-      const sent = confluenceRequests[0]?.body?.body.storage.value ?? '';
+      const sent = confluenceRequests[1]?.body?.body.storage.value ?? '';
       return [...sent.matchAll(/<ac:task-id>([^<]*)<\/ac:task-id>/g)].map((match) => match[1]!);
     }
 
@@ -884,24 +1207,27 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
       bodyHtml: '<p>Live compact body</p>',
       bodyText: 'Live compact body',
     });
-    await seedVersion(pageId, 1, 'Compact historical', '<p>Compact restored body</p>', 'Compact restored body');
+    await seedVersion(pageId, 1, 'Wrong provider snapshot', '<p>Wrong provider body</p>', 'Wrong provider body');
+    await seedVersion(pageId, 1, 'Compact historical', '<p>Compact restored body</p>', 'Compact restored body', { source: 'local' });
+    await query('UPDATE pages SET remote_version = 2 WHERE id = $1', [pageId]);
     compactPutReply = true;
     readbackStatus = 403;
 
     const response = await app.inject({
       method: 'POST',
-      url: `/api/pages/${pageId}/versions/1/restore`,
+      url: `/api/pages/${pageId}/versions/1/restore?source=local`,
       headers: { 'x-test-user': userId },
       payload: { version: 3 },
     });
     expect(response.statusCode).toBe(403);
     expect((await query(
-      'SELECT title, body_text, version FROM pages WHERE id = $1',
+      'SELECT title, body_text, version, remote_version FROM pages WHERE id = $1',
       [pageId],
     )).rows).toEqual([{
       title: 'Live compact title',
       body_text: 'Live compact body',
       version: 3,
+      remote_version: 2,
     }]);
     const pending = await query<{
       id: string;
@@ -938,16 +1264,17 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
       status: 'reconciled_applied',
     });
     expect((await query(
-      'SELECT title, body_text, version FROM pages WHERE id = $1',
+      'SELECT title, body_text, version, remote_version FROM pages WHERE id = $1',
       [pageId],
     )).rows).toEqual([{
       title: 'Compact historical',
       body_text: 'Compact restored body',
       version: 4,
+      remote_version: 3,
     }]);
     expect((await query(
       `SELECT title, body_html, body_text
-         FROM page_versions WHERE page_id = $1 AND version_number = 3`,
+         FROM page_versions WHERE page_id = $1 AND version_number = 3 AND source = 'local'`,
       [pageId],
     )).rows).toEqual([{
       title: 'Live compact title',
@@ -955,6 +1282,227 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
       body_text: 'Live compact body',
     }]);
     expect(confluenceRequests.filter((entry) => entry.method === 'PUT')).toHaveLength(1);
+  });
+
+  it('records the storage-derivation features of a restore and recovers it with them, without a second PUT (#1953)', async () => {
+    // The route derives the storage it sends; publication derives it again
+    // from the intent's record, here after the request died on its readback.
+    const entry = STORAGE_DERIVATION_BASE_CORPUS.find((candidate) => candidate.name === 'combined-restore-target')!;
+    await configureConfluence('OPS');
+    const pageId = await seedPage({
+      source: 'confluence',
+      confluenceId: 'restore-derivation',
+      spaceKey: 'OPS',
+      visibility: 'shared',
+      ownerId: null,
+      version: 3,
+      title: 'Live derivation title',
+      bodyHtml: entry.storedBodyHtml!,
+      bodyText: 'Live derivation body',
+    });
+    await query('UPDATE pages SET body_storage = $2, remote_version = 3 WHERE id = $1', [pageId, entry.previousStorage]);
+    await seedVersion(pageId, 1, 'Derivation historical', entry.targetHtml, 'Derivation restored body');
+    compactPutReply = true;
+    readbackStatus = 403;
+
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
+      headers: { 'x-test-user': userId },
+      payload: { version: 3 },
+    });
+    expect(response.statusCode, response.body).toBe(403);
+
+    const derived = deriveVersionRestoreStorage(
+      entry.targetHtml,
+      { body_storage: entry.previousStorage, body_html: entry.storedBodyHtml },
+      ALL_STORAGE_DERIVATION_FEATURES,
+    );
+    const puts = confluenceRequests.filter((request) => request.method === 'PUT');
+    expect(puts).toHaveLength(1);
+    expect(puts[0]?.body?.body.storage.value).toBe(derived);
+    const pending = await query<{ id: string; effect: Record<string, unknown> }>(
+      `SELECT id, effect FROM page_write_intents
+        WHERE kind = 'page.version_restore' AND page_ids = ARRAY[$1]::integer[] AND status = 'pending'`,
+      [pageId],
+    );
+    // #2146: a restore that sends the version as saved records every feature but
+    // `restore-carriers`, in the same nine keys, and pins the live inputs it derived
+    // from beside the intent, without evidence.
+    const recorded = encodeStorageDerivationFeatures(AS_SAVED_RESTORE_DERIVATION_FEATURES);
+    expect(recorded).toEqual(['cell-align', 'empty-elements', 'link-kinds', 'nested-tasks', 'pinned-inputs']);
+    expect(pending.rows[0]!.effect.derivationFeatures).toEqual(recorded);
+    expect(Object.keys(pending.rows[0]!.effect).sort()).toEqual([
+      'confluenceId', 'derivationFeatures', 'effectClass', 'expectedLocalVersion', 'expectedRemoteVersion',
+      'intendedStateDigest', 'pageId', 'targetSource', 'targetVersion',
+    ]);
+    const pinned = (): Promise<{ rows: Array<Record<string, unknown>> }> => query(
+      `SELECT previous_storage, legacy_tasks, evidence_version, evidence_storage, evidence_destination_sha256, evidence_space_key
+         FROM page_restore_recovery_inputs WHERE intent_id = $1`,
+      [pending.rows[0]!.id],
+    );
+    expect((await pinned()).rows).toEqual([{
+      previous_storage: entry.previousStorage,
+      legacy_tasks: expect.any(Boolean),
+      evidence_version: null,
+      evidence_storage: null,
+      evidence_destination_sha256: null,
+      evidence_space_key: null,
+    }]);
+
+    const retiredRuntime = `retired-restore-derivation-${Date.now()}`;
+    await query(
+      `INSERT INTO page_writer_runtimes
+         (runtime_id, deployment_identity, fenced_at, fenced_by, fence_reason, fence_proof)
+       VALUES ($1, '{"fixture":"retired restore writer"}', NOW(), $2,
+               'Fixture confirms the acknowledged restore writer stopped',
+               '{"kind":"verified_local_termination"}')`,
+      [retiredRuntime, recoveryAdminId],
+    );
+    await query('UPDATE page_write_intents SET runtime_id = $2 WHERE id = $1', [pending.rows[0]!.id, retiredRuntime]);
+    readbackStatus = 200;
+    await expect(reconcilePageWriteIntent(pending.rows[0]!.id, {
+      actorId: recoveryAdminId,
+      reason: 'Recover the acknowledged restore with the derivation its intent recorded',
+    })).resolves.toEqual({ intentId: pending.rows[0]!.id, status: 'reconciled_applied' });
+    expect((await query(
+      'SELECT title, body_storage, version, remote_version FROM pages WHERE id = $1',
+      [pageId],
+    )).rows).toEqual([{
+      title: 'Derivation historical',
+      body_storage: derived,
+      version: 4,
+      remote_version: 4,
+    }]);
+    expect(confluenceRequests.filter((request) => request.method === 'PUT')).toHaveLength(1);
+    // Settlement removed the pin.
+    expect((await pinned()).rows).toEqual([]);
+  });
+
+  describe('ri:url links of a restored version (#1955)', () => {
+    const STORED_LINK = '<ac:link><ri:url ri:value="/docs/guide" />'
+      + '<ac:plain-text-link-body><![CDATA[the guide]]></ac:plain-text-link-body></ac:link>';
+    const STORAGE = `<p>See ${STORED_LINK} first.</p>`;
+
+    async function seedLinked(historicalHtml: string): Promise<number> {
+      await configureConfluence('OPS');
+      const pageId = await seedPage({
+        source: 'confluence',
+        confluenceId: 'restore-links',
+        spaceKey: 'OPS',
+        visibility: 'shared',
+        ownerId: null,
+        version: 3,
+        title: 'Live links title',
+        bodyHtml: '<p>See <a href="#confluence-url:%2Fdocs%2Fguide?body=plain" data-confluence-link="url">the guide</a> first.</p>',
+        bodyText: 'See the guide first.',
+      });
+      await query('UPDATE pages SET body_storage = $2, remote_version = 3 WHERE id = $1', [pageId, STORAGE]);
+      await seedVersion(pageId, 1, 'Links historical', historicalHtml, 'historical');
+      return pageId;
+    }
+
+    const restore = (pageId: number) => app.inject({
+      method: 'POST',
+      url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
+      headers: { 'x-test-user': userId },
+      payload: { version: 3 },
+    });
+
+    it('restores the link the current storage holds and writes a link it no longer holds as text', async () => {
+      const pageId = await seedLinked(
+        '<p>See <a href="#confluence-url:%2Fdocs%2Fguide?body=plain">the guide</a> first.</p>'
+        + '<p>Old <a href="#confluence-url:javascript%3Aalert%281%29?body=plain">legacy tool</a>.</p>',
+      );
+
+      const response = await restore(pageId);
+
+      expect(response.statusCode, response.body).toBe(200);
+      const puts = confluenceRequests.filter((request) => request.method === 'PUT');
+      expect(puts).toHaveLength(1);
+      const sent = puts[0]!.body!.body.storage.value;
+      expect(oracleUrlLinks(sent)).toEqual([
+        { value: '/docs/guide', link: {}, resource: {}, body: 'plain:the guide', text: 'the guide' },
+      ]);
+      expect(sent).toContain('<p>Old legacy tool.</p>');
+    });
+
+    it('refuses a version whose storage would carry a link past the check, before the intent and the PUT (W3)', async () => {
+      const pageId = await seedLinked('<p>historical</p><style><ac:link><ri:url ri:value="javascript:alert(1)"></ri:url></ac:link></style>');
+      const before = await query('SELECT title, body_html, body_storage, version FROM pages WHERE id = $1', [pageId]);
+
+      const response = await restore(pageId);
+
+      expect(response.statusCode, response.body).toBe(422);
+      expect(response.json()).toMatchObject({ reason: 'unapproved-link' });
+      expect(confluenceRequests.filter((request) => request.method === 'PUT')).toEqual([]);
+      expect((await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::integer[]', [pageId])).rowCount).toBe(0);
+      expect((await query('SELECT title, body_html, body_storage, version FROM pages WHERE id = $1', [pageId])).rows).toEqual(before.rows);
+    });
+  });
+
+  describe('stale and unverified link targets of a restored version (#2147)', () => {
+    const anchorLink = (value: string): string =>
+      `<p><ac:link ac:anchor="${value}"><ac:plain-text-link-body><![CDATA[jump]]></ac:plain-text-link-body></ac:link></p>`;
+    const anchorHtml = (encoded: string): string => `<p><a href="#confluence-anchor:${encoded}" data-confluence-link="anchor">jump</a></p>`;
+    // The B3-1 chain: the first anchor's raw `/>` cut it to the second anchor's genuine value C2.
+    const CHAIN = `${anchorLink('x /> y /> z')}${anchorLink('x &gt;&lt;&#47;ac:link&gt; y /> z')}`;
+    /** C2 as confluenceToHtml wrote it at 9bb4b1d9 for the first anchor of CHAIN. */
+    const C2_HTML = anchorHtml('x%20%3E%3C%2Fac%3Alink%3E%20y%20%2F%3E%20z');
+    const GENUINE = anchorLink('See &gt;&lt;/ac:link&gt; here');
+    const GENUINE_HTML = anchorHtml('See%20%3E%3C%2Fac%3Alink%3E%20here');
+
+    async function seedStale(storage: string, historicalHtml: string): Promise<number> {
+      await configureConfluence('OPS');
+      const pageId = await seedPage({
+        source: 'confluence',
+        confluenceId: 'restore-stale-links',
+        spaceKey: 'OPS',
+        visibility: 'shared',
+        ownerId: null,
+        version: 3,
+        title: 'Live stale title',
+        bodyHtml: confluenceToHtml(storage),
+        bodyText: 'live',
+      });
+      await query('UPDATE pages SET body_storage = $2, remote_version = 3 WHERE id = $1', [pageId, storage]);
+      await seedVersion(pageId, 1, 'Stale historical', historicalHtml, 'historical');
+      return pageId;
+    }
+
+    const restore = (pageId: number) => app.inject({
+      method: 'POST',
+      url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
+      headers: { 'x-test-user': userId },
+      payload: { version: 3 },
+    });
+
+    it.each([
+      ['a historical row holding the chain\'s C2', CHAIN, C2_HTML, 'changed-link-target'],
+      ['a cut anchor the live storage no longer holds', '<p>other</p>', anchorHtml('See%20%3E%3C%2Fac%3Alink%3E%20here'), 'unverified-link-target'],
+      ['a genuine escaped anchor the live storage no longer holds', '<p>other</p>', GENUINE_HTML, 'unverified-link-target'],
+    ])('refuses %s at reservation, before the intent and the PUT', async (_name, storage, historicalHtml, reason) => {
+      const pageId = await seedStale(storage, historicalHtml);
+      const before = await query('SELECT title, body_html, body_storage, version FROM pages WHERE id = $1', [pageId]);
+
+      const response = await restore(pageId);
+
+      expect(response.statusCode, response.body).toBe(422);
+      expect(response.json()).toMatchObject({ reason });
+      expect(confluenceRequests.filter((request) => request.method === 'PUT')).toEqual([]);
+      expect((await query('SELECT 1 FROM page_write_intents WHERE page_ids = ARRAY[$1]::integer[]', [pageId])).rowCount).toBe(0);
+      expect((await query('SELECT title, body_html, body_storage, version FROM pages WHERE id = $1', [pageId])).rows).toEqual(before.rows);
+    });
+
+    it('restores a genuine escaped anchor the live storage holds, byte for byte', async () => {
+      const pageId = await seedStale(GENUINE, GENUINE_HTML);
+
+      const response = await restore(pageId);
+
+      expect(response.statusCode, response.body).toBe(200);
+      const puts = confluenceRequests.filter((request) => request.method === 'PUT');
+      expect(puts.map((put) => put.body!.body.storage.value)).toEqual([GENUINE]);
+    });
   });
 
   it('cancels a restore when its original actor is deactivated during the admission wait', async () => {
@@ -974,7 +1522,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     try {
       const pending = app.inject({
         method: 'POST',
-        url: `/api/pages/${pageId}/versions/1/restore`,
+        url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
         headers: { 'x-test-user': userId },
         payload: { version: 3 },
       });
@@ -984,7 +1532,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
 
       const response = await pending;
       expect(response.statusCode).toBe(403);
-      expect(confluenceRequests).toEqual([]);
+      // Only the redirect probe (#2146), which precedes the reservation: no PUT.
+      expect(confluenceRequests.map(({ method }) => method)).toEqual(['GET']);
       expect((await query(
         `SELECT status FROM page_write_intents
           WHERE kind = 'page.version_restore' AND page_ids = ARRAY[$1]::integer[]`,
@@ -1022,7 +1571,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     try {
       const pending = app.inject({
         method: 'POST',
-        url: `/api/pages/${pageId}/versions/1/restore`,
+        url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
         headers: { 'x-test-user': userId },
         payload: { version: 3 },
       });
@@ -1039,6 +1588,8 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
         method: entry.method,
         authorization: entry.authorization,
       }))).toEqual([
+        // #2146: the redirect probe precedes the reservation, with the credentials of that moment.
+        { method: 'GET', authorization: 'Bearer restore-original-pat' },
         { method: 'PUT', authorization: 'Bearer restore-dispatch-pat' },
         { method: 'GET', authorization: 'Bearer restore-readback-pat' },
       ]);
@@ -1135,7 +1686,7 @@ describe.skipIf(!dbAvailable || !redisAvailable)('page version routes with real 
     async function restore(pageId: number) {
       return app.inject({
         method: 'POST',
-        url: `/api/pages/${pageId}/versions/1/restore`,
+        url: `/api/pages/${pageId}/versions/1/restore?source=confluence`,
         headers: { 'x-test-user': userId },
         payload: { version: 3 },
       });

@@ -1,10 +1,10 @@
 import { useQuery } from '@tanstack/react-query';
-import type { UsecaseDefault } from '@compendiq/contracts';
-import { apiFetch } from '../lib/api';
+import { fetchUsecaseDefault } from '../lib/usecase-default';
 
 /**
  * Assignment availability is separate from the personal enabled preference:
- * an unassigned `inline_completion` use case returns 404 and keeps the editor
+ * an unassigned `inline_completion` use case answers 200 with a null tuple (404 from
+ * an older backend) and keeps the editor
  * plugin dormant without probing the provider or showing an error toast.
  */
 export function useInlineCompletionAvailability() {
@@ -12,10 +12,9 @@ export function useInlineCompletionAvailability() {
     queryKey: ['llm', 'usecase-default', 'inline_completion'],
     queryFn: async () => {
       try {
-        await apiFetch<UsecaseDefault>(
-          '/llm/usecase-default?usecase=inline_completion',
-        );
-        return true;
+        // `null`: the server says nothing is assigned (200, #2133); a 404 is
+        // the same answer from an older backend.
+        return (await fetchUsecaseDefault('inline_completion')) !== null;
       } catch (err) {
         // ApiError exposes statusCode; structural reading also survives a
         // cross-realm boundary without weakening the decision to 403/404.

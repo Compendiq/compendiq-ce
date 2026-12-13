@@ -1,8 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import type { Span, Tracer, TracerProvider } from '@opentelemetry/api';
 import {
+  buildAutoInstrumentationConfig,
   initTelemetry,
   getTracer,
   getMeter,
+  PG_SPAN_ERROR_STATUS,
+  withholdPgErrorText,
   withSpan,
   recordHistogram,
   shutdownTelemetry,
@@ -365,6 +369,111 @@ describe('Telemetry', () => {
 
       expect(createHistogram).toHaveBeenCalledTimes(1);
       expect(histogram.record).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  // #2146 (review C15): the driver's error text is the server's and can quote a row of page content.
+  describe('PostgreSQL client spans', () => {
+    function fakeSpan() {
+      const span = {
+        setStatus: vi.fn(), recordException: vi.fn(), setAttribute: vi.fn(), setAttributes: vi.fn(), addEvent: vi.fn(),
+        addLink: vi.fn(), addLinks: vi.fn(), updateName: vi.fn(), end: vi.fn(),
+        isRecording: vi.fn().mockReturnValue(true),
+        spanContext: vi.fn().mockReturnValue({ traceId: 't', spanId: 's', traceFlags: 1 }),
+      };
+      return span;
+    }
+
+    /** The tracer `withholdPgErrorText` hands the pg instrumentation, over a tracer that returns `span`. */
+    function pgTracerOver(span: ReturnType<typeof fakeSpan>): { tracer: Tracer; untouched: ReturnType<typeof vi.fn> } {
+      let provided: TracerProvider | undefined;
+      const untouched = vi.fn();
+      const startActiveSpan = (_name: string, ...rest: unknown[]): unknown => (rest[rest.length - 1] as (given: unknown) => unknown)(span);
+      const real = { getTracer: () => ({ startSpan: () => span, startActiveSpan }) } as unknown as TracerProvider;
+      withholdPgErrorText([
+        { instrumentationName: '@opentelemetry/instrumentation-http', setTracerProvider: untouched },
+        { instrumentationName: '@opentelemetry/instrumentation-pg', setTracerProvider: (provider) => { provided = provider; } },
+      ], real);
+      if (!provided) throw new Error('The pg instrumentation was given no tracer provider');
+      return { tracer: provided.getTracer('@opentelemetry/instrumentation-pg', '0.74.0'), untouched };
+    }
+
+    it('never export the values bound to a statement', () => {
+      expect(buildAutoInstrumentationConfig()['@opentelemetry/instrumentation-pg']).toEqual({ enhancedDatabaseReporting: false });
+    });
+
+    it('export a fixed status message for an error, and every other status as it was set', () => {
+      const span = fakeSpan();
+      const { tracer, untouched } = pgTracerOver(span);
+      const pgSpan = tracer.startSpan('pg.query:INSERT');
+
+      pgSpan.setStatus({ code: 2, message: 'refused pin holding <p>SENTINEL</p>' });
+      pgSpan.setStatus({ code: 2 });
+      pgSpan.setStatus({ code: 1 });
+      pgSpan.setStatus({ code: 0, message: 'unset' });
+
+      expect(span.setStatus.mock.calls).toEqual([
+        [{ code: 2, message: PG_SPAN_ERROR_STATUS }],
+        [{ code: 2, message: PG_SPAN_ERROR_STATUS }],
+        [{ code: 1 }],
+        [{ code: 0, message: 'unset' }],
+      ]);
+      // Only the pg instrumentation gets the wrapping tracer.
+      expect(untouched).not.toHaveBeenCalled();
+    });
+
+    it('record the instrumentation’s own sanitized exception text, and never an error object', () => {
+      const span = fakeSpan();
+      const pgSpan = pgTracerOver(span).tracer.startSpan('pg.query:COMMIT');
+
+      pgSpan.recordException("PostgreSQL error of type 'error' occurred (code: 23514)");
+      pgSpan.recordException(new Error('refused pin holding <p>SENTINEL</p>'), 12);
+      pgSpan.recordException({ code: '23514', message: 'SENTINEL', name: 'error' });
+
+      expect(span.recordException.mock.calls).toEqual([
+        ["PostgreSQL error of type 'error' occurred (code: 23514)", undefined],
+        [PG_SPAN_ERROR_STATUS, 12],
+        [PG_SPAN_ERROR_STATUS, undefined],
+      ]);
+    });
+
+    it('are the real span for everything else, and chain as a span does', () => {
+      const span = fakeSpan();
+      const pgSpan = pgTracerOver(span).tracer.startSpan('pg.query:SELECT');
+
+      // A chained call cannot step around the wrapper to the real span.
+      expect(pgSpan.setAttribute('db.query.text', 'SELECT 1').setAttributes({ a: 1 }).addEvent('e').updateName('n')
+        .addLink({ context: pgSpan.spanContext() }).addLinks([]).setStatus({ code: 2, message: 'SENTINEL' })).toBe(pgSpan);
+      pgSpan.end(5);
+
+      expect(span.setAttribute).toHaveBeenCalledWith('db.query.text', 'SELECT 1');
+      expect(span.setAttributes).toHaveBeenCalledWith({ a: 1 });
+      expect(span.addEvent).toHaveBeenCalledWith('e');
+      expect(span.updateName).toHaveBeenCalledWith('n');
+      expect(span.setStatus).toHaveBeenCalledWith({ code: 2, message: PG_SPAN_ERROR_STATUS });
+      expect(span.end).toHaveBeenCalledWith(5);
+      expect(pgSpan.isRecording()).toBe(true);
+      expect(pgSpan.spanContext()).toEqual({ traceId: 't', spanId: 's', traceFlags: 1 });
+    });
+
+    it('started as active spans are wrapped the same way', () => {
+      const span = fakeSpan();
+      const { tracer } = pgTracerOver(span);
+
+      const answer = tracer.startActiveSpan('pg.query', { kind: 2 }, (active: Span) => {
+        active.setStatus({ code: 2, message: 'SENTINEL' });
+        return 'done';
+      });
+
+      expect(answer).toBe('done');
+      expect(span.setStatus).toHaveBeenCalledWith({ code: 2, message: PG_SPAN_ERROR_STATUS });
+    });
+
+    it('are left alone when the pg instrumentation is not installed', () => {
+      const other = vi.fn();
+      withholdPgErrorText([{ instrumentationName: '@opentelemetry/instrumentation-http', setTracerProvider: other }],
+        { getTracer: vi.fn() } as unknown as TracerProvider);
+      expect(other).not.toHaveBeenCalled();
     });
   });
 });

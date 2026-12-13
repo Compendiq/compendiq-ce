@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { loadEnterprisePlugin, getEnterprisePlugin, _resetForTesting } from './loader.js';
+import { loadEnterprisePlugin, getEnterprisePlugin, getEnterpriseLoadState, _resetForTesting } from './loader.js';
 import { noopPlugin } from './noop.js';
 
 vi.mock('../utils/logger.js', () => ({
@@ -9,6 +9,7 @@ vi.mock('../utils/logger.js', () => ({
 describe('Enterprise loader', () => {
   beforeEach(() => {
     _resetForTesting();
+    expect(getEnterpriseLoadState()).toBe('unloaded');
   });
 
   describe('loadEnterprisePlugin', () => {
@@ -17,6 +18,7 @@ describe('Enterprise loader', () => {
 
       expect(plugin).toBe(noopPlugin);
       expect(plugin.version).toBe('community');
+      expect(getEnterpriseLoadState()).toBe('community');
     });
 
     it('should cache the result after first call', async () => {
@@ -46,6 +48,7 @@ describe('Enterprise loader', () => {
 
         expect(plugin).toBe(noopPlugin);
         expect(getEnterprisePlugin()).toBe(noopPlugin);
+        expect(getEnterpriseLoadState()).toBe('failed');
       });
     });
 
@@ -82,6 +85,7 @@ describe('Enterprise loader', () => {
         expect(loaded).toBe(plugin);
         expect(loaded.resolveAiPolicyCreationDefault).toBe(resolveAiPolicyCreationDefault);
         expect(getEnterprisePlugin()).toBe(plugin);
+        expect(getEnterpriseLoadState()).toBe('enterprise');
       });
 
       it('falls back to noop when only named exports exist (no default plugin object)', async () => {
@@ -99,6 +103,7 @@ describe('Enterprise loader', () => {
 
         expect(loaded).toBe(noopPlugin);
         expect(getEnterprisePlugin()).toBe(noopPlugin);
+        expect(getEnterpriseLoadState()).toBe('failed');
       });
     });
   });

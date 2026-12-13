@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createClient, type RedisClientType } from 'redis';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import type * as Undici from 'undici';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -13,8 +13,9 @@ vi.mock('undici', async (importOriginal) => {
 });
 
 import { request } from 'undici';
-import { getPool, query } from '../../core/db/postgres.js';
-import { lockPageLifecycle } from '../../core/services/page-write-admission.js';
+import { PAGE_LIFECYCLE_LOCK_KEY } from '../../core/db/advisory-locks.js';
+import { query } from '../../core/db/postgres.js';
+import { inTransaction, lockPageLifecycle } from '../../core/services/page-write-admission.js';
 import { invalidateRbacCache } from '../../core/services/rbac-service.js';
 import { setRedisClient } from '../../core/services/redis-cache.js';
 import { encryptPat } from '../../core/utils/crypto.js';
@@ -23,6 +24,7 @@ import {
   setupTestDb,
   teardownTestDb,
   truncateAllTables,
+  waitWhilePending,
 } from '../../test-db-helper.js';
 import { isRedisAvailable } from '../../test-redis-helper.js';
 import {
@@ -41,22 +43,6 @@ const mockRequest = vi.mocked(request);
 async function labelsFor(pageId: number): Promise<string[]> {
   const result = await query<{ labels: string[] }>('SELECT labels FROM pages WHERE id = $1', [pageId]);
   return result.rows[0]!.labels;
-}
-
-async function waitForBlockedLifecycleLock(): Promise<void> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    const waiting = await query<{ waiting: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM pg_stat_activity
-          WHERE datname = current_database()
-            AND wait_event_type = 'Lock'
-            AND wait_event = 'advisory'
-            AND query LIKE '%pg_advisory_xact_lock%'
-       ) AS waiting`,
-    );
-    if (waiting.rows[0]?.waiting) return;
-  }
-  throw new Error('Label writer did not reach the lifecycle admission barrier');
 }
 
 describe.skipIf(!dbAvailable || !redisAvailable)(
@@ -205,27 +191,42 @@ describe.skipIf(!dbAvailable || !redisAvailable)(
       await grantAce(memberId);
       await setIntegration(memberId, false);
       actorId = memberId;
-      const blocker = await getPool().connect();
-      await blocker.query('BEGIN');
-      await lockPageLifecycle(blocker, [pageId]);
+      let pending: Promise<LightMyRequestResponse> | undefined;
       try {
-        const pending = putLabels();
-        await waitForBlockedLifecycleLock();
-        await blocker.query(
-          `DELETE FROM space_role_assignments WHERE principal_type = 'user' AND principal_id = $1`,
-          [memberId],
-        );
-        await blocker.query('COMMIT');
-
-        const response = await pending;
-        expect(response.statusCode).toBe(404);
-        expect(response.json()).toEqual({ error: 'Page not found' });
+        await inTransaction(async (blocker) => {
+          await lockPageLifecycle(blocker, [pageId]);
+          const holder = await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+          pending = putLabels();
+          // A fast observer can exhaust a query count before the writer starts.
+          // Wait for this page's two-key lock, blocked by this very transaction.
+          await waitWhilePending(pending, 'label writer at the lifecycle admission barrier', async () => (
+            await query<{ waiting: boolean }>(
+              `SELECT EXISTS (
+                 SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                  WHERE a.datname = current_database() AND a.wait_event_type = 'Lock'
+                    AND a.wait_event = 'advisory' AND a.query LIKE '%pg_advisory_xact_lock%'
+                    AND l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 2
+                    AND l.classid = $1 AND l.objid = $2
+                    AND $3 = ANY(pg_blocking_pids(pid))
+               ) AS waiting`,
+              [PAGE_LIFECYCLE_LOCK_KEY, pageId, holder.rows[0]!.pid],
+            )
+          ).rows[0]!.waiting);
+          const revoked = await blocker.query(
+            `DELETE FROM space_role_assignments WHERE principal_type = 'user' AND principal_id = $1`,
+            [memberId],
+          );
+          expect(revoked.rowCount).toBe(1);
+        });
       } catch (error) {
-        await blocker.query('ROLLBACK').catch(() => undefined);
+        // The transaction has released the lock. Drain before the next reset,
+        // preserving the barrier/transaction failure even if the request rejects.
+        await pending?.catch(() => undefined);
         throw error;
-      } finally {
-        blocker.release();
       }
+      const response = await pending!;
+      expect(response.statusCode).toBe(404);
+      expect(response.json()).toEqual({ error: 'Page not found' });
       expect(await labelsFor(pageId)).toEqual(['runbook']);
     });
 

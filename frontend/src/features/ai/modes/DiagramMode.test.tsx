@@ -6,6 +6,7 @@ import { LazyMotion, domAnimation } from 'framer-motion';
 import { DiagramTypeSelector, DiagramModeInput, DiagramPreview, DIAGRAM_EMPTY_TITLE, diagramEmptySubtitle } from './DiagramMode';
 import { AiProvider } from '../AiContext';
 import { useAuthStore } from '../../../stores/auth-store';
+import type * as UsePagesModule from '../../../shared/hooks/use-pages';
 
 Element.prototype.scrollIntoView = vi.fn();
 
@@ -21,7 +22,9 @@ vi.mock('../../../shared/lib/sse', () => ({
 }));
 
 let mockPageData: { data: unknown } = { data: undefined };
-vi.mock('../../../shared/hooks/use-pages', () => ({
+// Only the queries are replaced: the edit-base reader stays the real one (#2175).
+vi.mock('../../../shared/hooks/use-pages', async (importOriginal) => ({
+  ...(await importOriginal<typeof UsePagesModule>()),
   usePage: () => mockPageData,
   useEmbeddingStatus: () => ({ data: undefined }),
 }));
@@ -64,7 +67,7 @@ describe('DiagramMode', () => {
       role: 'user',
     });
 
-    apiFetchMock.mockImplementation((path: string) => {
+    apiFetchMock.mockImplementation((path: string, init?: RequestInit) => {
       if (path === '/settings') {
         return Promise.resolve({ llmProvider: 'ollama', ollamaModel: 'llama3', openaiModel: null });
       }
@@ -73,6 +76,9 @@ describe('DiagramMode', () => {
       }
       if (path === '/llm/conversations') {
         return Promise.resolve([]);
+      }
+      if (path === '/pages/p1' && init?.method === 'PUT') {
+        return Promise.resolve({ version: 3 });
       }
       return Promise.resolve([]);
     });
@@ -273,6 +279,53 @@ describe('DiagramMode', () => {
         );
         expect(put, 'expected a PUT to /pages/p1').toBeDefined();
       });
+      await waitFor(() => expect(toastSuccessMock).toHaveBeenCalledWith('Diagram inserted into page'));
+    });
+
+    // #2175: this PUT is written straight from the cached detail, outside the
+    // page editor's session, so it follows the same three states.
+    const BASE = { contentRevision: '20', contentDigest: 'a'.repeat(64) };
+    const PAGE = { id: 'p1', title: 'My Article', bodyHtml: '<p>C</p>', bodyText: 'C', version: 2 };
+    function pagePuts() {
+      return apiFetchMock.mock.calls
+        .filter((c) => c[0] === '/pages/p1' && (c[1] as RequestInit | undefined)?.method === 'PUT')
+        .map((c) => JSON.parse(String((c[1] as RequestInit).body)) as Record<string, unknown>);
+    }
+    async function insertFrom(detail: Record<string, unknown>) {
+      mockPageData = { data: detail };
+      render(
+        <>
+          <DiagramModeInput />
+          <DiagramPreview />
+        </>,
+        { wrapper: createWrapper(['/pages/p1']) },
+      );
+      await generate();
+      fireEvent.click(await screen.findByText('Use in page'));
+    }
+
+    it('sends the cached detail\'s edit base beside its version', async () => {
+      await insertFrom({ ...PAGE, editBase: BASE });
+      await waitFor(() => expect(pagePuts()).toHaveLength(1));
+      expect(pagePuts()[0]).toMatchObject({ title: 'My Article', version: 2, editBase: BASE });
+    });
+
+    it('sends no edit base when the detail has none (a server that predates it)', async () => {
+      await insertFrom(PAGE);
+      await waitFor(() => expect(pagePuts()).toHaveLength(1));
+      expect(pagePuts()[0]).not.toHaveProperty('editBase');
+    });
+
+    it.each([
+      ['an optimistic entry that no detail read has replaced yet', { ...PAGE, editBaseUnconfirmed: true }],
+      ['a malformed edit base', { ...PAGE, editBase: { contentRevision: 20, contentDigest: 'a'.repeat(64) } }],
+    ])('sends no PUT from %s', async (_case, detail) => {
+      await insertFrom(detail);
+      await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith(
+        'Page has been modified since you loaded it. Please refresh and try again.',
+      ));
+      expect(pagePuts()).toEqual([]);
+      expect(toastSuccessMock).not.toHaveBeenCalled();
     });
   });
 });

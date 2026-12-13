@@ -316,9 +316,16 @@ describe('PagesPage', () => {
     restoreRects();
   });
 
-  it('renders ambient corpus KPIs in the Library header alongside New Page', () => {
+  it('renders ambient corpus KPIs in a fixed bottom status bar outside the Library scroller', () => {
     render(<PagesPage />, { wrapper: createWrapper() });
-    expect(screen.getByTestId('kpi-cards')).toBeInTheDocument();
+    const statusBar = screen.getByTestId('library-status-bar');
+    const scrollContainer = screen.getByTestId('library-scroll');
+    const kpiCards = screen.getByTestId('kpi-cards');
+
+    expect(statusBar.tagName).toBe('FOOTER');
+    expect(statusBar).toHaveClass('shrink-0', 'border-t', 'border-[var(--rail-divider)]');
+    expect(statusBar).toContainElement(kpiCards);
+    expect(scrollContainer).not.toContainElement(statusBar);
     expect(screen.getByTestId('kpi-total-articles')).toBeInTheDocument();
     expect(screen.getByTestId('kpi-embedded-pages')).toBeInTheDocument();
     expect(screen.getByTestId('kpi-spaces-synced')).toBeInTheDocument();
@@ -326,12 +333,11 @@ describe('PagesPage', () => {
     expect(screen.getByTestId('kpi-embedding-coverage')).toBeInTheDocument();
   });
 
-  it('keeps New Page out of the 48px header slot and moves Trash out of the title row', () => {
+  it('leaves New Page and Trash to the Pages rail instead of rendering a top button row', () => {
     render(<PagesPage />, { wrapper: createWrapper() });
-    expect(screen.getByTestId('new-page-button').closest('#app-header-slot')).toBeNull();
-    expect(screen.getByTestId('new-page-button').closest('header')).toBeNull();
+    expect(screen.queryByTestId('new-page-button')).not.toBeInTheDocument();
     expect(screen.queryByTestId('trash-link')).not.toBeInTheDocument();
-    expect(screen.getByText('Library').parentElement).toContainElement(screen.getByTestId('new-page-button'));
+    expect(screen.getByRole('heading', { name: 'Library', level: 1 })).toHaveClass('sr-only');
   });
 
   it('renders the page title, search input, and filter controls', () => {
@@ -375,22 +381,10 @@ describe('PagesPage', () => {
     ).toBeTruthy();
   });
 
-  it('makes New Page the filled primary action on this route', () => {
+  it('does not render an Import from Notion button in the Library header (lives under New Page)', () => {
     render(<PagesPage />, { wrapper: createWrapper() });
-    const newPage = screen.getByTestId('new-page-button');
-    expect(newPage.className).toContain('nm-button-primary');
-    expect(newPage.className).not.toContain('nm-button-ghost');
-  });
-
-  it('opens the Notion import wizard from a ghost control beside New Page', async () => {
-    render(<PagesPage />, { wrapper: createWrapper() });
-    const importBtn = screen.getByTestId('import-notion-button');
-    expect(importBtn.className).toContain('nm-button-ghost');
-    expect(importBtn.className).not.toContain('nm-button-primary');
-    expect(screen.queryByTestId('notion-import-dialog')).not.toBeInTheDocument();
-    fireEvent.click(importBtn);
-    expect(await screen.findByTestId('notion-import-dialog')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Connect Notion' })).toBeInTheDocument();
+    expect(screen.queryByTestId('import-notion-button')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /import from notion/i })).not.toBeInTheDocument();
   });
 
   it('renders the advanced filters toggle button', () => {
@@ -1333,6 +1327,70 @@ describe('PagesPage', () => {
       fireEvent.click(screen.getByTestId('bulk-clear-btn'));
       expect(screen.queryByTestId('bulk-action-bar')).not.toBeInTheDocument();
     });
+
+    // #1964: the backend returns `snippet` as an HTML-safe fragment (escaped
+    // page text plus `<mark>` where PostgreSQL highlighted). These are exact
+    // snippets it returns, rendered through the real result row: the excerpt
+    // must read as the snippet's text, with only the highlight tags as markup.
+    it('renders escaped snippets as text, with mark the only element (#1964)', async () => {
+      const cases = [
+        {
+          // Keyword full-text row over the text `Use &lt;br&gt; for a line break`.
+          title: 'Escaped Entity',
+          snippet: 'Use &amp;lt;<mark>br</mark>&amp;gt; for a line break',
+          text: 'Use &lt;br&gt; for a line break',
+          marks: ['br'],
+        },
+        {
+          // A keyword full-text row that kept PostgreSQL's own snippet (a
+          // #2111 fallback): tag-shaped text is omitted there.
+          title: 'Tag Omitted',
+          snippet: '<mark>Example</mark>:  alert(&quot;x&quot;)  is blocked',
+          text: 'Example:  alert("x")  is blocked',
+          marks: ['Example'],
+        },
+        {
+          // #2111: a keyword full-text row with the tag-shaped text of its
+          // passage restored as text, and a mark inside it.
+          title: 'Tag Restored',
+          snippet: 'Use &lt;<mark>br</mark>&gt; for a <mark>line</mark> break',
+          text: 'Use <br> for a line break',
+          marks: ['br', 'line'],
+        },
+        {
+          // Fuzzy-title, semantic and hybrid rows show it as text.
+          title: 'Script Shown',
+          snippet: 'Example: &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; is blocked',
+          text: 'Example: <script>alert("x")</script> is blocked',
+          marks: [],
+        },
+        {
+          title: 'Literal Mark',
+          snippet: 'Wrap the term in &lt;mark&gt;important&lt;/mark&gt; tags',
+          text: 'Wrap the term in <mark>important</mark> tags',
+          marks: [],
+        },
+        {
+          // Control characters in the stored text never become a mark.
+          title: 'Control Characters',
+          snippet: '\u0001needle\u0002 text &amp; more',
+          text: '\u0001needle\u0002 text & more',
+          marks: [],
+        },
+      ];
+      renderSearchWith(cases.map((c, index) => ({
+        id: 300 + index, title: c.title, spaceKey: 'DEV', snippet: c.snippet, rank: 0.5, similarity: 0.6,
+      })));
+
+      expect(await screen.findByText('Control Characters', undefined, { timeout: 2000 })).toBeInTheDocument();
+      for (const c of cases) {
+        const excerpt = screen.getByText((_, element) => element?.tagName === 'DIV' && element.textContent === c.text);
+        const elements = Array.from(excerpt.querySelectorAll('*'));
+        expect(elements.map((element) => element.tagName)).toEqual(c.marks.map(() => 'MARK'));
+        expect(elements.map((element) => element.textContent)).toEqual(c.marks);
+        expect(elements.flatMap((element) => element.getAttributeNames())).toEqual([]);
+      }
+    });
   });
 
   // --- Semantic search empty state (#938, review follow-up on #993) ---
@@ -1890,14 +1948,53 @@ describe('PagesPage', () => {
 
   // --- Grid layout test ---
 
-  it('groups advanced filters into a compact, named refinement tray', () => {
+  it('groups advanced filters into three aligned 3-column groups without duplicate clear chrome', () => {
     render(<PagesPage />, { wrapper: createWrapper() });
     fireEvent.click(screen.getByTestId('advanced-filters-toggle'));
     const panel = screen.getByTestId('advanced-filters-panel');
     expect(screen.getByRole('heading', { name: 'Refine results' })).toBeInTheDocument();
     expect(panel.querySelector('.grid')).not.toBeNull();
     expect(screen.getByRole('group', { name: 'Content' })).toBeInTheDocument();
-    expect(screen.getByRole('group', { name: 'Status & date' })).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Pipeline & AI' })).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Modified' })).toBeInTheDocument();
+    expect(within(panel).queryByRole('button', { name: 'Clear filters' })).not.toBeInTheDocument();
+  });
+
+  it('counts AI policy in the Filters toggle badge as active without pausing it in Hybrid/Semantic search', async () => {
+    render(<PagesPage />, { wrapper: createWrapper() });
+    fireEvent.click(screen.getByTestId('advanced-filters-toggle'));
+    chooseFilter('filter-ai-policy', 'local_only');
+
+    expect(screen.getByTestId('advanced-filters-toggle')).toHaveAccessibleName('Filters, 1 active');
+    expect(screen.queryByTestId('filters-keyword-preview-note')).not.toBeInTheDocument();
+
+    // Clearing paused filters during semantic search keeps AI policy intact alongside Space.
+    chooseFilter('filter-freshness', 'stale');
+    fireEvent.change(screen.getByPlaceholderText(FIND_PLACEHOLDER), { target: { value: 'kubernetes' } });
+    fireEvent.click(screen.getByTestId('search-mode-semantic'));
+
+    fireEvent.click(await screen.findByTestId('clear-paused-filters'));
+
+    expect(screen.getByTestId('filter-pill-aiPolicy')).toBeInTheDocument();
+    expect(screen.queryByTestId('filter-pill-freshness')).not.toBeInTheDocument();
+    expect(screen.getByTestId('advanced-filters-toggle')).toHaveAccessibleName('Filters, 1 active');
+  });
+
+  it('hides the Source filter in standalone mode when Confluence is disabled', async () => {
+    mockFetchWithPages(mockPagesResponse, {
+      confluenceEnabled: false,
+      hasConfluencePat: false,
+      selectedSpaces: [],
+    });
+
+    render(<PagesPage />, { wrapper: createWrapper() });
+    fireEvent.click(screen.getByTestId('advanced-filters-toggle'));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('filter-source-control')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('filter-author-control')).toBeInTheDocument();
+    expect(screen.getByTestId('filter-labels-control')).toBeInTheDocument();
   });
 
   // --- Accessibility: filter pills as focusable buttons ---
@@ -2967,7 +3064,7 @@ describe('PagesPage', () => {
       render(<PagesPage />, { wrapper: createWrapper() });
       const result = (await screen.findByText('Page 1')).closest('button')!;
       const input = screen.getByRole('textbox', { name: FIND_LABEL });
-      const scroller = document.querySelector<HTMLElement>('[data-scroll-container]')!;
+      const scroller = screen.getByTestId('library-scroll');
       input.focus();
       fireEvent.keyDown(input, { key: 'Enter' });
       expect(result).toHaveFocus();
@@ -3497,14 +3594,14 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
     restoreRects();
   });
 
-  it('sits between the Library header and the search toolbar', async () => {
+  it('sits between the Library heading and the search toolbar', async () => {
     render(<PagesPage />, { wrapper: createWrapper() });
 
     const card = await screen.findByTestId('onboarding-checklist');
     const toolbar = screen.getByTestId('library-filter-panel');
     expect(card.compareDocumentPosition(toolbar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(
-      screen.getByTestId('new-page-button').compareDocumentPosition(card) &
+      screen.getByRole('heading', { name: 'Library', level: 1 }).compareDocumentPosition(card) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
@@ -3563,7 +3660,9 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
     );
     const libraryHeading = screen.getByRole('heading', { name: 'Library' });
     expect(document.activeElement).toBe(libraryHeading);
-    expect(libraryHeading).toHaveClass('nm-focus-ring');
+    // The title is no longer painted (the sidebar band names the destination),
+    // so it is the hidden focus target rather than a visible focus ring.
+    expect(libraryHeading).toHaveClass('sr-only');
   });
 
   /**

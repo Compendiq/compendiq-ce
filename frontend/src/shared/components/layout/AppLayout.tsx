@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { m, AnimatePresence } from 'framer-motion';
@@ -11,13 +11,24 @@ import { CommandPalette } from './CommandPalette';
 import { KeyboardShortcutsModal } from './KeyboardShortcutsModal';
 import { ServiceStatus } from '../badges/ServiceStatus';
 import { TrialBanner } from '../banners/TrialBanner';
+import { SignOutIncompleteNotice } from './SignOutIncompleteNotice';
 import { SidebarTreeView } from './SidebarTreeView';
-import { SettingsSidebar } from './SettingsSidebar';
-import { AiConversationsSidebar } from '../../../features/ai/conversations/AiConversationsSidebar';
-import {
-  ArticleRightPane,
-  type InspectorViewRequest,
-} from '../article/ArticleRightPane';
+import type { InspectorViewRequest } from '../article/ArticleRightPane';
+
+// Code-split route-specific chrome so initial boot on `/` or `/login` does not
+// eagerly download the 2.3k-line article inspector, AI conversations rail, or
+// settings navigation rail.
+const SettingsSidebar = lazy(() =>
+  import('./SettingsSidebar').then((mod) => ({ default: mod.SettingsSidebar })),
+);
+const AiConversationsSidebar = lazy(() =>
+  import('../../../features/ai/conversations/AiConversationsSidebar').then((mod) => ({
+    default: mod.AiConversationsSidebar,
+  })),
+);
+const ArticleRightPane = lazy(() =>
+  import('../article/ArticleRightPane').then((mod) => ({ default: mod.ArticleRightPane })),
+);
 import { AiProvider } from '../../../features/ai/AiContext';
 import { useAiDockStore } from '../../../stores/ai-dock-store';
 import { LogoMark, LogoWordmark } from '../Logo';
@@ -108,6 +119,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
   const mobileSidebarRef = useRef<HTMLDivElement>(null);
   const mobileContextRef = useRef<HTMLDivElement>(null);
   const isArticleRoute = isArticlePath(location.pathname);
+  const isLibraryRoute = location.pathname === '/';
   const isMobileLayout = useIsMobileLayout();
   const inspectorWide = useIsInspectorWideLayout();
   const articleSidebarLaptopExpanded = useUiStore((s) => s.articleSidebarLaptopExpanded);
@@ -417,11 +429,13 @@ export function AppLayout({ children }: { children: ReactNode }) {
               // horizontal scroll. The sidebar itself carries `max-w-full`.
               className="fixed inset-y-0 left-0 z-50 flex w-fit max-w-[min(85vw,20rem)] overflow-hidden md:hidden"
             >
-              {isAiRoute
-                ? <AiConversationsSidebar onNavigate={closeMobileSidebar} embedMainNav />
-                : isSettingsRoute
-                  ? <SettingsSidebar onNavigate={closeMobileSidebar} embedMainNav />
-                  : <SidebarTreeView onNavigate={closeMobileSidebar} embedMainNav />}
+              <Suspense fallback={null}>
+                {isAiRoute
+                  ? <AiConversationsSidebar onNavigate={closeMobileSidebar} embedMainNav />
+                  : isSettingsRoute
+                    ? <SettingsSidebar onNavigate={closeMobileSidebar} embedMainNav />
+                    : <SidebarTreeView onNavigate={closeMobileSidebar} embedMainNav />}
+              </Suspense>
             </m.div>
           </>
         )}
@@ -455,11 +469,13 @@ export function AppLayout({ children }: { children: ReactNode }) {
               transition={{ type: 'spring', stiffness: 400, damping: 35 }}
               className="fixed inset-y-0 right-0 z-50 flex w-[90vw] max-w-[24rem] flex-col overflow-hidden md:hidden"
             >
-              <ArticleRightPane
-                inspectorViewRequest={inspectorViewRequest}
-                presentation="sheet"
-                onRequestClose={closeMobileContext}
-              />
+              <Suspense fallback={null}>
+                <ArticleRightPane
+                  inspectorViewRequest={inspectorViewRequest}
+                  presentation="sheet"
+                  onRequestClose={closeMobileContext}
+                />
+              </Suspense>
             </m.div>
           </>
         )}
@@ -521,6 +537,9 @@ export function AppLayout({ children }: { children: ReactNode }) {
 
       {/* Service status & notification banners — streamlined compact container */}
       <div className="shrink-0 space-y-1 px-3">
+        {/* #2182: the sign-out-did-not-complete state; first, because the
+            user is acting on it. Its status node is always mounted. */}
+        <SignOutIncompleteNotice />
         <ServiceStatus />
         <TrialBanner />
       </div>
@@ -539,11 +558,13 @@ export function AppLayout({ children }: { children: ReactNode }) {
               inside the workspace card on --app-sidebar-bg (slightly darker
               than <main>), separated by a subtle 1px border-right. */}
           {!isMobileLayout && (
-            isAiRoute
-              ? <AiConversationsSidebar embedMainNav={false} />
-              : isSettingsRoute
-                ? <SettingsSidebar embedMainNav={false} />
-                : <SidebarTreeView embedMainNav={false} />
+            <Suspense fallback={null}>
+              {isAiRoute
+                ? <AiConversationsSidebar embedMainNav={false} />
+                : isSettingsRoute
+                  ? <SettingsSidebar embedMainNav={false} />
+                  : <SidebarTreeView embedMainNav={false} />}
+            </Suspense>
           )}
           <main
             id="main-content"
@@ -557,11 +578,12 @@ export function AppLayout({ children }: { children: ReactNode }) {
               data-scroll-container
               className={cn(
                 'flex min-h-0 flex-1 flex-col',
-                // Article view owns its own scroller below the 48px strip, so
-                // the workspace scrollbar cannot sit beside the toolbar and
-                // make the strip look short of the pane edge. Other routes
-                // keep this container as the page scroller.
-                isArticleRoute
+                // Article view owns its own scroller below the 48px strip, and
+                // the Library owns its own scroller above the fixed bottom
+                // status bar, so the workspace scrollbar cannot sit beside
+                // either chrome band. Other routes keep this container as the
+                // page scroller.
+                isArticleRoute || isLibraryRoute
                   ? 'overflow-hidden'
                   : 'overflow-y-auto px-4 pb-5 pt-5 sm:px-6 [scrollbar-gutter:stable]',
               )}
@@ -615,7 +637,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
                     overflow-y-auto in #1218 (it spilled 39px at 1440x560
                     before). A new one is the thing to check when adding a
                     height-capping page. */}
-                <div className={cn('mx-auto flex w-full min-h-0 flex-1 flex-col', isSettingsRoute || isArticleRoute ? 'max-w-none' : 'max-w-7xl')}>
+                <div className={cn('mx-auto flex w-full min-h-0 flex-1 flex-col', isSettingsRoute || isArticleRoute || isLibraryRoute ? 'max-w-none' : 'max-w-7xl')}>
                   {children}
                 </div>
               </PageTransition>
@@ -625,7 +647,9 @@ export function AppLayout({ children }: { children: ReactNode }) {
           {/* Attached right panel. Lives inside the workspace card,
               attached to the main area, separated by a 1px border. */}
           {isArticleRoute && !isMobileLayout && (
-            <ArticleRightPane inspectorViewRequest={inspectorViewRequest} />
+            <Suspense fallback={null}>
+              <ArticleRightPane inspectorViewRequest={inspectorViewRequest} />
+            </Suspense>
           )}
         </div>
       </div>

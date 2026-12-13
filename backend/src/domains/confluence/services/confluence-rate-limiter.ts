@@ -95,6 +95,18 @@ export async function acquireToken(): Promise<void> {
 }
 
 /**
+ * Take a token only if one is free right now (#2146). Never waits and never
+ * queues: `false` when no token is left, and also while a request is already
+ * waiting, so a caller with a deadline cannot overtake a queued one.
+ */
+export function tryAcquireToken(): boolean {
+  refillTokens();
+  if (_waitQueue.length > 0 || _tokens < 1) return false;
+  _tokens -= 1;
+  return true;
+}
+
+/**
  * Initialize the rate limiter from admin_settings.
  * Falls back to default if the setting doesn't exist.
  */
