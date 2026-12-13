@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-13
+
 ### Added
 
 - **Restoring a version to Confluence recovers details an older sync left out, and says when it could not (#2146).** Code block titles and options, status and table of contents options, emoticons and link targets that a version saved before v0.10.0 does not hold are recovered from Confluence's own copy of that version when Compendiq can prove they belong to it. Otherwise the version is restored exactly as saved and the restore notification says which details were left out, or that the version could not be checked. Versions saved before this release, and Local versions, have no record to check against and are restored as saved with that notice. The restore reply gains an optional `carrierWarning`. A restore that stays local never contacts Confluence, also when the integration is switched on while the request runs. Migration `167` adds `page_versions.source_storage_sha256` and the `page_restore_recovery_inputs` table, which holds page content until its restore settles and is part of a backup. A backend of the previous release refuses to recover a restore reserved by this one (`intent_restore_derivation_unsupported`) and leaves it for a backend of this release.
