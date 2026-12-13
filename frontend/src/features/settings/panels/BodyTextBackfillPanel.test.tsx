@@ -311,7 +311,7 @@ describe('state line per condition (T4.3)', () => {
     ['paused', /Paused — pass 3 is unfinished at page 5,120; the next hourly run continues it\./],
     ['retrying', /Retrying — pass 3 has 2 pages left to decide/],
     ['waiting', /Waiting — pass 3 is finished, but 2 pages are over the repair limits; the next full pass is due/],
-    ['done', /Complete — every page has been checked; last pass finished .+; next check /],
+    ['done', /Complete — Every page was examined\. 2 pages exceeded the repair limits and were left unrepaired\./],
     ['not_started', /Not started — no pass has been stored yet\./],
   ];
 
@@ -324,6 +324,28 @@ describe('state line per condition (T4.3)', () => {
     // No state line says a run failed; colour is never the only channel (an icon plus a word).
     expect(stateLine().textContent).not.toMatch(/fail/i);
     expect(stateLine().querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+  });
+
+  it('reports over-limit outcomes on completion even with no pending work, and keeps the actual due time', async () => {
+    api.status = () => Promise.resolve(status('done', {}, {
+      tooLarge: 0, passTotals: { ...zeroCounters, page_too_large: 1 },
+    }));
+    renderPanel();
+    await ready();
+    expect(stateLine()).toHaveTextContent('1 page exceeded the repair limits and was left unrepaired.');
+    const facts = screen.getByTestId('backfill-facts');
+    expect(facts.querySelector('time[datetime="2031-03-05T13:00:00.000Z"]')).toBeVisible();
+    expect(facts.querySelector('time[datetime="2031-03-06T13:00:00.000Z"]')).toBeVisible();
+    api.status = () => Promise.resolve(status('done', {}, { pass: 4, passTotals: zeroCounters }));
+    await poll();
+    await waitFor(() => expect(stateLine()).not.toHaveTextContent('over the repair limits'));
+  });
+
+  it('explains retry overflow even if over-limit pages were also found', async () => {
+    api.status = () => Promise.resolve(status('waiting', {}, { unresolved: { overflow: true, count: 500, sample: [] } }));
+    renderPanel();
+    await ready();
+    expect(stateLine()).toHaveTextContent('too many pages were busy or changed');
   });
 
   it('paused says nothing about how the last run ended and stalled does not say a backend stopped', async () => {
@@ -343,7 +365,71 @@ describe('state line per condition (T4.3)', () => {
     api.status = () => Promise.resolve(status('running', {}, { heartbeatAt: '2031-03-05T14:09:01.000Z' }));
     renderPanel();
     await screen.findByTestId('backfill-state-line');
-    expect(stateLine().textContent).not.toMatch(/heartbeat/);
+    expect(stateLine()).not.toHaveTextContent(/no heartbeat/i);
+    expect(stateLine()).toHaveTextContent('Without another heartbeat, the lease expires');
+  });
+});
+
+describe('lost contact during a repair attempt', () => {
+  const first = { pass: 3, startedAt: '2031-03-05T14:01:02.000Z' };
+  const second = { pass: 3, startedAt: '2031-03-05T14:08:09.000Z' };
+
+  it('keeps the lease authoritative and announces only newly observed starts without taking focus', async () => {
+    api.status = () => Promise.resolve(status('running', { abnormalAttempts: [first] }));
+    renderPanel();
+    await ready();
+    const warning = screen.getByTestId('backfill-abnormal-attempts');
+    expect(warning).toHaveTextContent('Lost contact during search text repair');
+    expect(warning).toHaveTextContent('Pass 3, attempt started');
+    expect(warning.querySelector('time')).toHaveAttribute('datetime', first.startedAt);
+    expect(warning).toHaveTextContent('Check the backend logs');
+    expect(warning).toHaveTextContent('does not confirm a crash or change the job’s lease');
+    expect(stateLine()).toHaveTextContent('Without another heartbeat, the lease expires');
+    expect(stateLine().textContent).toContain(clock('2031-03-05T14:24:00.000Z'));
+    expect(warning).toHaveTextContent('seven days from the attempt’s start');
+    expect(screen.queryByTestId('backfill-failed-attempt')).toBeNull();
+    expect(liveRegion()).not.toHaveTextContent('Lost contact');
+    const request = screen.getByTestId('backfill-request-pass');
+    request.focus();
+    expect(request).toHaveAttribute('aria-disabled', 'true');
+    const running = stateLine().textContent;
+    api.status = () => Promise.resolve(status('running', { abnormalAttempts: [second, first] }));
+    await poll();
+    await waitFor(() => expect(liveRegion()).toHaveTextContent('Lost contact'));
+    expect(liveRegion().textContent).toContain(clock(second.startedAt));
+    expect(liveRegion().textContent).not.toContain(clock(first.startedAt));
+    expect(stateLine().textContent).toBe(running);
+    expect(request).toHaveFocus();
+    expect(within(warning).getAllByRole('listitem')).toHaveLength(2);
+    api.status = () => Promise.resolve(status('stalled', { abnormalAttempts: [second, first] }));
+    await poll();
+    await waitFor(() => expect(liveRegion()).toHaveTextContent('No progress'));
+    expect(liveRegion()).not.toHaveTextContent('Lost contact');
+    expect(request).not.toHaveAttribute('aria-disabled');
+    expect(request).toHaveFocus();
+    expect(listCalls()).toHaveLength(1);
+  });
+
+  it('retains cached evidence on error, then accepts server expiry and restores Retry focus', async () => {
+    const old = { pass: 2, startedAt: '2031-02-01T14:01:02.000Z' };
+    api.status = () => Promise.resolve(status('running', { abnormalAttempts: [old], failedAttempts: [attempt(2)] }));
+    renderPanel();
+    await ready();
+    api.status = () => Promise.reject(new Error('down'));
+    await poll();
+    const strip = await screen.findByTestId('backfill-status-retry');
+    expect(strip).toHaveTextContent('last successful read');
+    expect(screen.getByTestId('backfill-abnormal-attempts')).toHaveTextContent('Pass 2');
+    expect(screen.getByTestId('backfill-failed-attempt')).toHaveTextContent('seven days from recording');
+    const retry = within(strip).getByRole('button');
+    retry.focus();
+    api.status = () => Promise.resolve(status('done'));
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.queryByTestId('backfill-abnormal-attempts')).toBeNull());
+    expect(screen.queryByTestId('backfill-failed-attempt')).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Job status' })).toHaveFocus();
+    expect(liveRegion()).toHaveTextContent('Complete');
+    expect(liveRegion()).not.toHaveTextContent('Lost contact');
   });
 });
 
@@ -377,6 +463,18 @@ describe('failed attempts (T4.3; R5-2, R6-2, R8-2)', () => {
     renderPanel();
     await screen.findByTestId('backfill-failed-attempt');
     expect(stateLine().textContent).toBe(without);
+  });
+
+  it('rehomes focus when the earlier records expire during a poll', async () => {
+    api.status = () => Promise.resolve(status('done', { failedAttempts: [attempt(2), attempt(1)] }));
+    renderPanel();
+    await ready();
+    const summary = screen.getByText('Earlier failed attempts (1)');
+    summary.focus();
+    expect(summary).toHaveFocus();
+    api.status = () => Promise.resolve(status('done', { failedAttempts: [attempt(2)] }));
+    await poll();
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Job status' })).toHaveFocus());
   });
 
   it('is the same markup for a record of a minute ago and of a month ago', async () => {
@@ -499,6 +597,13 @@ describe('list rows (T4.4)', () => {
     expect(remedies[0]).toContain('linked to a baseline');
     expect(remedies[1]).toContain('version retention removes that version');
     expect(remedies[2]).toContain('frozen');
+    for (const index of [0, 2]) {
+      expect(remedies[index]).toContain('permanently exempt');
+      expect(remedies[index]).toContain('Neither retention nor a new baseline removes the link');
+      expect(remedies[index]).toContain('published search text, not the linked version');
+      expect(remedies[index]).toContain('stays listed');
+    }
+    expect(remedies[2]).toContain('Thawing the frozen page does not unlink it');
     expect(remedies[3]).toContain('Save the page or the draft');
     expect(remedies[4]).toContain('already occupied');
     // PR review A9: a sync that keeps or queues the local edit does not end it; only one that overwrites the page does.
@@ -523,9 +628,21 @@ describe('list rows (T4.4)', () => {
       'Checking stopped at 201 affected copies and 3.1 MiB of corrected text (limits: 200 copies, 64 MiB). Copies after that point were not checked.',
     );
     expect(remedy).toHaveTextContent(
-      'Version retention is not per page: it is set by RETENTION_VERSIONS_MAX and, on Community Edition, the age window page_versions_retention_days. These settings apply to the whole installation. Lowering either can remove eligible versions on other pages, not just this one.',
+      'Version retention is not per page: it is set by RETENTION_VERSIONS_MAX and, on Community Edition, the age window page_versions_retention_days. These settings apply to the whole installation. Lowering either can permanently remove eligible versions on other pages.',
     );
-    expect(remedy).toHaveTextContent('the next pass checks this page again');
+    expect(remedy).toHaveTextContent('There is no per-page override');
+    expect(remedy).toHaveTextContent('without blocking completion');
+    expect(remedy).toHaveTextContent('The next pass checks this page again');
+  });
+
+  it('does not round a one-byte excess down to the stated limit', async () => {
+    const correctedBytes = 64 * 1_048_576 + 1;
+    api.list = () => Promise.resolve(list({ items: [row(42, {
+      reason: 'page_too_large', copies: 4, correctedBytes, basis: { kind: 'size', affectedCopies: 4, correctedBytes },
+    })] }));
+    renderPanel();
+    await ready();
+    expect(screen.getByTestId('backfill-size-note')).toHaveTextContent(`${correctedBytes.toLocaleString()} bytes`);
   });
 
   it('marks a row that is not current without hiding it', async () => {
@@ -950,7 +1067,7 @@ describe('request a new pass (T4.6)', () => {
     await screen.findByTestId('backfill-state-line');
     expect(request()).toHaveAttribute('aria-disabled', 'true');
     expect(request()).not.toBeDisabled();
-    expect(screen.getByTestId('backfill-request-note')).toHaveTextContent('A pass is running.');
+    expect(screen.getByTestId('backfill-request-note')).toHaveTextContent('A pass holds the lease.');
     fireEvent.click(request());
     expect(passCalls()).toHaveLength(0);
 

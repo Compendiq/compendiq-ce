@@ -677,7 +677,7 @@ flowchart LR
   Q --> LEX["lexical leg"]
   Q --> PIN["exact-identifier pin (#1107)"]
   LEX --> U{"candidate union"}
-  U --> TSV["pages.tsv matches<br/>authored rank only"]
+  U --> TSV["pages.tsv: authored title + body<br/>and positionless tag words (169)"]
   U --> CTSV["derived chunk_tsv matches<br/>MAX per page"]
   TSV --> G["page rank = GREATEST<br/>one page, one vote"]
   CTSV --> G
@@ -691,10 +691,9 @@ flowchart LR
   SIB --> ANS["answer + page source + kind:image source"]
 ```
 
-- **`pages.tsv` is untouched** (ADR-027 `:4265`). An authored-only page's
-  lexical rank is the same `ts_rank` value it was before, which is what lets
-  the eval's historical lexical numbers stand beside the candidate's. The
-  derived arm can only ADD pages and only RAISE a rank.
+- **Derived text never enters `pages.tsv`** (ADR-027 D10). The derived
+  arm can only add pages or raise rank. Migration 169 separately changes
+  authored matches; do not assume historical lexical scores still hold.
 - **Authored chunks do not contribute to a page's rank** — that would
   double-count `pages.tsv`. They take part in chunk RESOLUTION only, which is
   why a term that exists in a chunk but not in `body_text` is still not a
@@ -1215,7 +1214,7 @@ unquoted uncued ones.
 
 **Titles are near-invisible to retrieval today, so re-weighting them moves
 nothing users see.** The vector leg cannot see a title at all since #1261
-dropped the chunk title prefix, and inside `pages.tsv` — where migration 049
+dropped the chunk title prefix, and inside `pages.tsv` — where the page trigger
 concatenates title and body with no `setweight`, i.e. at weight D — a title
 is a handful of lexemes among thousands. That is measured, not assumed:
 when #1282 corrected 45 of the corpus's 262 titles from file paths and code
@@ -2176,7 +2175,7 @@ test pins that.
   `german` while every `tsv` was still built as `simple` — the same silent
   wrong-index failure the env var caused, reached from the panel instead. It
   covers **every** page, trash included: the maintenance trigger fires on
-  `title`/`body_text` only and the restore path clears `deleted_at` alone, so a
+  `title`, `body_text` or `tsv`, but restore clears `deleted_at` alone, so a
   skipped row would come back out of the trash indexed in the previous
   language with nothing left to rebuild it. It is also the **last** write the
   PUT handler makes — after the other knobs, the queue setters, the rate limits
@@ -2191,9 +2190,31 @@ test pins that.
   commits anyway — which is why the panel re-reads `['admin-settings']` on
   error as well as on success. The allow-list
   (`FTS_LANGUAGES` in `packages/contracts`) is shared by the select, the
-  route and `getFtsLanguage`, and is closed because the chosen name is
-  interpolated into SQL — PostgreSQL has no bind-parameter form for a
-  `regconfig`. The parser is **chosen per query** (#1110,
+  route and `getFtsLanguage`, and stays closed because search SQL
+  interpolates the name.
+
+  **Page derivation (#2183, migration 169).** `page_search_vector` builds
+  the ordinary vector first over coalesced title, space and coalesced
+  `body_text`. Only documents containing `<` and at most 2 MiB including
+  that space get a second parse (`ts_parse` eagerly tokenizes). For the
+  default parser only, stream token 13 via a target-list SRF without an
+  ordered sort, neutralize angle brackets and the closing slash as in the
+  headline projection, and split at whitespace into batches of at most
+  32,768 characters. Strip positions **before** unioning the same-language
+  vectors; a single positional aggregate can overflow even when the set
+  fits. No safe split, program limit or insufficient resources (including
+  `54000` from concatenation or `53400`) → base alone, never partial tags.
+  Base `make_tsvector` errors still reach ordinary writers and repair D9.
+
+  Migration 169 holds `SHARE ROW EXCLUSIVE` on `pages` from before the
+  candidate scan through trigger installation. It skips base `54000` only
+  in that scan. `BEFORE INSERT OR UPDATE OF title, body_text, tsv` derives
+  the entire vector even for an older backend's direct assignment; current
+  language saves use `SET tsv = tsv`. This does not serialize concurrent
+  content writes against language changes: see the
+  [quiet-window rebuild](../ADMIN-GUIDE.md#keyword-index-language-fts_language).
+
+  The parser is **chosen per query** (#1110,
   `core/utils/lexical-query.ts`) — normally `websearch_to_tsquery`, so users
   get `"quoted phrases"` as real phrase matches and `-term` as a genuine
   exclusion — the latter was previously **inverted**, because

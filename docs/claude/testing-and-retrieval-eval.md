@@ -319,7 +319,7 @@ directly by `runner.ts` (`pinParticipatingQueries`: queries with a
 
 **A run states which FTS configuration it measured, and the default is
 `simple` for every language (#1114).** Hybrid retrieval has a lexical leg, and
-`pages.tsv` is built by migration 049's trigger from
+`pages.tsv` is built by migration 169's trigger from
 `admin_settings.fts_language` while `keywordSearch` re-reads the same row per
 query. The eval never wrote that row, so every run — `--lang de` included —
 scored its keyword leg through a language-neutral stemmer, and **every German
@@ -575,11 +575,14 @@ embedding failure and would otherwise publish FTS latency as retrieval latency.
 **It reports no configuration it has not certified**, so it runs
 `assertSeededFtsLanguage` over the row it publishes as `ftsLanguage`: the eval
 writes that row *before* it truncates the corpus and `resetEvalCorpus`
-deliberately never clears it (migration 049's trigger reads it per inserted
+deliberately never clears it (migration 169's trigger reads it per inserted
 row), so a seed that dies in between leaves the previous corpus standing under a
 changed configuration — and the keyword leg then genuinely runs mismatched, so
 the timing is wrong too and not only the label. The certification is one
 recomputing `SELECT`, which is what keeps the script read-only.
+Use `page_search_vector($1::regconfig, title, body_text)` for certification,
+not just `to_tsvector`: migration 169 adds bounded tag words. Equal language
+labels alone do not make pre-169 and current results comparable.
 **Its two halves do not take their model from the same place**, and the report
 would lie by default if that were left implicit: `hybridSearch` accepts no model
 and no endpoint, so `rag-service` resolves both from the DB's `embedding`

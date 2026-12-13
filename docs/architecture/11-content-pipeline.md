@@ -1347,8 +1347,8 @@ escaped `&amp;lt;br&amp;gt;` stored as `<br>`), so FTS, snippets and restores
 keep the wrong text until the next write. `core/services/body-text-backfill.ts`
 repairs them: `pages.body_text`, `pages.draft_body_text` and
 `page_versions.body_text`, live and trashed pages alike. It adds no env var and
-no trigger bypass; every write is an ordinary protected write. Its three
-tables (migration 168) and its two admin-only read routes (#2115) hold and
+no trigger bypass; every write is an ordinary protected write. Its four
+tables (migrations 168, 170) and its two admin-only read routes hold and
 return no page text; they are described under *What administrators can read*
 below.
 
@@ -1377,7 +1377,7 @@ transaction writes all of A or nothing. It writes nothing when:
 |---|---|---|
 | (a) | a copy outside A has stored text byte-equal to a member of A (a *witness*: linked or text-only snapshot, a frozen page's own text, a diverged/current/no-`&` copy, a copy with over-ceiling html — only its text is hashed) | `paired_exempt` (every member) |
 | (b) | two members of A have equal stored text but different corrected texts | `paired_exempt` |
-| (c) | more than 200 members, or more than 64 MiB of corrected text (D12) | `page_too_large`, unresolved |
+| (c) | more than 200 members, or more than 64 MiB of corrected text (D12) | `page_too_large`, listed exception; daily recheck |
 | (d) | PostgreSQL refuses the corrected published text (`54000` + routine `make_tsvector`, D9) | `unindexable` |
 | (e) | writing the published text of a row with `local_modified_by` set and `local_modified_at` NULL turns its identity (`livePageVersion`) into `local:V`, and that key holds anything but the page's own content; an absent row, or an unlinked bodyless row with exactly the page's title (compared in the database; no title leaves it), is free (D13) | `identity_conflict` |
 
@@ -1402,7 +1402,7 @@ flowchart TD
   Next --> Open["Open: REPEATABLE READ READ ONLY\nC0, L0, V, column lengths"]
   Open -->|absent| Gone["checkpoint: gone"]
   Open --> Scan["Scan: ids, lengths, link flag (keyset, 1,000)\n& flags (<= 32 MiB per statement)\nloads (<= 8 MiB windows), or one pair with a column > 4 MiB\nstreamed in slices inside one snapshot -> parser process\nD12 on the announced sizes, then the texts are taken"]
-  Scan -->|A > 200 or > 64 MiB| TooLarge["checkpoint: page_too_large"]
+  Scan -->|A > 200 or > 64 MiB| TooLarge["checkpoint: page_too_large<br/>listed, not a transient retry"]
   Scan -->|A empty| Fenced["fenced close: page FOR SHARE,\nC0/L0/V unchanged"]
   Scan --> Close["closing transaction (READ COMMITTED; the parser is released first when A > 8 MiB):\nadmission -> state row -> page FOR UPDATE ->\nNULL-html rows FOR UPDATE NOWAIT -> members FOR UPDATE NOWAIT ->\nrules (b), (a), (e) -> write (D9 savepoint) -> state row"]
   Close -->|refused / moved| Unresolved["rollback -> checkpoint: busy or changed"]
@@ -1470,8 +1470,8 @@ sample}, `tooLarge`, `nextFullPassAfter`, `overflowBackoffMs`,
 `firstCompletedAt`, `completedAt`, pass and lifetime counters). Validation also
 rejects combinations the job never writes: an owner exactly when `running`;
 `cursor ≤ highWater`; `done`/`waiting` only in the scan phase at cursor 0 with a
-next time (`done` with no unresolved or too-large owner, `waiting` with an
-overflow, or with an empty exact list beside a too-large owner); no overflow in
+next time (`done` with no unresolved ids or pending `tooLarge`, `waiting`
+with overflow or a legacy empty list beside a too-large owner); no overflow in
 the retry phase; an exact list within the list bound, strictly ascending,
 within `highWater`, its count and 20-id sample matching; an overflow with a
 count above the list bound and a strictly ascending sample within `highWater`
@@ -1517,21 +1517,21 @@ releases at once on the stop latch (checked before the next owner is chosen,
 in the scan and the retry phase alike): `interrupted`, owner NULL, the phase
 kept, no owner processed, no completion recorded. An invalid document is never
 overwritten: the run fails with `state_invalid`; a `new` document is valid
-only in the bootstrap's canonical shape. One pooled connection at a time; no
-session-level lock (works with `PG_POOL_MAX=1`).
+only in the bootstrap's canonical shape. One pooled connection at a time
+(`PG_POOL_MAX=1` works); the observation session below is separate.
 
-**Completion and re-checks.** End of a pass: no transient owner and no
-too-large owner → `done`, next full pass after 24 h (first completion ever)
-or 30 days; too-large owners → `waiting` until `passStartedAt + 24 h`; an exact
-transient list (`busy`, `changed`) → hourly retries of exactly those owners
-(plus the daily pass when a too-large owner exists); an overflowing list →
-`waiting` with a 1 h → 24 h doubling backoff (the daily cadence when a
-too-large owner exists). `status` is never `done` while a page is over the D12
-limit. **Clearing a blocked page** means reducing its history (the
-`page_versions_retention_days` window or `RETENTION_VERSIONS_MAX`; *Resolution
-paths* below); the daily full pass, or a requested one, checks it again. Age
-has no history floor, but baseline-linked rows and pending-intent pages remain
-protected; body-less Confluence rows are age-exempt. An explicit restart
+**Completion and re-checks (#2184).** End of a pass with no transient
+owners → `done`, even with permanent exceptions. Record completion times
+and clear pending `tooLarge` to zero, preserving `passTotals.page_too_large`,
+lifetime counters and outcome rows. This keeps the older `done` shape.
+A pre-upgrade `waiting` with only over-limit owners stays readable and
+runs when due. An over-limit decision schedules a full pass at
+`passStartedAt + 24 h`; otherwise recheck 24 h after first completion
+and 30 days after later completions. An exact nonempty transient list
+(`busy`, `changed`) → retry those owners hourly; overflow → `waiting`
+with doubling backoff from 1 h to 24 h. With over-limit owners the daily
+full pass supplements exact retries and replaces overflow backoff.
+An explicit restart
 before a stored, still-future re-check
 keeps it: a too-large checkpoint stores the earlier of that time and
 `passStartedAt + 24 h`, and the release keeps the earlier of it and its own
@@ -1702,9 +1702,8 @@ error text. Every invocation has one id, created before anything else: it is
 the claim's owner id and the `runId` of every summary and terminal line, a
 failure before the claim included.
 
-**What administrators can read (#2115).** Migration 168 adds three tables,
-none with a text column of a page, and
-`routes/foundation/admin-body-text-backfill.ts` two admin-only, read-only
+**What administrators can read (#2115, #2186).**
+`routes/foundation/admin-body-text-backfill.ts` exposes two admin-only read
 routes. Neither route bootstraps, claims or repairs anything.
 
 *Outcome rows* (`body_text_backfill_page_outcomes`, one row per page, `ON
@@ -1768,35 +1767,66 @@ of the failures only where the reporting clocks are stable, advance and agree
 (one process is not enough if its clock is stepped back), nothing corrects
 for a difference, and two equal times have no known order (the attempt id
 only makes the kept one the same whoever records first). The record has no
-authority: it reads no other table and takes no lock on the state row, so it
+authority: it closes only its own open attempt and takes no state-row lock, so it
 is written while another session holds that row and when no state row exists,
 and nothing in the claim, the lease, the release, the coverage or a later
-pass reads it. Only a failure writes; a completed run, a tick with nothing
-due, `already_running` and every `interrupted` outcome write nothing. It is
+pass reads it. Only a failed invocation writes a failure record. It is
 tried once: a record known not to be written (no connection, a deadline, a
 refused statement, a COMMIT answered with an error) is logged
 `failure_record_failed` with the SQLSTATE; a COMMIT that got no answer may
 have committed or not and is logged `failure_record_unconfirmed`; neither is
-retried or reconciled, and the invocation's result is what it was. A process
-that dies first, and an older backend, leave no record: a failure can be in
-the log alone. The in-flight promise that a stop awaits includes this
-transaction.
+retried or reconciled, and the invocation's result is what it was. The
+in-flight promise that a stop awaits includes this transaction.
 
-*`GET /api/admin/body-text-backfill`* is one statement, so the state row and
-the records come from one snapshot; it takes no row lock. `condition` comes
+*Open attempts* (migration 170, #2186). In both scheduler modes and on
+manual restart, after the fast path and before claim, `BackfillWitness`
+opens a dedicated `pg.Client` (5 s connect, 10 s statement/query limits).
+It takes a nonblocking exclusive advisory session lock in the reserved
+two-integer namespace with a positive noncycling sequence key. Under the
+state-row lock, claim rechecks the lock and inserts the attempt in the
+lease transaction, retaining at most nine predecessors by database start
+time then id. Setup failure prevents claim. No transaction or pooled slot
+is held for observation. Use direct PostgreSQL or session pooling with
+`DISCARD ALL` on disconnect; transaction pooling breaks this invariant.
+
+```mermaid
+flowchart TD
+  W["Dedicated session lock"] --> C["Fenced claim + open attempt"]
+  C --> R["Normal fenced release: delete own marker"]
+  C --> F["Failure: keep marker through release"]
+  F --> A["Record failure + delete own marker atomically"]
+  C --> L["Lost session with marker still open"]
+  F --> L
+  L --> S["Status: recheck marker before reporting lost contact"]
+```
+
+The session closes on exit. A kill, lost ownership or refused failure-record
+write can leave a marker. Its missing lock means lost contact, **not**
+necessarily process death: the session alone may have ended. Neither
+evidence table authorizes takeover. Pre-claim failures and older workers
+can leave no evidence; older readers do not check locks or filter by age.
+
+*`GET /api/admin/body-text-backfill`* takes no row locks. First find markers
+without an exact `pg_locks` match (current database, granted exclusive
+advisory lock, namespace, key, `objsubid = 2`, PID). A lock-view error
+fails the read. Lock observations are not MVCC snapshots: a release can
+commit before the disconnect is observed. Recheck only those ids in a
+fresh snapshot with the state and failures, excluding closed markers and
+ids with a failure record. This detects a kill on the first such read after
+PostgreSQL sees the disconnect, independent of lease expiry. `condition` comes
 from the state row and its lease alone: `invalid` (the stored document does
 not validate; the row is never rewritten), `not_started` (no row, or `new`),
 `running` / `stalled` (a running row whose lease, `updated_at` + 15 min on
 the database clock, is live or has run out), `paused` (`idle` in the scan
-phase), `retrying` (`idle` in the retry phase), `waiting`, `done`. The
-records are returned beside it, the latest reported failure first. The two
-are separate observations: no column, field or comparison relates a record
-to the state or says which is newer (the state row's `updated_at` is the
-start of its transaction and orders nothing), the lease state stays
-authoritative for what the job is, and a known failure stays visible with
-its own dates until ten later ones are recorded. Owner ids, `seq`, digests,
-anything about the list and anything about the answering process are not
-returned.
+phase), `retrying` (`idle` in the retry phase), `waiting`, `done`.
+Return retained failures newest reported first when `recorded_at` is
+less than 168 h old, and missing-lock attempts newest start first when
+`started_at` is less than 168 h old (database time). The latter remain
+visible beyond that boundary only for the validated state's current owner,
+even if stalled. Supersession, including by a legacy writer, ends that
+exception. Age filters hide, not delete. `abnormalAttempts` contains only
+pass and start time and is omitted when empty. Neither array orders events
+against the state. No lease owner field, lock identity or digest is exposed.
 
 *`GET /api/admin/body-text-backfill/pages`* reads the coverage, the count of
 the filter, the rows after the cursor and the time in one `REPEATABLE READ
@@ -1818,7 +1848,7 @@ again on what it then finds.
 
 | Reason, and what it rests on | What changes the page | If nothing is done |
 |---|---|---|
-| `page_too_large` | Fewer versions through the existing retention: the count cap `RETENTION_VERSIONS_MAX` and, on a backend in confirmed Community mode, the age window `page_versions_retention_days` (#2118, default 90 days). Each is one value for the whole installation. The next pass checks the page again | listed; the state stays short of `done`; checked again daily |
+| `page_too_large` | No per-page remedy. Installation-wide retention may shrink history; the next pass decides again | Can stay listed permanently; daily recheck, no block on `done` |
 | `paired_exempt`, the witness is a baseline-linked snapshot | Nothing through the job. A published baseline cannot be deleted (`protect_page_baseline_row`), a newer baseline does not unlink the older snapshot, and retention never deletes a linked snapshot. For search, an ordinary save rewrites the published text with the current converter; the linked snapshot keeps its text by design. No unlink or delete action exists | stays as it is while the page exists |
 | `paired_exempt`, the witness is a text-only snapshot | Nothing to do. It ends if retention removes that row: the installation-wide count cap for any such row, the age window (#2118) only for a Local one, because a body-less Confluence row is age-exempt; there is no targeted deletion | stays as it is |
 | `paired_exempt`, the witness is a frozen page's own text | Nothing while the page is frozen. A thaw does not end it: the freeze linked a snapshot with the same text, so the page is then the baseline-linked case | stays as it is |
@@ -1836,7 +1866,9 @@ They count the copies the job would write: the published text, the draft and
 versions that are not baseline-linked. A baseline-linked version is never
 counted (the scan counts it `baseline_referenced`); it can only be the
 witness of a `paired_exempt` decision, which does not keep the state from
-`done`. The remedy is fewer versions. The daily retention sweep keeps the
+`done`. Linked and frozen witnesses remain listed while they block repair;
+no actor gets a repair exception to rewrite linked history (#2185).
+The daily retention sweep keeps the
 newest `RETENTION_VERSIONS_MAX` versions of every page (default 50, minimum
 1) and, since #2118, also removes versions older than
 `page_versions_retention_days` (default 90 days, [7, 3650]; the later of
@@ -1854,8 +1886,7 @@ then. What this does not reach: the count and the window are each one value
 for the whole installation, so lowering either can remove eligible versions
 on other pages, not just this one, and a page whose eligible copies are over a limit at the values
 in force (under the default count: over the byte limit with at most 52
-eligible copies) has no per-page remedy. It stays listed, and the state
-short of `done`, until its history shrinks.
+eligible copies) has no per-page remedy.
 
 *Requesting a pass.* So that "the next pass" is not up to 30 days away,
 `POST /api/admin/body-text-backfill/pass` (admin-only, the shared admin rate
@@ -1893,7 +1924,7 @@ if the process ends first). A stored future re-check is kept by the restart's
 existing carry rule; no schedule field and no state field was added.
 
 **Consequences of a write.** Published text: `content_revision + 1`, `tsv`
-rebuilt (049), relationship-dirty marker (111), summary and quality operation
+rebuilt (169), relationship-dirty marker (111), summary and quality operation
 ids reset (144/145), the `embedding_ai_operations` row deleted (147), and on a
 row with a local edit migration 060 advances (Rule B) or sets (Rule A)
 `local_modified_at` (D2). Draft only: `content_revision + 1` and the three

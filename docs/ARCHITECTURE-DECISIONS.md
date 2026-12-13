@@ -4423,9 +4423,8 @@ neither alternative can do without a second per-chunk structure anyway. So:
   transaction) gains `UPDATE page_embeddings SET chunk_tsv = to_tsvector($1::regconfig, chunk_text)`
   in the **same transaction**, or a language switch leaves derived text
   indexed under the previous configuration.
-- `pages.tsv` is **not** changed. Authored page ranking in the lexical leg is
-  bit-identical to today's, which is what lets arm C's lexical numbers stand
-  beside the historical ones.
+- The image work itself leaves `pages.tsv` and authored ranking unchanged.
+  See the later #2183 addendum below for the separate page-index change.
 - Query-time combination (the keyword leg and the exact-identifier pin share
   it): the page candidate set is the union of pages whose `tsv` matches and
   pages with a **derived** chunk whose `chunk_tsv` matches; a page's lexical
@@ -4462,6 +4461,18 @@ neither alternative can do without a second per-chunk structure anyway. So:
   invisible in the default keyword search box. It is stated in
   `docs/runbooks/retrieval-eval.md` beside what #1619 measures, and no
   follow-up issue is opened.
+- *D10 addendum (#2183, migration 169).* Literal tag examples are authored
+  content. Include their words in `pages.tsv` independently of text repair,
+  not in `page_embeddings.chunk_tsv`. Append only stripped lexemes to the
+  ordinary vector: `br` can find `alpha <br>` and `alpha -br` excludes it
+  from page FTS, without inventing phrase positions in or into tags or
+  changing existing distances. Bound the extra parse and fall back to the
+  ordinary vector as a whole on enrichment limits (diagram 09). Both
+  language rebuilds and eval certification use the database derivation;
+  page assignment now invokes the trigger even on `SET tsv = tsv`.
+  Chunk ranking and resolution rules above still apply, so a tag-only page
+  match need not have a matching chunk. Historical scores are not a
+  guarantee across this change; see the retrieval eval runbook.
 
 **D11 — Retrieval and answer rules for derived chunks (#1617).** A derived
 chunk is an ordinary `SearchResult` with `chunkIndex` set and a `derived`
@@ -5670,8 +5681,8 @@ itself is genuinely outside the dump set, and so is the capability verdict in
   by one named person (O12); the report carries that as a stated limitation
   beside the result rather than a κ it cannot compute.
 - **The lexical leg gains a per-chunk index.** `chunk_tsv` plus its GIN index
-  is the price of returning the matching chunk; `pages.tsv` and every
-  authored ranking stay as they were.
+  is the price of returning the matching chunk; it does not alter the
+  authored index (see D10 addendum for #2183).
 - **Prompt injection rendered as pixels is now text in the index.** It was
   unmitigated before (ADR-025 Consequences); it is now reachable through
   every retrieval path, bounded by the same sanitization and prompt

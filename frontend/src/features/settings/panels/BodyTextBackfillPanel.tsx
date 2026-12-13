@@ -44,11 +44,9 @@ import {
  *
  * Three rules shape everything below:
  *
- *  - **Two observations, never ordered.** The state line is derived from the
- *    job's stored state; a failed attempt is a record the failing backend
- *    wrote about itself. The panel shows both and says nothing about which is
- *    newer, what was written before what, or that "nothing failed" when no
- *    record exists (a failure can be in the backend log alone).
+ *  - Only the stored state and lease describe the job. Lost contact and
+ *    recorded failures are independent observations, never ordered against
+ *    the state. Neither list is a complete history.
  *  - **One list response at a time.** The list section renders one response
  *    whole (coverage, rows, count, time). It is requested only by the reader's
  *    own action, never by a status poll, window focus or a reconnect, and no
@@ -77,6 +75,7 @@ const REASON_LABEL: Record<BodyTextBackfillReason, string> = {
 const REASONS = Object.keys(REASON_LABEL) as BodyTextBackfillReason[];
 
 const NEXT_PASS = 'The next pass checks this page again.';
+const LINKED_VERSION = `The linked version is permanently exempt from repair. Neither retention nor a new baseline removes the link. If you can edit the page, saving it can correct the published search text, not the linked version. The page stays listed while it shares that text. ${NEXT_PASS}`;
 
 /**
  * What changes a listed page, per reason and witness kind (design B §4.3.1).
@@ -84,9 +83,9 @@ const NEXT_PASS = 'The next pass checks this page again.';
  * saying the next pass checks it again and decides on what it then finds.
  */
 const PAIRED_EXEMPT_REMEDY: Record<BodyTextBackfillWitnessKind, string> = {
-  baseline_snapshot: `A version linked to a baseline holds the same text, and the job never rewrites it. Nothing here releases it while the page exists. Opening the page and saving it stores the published text correctly; the linked version keeps its text. ${NEXT_PASS}`,
+  baseline_snapshot: `A version linked to a baseline holds the same text. ${LINKED_VERSION}`,
   text_only_snapshot: `A version without a baseline holds the same text, and the job never rewrites it. Nothing to do here: it ends if version retention removes that version. ${NEXT_PASS}`,
-  frozen_page_text: `The text of this frozen page is held by the version linked when it was frozen. Nothing changes this while the page is frozen, and thawing does not end it. ${NEXT_PASS}`,
+  frozen_page_text: `Freezing the page linked a version with the same text. Thawing the frozen page does not unlink it. ${LINKED_VERSION}`,
   other_copy: `Another copy of the page holds the same text. Save the page or the draft that holds that copy, or let version retention remove that version. ${NEXT_PASS}`,
 };
 
@@ -94,6 +93,8 @@ const IDENTITY_REMEDY = `Correcting this page would move its current version ont
 const UNINDEXABLE_REMEDY = `The corrected published text is too long for the keyword index. Shorten the published text of the page. ${NEXT_PASS}`;
 
 function formatBytes(bytes: number): string {
+  // A one-byte excess must not look like an exact match for the limit.
+  if (bytes > BODY_TEXT_BACKFILL_LIMITS.maxCorrectedMib * 1_048_576) return `${bytes.toLocaleString()} bytes`;
   if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MiB`;
   if (bytes >= 1_024) return `${(bytes / 1_024).toFixed(1)} KiB`;
   return `${bytes} bytes`;
@@ -118,11 +119,12 @@ function remedyFor(item: BodyTextBackfillPageOutcome): ReactNode {
             {' '}(limits: {BODY_TEXT_BACKFILL_LIMITS.maxAffectedCopies} copies, {BODY_TEXT_BACKFILL_LIMITS.maxCorrectedMib} MiB).
             {' '}Copies after that point were not checked.
           </span>{' '}
+          There is no per-page override. The page can stay listed indefinitely without blocking completion.
+          Retention may bring it within the limits by removing eligible versions.{' '}
           Version retention is not per page: it is set by{' '}
           <code className="font-mono">RETENTION_VERSIONS_MAX</code> and, on Community Edition, the age window{' '}
           <code className="font-mono">page_versions_retention_days</code>. These settings apply to the whole
-          installation. Lowering either can remove eligible versions on other pages, not just this one. After
-          retention has run, the next pass checks this page again.
+          installation. Lowering either can permanently remove eligible versions on other pages. {NEXT_PASS}
         </>
       );
   }
@@ -162,7 +164,7 @@ const NOT_STARTED_SENTENCE: Record<string, { info: boolean; text: string }> = {
   state_invalid: { info: false, text: 'No new pass was started: the stored job state is not valid.' },
   parent_heap_limit: {
     info: false,
-    text: 'No new pass was started: this backend has too little free memory for the job. The failed attempt is listed in the status.',
+    text: 'No new pass was started: this backend has too little free memory for the job. Check the backend log.',
   },
   claim_failed: { info: false, text: 'No new pass was started: the database refused the attempt. See the backend log.' },
   stopped: { info: false, text: 'No new pass was started: this backend is shutting down.' },
@@ -171,7 +173,7 @@ const NOT_STARTED_INTERRUPTED =
   'No new pass was started: the attempt was interrupted before it was claimed. See the backend log.';
 
 const PASS_UNKNOWN_TEXT =
-  'The backend could not confirm whether a pass started. The status shows what happened. Do not request again while a pass is shown as running; if a pass started and no backend is running it, its lease ends within 15 minutes and the first hourly run after that takes it over.';
+  'The backend could not confirm whether a pass started. Do not request again while a pass is shown as running. Without another heartbeat, its lease ends within 15 minutes and the next hourly run can take over.';
 
 const COUNTER_LABEL: Record<BodyTextBackfillCounterName, string> = {
   repaired: 'Repaired',
@@ -265,7 +267,10 @@ function describeState(status: BodyTextBackfillStatus): StateLine {
         ? Date.parse(serverTime) - Date.parse(state.heartbeatAt)
         : 0;
       const heartbeat = silent > HEARTBEAT_NOTICE_MS ? ` — no heartbeat for ${Math.floor(silent / 60_000)} min` : '';
-      return { key, word: 'Running', tone: 'ink', Icon: Loader2, spin: true, sentence: `${passLabel}${where}${heartbeat}` };
+      const lease = state?.leaseExpiresAt
+        ? `. Without another heartbeat, the lease expires ${dateTimeLabel(state.leaseExpiresAt, serverTime)}.`
+        : '';
+      return { key, word: 'Running', tone: 'ink', Icon: Loader2, spin: true, sentence: `${passLabel}${where}${heartbeat}${lease}` };
     }
     case 'stalled':
       return {
@@ -284,16 +289,21 @@ function describeState(status: BodyTextBackfillStatus): StateLine {
       };
     case 'waiting': {
       const tooLarge = state?.tooLarge ?? 0;
-      const why = tooLarge > 0
-        ? `${tooLarge.toLocaleString()} ${plural(tooLarge, 'page is', 'pages are')} over the repair limits`
-        : 'too many pages were busy to retry one by one';
+      const why = state?.unresolved.overflow || !tooLarge
+        ? 'too many pages were busy or changed to retry one by one'
+        : `${tooLarge.toLocaleString()} ${plural(tooLarge, 'page is', 'pages are')} over the repair limits`;
       const next = state?.nextFullPassAfter ? `; the next full pass is due ${dateTimeLabel(state.nextFullPassAfter, serverTime)}` : '';
       return { key, word: 'Waiting', tone: 'muted', Icon: Clock, sentence: `${passLabel} is finished, but ${why}${next}.` };
     }
     case 'done': {
-      const finished = state?.completedAt ? `; last pass finished ${dateTimeLabel(state.completedAt, serverTime)}` : '';
-      const next = state?.nextFullPassAfter ? `; next check ${dateTimeLabel(state.nextFullPassAfter, serverTime)}` : '';
-      return { key, word: 'Complete', tone: 'success', Icon: CheckCircle2, sentence: `every page has been checked${finished}${next}.` };
+      const over = state?.passTotals.page_too_large ?? 0;
+      const limits = over > 0
+        ? `${over.toLocaleString()} ${plural(over, 'page exceeded', 'pages exceeded')} the repair limits and ${plural(over, 'was', 'were')} left unrepaired.`
+        : 'Some pages may still need repair.';
+      return {
+        key, word: 'Complete', tone: 'success', Icon: CheckCircle2,
+        sentence: `Every page was examined. ${limits}`,
+      };
     }
     case 'not_started':
       return { key, word: 'Not started', tone: 'muted', Icon: CircleDashed, sentence: 'no pass has been stored yet.' };
@@ -421,6 +431,15 @@ function CounterTable({ rows, passTotals, totals, caption, testId }: {
   );
 }
 
+type AbnormalAttempt = NonNullable<BodyTextBackfillStatus['abnormalAttempts']>[number];
+
+function attemptKey(attempt: AbnormalAttempt) {
+  return `${attempt.pass}:${attempt.startedAt}`;
+}
+
+const CONTACT_WARNING = 'Lost contact during search text repair';
+const CONTACT_GUIDANCE = 'Check the backend logs. Lost contact does not confirm a crash or change the job’s lease.';
+
 function StatusCard({ announce }: { announce: (text: string) => void }) {
   const qc = useQueryClient();
   const { data, isPending, isError, refetch } = useBodyTextBackfillStatus();
@@ -431,6 +450,13 @@ function StatusCard({ announce }: { announce: (text: string) => void }) {
     headingRef,
   );
   const rehomeToHeading = useRehomeFocus(headingRef);
+  // Polling can age the focused failure disclosure out of the response.
+  const trackSummary = useCallback((node: HTMLElement | null) => {
+    if (!node) return;
+    return () => {
+      if (document.activeElement === node) rehomeToHeading();
+    };
+  }, [rehomeToHeading]);
 
   /** The newest status read succeeded: only then is "running" a claim the panel may act on. */
   const fresh = !isError && data !== undefined;
@@ -470,20 +496,33 @@ function StatusCard({ announce }: { announce: (text: string) => void }) {
     if (unknownAt !== null && line && line.key !== unknownAt) setUnknownAt(null);
   }, [unknownAt, line]);
 
-  // Announcements: a changed status line (not every poll) and failed attempts no earlier
-  // response of this mount contained. The first response is in the document when it is read.
-  const announced = useRef<{ lineKey: string; attemptIds: Set<string> } | null>(null);
+  // The first response is already in the document. Announce only new evidence
+  // on later reads, even if an observation disappears and then returns.
+  const announced = useRef<{ lineKey: string; attemptIds: Set<string>; lost: Set<string> } | null>(null);
   useEffect(() => {
     if (!data || !line) return;
     const seen = announced.current;
     if (!seen) {
-      announced.current = { lineKey: line.key, attemptIds: new Set(data.failedAttempts.map((a) => a.attemptId)) };
+      announced.current = {
+        lineKey: line.key,
+        attemptIds: new Set(data.failedAttempts.map((a) => a.attemptId)),
+        lost: new Set(data.abnormalAttempts?.map(attemptKey)),
+      };
       return;
     }
     const parts: string[] = [];
     if (seen.lineKey !== line.key) {
       seen.lineKey = line.key;
       parts.push(`${line.word} — ${line.sentence}`);
+    }
+    const newlyLost = data.abnormalAttempts?.filter((attempt) => !seen.lost.has(attemptKey(attempt)));
+    if (newlyLost?.length) {
+      parts.push(`${CONTACT_WARNING}.`);
+      for (const attempt of newlyLost) {
+        seen.lost.add(attemptKey(attempt));
+        parts.push(`Pass ${attempt.pass}, attempt started ${dateTimeLabel(attempt.startedAt, data.serverTime)}.`);
+      }
+      parts.push(CONTACT_GUIDANCE);
     }
     const newRecords = data.failedAttempts.filter((a) => !seen.attemptIds.has(a.attemptId));
     for (const a of data.failedAttempts) seen.attemptIds.add(a.attemptId);
@@ -538,7 +577,7 @@ function StatusCard({ announce }: { announce: (text: string) => void }) {
       </div>
       {requestBlocked && (
         <p id="backfill-request-note" className="text-muted-foreground text-xs" data-testid="backfill-request-note">
-          A pass is running. Request a new one when the status shows it has finished.
+          A pass holds the lease. Wait for it to finish or for the lease to expire before requesting another pass.
         </p>
       )}
 
@@ -564,9 +603,31 @@ function StatusCard({ announce }: { announce: (text: string) => void }) {
         </div>
       )}
 
+      {data?.abnormalAttempts && (
+        <div
+          className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 p-2 text-xs text-foreground"
+          data-testid="backfill-abnormal-attempts"
+        >
+          <AlertTriangle size={16} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
+          <div className="min-w-0 space-y-1">
+            <h5 className="font-medium">{CONTACT_WARNING}</h5>
+            <ul>
+              {data.abnormalAttempts.map((attempt, index) => (
+                <li key={`${attemptKey(attempt)}:${index}`}>
+                  Pass {attempt.pass}, attempt started{' '}
+                  <time dateTime={attempt.startedAt}>{dateTimeLabel(attempt.startedAt, data.serverTime)}</time>
+                </li>
+              ))}
+            </ul>
+            <p>{CONTACT_GUIDANCE}</p>
+            <p>Notices normally expire seven days from the attempt’s start. The current claim can stay visible longer.</p>
+          </div>
+        </div>
+      )}
+
       {data && latest && (
         <div
-          className="space-y-1.5 text-xs"
+          className="space-y-1.5 text-xs [overflow-wrap:anywhere]"
           data-testid="backfill-failed-attempt"
         >
           <p className="text-warning inline-flex items-start gap-1.5">
@@ -576,9 +637,12 @@ function StatusCard({ announce }: { announce: (text: string) => void }) {
               <FailedAttemptText record={latest} serverTime={data.serverTime} />
             </span>
           </p>
+          <p className="text-muted-foreground">
+            Up to ten failures are shown for seven days from recording, ordered by the times the backends reported.
+          </p>
           {earlier.length > 0 && (
             <details data-testid="backfill-earlier-failed-attempts">
-              <summary className="nm-focus-ring cursor-pointer rounded text-muted-foreground">
+              <summary ref={trackSummary} className="nm-focus-ring cursor-pointer rounded text-muted-foreground">
                 Earlier failed attempts ({earlier.length})
               </summary>
               <ul className="mt-1 space-y-1">
@@ -775,7 +839,7 @@ function PageRow({ item, serverTime }: { item: BodyTextBackfillPageOutcome; serv
       )}
       <p className="text-xs">
         <span className="font-medium">{REASON_LABEL[item.reason]}.</span>{' '}
-        <span className="text-muted-foreground" data-testid="backfill-remedy">{remedyFor(item)}</span>
+        <span className="text-muted-foreground [overflow-wrap:anywhere]" data-testid="backfill-remedy">{remedyFor(item)}</span>
       </p>
       <p className="text-muted-foreground text-xs">
         Decided by pass {item.pass} · <time dateTime={item.decidedAt}>{dateTimeLabel(item.decidedAt, serverTime)}</time>
