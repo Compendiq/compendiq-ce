@@ -644,7 +644,7 @@ CE is this repo. EE lives in the private `Compendiq/compendiq-ee` repo and ships
 CE-side extension points (must remain inert in community mode):
 - Types/loader/noop/feature flags → `backend/src/core/enterprise/`
 - Frontend context/hook → `frontend/src/shared/enterprise/`
-- Always-rendered UI surfaces (state-driven, not conditionally compiled): `LicenseStatusCard`, `OidcSettingsPage`, `OidcCallbackPage`. License key-entry form renders only when the API response includes `canUpdate: true` (EE adds it; CE noop omits it).
+- Always-rendered UI surfaces (state-driven, not conditionally compiled): `LicenseStatusCard`, `OidcSettingsPage`, `OidcCallbackPage`. Never probe for an EE frontend script. License key-entry form renders only when the API response includes `canUpdate: true` (EE adds it; CE noop omits it).
 - LLM audit hook contract → `backend/src/domains/llm/services/llm-audit-hook.ts`
 
 The CE fallback `GET /api/admin/license` route registers **only** when `enterprise.version === 'community'` to avoid duplicate-route errors when EE registers its own.

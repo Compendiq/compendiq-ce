@@ -28,7 +28,6 @@ vi.mock('../../shared/enterprise/use-enterprise', () => ({
   useEnterprise: () => ({
     isEnterprise: mockIsEnterprise,
     hasFeature: (f: string) => mockHasFeature(f),
-    ui: null,
     license: null,
     isLoading: false,
   }),

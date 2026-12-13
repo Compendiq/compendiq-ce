@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Enterprise administrators no longer see a false warning that the Enterprise UI is disabled when loading the app.
+
 - **Routes registered by the Enterprise plugin answer errors through the application's error handler, like every other route (Compendiq/compendiq-ee#379).** The handler is now installed before the Enterprise plugin registers its routes. On those routes, invalid input is answered `400` with `error: "ValidationError"` naming the field, the `error` field uses the application's names (`ConflictError`, `ForbiddenError`), an error's `code` is sent only if it is one of the public codes, and server errors are recorded in the error log. Community routes are unchanged.
 
 - **Sign-out that the server could not confirm now stays on screen as a notice with Retry and Dismiss, also after a reload, instead of a 4-second toast (#2182).**

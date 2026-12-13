@@ -99,7 +99,6 @@ function createQueryClient() {
 
 function makeEnterpriseValue(features: string[]): EnterpriseContextValue {
   return {
-    ui: null,
     license: {
       edition: 'enterprise' as const,
       tier: 'enterprise' as const,
@@ -120,7 +119,6 @@ function renderWithProviders(
   const enterpriseValue = features.length > 0
     ? makeEnterpriseValue(features)
     : {
-        ui: null,
         license: null,
         isEnterprise: false,
         hasFeature: () => false,
@@ -289,7 +287,6 @@ describe('AnalyticsPage', () => {
       <QueryClientProvider client={queryClient}>
         <EnterpriseContext.Provider
           value={{
-            ui: null,
             license: null,
             isEnterprise: false,
             hasFeature: () => false,

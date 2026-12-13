@@ -1,15 +1,13 @@
 import { useState, useEffect, useRef, type ReactNode } from 'react';
-import type { EnterpriseUI, LicenseInfo } from './types';
+import type { LicenseInfo } from './types';
 import { EnterpriseContext } from './enterprise-context';
-import { loadEnterpriseUI } from './loader';
 import type { AppEdition } from '@compendiq/contracts';
 import { apiFetch, ApiError } from '../lib/api';
 import { loadLoginPageConfig } from '../lib/login-page-config';
 import { useAuthStore } from '../../stores/auth-store';
 
 /**
- * Provider that fetches license info and, only on EE backends, loads the
- * enterprise UI module.
+ * Provides license and feature state for the shared frontend.
  *
  * `/admin/license` stays admin-only on every backend, so on a community
  * deployment a logged-out or non-admin caller can only ever be refused (401 /
@@ -21,28 +19,20 @@ import { useAuthStore } from '../../stores/auth-store';
  * enterprise or unknown edition (older backend, failed lookup) always reads
  * the license so a lapsed licence is still seen, and a transient failure keeps
  * the previous state.
- *
- * isEnterprise is derived from the license response (edition + valid), not
- * from whether the overlay bundle loaded. The response also gates the bundle
- * load: only the EE backend marks itself with `canUpdate: true` (the CE noop
- * omits it), so on CE backends the bundle URL is never requested at all.
- * Waiting for the license response before deciding is fine because the UI is
- * non-blocking: every consumer already handles `ui === null`.
  */
 export function EnterpriseProvider({ children }: { children: ReactNode }) {
-  // The loaded license/ui travel with the principal they were loaded for, so
+  // The loaded license travel with the principal they were loaded for, so
   // the render below can refuse them for anyone else in that very render.
   const [held, setHeld] = useState<{
     owner: string | null;
     license: LicenseInfo | null;
-    ui: EnterpriseUI | null;
-  }>({ owner: null, license: null, ui: null });
+  }>({ owner: null, license: null });
   const [isLoading, setIsLoading] = useState(true);
   // Re-fetch whenever the access token changes. A login performed after mount
   // is a pure SPA transition (LoginPage/OidcCallbackPage do setAuth + navigate,
   // no reload), so without this dependency an EE admin who logs in from a fresh
   // tab would stay in the community fallback all session. The same dependency
-  // clears the previous admin's license/ui from memory on logout.
+  // clears the previous admin's license from memory on logout.
   const accessToken = useAuthStore((s) => s.accessToken);
   // A role change in the same session (an administrator demoted or promoted)
   // changes whether the license route may be asked, so it re-runs the effect.
@@ -77,12 +67,12 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
       }
       if (editionRef.current === 'community' && !isAdmin) {
         // Same state a 401 / 403 from /admin/license sets, without the request.
-        setHeld({ owner: principal, license: null, ui: null });
+        setHeld({ owner: principal, license: null });
         setIsLoading(false);
         return;
       }
 
-      // License first — CE returns edition:'community', EE returns actual
+      // License — CE returns edition:'community', EE returns actual
       // tier. The response tells us whether the backend is EE at all.
       let info: LicenseInfo | null = null;
       let transientFailure = false;
@@ -98,30 +88,13 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
       }
       if (cancelled) return;
       if (transientFailure) {
-        // Preserve the previously loaded license/ui; just settle loading.
+        // Preserve the previously loaded license; just settle loading.
         setIsLoading(false);
         return;
       }
       // Set unconditionally so a logout (fetch now 401s → info null) drops the
       // previous session's license instead of leaving it stale in memory.
-      setHeld((h) => ({ owner: principal, license: info, ui: h.owner === principal ? h.ui : null }));
-
-      // Only an EE backend (which marks itself with canUpdate: true) can
-      // serve the overlay bundle, so don't even attempt the load otherwise.
-      //
-      // CAVEAT: /admin/license is admin-gated, so non-admins get a 403 above
-      // and `ui` stays null for them even on EE — the bundle loads only in
-      // admin sessions. Fine today (every `ui` consumer is an admin surface);
-      // if a non-admin enterprise UI surface is ever added, the gate needs an
-      // unauthenticated/user-visible EE marker instead of `canUpdate`.
-      if (info?.canUpdate === true) {
-        const enterpriseUi = await loadEnterpriseUI();
-        if (cancelled) return;
-        setHeld((h) => ({ ...h, owner: principal, ui: enterpriseUi }));
-      } else {
-        // Not EE (or logged out) — drop any bundle loaded for a prior session.
-        setHeld((h) => ({ ...h, ui: null }));
-      }
+      setHeld({ owner: principal, license: info });
 
       setIsLoading(false);
     }
@@ -134,8 +107,7 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
 
   // What the previous principal loaded is never exposed to another one, not
   // even for the render that carries the change.
-  const current = held.owner === principal ? held : { owner: principal, license: null, ui: null };
-  const { license, ui } = current;
+  const license = held.owner === principal ? held.license : null;
 
   const hasFeature = (feature: string): boolean => {
     if (!license || !license.valid) return false;
@@ -145,7 +117,6 @@ export function EnterpriseProvider({ children }: { children: ReactNode }) {
   return (
     <EnterpriseContext.Provider
       value={{
-        ui,
         license,
         isEnterprise: license?.edition !== 'community' && license?.valid === true,
         hasFeature,

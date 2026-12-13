@@ -6,7 +6,6 @@ import { EnterpriseContext } from './enterprise-context';
  * Hook to access enterprise context values.
  *
  * In community mode:
- * - ui = null
  * - license = null
  * - isEnterprise = false
  * - hasFeature() always returns false
