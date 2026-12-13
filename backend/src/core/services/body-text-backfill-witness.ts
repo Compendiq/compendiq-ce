@@ -27,21 +27,32 @@ export class BackfillWitness {
     const session = new pg.Client({
       connectionString: process.env.POSTGRES_URL,
       connectionTimeoutMillis: limits.lockTimeoutMs,
-      query_timeout: limits.statementTimeoutMs,
-    });
+    }) as pg.Client & { connectionParameters: { query_timeout: unknown } };
     this.session = { client: session, closeTimeoutMs: limits.lockTimeoutMs };
     session.on('error', () => {
       logger.warn({ job: 'body_text_backfill', code: 'witness_disconnected' }, 'Lost backfill observation session');
     });
     await session.connect();
+    // pg gives URL options precedence over Client options, but not over
+    // per-query deadlines. Use its resolved value (not exposed by @types/pg)
+    // so a tighter operator limit wins without reparsing the connection URL.
+    const configured = Number(session.connectionParameters.query_timeout);
+    const readMs = configured > 0 ? Math.min(configured, limits.statementTimeoutMs) : limits.statementTimeoutMs;
     // PgBouncer rejects statement_timeout as a startup parameter. The
     // client query deadline also covers this first, session-local setting.
-    await session.query(`SELECT set_config('statement_timeout', $1, false)`, [`${limits.statementTimeoutMs}ms`]);
-    const { rows } = await session.query<{ pid: number; key: number; acquired: boolean }>(
-      `SELECT pg_backend_pid() AS pid, key, pg_try_advisory_lock($1::integer, key) AS acquired
-         FROM (SELECT nextval('body_text_backfill_witness_key')::integer AS key) witness`,
-      [BODY_TEXT_BACKFILL_WITNESS_LOCK_KEY],
-    );
+    const configure = {
+      text: `SELECT set_config('statement_timeout', $1, false)`,
+      values: [`${limits.statementTimeoutMs}ms`],
+      query_timeout: readMs,
+    };
+    await session.query(configure);
+    const lock = {
+      text: `SELECT pg_backend_pid() AS pid, key, pg_try_advisory_lock($1::integer, key) AS acquired
+               FROM (SELECT nextval('body_text_backfill_witness_key')::integer AS key) witness`,
+      values: [BODY_TEXT_BACKFILL_WITNESS_LOCK_KEY],
+      query_timeout: readMs,
+    };
+    const { rows } = await session.query<{ pid: number; key: number; acquired: boolean }>(lock);
     if (!rows[0]?.acquired) throw new Error('Backfill witness unavailable');
     this.identity = rows[0];
   }

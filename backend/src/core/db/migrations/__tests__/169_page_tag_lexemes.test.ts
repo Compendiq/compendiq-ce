@@ -13,6 +13,14 @@ const migration = (name: string) => readFile(new URL(`../${name}.sql`, import.me
 const words = (count: number, prefix = 'w') =>
   Array.from({ length: count }, (_, i) => prefix + String(i).padStart(7, '0')).join(' ');
 
+// Singular/plural pairs stem together in English but overflow in simple.
+const englishOnlyBody = `(
+  SELECT string_agg(word || ' ' || word || 's', ' ') FROM (
+    SELECT 'a' || translate(lpad(n::text, 6, '0'), '0123456789', 'abcdefghij') || 'x' AS word
+    FROM generate_series(1, 60000) n
+  ) words
+)`;
+
 describe.skipIf(!dbAvailable)('migration 169 — plain-text tags in pages.tsv (#2183)', () => {
   let client: PoolClient;
   beforeAll(async () => {
@@ -43,14 +51,9 @@ describe.skipIf(!dbAvailable)('migration 169 — plain-text tags in pages.tsv (#
       await client.query(await migration(name));
     }
     await client.query(`INSERT INTO users (username, password_hash) VALUES ('owner', 'x')`);
-    // The singular and plural stem together in English, not in simple.
-    await client.query(`WITH words AS (
-        SELECT 'a' || translate(lpad(n::text, 6, '0'), '0123456789', 'abcdefghij') || 'x' AS word
-        FROM generate_series(1, 60000) n
-      ), pairs AS (SELECT string_agg(word || ' ' || word || 's', ' ') AS body FROM words)
-      INSERT INTO pages (user_id, source, title, body_text, deleted_at)
+    await client.query(`INSERT INTO pages (user_id, source, title, body_text, deleted_at)
       SELECT users.id, 'standalone', p.* FROM users CROSS JOIN (
-        VALUES ('overflow', (SELECT body FROM pairs) || ' <br>', now()),
+        VALUES ('overflow', ${englishOnlyBody} || ' <br>', now()),
                ('trash', 'notes <br>', now()), ('plain', 'notes', now()),
                ('live', 'notes <br>', NULL)
       ) p`);
@@ -195,6 +198,45 @@ describe.skipIf(!dbAvailable)('migration 169 — plain-text tags in pages.tsv (#
       ]);
     });
 
+    it('repairs an ordinary missing vector under empty creator defaults', async () => {
+      // Global for this creator, not IN SCHEMA (which cannot revoke global
+      // defaults). The role switch and default ACL roll back with the test.
+      await client.query('ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC, pg_signal_backend');
+      await client.query(`UPDATE pages SET body_text = 'walking'`);
+      await client.query('UPDATE pages SET tsv = NULL');
+      await client.query(await migration('169_page_tag_lexemes'));
+      expect((await client.query('SELECT tsv::text FROM pages')).rows).toEqual([{ tsv: "'demo':1 'walking':2" }]);
+    });
+
+    async function upgradeWithDeniedEntry() {
+      // PostgreSQL 17 treats empty defaults as a NULL function ACL, while
+      // a nonempty ACL excluding the creator can prevent DDL validation.
+      // Revoke after CREATE to exercise actual invocation denial in the DO.
+      const sql = await migration('169_page_tag_lexemes');
+      const scan = sql.indexOf('\nDO $$');
+      await client.query(sql.slice(0, scan));
+      await client.query(`REVOKE EXECUTE ON FUNCTION page_search_vector(regconfig, text, text)
+        FROM PUBLIC, pg_signal_backend`);
+      await client.query(sql.slice(scan));
+    }
+
+    it('rebuilds stale bases and skips oversized trash when helper entry is denied during the scan', async () => {
+      // 049 accepts the alias and stems running; 169 must use simple even
+      // without its helper. The singular/plural pairs fit only with stemming.
+      await client.query(`UPDATE admin_settings SET setting_value = 'ENGLISH' WHERE setting_key = 'fts_language'`);
+      await client.query(`UPDATE pages SET body_text = 'running <br>'`);
+      expect((await client.query('SELECT tsv::text FROM pages')).rows).toEqual([{ tsv: "'demo':1 'run':2" }]);
+      await client.query(`INSERT INTO pages (id, title, body_text, deleted_at)
+        VALUES (2, 'trash', ${englishOnlyBody}, now())`);
+      await client.query('UPDATE pages SET tsv = NULL WHERE id = 2');
+
+      await upgradeWithDeniedEntry();
+      expect((await client.query('SELECT tsv::text FROM pages ORDER BY id')).rows)
+        .toEqual([{ tsv: "'demo':1 'running':2" }, { tsv: null }]);
+      await expect(client.query(`SELECT page_search_vector('simple', 'demo', '<br>')`))
+        .rejects.toMatchObject({ code: '42501' });
+    });
+
     it('falls back as the caller when helper entry is refused, without hiding base size errors', async () => {
       await client.query(await migration('169_page_tag_lexemes'));
       await client.query(`REVOKE EXECUTE ON FUNCTION page_search_vector(regconfig, text, text)
@@ -218,17 +260,20 @@ describe.skipIf(!dbAvailable)('migration 169 — plain-text tags in pages.tsv (#
         .rejects.toMatchObject({ code: '54000', routine: 'make_tsvector' });
     });
 
-    it('propagates a denied mandatory to_tsvector instead of bypassing it', async () => {
+    it.each([true, false])('propagates a denied mandatory to_tsvector (helper allowed: %s)', async (allowed) => {
+      const upgrade = allowed
+        ? async () => client.query(await migration('169_page_tag_lexemes'))
+        : upgradeWithDeniedEntry;
       await client.query('SET LOCAL ROLE NONE');
       await client.query('REVOKE EXECUTE ON FUNCTION pg_catalog.to_tsvector(regconfig, text) FROM PUBLIC');
       await client.query('SET LOCAL ROLE pg_signal_backend');
       // Revoke before the first execution: PL/pgSQL can reuse a simple
       // expression's permissions for the rest of the transaction.
       await client.query('SAVEPOINT denied');
-      await expect(client.query(await migration('169_page_tag_lexemes'))).rejects.toMatchObject({ code: '42501' });
+      await expect(upgrade()).rejects.toMatchObject({ code: '42501' });
       await client.query('ROLLBACK TO denied');
       await client.query('DELETE FROM pages');
-      await client.query(await migration('169_page_tag_lexemes'));
+      await upgrade();
       await expect(client.query(`INSERT INTO pages (id, title, body_text) VALUES (1, 'demo', 'new <br>')`))
         .rejects.toMatchObject({ code: '42501' });
     });

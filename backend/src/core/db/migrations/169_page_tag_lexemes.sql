@@ -96,7 +96,13 @@ BEGIN
     WHERE tsv IS NULL OR title LIKE '%<%' OR body_text LIKE '%<%'
   LOOP
     BEGIN
-      rebuilt := page_search_vector(lang, candidate.title, candidate.body_text);
+      BEGIN
+        rebuilt := page_search_vector(lang, candidate.title, candidate.body_text);
+      EXCEPTION WHEN insufficient_privilege THEN
+        -- If helper entry is denied, retry the original expression as the
+        -- same caller. Only the upgrade may skip an oversized legacy row.
+        rebuilt := to_tsvector(lang, coalesce(candidate.title, '') || ' ' || coalesce(candidate.body_text, ''));
+      END;
     EXCEPTION WHEN SQLSTATE '54000' THEN
       CONTINUE;
     END;

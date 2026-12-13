@@ -5825,6 +5825,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         const target = new URL(originalUrl);
         target.hostname = '127.0.0.1';
         target.port = String(port);
+        target.searchParams.set('query_timeout', '90000');
         const connect = vi.spyOn(pg.Client.prototype, 'connect');
         const witness = () => connect.mock.contexts.find(
           (client): client is pg.Client => client instanceof pg.Client && client.port === port,
@@ -5870,21 +5871,43 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         expect(await run({ restart: true })).toMatchObject({ outcome: 'done', pass: stage === 'close' ? 3 : 2 });
       });
 
-      it.each(['configure', 'lock'])('an unanswered witness setup (%s) is abandoned without claiming', async (stage) => {
-        const match = stage === 'configure' ? `set_config('statement_timeout'` : 'pg_try_advisory_lock';
-        await run();
-        const before = await stateBytes();
-        const coverage = await coverageRow();
-        await withWithheldAnswer(match, async (held) => {
-          await expect(run({ restart: true, limits: { lockTimeoutMs: 300, statementTimeoutMs: 300 } }))
-            .rejects.toMatchObject({ code: 'claim_failed' });
-          expect(held.count()).toBe(1);
-          await expect.poll(held.abandoned).toBe(1);
+      describe.each([
+        { urlMs: undefined, statementMs: 300 },
+        { urlMs: 90_000, statementMs: 300 },
+        { urlMs: 300, statementMs: 10_000 },
+      ])('witness reads with URL query_timeout=$urlMs', ({ urlMs, statementMs }) => {
+        it.each(['configure', 'lock'])('an unanswered witness setup (%s) is abandoned without claiming', async (stage) => {
+          const match = stage === 'configure' ? `set_config('statement_timeout'` : 'pg_try_advisory_lock';
+          await run();
+          const before = await stateBytes();
+          const coverage = await coverageRow();
+          await withWithheldAnswer(match, async (held) => {
+            // Keep the proxy pool on its ordinary settings and vary only the
+            // dedicated session. The proxy restores the original URL on exit.
+            getPool();
+            if (urlMs !== undefined) {
+              const url = new URL(process.env.POSTGRES_URL!);
+              url.searchParams.set('query_timeout', String(urlMs));
+              process.env.POSTGRES_URL = url.toString();
+            }
+            // Test the actual driver timer against a withheld protocol reply.
+            // A regression releases the reply before either longer deadline,
+            // so the run would claim instead of abandoning the connection.
+            const watchdog = setTimeout(held.release, 5_000);
+            try {
+              await expect(run({ restart: true, limits: { lockTimeoutMs: 300, statementTimeoutMs: statementMs } }))
+                .rejects.toMatchObject({ code: 'claim_failed' });
+              expect(held.count()).toBe(1);
+              await expect.poll(held.abandoned).toBe(1);
+            } finally {
+              clearTimeout(watchdog);
+            }
+          });
+          expect(await stateBytes()).toEqual(before);
+          expect(await coverageRow()).toEqual(coverage);
+          expect(await markers()).toEqual([]);
+          expect((await readBodyTextBackfillStatus()).abnormalAttempts).toBeUndefined();
         });
-        expect(await stateBytes()).toEqual(before);
-        expect(await coverageRow()).toEqual(coverage);
-        expect(await markers()).toEqual([]);
-        expect((await readBodyTextBackfillStatus()).abnormalAttempts).toBeUndefined();
       });
 
       it('a role that cannot read pg_locks gets a read error, not evidence of a disconnect', async () => {
