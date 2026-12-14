@@ -334,6 +334,8 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       CONFLUENCE_VERIFY_SSL: ${CONFLUENCE_VERIFY_SSL:-true}
       ATTACHMENTS_DIR: /app/data/attachments
+      SEARXNG_CONTACT_FILE: /app/searxng-config/contact-url
+      SEARXNG_EXTERNAL: ${SEARXNG_URL:+1}
       MCP_DOCS_URL: ${MCP_DOCS_URL:-http://mcp-docs:3100/mcp}
       MCP_DOCS_TOKEN: ${MCP_DOCS_TOKEN:-}
     depends_on:
@@ -347,6 +349,7 @@ services:
     stop_grace_period: 60s
     volumes:
       - attachments-data:/app/data
+      - searxng-config:/app/searxng-config
     # Least privilege: node (USER node) needs no Linux capabilities. Root FS is
     # read-only; persistent writes go to the attachments volume (/app/data),
     # transient scratch to the tmpfs /tmp.
@@ -468,6 +471,7 @@ services:
 
   # SearXNG metasearch backend used by mcp-docs for web-doc lookups.
   searxng:
+    init: true
     image: ghcr.io/compendiq/compendiq-ce-searxng:__VERSION__
     __PLATFORM__
     environment:
@@ -475,9 +479,12 @@ services:
       SEARXNG_LIMITER: ${SEARXNG_LIMITER:-false}
       SEARXNG_IMAGE_PROXY: ${SEARXNG_IMAGE_PROXY:-false}
       SEARXNG_SECRET_KEY: ${SEARXNG_SECRET_KEY:-}
+      SEARXNG_CONTACT_FILE: /app/searxng-config/contact-url
       SEARXNG_TRUSTED_PROXIES: ${SEARXNG_TRUSTED_PROXIES:-}
+    volumes:
+      - searxng-config:/app/searxng-config:ro
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "wget", "--spider", "-q", "--header=X-Real-IP: 127.0.0.1", "http://127.0.0.1:8080/healthz"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -496,6 +503,7 @@ services:
 volumes:
   postgres-data:
   attachments-data:
+  searxng-config:
 
 networks:
   # frontend/backend are bridges with internet egress. mcp-docs' fetch_url and

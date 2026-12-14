@@ -87,6 +87,8 @@ services:
       CONFLUENCE_VERIFY_SSL: ${CONFLUENCE_VERIFY_SSL:-true}
       CONFLUENCE_DOCKER_HOST: ${CONFLUENCE_DOCKER_HOST:-confluence}
       ATTACHMENTS_DIR: /app/data/attachments
+      SEARXNG_CONTACT_FILE: /app/searxng-config/contact-url
+      SEARXNG_EXTERNAL: ${SEARXNG_URL:+1}
       MCP_DOCS_URL: ${MCP_DOCS_URL:-http://mcp-docs:3100/mcp}
       MCP_DOCS_TOKEN: ${MCP_DOCS_TOKEN:-}
     depends_on:
@@ -102,6 +104,7 @@ services:
     stop_grace_period: 60s
     volumes:
       - attachments:/app/data
+      - searxng-config:/app/searxng-config
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3051/api/health/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 10s
@@ -187,6 +190,7 @@ services:
     networks: [backend-net]
 
   searxng:
+    init: true
     image: ghcr.io/compendiq/compendiq-ce-searxng:${COMPENDIQ_VERSION:-dev}
     platform: linux/amd64
     environment:
@@ -194,9 +198,12 @@ services:
       SEARXNG_LIMITER: ${SEARXNG_LIMITER:-false}
       SEARXNG_IMAGE_PROXY: ${SEARXNG_IMAGE_PROXY:-false}
       SEARXNG_SECRET_KEY: ${SEARXNG_SECRET_KEY:-}
+      SEARXNG_CONTACT_FILE: /app/searxng-config/contact-url
       SEARXNG_TRUSTED_PROXIES: ${SEARXNG_TRUSTED_PROXIES:-}
+    volumes:
+      - searxng-config:/app/searxng-config:ro
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "wget", "--spider", "-q", "--header=X-Real-IP: 127.0.0.1", "http://127.0.0.1:8080/healthz"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -242,6 +249,7 @@ services:
 volumes:
   postgres-data:
   attachments:
+  searxng-config:
 
 networks:
   frontend-net:

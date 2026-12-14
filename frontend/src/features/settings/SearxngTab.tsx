@@ -6,6 +6,7 @@ import {
   SEARXNG_MAX_RESULTS_DEFAULT,
   SEARXNG_MAX_RESULTS_MAX,
   SEARXNG_MAX_RESULTS_MIN,
+  SearxngContactUrlSchema,
   type SearxngSettings,
 } from '@compendiq/contracts';
 import { apiFetch } from '../../shared/lib/api';
@@ -35,6 +36,17 @@ export function SearxngTab() {
     setForm((prev) => ({ ...prev, [key]: value }));
     setIsDirty(true);
   };
+  // The public contact URL is only offered when the backend manages it: GET
+  // returns the key (possibly '') for a managed instance and omits it when
+  // unsupported, so an unmanaged instance never sees or sends the field.
+  const contactUrlManaged = typeof settings?.contactUrl === 'string';
+  const contactUrlValue = form.contactUrl ?? '';
+  // Surrounding whitespace from a paste is dropped; the shared schema still
+  // rejects anything else (inner whitespace, non-https, credentials, ...).
+  const contactUrlResult = SearxngContactUrlSchema.safeParse(contactUrlValue.trim());
+  const contactUrlError = contactUrlManaged && !contactUrlResult.success
+    ? (contactUrlResult.error.issues[0]?.message ?? 'Enter an https:// public contact page, or leave blank')
+    : null;
 
   const saveMutation = useMutation({
     mutationFn: (body: Partial<SearxngSettings>) => apiFetch('/admin/searxng', { method: 'PUT', body: JSON.stringify(body) }),
@@ -130,6 +142,30 @@ export function SearxngTab() {
         </div>
       </div>
 
+      {contactUrlManaged && (
+        <div>
+          <label htmlFor="searxng-contact-url" className="mb-1.5 block text-sm font-medium">Public contact URL</label>
+          <input id="searxng-contact-url" type="url" inputMode="url" autoComplete="off" spellCheck={false}
+            value={contactUrlValue}
+            onChange={(e) => updateField('contactUrl', e.target.value)}
+            aria-invalid={contactUrlError ? true : undefined}
+            aria-describedby={contactUrlError ? 'searxng-contact-url-help searxng-contact-url-error' : 'searxng-contact-url-help'}
+            className="w-full rounded-lg border border-border bg-foreground/[0.03] px-3 py-2 text-sm outline-none focus:border-primary/50"
+            placeholder="https://example.com/contact" data-testid="searxng-contact-url" />
+          {contactUrlError && (
+            <p id="searxng-contact-url-error" role="alert" className="mt-1 text-xs text-destructive" data-testid="searxng-contact-url-error">
+              {contactUrlError}
+            </p>
+          )}
+          <p id="searxng-contact-url-help" className="mt-1 text-xs text-muted-foreground">
+            An https:// page where the operators of other services can reach whoever runs this instance. It is shared
+            externally: Wikipedia and OpenStreetMap receive it with search requests, and both engines require it. Saving
+            reloads the search service automatically and briefly interrupts web search. While this is blank, both
+            Wikipedia and OpenStreetMap stay turned off.
+          </p>
+        </div>
+      )}
+
       <div className="rounded-lg border border-info/30 bg-info/10 p-3 text-sm text-info">
         <p className="font-medium">How web search works</p>
         {/* Full-strength text-info: /80 measured 4.11:1 over the bg-info/10
@@ -143,8 +179,8 @@ export function SearxngTab() {
       {isDirty && (
         <div className="sticky bottom-0 flex justify-end border-t border-border bg-card pt-4">
           <Button
-            onClick={() => saveMutation.mutate(form)}
-            disabled={saveMutation.isPending}
+            onClick={() => saveMutation.mutate(contactUrlManaged ? { ...form, contactUrl: contactUrlValue.trim() } : form)}
+            disabled={saveMutation.isPending || contactUrlError !== null}
             isLoading={saveMutation.isPending}
             variant="primary"
             data-testid="searxng-save"
