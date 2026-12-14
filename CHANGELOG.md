@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-14
+
+### Fixed
+
+- **Bundled web search starts cleanly without a public contact (#2208).** Wikipedia and OpenStreetMap stay off until an admin saves a public HTTPS contact page under **Settings → System → Integrations → SearXNG**. Changing or clearing the address briefly restarts search. Search providers may receive the address in request headers.
+- Direct search requests and health checks no longer trigger missing client IP errors. Requests from trusted proxies still require a forwarded client address.
+
+**Upgrade:** Update the Compose file alongside the images to enable the shared `searxng-config` volume. If you set `SEARXNG_URL`, manage the contact on that search service instead.
+
 ## [0.11.0] - 2026-12-13
 
 ### Added
