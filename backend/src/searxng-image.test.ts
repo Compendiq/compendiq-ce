@@ -105,6 +105,29 @@ class TrackerPatternsDB:
             )
 `;
 
+it('enables contact-dependent engines only while the instance contact is set', () => {
+  const result = spawnSync('python3', ['-c', `
+import os, pathlib, runpy, tempfile, string
+module = runpy.run_path('searxng-supervisor.py')
+template = string.Template(pathlib.Path('settings.yml.template').read_text())
+os.environ['SEARXNG_SECRET_KEY'] = 'test'
+with tempfile.TemporaryDirectory() as directory:
+    path = pathlib.Path(directory) / 'contact-url'
+    for value in (None, 'https://support.example.org/contact', ''):
+        if value is not None:
+            path.write_text(value)
+        contact = module['read_contact'](path, 'https://stale.example.org')
+        settings = module['render'](template, contact)
+        assert contact == (value or '')
+        assert ('contact_url: false' in settings) == (not value)
+        for engine in ('wikipedia', 'openstreetmap'):
+            assert ('- ' + engine in settings) == (not value)
+        if value:
+            assert value in settings
+`], { cwd: searxngDir, encoding: 'utf8' });
+  expect(result.status, result.stderr).toBe(0);
+});
+
 describe('SearXNG limiter configuration (#1440)', () => {
   it('renders valid TOML with loopback-only trusted proxies by default', () => {
     const rendered = renderLimiter();

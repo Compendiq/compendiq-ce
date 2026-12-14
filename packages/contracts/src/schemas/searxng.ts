@@ -38,6 +38,15 @@ export const SearxngCategoriesSchema = z
     message: 'Use SearXNG category names in lowercase, separated by commas without spaces — for example general,it',
   });
 
+// Public User-Agent metadata only, never a server-side request destination.
+export const SearxngContactUrlSchema = z.string().max(512).refine((value) => {
+  if (value === '') return true;
+  if (!/^https:\/\/[a-zA-Z0-9.-]+(?:\/[!-~]*)?$/.test(value) || /[?#\\()]/.test(value)) return false;
+  if (!URL.canParse(value)) return false;
+  const { hostname } = new URL(value);
+  return z.regexes.domain.test(hostname) && !hostname.endsWith('.localhost');
+}, { message: 'Use a public HTTPS contact page without credentials, spaces, a query or a fragment.' });
+
 /**
  * GET /api/admin/searxng. There is deliberately no `url`: the SearXNG endpoint
  * is `SEARXNG_URL` on the mcp-docs service, not an admin setting (#1769).
@@ -45,6 +54,7 @@ export const SearxngCategoriesSchema = z
 export const SearxngSettingsSchema = z.object({
   maxResults: z.number().int().min(SEARXNG_MAX_RESULTS_MIN).max(SEARXNG_MAX_RESULTS_MAX),
   categories: SearxngCategoriesSchema,
+  contactUrl: SearxngContactUrlSchema.optional(),
 });
 export type SearxngSettings = z.infer<typeof SearxngSettingsSchema>;
 
@@ -59,5 +69,6 @@ export type SearxngSettings = z.infer<typeof SearxngSettingsSchema>;
 export const UpdateSearxngSettingsSchema = z.object({
   maxResults: z.number().int().min(SEARXNG_MAX_RESULTS_MIN).max(SEARXNG_MAX_RESULTS_MAX).optional(),
   categories: SearxngCategoriesSchema.optional(),
+  contactUrl: SearxngContactUrlSchema.optional(),
 });
 export type UpdateSearxngSettingsInput = z.infer<typeof UpdateSearxngSettingsSchema>;

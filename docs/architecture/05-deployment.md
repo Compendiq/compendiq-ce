@@ -100,9 +100,17 @@ then demand a forwarded-IP header from that direct caller.
 
 The endpoint `mcp-docs` calls is its own `SEARXNG_URL` environment variable
 (compose default `http://searxng:8080`) and is operator configuration only:
-the admin UI and API expose no SearXNG URL, and the backend never sends a
+the admin UI and API expose no search endpoint, and the backend never sends a
 search host to the sidecar — the admin SearXNG settings that do reach it
 (result count, categories) travel as `search_web` tool arguments (#1769).
+
+With the bundled search service, **Settings → System → Integrations → SearXNG**
+lets an instance admin set a public HTTPS contact page. Search providers may
+receive this address in request headers. Do not include secrets or personal
+information. Saving a changed address briefly restarts the search process.
+Leave it blank or clear it to exclude Wikipedia and OpenStreetMap without
+disabling other engines. Deployments that set `SEARXNG_URL` manage their
+search provider separately and do not display the contact field.
 
 An operator who puts SearXNG behind a reverse proxy may set
 `SEARXNG_TRUSTED_PROXIES` to comma-separated IP addresses or CIDRs. Container
@@ -232,6 +240,7 @@ same value; the installer auto-generates it into `.env` on first install and
 |-----------------|----------------------------------------|----------|
 | `postgres-data` | `/var/lib/postgresql/data` (postgres)  | Primary data + embeddings |
 | `attachments`   | `/app/data` (backend)                  | Cached Confluence attachments (images, drawio, PDFs) — also configurable via `ATTACHMENTS_DIR`. Operator-supplied client inference weights live at `/app/data/client-models` (`CLIENT_MODEL_ASSETS_DIR`). |
+| `searxng-config` | `/app/searxng-config` (backend, read-only in SearXNG) | Instance contact page. Preserve this volume separately from the application database. |
 
 ## PDF export fonts and SQL migrations
 
