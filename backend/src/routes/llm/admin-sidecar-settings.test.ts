@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import Fastify from 'fastify';
 import sensible from '@fastify/sensible';
@@ -269,6 +272,30 @@ describe.skipIf(!dbAvailable)('admin MCP Docs / SearXNG settings reach the sidec
         expect.stringContaining('searxng_categories'),
       );
     });
+  });
+
+  it('publishes only a valid public contact to the bundled engine and supports clearing it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'search-contact-'));
+    const file = join(dir, 'contact-url');
+    vi.stubEnv('SEARXNG_CONTACT_FILE', file);
+    vi.stubEnv('SEARXNG_EXTERNAL', '');
+    const url = '/api/admin/searxng';
+    const contactUrl = 'https://support.example.org/search';
+    try {
+      expect((await app.inject({ method: 'GET', url })).json().contactUrl).toBe('');
+      expect((await put(url, { contactUrl })).statusCode).toBe(200);
+      expect((await app.inject({ method: 'GET', url })).json().contactUrl).toBe(contactUrl);
+      expect((await put(url, { contactUrl: 'https://user:secret@example.org' })).statusCode).toBe(400);
+      expect(await readFile(file, 'utf8')).toBe(contactUrl);
+      expect((await put(url, { contactUrl: '' })).statusCode).toBe(200);
+      expect(await readFile(file, 'utf8')).toBe('');
+      vi.stubEnv('SEARXNG_EXTERNAL', '1');
+      expect((await put(url, { contactUrl })).statusCode).toBe(400);
+      expect((await app.inject({ method: 'GET', url })).json()).not.toHaveProperty('contactUrl');
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true });
+    }
   });
 
   describe('SearXNG — no admin-controlled URL', () => {

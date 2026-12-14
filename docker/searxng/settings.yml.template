@@ -1,9 +1,19 @@
+# Source of /etc/searxng/settings.yml. searxng-supervisor.py renders it when
+# SearXNG starts and whenever the instance contact URL changes; only the
+# dollar-brace placeholders are replaced, the rest is copied verbatim.
+
 use_default_settings:
   engines:
     remove:
       - ahmia
       - torch
       - wikidata
+      # Wikipedia and OpenStreetMap need general.contact_url. While it is unset
+      # the supervisor lists them below (each line carries its own indentation).
+${CONTACT_ENGINES_REMOVED}
+
+general:
+  contact_url: ${CONTACT_URL}
 
 search:
   formats:
@@ -13,4 +23,4 @@ search:
 server:
   limiter: ${SEARXNG_LIMITER}
   image_proxy: ${SEARXNG_IMAGE_PROXY}
-  secret_key: "${SEARXNG_SECRET_KEY}"
+  secret_key: ${SEARXNG_SECRET_KEY}

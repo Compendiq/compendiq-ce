@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -186,11 +188,35 @@ export async function llmAdminRoutes(fastify: FastifyInstance) {
   // left by an older version is never read or written.
 
   fastify.get('/admin/searxng', { preHandler: fastify.requireAdmin, ...ADMIN_RATE_LIMIT }, async (): Promise<SearxngSettings> => {
-    return getSearxngSettings();
+    const settings = await getSearxngSettings();
+    const file = process.env.SEARXNG_CONTACT_FILE;
+    if (!file || process.env.SEARXNG_EXTERNAL) return settings;
+    try {
+      settings.contactUrl = await readFile(file, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      settings.contactUrl = '';
+    }
+    return settings;
   });
 
   fastify.put('/admin/searxng', { preHandler: fastify.requireAdmin, ...ADMIN_RATE_LIMIT }, async (request) => {
     const body = UpdateSearxngSettingsSchema.parse(request.body);
+    if (body.contactUrl !== undefined) {
+      const file = process.env.SEARXNG_CONTACT_FILE;
+      if (!file || process.env.SEARXNG_EXTERNAL) {
+        throw fastify.httpErrors.badRequest('This deployment does not manage the SearXNG contact.');
+      }
+      // Rename atomically so the search process never observes a partial URL.
+      const temporary = `${file}.${randomUUID()}`;
+      try {
+        await writeFile(temporary, body.contactUrl, { flag: 'wx', mode: 0o644 });
+        await rename(temporary, file);
+      } catch (error) {
+        await rm(temporary, { force: true });
+        throw error;
+      }
+    }
     for (const [field, key] of [['maxResults', 'searxng_max_results'], ['categories', 'searxng_categories']] as const) {
       const val = body[field as keyof typeof body];
       if (val !== undefined) {

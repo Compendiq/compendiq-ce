@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Add a bundled ClearURLs fallback to the upstream SearXNG loader."""
+"""Add a bundled ClearURLs fallback to the upstream SearXNG loader.
+
+Running it again on a patched file changes nothing, so the image can also be
+built on top of a released Compendiq image.
+"""
 
 from __future__ import annotations
 
@@ -37,6 +41,8 @@ LOAD_REPLACEMENT = '''        if resp is not None and resp.status_code == 200:
 
 
 def replace_once(source: str, anchor: str, replacement: str, label: str) -> str:
+    if replacement in source:
+        return source  # already applied
     count = source.count(anchor)
     if count != 1:
         raise RuntimeError(
@@ -46,14 +52,15 @@ def replace_once(source: str, anchor: str, replacement: str, label: str) -> str:
 
 
 def patch(path: Path) -> None:
-    source = path.read_text(encoding="utf-8")
-    source = replace_once(source, IMPORT_ANCHOR, IMPORT_REPLACEMENT, "import anchor")
+    original = path.read_text(encoding="utf-8")
+    source = replace_once(original, IMPORT_ANCHOR, IMPORT_REPLACEMENT, "import anchor")
     source = replace_once(
         source, RULE_TYPE_ANCHOR, RULE_TYPE_REPLACEMENT, "RuleType anchor"
     )
     source = replace_once(source, LOAD_ANCHOR, LOAD_REPLACEMENT, "fallback anchor")
     compile(source, str(path), "exec")
-    path.write_text(source, encoding="utf-8")
+    if source != original:
+        path.write_text(source, encoding="utf-8")
     # The upstream image ships unchecked-hash bytecode, which Python may load
     # without comparing the edited source. Remove every cache for this module
     # so the patched source is compiled on first import.

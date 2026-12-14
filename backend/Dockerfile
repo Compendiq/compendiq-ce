@@ -44,6 +44,7 @@ RUN apk add --no-cache dumb-init wget
 # does not copy into a named volume, so uid 1000 then gets EACCES creating
 # the subdirectory at runtime.
 RUN mkdir -p /opt/app/data/attachments /opt/app/data/client-models && chown -R 1000:1000 /opt/app
+RUN mkdir /opt/app/searxng-config && touch /opt/app/searxng-config/.keep
 
 # Chromium stage — install Chromium into a standard Alpine base.
 ###########################################################
@@ -55,6 +56,7 @@ FROM node:24-alpine AS runtime
 COPY --from=tools /usr/bin/dumb-init /usr/bin/dumb-init
 # Copy pre-created data directory with correct ownership
 COPY --from=tools --chown=node:node /opt/app/data /app/data
+COPY --from=tools --chown=node:node /opt/app/searxng-config /app/searxng-config
 
 # pg_dump / pg_restore for encrypted backups (#1420). Must live in the
 # runtime image: the backend container is read-only and cannot shell out
