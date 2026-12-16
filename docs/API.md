@@ -372,26 +372,18 @@ over by an hourly run once its 15-minute lease has ended.
 curl http://localhost:3051/api/health
 ```
 
-Response:
+Anonymous and non-admin response (HTTP 200 when ready, 503 otherwise):
 
 ```json
 {
-  "status": "ok",
-  "services": {
-    "postgres": true,
-    "redis": true,
-    "llm": true
-  },
-  "llmProvider": "OpenAI Prod",
-  "version": "0.6.2",
-  "uptime": 3600.123
+  "status": "ok"
 }
 ```
 
-> `/api/health` is public (unauthenticated). It reports only coarse status plus
-> the provider name and build version the frontend needs. Internal operational
-> telemetry (per-provider circuit-breaker state, LLM/BullMQ queue metrics) is
-> not exposed here.
+An authenticated administrator also receives service checks, provider name,
+build information and uptime. The bundled web origin also accepts `/health`,
+`/health/live`, `/health/ready` and `/health/start` as aliases of the matching
+`/api/health` routes. Use the `/api` paths when calling the backend directly.
 
 ### Register a User
 
