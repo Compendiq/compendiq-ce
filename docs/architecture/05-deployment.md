@@ -95,8 +95,11 @@ drop jobs.
 
 The shared frontend proxies `/scim/v2` and everything under `/scim/v2/`
 to the backend, even when an identifier looks like a static asset. Use that
-base on the HTTPS web origin for Enterprise provisioning. An outer proxy
-must preserve the path, query, method, body and `Authorization` header.
+literal, case-sensitive base on the HTTPS web origin for Enterprise
+provisioning. If a path matches the namespace only after normalization,
+nginx returns `400`. Encoded resource IDs and query strings pass through
+unchanged. An outer proxy must preserve the path, query, method, body and
+`Authorization` header.
 The backend decides whether provisioning is available and whether to allow
 the request. `/api/admin/scim/` remains a separate management API.
 

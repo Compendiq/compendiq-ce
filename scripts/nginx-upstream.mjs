@@ -2,6 +2,7 @@
 import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
 
+let requests = 0;
 createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, 'http://backend');
   res.setHeader('X-Upstream-Target', req.url);
@@ -10,6 +11,8 @@ createServer(async (req, res) => {
     res.writeHead(status).end(JSON.stringify(payload));
   }
 
+  // Exclude the container's independent liveness checks from the count.
+  if (pathname !== '/api/health/live') res.setHeader('X-Upstream-Sequence', ++requests);
   if (pathname.startsWith('/api/health')) {
     if (searchParams.has('degraded')) return send(503, { status: 'degraded' });
     if (pathname === '/api/health' && req.headers.authorization === 'Bearer test-admin') {

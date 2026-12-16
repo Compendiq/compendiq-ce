@@ -28,13 +28,32 @@ async function request(path: string, init?: RequestInit) {
 
 const scim = 'application/scim+json';
 const provisioning = { accept: scim, authorization: 'Bearer test-provisioning' };
-it.each(['/scim/v2', '/scim/v2?count=0', '/scim/v2/', '/%73cim/v2/Users',
+it.each(['/scim/v2', '/scim/v2?count=0', '/scim/v2/',
   '/scim/v2/ServiceProviderConfig', '/scim/v2/Users'])('passes upstream denial through at %s', async path => {
   const response = await request(path, { headers: { accept: scim } });
   expect(response.status).toBe(403);
   expect(response.headers.get('x-upstream-target')).toBe(path);
   expect(response.headers.get('content-type')).toBe(scim);
   expect(await response.json()).toEqual({ status: '403' });
+});
+
+it('rejects ambiguous SCIM prefixes without contacting the upstream', async () => {
+  // Bracket the requests with canonical controls so even a discarded upstream
+  // response would show up as a gap in the fixture's request sequence.
+  const before = await request('/scim/v2');
+  expect(before.status).toBe(403);
+  const paths = ['/%73cim/v2/Users', '/scim/v%32', '/scim/v%32?count=0', '/scim//v2/Users', '/scim/v2%2FUsers'];
+  for (const path of paths) {
+    const response = await request(path, { headers: { accept: scim } });
+    expect(response.status, path).toBe(400);
+    expect(response.headers.has('x-upstream-target'), path).toBe(false);
+  }
+  const after = await request('/scim/v2?count=0', { headers: provisioning });
+  expect(after.status).toBe(200);
+  expect(after.headers.get('x-upstream-target')).toBe('/scim/v2?count=0');
+  const sequence = Number(before.headers.get('x-upstream-sequence'));
+  expect(sequence).toBeGreaterThan(0);
+  expect(Number(after.headers.get('x-upstream-sequence'))).toBe(sequence + 1);
 });
 
 it.each(['/scim/v2/ServiceProviderConfig', '/scim/v2/Users?filter=userName%20eq%20%22a%2Bb%22&count=2'])(

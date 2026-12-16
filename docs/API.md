@@ -836,19 +836,18 @@ behavior; this does not add date filtering to semantic/hybrid retrieval.
 curl http://localhost:3051/api/health/ready
 ```
 
-Response:
+Readiness returns only `status`, even for administrators. Both PostgreSQL
+and Redis must be available for HTTP 200:
 
 ```json
 {
-  "status": "ok",
-  "services": {
-    "postgres": true,
-    "redis": true
-  },
-  "version": "0.6.2",
-  "uptime": 3600.123
+  "status": "ok"
 }
 ```
+
+If one is unavailable, the probe returns HTTP 503 with `{"status":"degraded"}`;
+if both are unavailable, it returns HTTP 503 with `{"status":"error"}`.
+For administrator diagnostics, use [`GET /api/health`](#health-check).
 
 ## Rate Limiting
 
