@@ -1,0 +1,26 @@
+# Only nginx is published. Compose assigns an ephemeral loopback port.
+services:
+  backend:
+    image: node:24-alpine
+    user: node
+    command: ["node", "/upstream.mjs"]
+    environment:
+      NGINX_TEST_BACKEND: ${NGINX_TEST_BACKEND:?choose a fixture backend}
+    volumes:
+      - ./nginx-upstream.mjs:/upstream.mjs:ro
+  frontend:
+    image: ghcr.io/compendiq/compendiq-ce-frontend:dev
+    platform: linux/amd64
+    ports:
+      - "127.0.0.1::8081"
+    volumes:
+      - ../frontend/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ../frontend/nginx-security-headers.conf:/etc/nginx/security-headers.conf:ro
+      - ../frontend/nginx-cache-nocache.conf:/etc/nginx/cache-nocache.conf:ro
+      - ../frontend/nginx-cache-immutable.conf:/etc/nginx/cache-immutable.conf:ro
+      - ../frontend/nginx-cache-drawio.conf:/etc/nginx/cache-drawio.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "--header=X-Nginx-Test-Healthcheck: compose", "http://127.0.0.1:8081/api/health/live"]
+      interval: 1s
+      timeout: 2s
+      retries: 15

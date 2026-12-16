@@ -8,6 +8,8 @@ terms — not strictly a Docker container, though in this project they map
 ```mermaid
 flowchart TB
     user(["Browser<br/>(user / admin)"])
+    idp(["Provisioning client"])
+    probe(["Health monitor"])
     confluence[("Confluence DC 9.2")]
     ollama[("Ollama")]
     openai[("OpenAI-compatible<br/>LLM API")]
@@ -40,7 +42,10 @@ flowchart TB
     end
 
     user -- "HTTPS" --> fe
+    idp -- "HTTPS /scim/v2" --> fe
+    probe -- "Health probes" --> fe
     fe  -- "REST + SSE<br/>/api/*" --> be
+    fe  -- "SCIM /_edge/v1/scim/v2<br/>Probe aliases → /api/health family" --> be
 
     be --> workers
     be --> backup_download

@@ -649,6 +649,18 @@ CE-side extension points (must remain inert in community mode):
 
 The CE fallback `GET /api/admin/license` route registers **only** when `enterprise.version === 'community'` to avoid duplicate-route errors when EE registers its own.
 
+The shared nginx edge proxies `/scim/v2` and its descendants before the
+asset regex. Prepend `/_edge/v1` to the original request target exactly;
+never probe or fall back to the public route. Reject whole SCIM dot
+segments before location selection and normalized-only namespace matches
+with 400, without forwarding. Only the backend decides license and authorization;
+`/api/admin/scim/` stays on the API proxy. Alias only `/health`, `/health/live`,
+`/health/ready` and `/health/start` to their `/api` counterparts. Match
+the original path literally and preserve the query. Reject invalid probes
+before location selection and normalized-only matches in the probe location,
+both with 404 and no forwarding. Run the Docker HTTP tests with
+`npx vitest run --config scripts/vitest.config.ts scripts/nginx.test.ts`.
+
 `buildApp()` installs the error handler before `enterprise.registerRoutes()`
 (Compendiq/compendiq-ee#379): a route takes the handler that exists when
 Fastify processes its registration (at the next awaited `register` or at
@@ -725,7 +737,9 @@ Full reference is `.env.example`. Keys you must set:
 
 - `JWT_SECRET` — 32+ chars, required
 - `PAT_ENCRYPTION_KEY` — 32+ chars, required
-- `MCP_DOCS_TOKEN` — 32+ chars, required for the MCP sidecar in production
+- `MCP_DOCS_TOKEN` — 32+ random characters for production web docs, never a
+  sample value. Check the trusted destination first: the saved Admin MCP Docs
+  URL overrides `MCP_DOCS_URL`. See `docs/architecture/05-deployment.md`.
 - `POSTGRES_URL`, `REDIS_URL`
 - `POSTGRES_PASSWORD`, `REDIS_PASSWORD` — required by docker compose (no defaults; URL-safe values, e.g. `openssl rand -hex 24`)
 

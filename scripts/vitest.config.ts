@@ -1,9 +1,7 @@
 import { defineConfig } from 'vitest/config';
 
-// Local config so `npx vitest run --config scripts/vitest.config.ts` can
-// exercise the pure helpers in scripts/perf-graph-bench.ts (issue #380).
-// The bench script lives outside the backend/frontend workspaces so the
-// existing `src/**/*.test.ts` includes never pick it up.
+// Script tests run separately from the workspace suites. The nginx HTTP
+// tests need Docker Compose and the local images listed in CONTRIBUTING.md.
 export default defineConfig({
   test: {
     globals: true,

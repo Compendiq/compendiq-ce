@@ -29,7 +29,7 @@ flowchart LR
     end
 
     host -- "FRONTEND_PORT → 8081" --> fe
-    fe -- "HTTP /api + WS /api/collab/<br/>(shared frontend-net)" --> be
+    fe -- "HTTP /api/ + /_edge/v1/scim/v2<br/>Probe aliases → /api/health family<br/>WS /api/collab/ (frontend-net)" --> be
     be -- "HTTP (backend-net)" --> mcp
     mcp -- "HTTP" --> searx
     be -- "SQL (data-net)" --> pg
@@ -62,7 +62,7 @@ backend trust, with verification still enabled; see the
 
 | Network       | internal | Members                         | Purpose |
 |---------------|----------|---------------------------------|---------|
-| `frontend-net`| no       | frontend, backend               | Browser → frontend (host-published) and frontend nginx proxy → backend API (HTTP `/api/` plus WebSocket `/api/collab/`). The frontend can reach the backend and nothing else. |
+| `frontend-net`| no       | frontend, backend               | Clients → frontend (host-published) and nginx → backend (`/api/`, including WebSocket `/api/collab/`, and `/_edge/v1/scim/v2`). The frontend can reach the backend and nothing else. |
 | `backend-net` | no       | backend, mcp-docs, searxng, redis | Backend → sidecars (mcp-docs, and mcp-docs → redis). **No frontend** — the browser-facing container cannot reach the sidecars or cache. |
 | `data-net`    | **yes**  | postgres, redis, backend        | No external exposure; DB/cache reachable only from the backend. |
 
@@ -90,6 +90,33 @@ location overrides it. See [`docs/integrations/reverse-proxy/`](../integrations/
 no baked-in defaults; `redis` runs with `maxmemory-policy noeviction`
 because BullMQ stores queue/job state there and eviction would silently
 drop jobs.
+
+### Web origin routes
+
+Use the literal, case-sensitive `/scim/v2` base on the HTTPS web origin for
+Enterprise provisioning. The shared frontend sends that path and its
+descendants to the backend with `/_edge/v1` prepended. This prefix is for
+the backend hop only; it grants no access. The backend still checks licensing
+and credentials. If the backend does not implement `/_edge/v1/scim/v2`,
+provisioning through the bundled frontend is unavailable. Upgrade the backend;
+nginx does not probe it or retry the request on another route.
+`/api/admin/scim/` remains a separate management API.
+
+An outer proxy must preserve the path, query, method, body and `Authorization`
+header. nginx returns `400` for a namespace that matches only after
+normalization or for whole `.` and `..` path segments, including encoded
+forms. Resource IDs, `.search` and query strings pass through unchanged,
+even when the path looks like a static asset.
+
+`GET /health`, `/health/live`, `/health/ready` and `/health/start` on the
+web origin map internally to the same paths prefixed with `/api`. Both
+spellings return the backend status and body, including a `503` when not
+ready. `/health` returns only status to anonymous and non-admin callers;
+an authenticated administrator can see diagnostics. Use the literal,
+case-sensitive paths; query strings pass through unchanged. Other probe
+paths, including dot segments, duplicate separators or encoded spellings
+of an alias, return `404` without reaching the backend or the SPA. There
+is no alias for the management health API.
 
 ### SearXNG proxy and offline-rule boundary
 
@@ -227,12 +254,19 @@ same value; the installer auto-generates it into `.env` on first install and
 **backfills it on upgrade** if an older `.env` predates the key. In local dev
 (`NODE_ENV` unset/non-production) an unset token is a pass-through.
 
-> **Upgrade / manual-compose note:** deployments that run `docker/docker-compose.yml`
-> directly with a hand-written `.env` (e.g. copied from `.env.example`, where
-> `MCP_DOCS_TOKEN` ships commented out) must set `MCP_DOCS_TOKEN` to a shared
-> secret before enabling the web-docs feature — otherwise the sidecar returns
-> `401` on every `/mcp` call. The rest of the stack is unaffected (web-docs is
-> opt-in). Installer-based deployments are backfilled automatically.
+Before enabling web docs or rotating a token, check **both** `MCP_DOCS_URL`
+and the saved Admin MCP Docs URL (`mcp_docs_url`), which takes precedence.
+The backend sends the token to the configured destination. Use only a trusted
+endpoint, normally `http://mcp-docs:3100/mcp` on the private network.
+
+For manual Compose installs, `MCP_DOCS_TOKEN` is commented out in
+`.env.example`. Generate a fresh random secret (at least 32 characters, e.g.
+with `openssl rand -hex 32`) and store it as `MCP_DOCS_TOKEN` in the private
+Compose env file. On upgrade, **replace any copied example value** even on
+installer-managed deployments: backfill does not rotate a nonempty value.
+Recreate **both** `backend` and `mcp-docs` with the same env file. Web docs
+are optional; leaving the token unset disables production `/mcp` calls, not
+the rest of the application.
 
 ## Volumes
 

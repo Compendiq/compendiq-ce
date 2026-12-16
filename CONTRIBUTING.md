@@ -107,6 +107,10 @@ cd backend && npx vitest run src/path/file.test.ts
 
 # E2E tests (requires running backend + frontend)
 npm run test:e2e
+
+# Bundled nginx HTTP tests (Docker Compose; local node:24-alpine and
+# ghcr.io/compendiq/compendiq-ce-frontend:dev images, amd64 for the latter)
+npx vitest run --config scripts/vitest.config.ts scripts/nginx.test.ts
 ```
 
 Backend tests use a real PostgreSQL database (port 5433, configured via `POSTGRES_TEST_URL`). Only external API calls (Confluence, Ollama) should be mocked in tests -- never mock the database or pure utility functions. PR Check runs backend tests without coverage; `coverage.yml` on push to `dev`/`main` holds the floors.

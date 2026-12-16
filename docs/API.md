@@ -372,26 +372,18 @@ over by an hourly run once its 15-minute lease has ended.
 curl http://localhost:3051/api/health
 ```
 
-Response:
+Anonymous and non-admin response (HTTP 200 when ready, 503 otherwise):
 
 ```json
 {
-  "status": "ok",
-  "services": {
-    "postgres": true,
-    "redis": true,
-    "llm": true
-  },
-  "llmProvider": "OpenAI Prod",
-  "version": "0.6.2",
-  "uptime": 3600.123
+  "status": "ok"
 }
 ```
 
-> `/api/health` is public (unauthenticated). It reports only coarse status plus
-> the provider name and build version the frontend needs. Internal operational
-> telemetry (per-provider circuit-breaker state, LLM/BullMQ queue metrics) is
-> not exposed here.
+An authenticated administrator also receives service checks, provider name,
+build information and uptime. The bundled web origin also accepts `/health`,
+`/health/live`, `/health/ready` and `/health/start` as aliases of the matching
+`/api/health` routes. Use the `/api` paths when calling the backend directly.
 
 ### Register a User
 
@@ -844,19 +836,18 @@ behavior; this does not add date filtering to semantic/hybrid retrieval.
 curl http://localhost:3051/api/health/ready
 ```
 
-Response:
+Readiness returns only `status`, even for administrators. Both PostgreSQL
+and Redis must be available for HTTP 200:
 
 ```json
 {
-  "status": "ok",
-  "services": {
-    "postgres": true,
-    "redis": true
-  },
-  "version": "0.6.2",
-  "uptime": 3600.123
+  "status": "ok"
 }
 ```
+
+If one is unavailable, the probe returns HTTP 503 with `{"status":"degraded"}`;
+if both are unavailable, it returns HTTP 503 with `{"status":"error"}`.
+For administrator diagnostics, use [`GET /api/health`](#health-check).
 
 ## Rate Limiting
 
