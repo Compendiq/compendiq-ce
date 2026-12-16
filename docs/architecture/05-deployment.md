@@ -114,9 +114,9 @@ spellings return the backend status and body, including a `503` when not
 ready. `/health` returns only status to anonymous and non-admin callers;
 an authenticated administrator can see diagnostics. Use the literal,
 case-sensitive paths; query strings pass through unchanged. Other probe
-paths, including duplicate separators or encoded spellings of an alias,
-return `404` without reaching the backend. There is no alias for the
-management health API.
+paths, including dot segments, duplicate separators or encoded spellings
+of an alias, return `404` without reaching the backend or the SPA. There
+is no alias for the management health API.
 
 ### SearXNG proxy and offline-rule boundary
 

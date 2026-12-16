@@ -656,8 +656,9 @@ segments before location selection and normalized-only namespace matches
 with 400, without forwarding. Only the backend decides license and authorization;
 `/api/admin/scim/` stays on the API proxy. Alias only `/health`, `/health/live`,
 `/health/ready` and `/health/start` to their `/api` counterparts. Match
-the original path literally and preserve the query. Unknown or normalized-only
-probe paths return 404 without forwarding. Run the Docker HTTP tests with
+the original path literally and preserve the query. Reject invalid probes
+before location selection and normalized-only matches in the probe location,
+both with 404 and no forwarding. Run the Docker HTTP tests with
 `npx vitest run --config scripts/vitest.config.ts scripts/nginx.test.ts`.
 
 `buildApp()` installs the error handler before `enterprise.registerRoutes()`

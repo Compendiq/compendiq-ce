@@ -192,6 +192,25 @@ it('preserves admin authorization and a failing readiness response through both 
   }
 });
 
+it('keeps raw probe paths from normalizing into the SPA, assets or another backend route', async () => {
+  const before = await request('/api/health/live');
+  for (const path of [
+    '/health/../index.html', '/health/../api/health/live', '/health/..',
+    '/health/./ready', '/health/live/../../logo.svg', '/health/%2E%2e/pages/42',
+    '/health%2f..%2Fapi/health/live?check=1', '/%68ealth/.%2e/api/health/live',
+    '/health/../scim/v2/Users', '/other/../health/live',
+  ]) {
+    const result = await raw(current(), path);
+    expect(result.status, path).toBe(404);
+    expect(result.headers['x-upstream-target'], path).toBeUndefined();
+  }
+  const query = '?next=/../api/health/live&check=%2e%2e';
+  const after = await request('/health/live' + query);
+  expect(after.status).toBe(200);
+  expect(after.headers.get('x-upstream-target')).toBe('/api/health/live' + query);
+  expectConsecutiveRequests(before, after);
+});
+
 it('rejects nonliteral probe aliases without contacting the upstream', async () => {
   const before = await request('/api/health/live');
   expect(before.status).toBe(200);
