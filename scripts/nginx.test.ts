@@ -37,6 +37,12 @@ it.each(['/scim/v2', '/scim/v2?count=0', '/scim/v2/',
   expect(await response.json()).toEqual({ status: '403' });
 });
 
+function expectConsecutiveRequests(before: Response, after: Response) {
+  const sequence = Number(before.headers.get('x-upstream-sequence'));
+  expect(sequence).toBeGreaterThan(0);
+  expect(Number(after.headers.get('x-upstream-sequence'))).toBe(sequence + 1);
+}
+
 it('rejects ambiguous SCIM prefixes without contacting the upstream', async () => {
   // Bracket the requests with canonical controls so even a discarded upstream
   // response would show up as a gap in the fixture's request sequence.
@@ -51,9 +57,7 @@ it('rejects ambiguous SCIM prefixes without contacting the upstream', async () =
   const after = await request('/scim/v2?count=0', { headers: provisioning });
   expect(after.status).toBe(200);
   expect(after.headers.get('x-upstream-target')).toBe('/scim/v2?count=0');
-  const sequence = Number(before.headers.get('x-upstream-sequence'));
-  expect(sequence).toBeGreaterThan(0);
-  expect(Number(after.headers.get('x-upstream-sequence'))).toBe(sequence + 1);
+  expectConsecutiveRequests(before, after);
 });
 
 it.each(['/scim/v2/ServiceProviderConfig', '/scim/v2/Users?filter=userName%20eq%20%22a%2Bb%22&count=2'])(
@@ -89,6 +93,10 @@ it.each(['/health', '/health/live', '/health/ready', '/health/start'])(
       expect(response.headers.get('x-upstream-target')).toBe(`/api${path}`);
       expect(await response.json()).toEqual({ status: 'ok' });
     }
+    const query = '?check=a%2Fb&check=two';
+    const response = await request(path + query);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-upstream-target')).toBe(`/api${path}${query}`);
   },
 );
 
@@ -100,6 +108,19 @@ it('preserves admin authorization and a failing readiness response through both 
     expect(ready.status).toBe(503);
     expect(await ready.json()).toEqual({ status: 'degraded' });
   }
+});
+
+it('rejects nonliteral probe aliases without contacting the upstream', async () => {
+  const before = await request('/api/health/live');
+  expect(before.status).toBe(200);
+  for (const path of ['/health//live', '/health/%6cive', '/health%2Fready?x=1', '/%68ealth', '/health/Live']) {
+    const response = await request(path);
+    expect(response.status, path).toBe(404);
+    expect(response.headers.has('x-upstream-target'), path).toBe(false);
+  }
+  const after = await request('/health/live');
+  expect(after.status).toBe(200);
+  expectConsecutiveRequests(before, after);
 });
 
 it.each(['/health/', '/health/ready/', '/health/live.js', '/health/internal', '/health/not-a-probe'])(

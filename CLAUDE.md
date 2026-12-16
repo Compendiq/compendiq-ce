@@ -654,8 +654,9 @@ before the asset regex. Require the literal namespace in the original
 request target too; return 400 for a normalized-only match without
 forwarding. Only the backend decides license and authorization;
 `/api/admin/scim/` stays on the API proxy. Alias only `/health`, `/health/live`,
-`/health/ready` and `/health/start` to their `/api` counterparts. Unknown
-`/health/` paths return 404, not the SPA. Run the Docker HTTP tests with
+`/health/ready` and `/health/start` to their `/api` counterparts. Match
+the original path literally and preserve the query. Unknown or normalized-only
+probe paths return 404 without forwarding. Run the Docker HTTP tests with
 `npx vitest run --config scripts/vitest.config.ts scripts/nginx.test.ts`.
 
 `buildApp()` installs the error handler before `enterprise.registerRoutes()`

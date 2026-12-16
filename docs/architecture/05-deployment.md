@@ -107,8 +107,11 @@ the request. `/api/admin/scim/` remains a separate management API.
 web origin map internally to the same paths prefixed with `/api`. Both
 spellings return the backend status and body, including a `503` when not
 ready. `/health` returns only status to anonymous and non-admin callers;
-an authenticated administrator can see diagnostics. Other `/health/`
-paths return `404`. There is no alias for the management health API.
+an authenticated administrator can see diagnostics. Use the literal,
+case-sensitive paths; query strings pass through unchanged. Other probe
+paths, including duplicate separators or encoded spellings of an alias,
+return `404` without reaching the backend. There is no alias for the
+management health API.
 
 ### SearXNG proxy and offline-rule boundary
 

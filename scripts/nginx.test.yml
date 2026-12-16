@@ -18,7 +18,7 @@ services:
       - ../frontend/nginx-cache-immutable.conf:/etc/nginx/cache-immutable.conf:ro
       - ../frontend/nginx-cache-drawio.conf:/etc/nginx/cache-drawio.conf:ro
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8081/api/health/live"]
+      test: ["CMD", "wget", "-q", "--spider", "--header=X-Nginx-Test-Healthcheck: compose", "http://127.0.0.1:8081/api/health/live"]
       interval: 1s
       timeout: 2s
       retries: 15

@@ -11,8 +11,8 @@ createServer(async (req, res) => {
     res.writeHead(status).end(JSON.stringify(payload));
   }
 
-  // Exclude the container's independent liveness checks from the count.
-  if (pathname !== '/api/health/live') res.setHeader('X-Upstream-Sequence', ++requests);
+  // Count live probes too, except for Compose's independent healthcheck.
+  if (req.headers['x-nginx-test-healthcheck'] !== 'compose') res.setHeader('X-Upstream-Sequence', ++requests);
   if (pathname.startsWith('/api/health')) {
     if (searchParams.has('degraded')) return send(503, { status: 'degraded' });
     if (pathname === '/api/health' && req.headers.authorization === 'Bearer test-admin') {
