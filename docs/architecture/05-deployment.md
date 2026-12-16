@@ -29,7 +29,7 @@ flowchart LR
     end
 
     host -- "FRONTEND_PORT → 8081" --> fe
-    fe -- "HTTP /api/ + /scim/v2<br/>Probe aliases → /api/health family<br/>WS /api/collab/ (frontend-net)" --> be
+    fe -- "HTTP /api/ + /_edge/v1/scim/v2<br/>Probe aliases → /api/health family<br/>WS /api/collab/ (frontend-net)" --> be
     be -- "HTTP (backend-net)" --> mcp
     mcp -- "HTTP" --> searx
     be -- "SQL (data-net)" --> pg
@@ -62,7 +62,7 @@ backend trust, with verification still enabled; see the
 
 | Network       | internal | Members                         | Purpose |
 |---------------|----------|---------------------------------|---------|
-| `frontend-net`| no       | frontend, backend               | Clients → frontend (host-published) and nginx → backend (`/api/`, including WebSocket `/api/collab/`, and `/scim/v2`). The frontend can reach the backend and nothing else. |
+| `frontend-net`| no       | frontend, backend               | Clients → frontend (host-published) and nginx → backend (`/api/`, including WebSocket `/api/collab/`, and `/_edge/v1/scim/v2`). The frontend can reach the backend and nothing else. |
 | `backend-net` | no       | backend, mcp-docs, searxng, redis | Backend → sidecars (mcp-docs, and mcp-docs → redis). **No frontend** — the browser-facing container cannot reach the sidecars or cache. |
 | `data-net`    | **yes**  | postgres, redis, backend        | No external exposure; DB/cache reachable only from the backend. |
 
@@ -93,15 +93,20 @@ drop jobs.
 
 ### Web origin routes
 
-The shared frontend proxies `/scim/v2` and everything under `/scim/v2/`
-to the backend, even when an identifier looks like a static asset. Use that
-literal, case-sensitive base on the HTTPS web origin for Enterprise
-provisioning. If a path matches the namespace only after normalization,
-nginx returns `400`. Encoded resource IDs and query strings pass through
-unchanged. An outer proxy must preserve the path, query, method, body and
-`Authorization` header.
-The backend decides whether provisioning is available and whether to allow
-the request. `/api/admin/scim/` remains a separate management API.
+Use the literal, case-sensitive `/scim/v2` base on the HTTPS web origin for
+Enterprise provisioning. The shared frontend sends that path and its
+descendants to the backend with `/_edge/v1` prepended. This prefix is for
+the backend hop only; it grants no access. The backend still checks licensing
+and credentials. If the backend does not implement `/_edge/v1/scim/v2`,
+provisioning through the bundled frontend is unavailable. Upgrade the backend;
+nginx does not probe it or retry the request on another route.
+`/api/admin/scim/` remains a separate management API.
+
+An outer proxy must preserve the path, query, method, body and `Authorization`
+header. nginx returns `400` for a namespace that matches only after
+normalization or for whole `.` and `..` path segments, including encoded
+forms. Resource IDs, `.search` and query strings pass through unchanged,
+even when the path looks like a static asset.
 
 `GET /health`, `/health/live`, `/health/ready` and `/health/start` on the
 web origin map internally to the same paths prefixed with `/api`. Both

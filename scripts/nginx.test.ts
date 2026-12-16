@@ -1,26 +1,34 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import type { IncomingMessage } from 'node:http';
+import { request as httpRequest } from 'node:http';
+import { text } from 'node:stream/consumers';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 // Exercise the shipped nginx process, SPA and Docker DNS with the worktree's
 // config. Keep this separate from the frontend's Docker-free jsdom suite.
-const project = `nginx-test-${randomUUID()}`;
-function compose(...args: string[]) {
-  return execFileSync('docker', ['compose', '-p', project, '-f', 'scripts/nginx.test.yml', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, COMPOSE_DISABLE_ENV_FILE: '1' },
-  }).trim();
+function useEdge(backend: 'current' | 'legacy') {
+  const project = `nginx-test-${randomUUID()}`;
+  function compose(...args: string[]) {
+    return execFileSync('docker', ['compose', '-p', project, '-f', 'scripts/nginx.test.yml', ...args], {
+      encoding: 'utf8',
+      env: { ...process.env, COMPOSE_DISABLE_ENV_FILE: '1', NGINX_TEST_BACKEND: backend },
+    }).trim();
+  }
+
+  let origin: string;
+  beforeAll(() => {
+    compose('up', '--pull', 'never', '--wait', '--wait-timeout', '20');
+    origin = `http://${compose('port', 'frontend', '8081')}`;
+  }, 30_000);
+  afterAll(() => { compose('down', '--timeout', '1', '--volumes'); }, 30_000);
+  return () => origin;
 }
 
-let origin: string;
-beforeAll(() => {
-  compose('up', '--pull', 'never', '--wait', '--wait-timeout', '20');
-  origin = `http://${compose('port', 'frontend', '8081')}`;
-}, 30_000);
-afterAll(() => { compose('down', '--timeout', '1', '--volumes'); }, 30_000);
+const current = useEdge('current');
 
 async function request(path: string, init?: RequestInit) {
-  const response = await fetch(origin + path, { ...init, redirect: 'error', signal: AbortSignal.timeout(3000) });
+  const response = await fetch(current() + path, { ...init, redirect: 'error', signal: AbortSignal.timeout(3000) });
   expect(response.headers.get('x-content-type-options')).toBe('nosniff');
   expect(response.headers.get('content-security-policy')).toContain("default-src 'self'");
   return response;
@@ -32,7 +40,7 @@ it.each(['/scim/v2', '/scim/v2?count=0', '/scim/v2/',
   '/scim/v2/ServiceProviderConfig', '/scim/v2/Users'])('passes upstream denial through at %s', async path => {
   const response = await request(path, { headers: { accept: scim } });
   expect(response.status).toBe(403);
-  expect(response.headers.get('x-upstream-target')).toBe(path);
+  expect(response.headers.get('x-upstream-target')).toBe(`/_edge/v1${path}`);
   expect(response.headers.get('content-type')).toBe(scim);
   expect(await response.json()).toEqual({ status: '403' });
 });
@@ -56,7 +64,7 @@ it('rejects ambiguous SCIM prefixes without contacting the upstream', async () =
   }
   const after = await request('/scim/v2?count=0', { headers: provisioning });
   expect(after.status).toBe(200);
-  expect(after.headers.get('x-upstream-target')).toBe('/scim/v2?count=0');
+  expect(after.headers.get('x-upstream-target')).toBe('/_edge/v1/scim/v2?count=0');
   expectConsecutiveRequests(before, after);
 });
 
@@ -64,25 +72,99 @@ it.each(['/scim/v2/ServiceProviderConfig', '/scim/v2/Users?filter=userName%20eq%
   'forwards provisioning credentials and query at %s', async path => {
     const response = await request(path, { headers: provisioning });
     expect(response.status).toBe(200);
-    expect(response.headers.get('x-upstream-target')).toBe(path);
+    expect(response.headers.get('x-upstream-target')).toBe(`/_edge/v1${path}`);
     expect(response.headers.get('content-type')).toBe(scim);
     expect(await response.json()).toMatchObject({ method: 'GET', accept: scim });
   },
 );
 
-it('proxies an encoded, asset-shaped SCIM ID without rewriting or static caching', async () => {
-  const path = '/scim/v2/Users/a%2Fb%20c.js?attributes=name%2Cactive';
+it('proxies an encoded, asset-shaped SCIM ID without re-encoding or static caching', async () => {
+  const path = '/scim/v2/Users/a%2Fb%20c.js?attributes=name%2Cactive&filter=/../x';
   const body = '{"active":false}';
   const response = await request(path, {
     method: 'PATCH', headers: { ...provisioning, 'content-type': scim }, body,
   });
   expect(response.status).toBe(200);
-  expect(response.headers.get('x-upstream-target')).toBe(path);
+  expect(response.headers.get('x-upstream-target')).toBe(`/_edge/v1${path}`);
   expect(response.headers.get('cache-control')).toBeNull();
   const seen = await response.json();
   expect(seen).toMatchObject({ method: 'PATCH', type: scim, body, host: '127.0.0.1', proto: 'http' });
   expect(seen.ip).toBeTruthy();
   expect(seen.forwarded).toBe(seen.ip);
+});
+
+// Pass path separately: fetch and the URL constructor would remove dot
+// segments on the client before nginx could see the original target.
+async function raw(origin: string, path: string, method = 'GET', body?: string) {
+  const req = httpRequest(origin, {
+    path, method, headers: { ...provisioning, 'content-type': scim }, signal: AbortSignal.timeout(3000),
+  });
+  const { promise, resolve, reject } = Promise.withResolvers<IncomingMessage>();
+  req.once('error', reject);
+  req.once('response', resolve);
+  req.end(body);
+  const response = await promise;
+  const content = await text(response);
+  expect(response.headers['x-content-type-options']).toBe('nosniff');
+  expect(response.headers['content-security-policy']).toContain("default-src 'self'");
+  return { status: response.statusCode, headers: response.headers, content };
+}
+
+const operations = [
+  ['GET', '/scim/v2?count=0'],
+  ['GET', '/scim/v2/ServiceProviderConfig'],
+  ['GET', '/scim/v2/Users?filter=name%20eq%20%22..%22&x=1&x=2'],
+  ['POST', '/scim/v2/Users/.search?value=/../&q=%2F%2e%2e%2F', '{"count":5}'],
+  ['POST', '/scim/v2/Users', '{"userName":"test"}'],
+  ['PUT', '/scim/v2/Users/a%2eb%2Fc', '{"active":true}'],
+  ['PATCH', '/scim/v2/Users/%2Esearch', '{"active":false}'],
+  ['DELETE', '/scim/v2/Users/a%3Fb%25'],
+] as const;
+
+describe.each(['current', 'legacy'] as const)('%s backend', backend => {
+  const origin = backend === 'current' ? current : useEdge('legacy');
+
+  it('sends each operation exactly once to the versioned route, never the public route', async () => {
+    const before = await raw(origin(), '/api/health/live');
+    let sequence = Number(before.headers['x-upstream-sequence']);
+    expect(sequence).toBeGreaterThan(0);
+    for (const [method, path, body] of operations) {
+      const result = await raw(origin(), path, method, body);
+      expect(result.headers['x-upstream-target'], path).toBe(`/_edge/v1${path}`);
+      expect(Number(result.headers['x-upstream-sequence'])).toBe(++sequence);
+      expect(result.headers['x-public-scim-hits']).toBe('0');
+      if (backend === 'legacy') {
+        expect(result.status).toBe(404);
+        expect(JSON.parse(result.content)).toEqual({ statusCode: 404 });
+      } else {
+        expect(result.status).toBe(method === 'POST' ? 201 : 200);
+        expect(result.headers['content-type']).toBe(scim);
+        expect(JSON.parse(result.content)).toMatchObject({
+          method, body: body ?? '', type: scim, accept: scim, host: '127.0.0.1', proto: 'http',
+        });
+      }
+    }
+    const after = await raw(origin(), '/api/health/live');
+    expect(Number(after.headers['x-upstream-sequence'])).toBe(sequence + 1);
+  });
+
+  it('rejects dot segments before routing, even when normalization would select another location', async () => {
+    const before = await raw(origin(), '/api/health/live');
+    for (const path of [
+      '/scim/v2/./Users', '/scim/v2/Users/..', '/scim/v2/%2e?count=1',
+      '/scim/v2/../../api/health/live', '/scim/v2/%2E%2e/.%2E/api/admin/scim/tokens',
+      '/scim/v2/Users%2f..%2F..%2f..%2fapi/collab/1',
+      '/scim/v2/../../logo.svg', '/scim/v2/../../pages/42',
+      '/%73cim/v2/../../api/health/live', '/scim/v2%2f../..%2Fapi/health/live',
+      '/scim//v2/Users', '/scim/v%32/Users', '/other/../scim/v2/Users',
+    ]) {
+      const result = await raw(origin(), path, 'PATCH', '{"active":false}');
+      expect(result.status, path).toBe(400);
+      expect(result.headers['x-upstream-target'], path).toBeUndefined();
+    }
+    const after = await raw(origin(), '/api/health/live');
+    expect(Number(after.headers['x-upstream-sequence'])).toBe(Number(before.headers['x-upstream-sequence']) + 1);
+  });
 });
 
 it.each(['/health', '/health/live', '/health/ready', '/health/start'])(
@@ -146,7 +228,7 @@ it('preserves SPA deep links, namespace lookalikes and static assets', async () 
   expect(index.status).toBe(200);
   expect(index.headers.get('content-type')).toContain('text/html');
   const html = await index.text();
-  for (const path of ['/pages/42', '/healthy', '/scim/v20/Users', '/SCIM/v2/Users', '/internal/health']) {
+  for (const path of ['/pages/42', '/healthy', '/scim/v20/Users', '/SCIM/v2/Users', '/internal/health', '/_edge/v1/scim/v2/Users']) {
     const response = await request(path);
     expect(response.status, path).toBe(200);
     expect(await response.text(), path).toBe(html);

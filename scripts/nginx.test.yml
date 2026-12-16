@@ -4,6 +4,8 @@ services:
     image: node:24-alpine
     user: node
     command: ["node", "/upstream.mjs"]
+    environment:
+      NGINX_TEST_BACKEND: ${NGINX_TEST_BACKEND:?choose a fixture backend}
     volumes:
       - ./nginx-upstream.mjs:/upstream.mjs:ro
   frontend:

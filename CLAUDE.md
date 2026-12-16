@@ -649,10 +649,11 @@ CE-side extension points (must remain inert in community mode):
 
 The CE fallback `GET /api/admin/license` route registers **only** when `enterprise.version === 'community'` to avoid duplicate-route errors when EE registers its own.
 
-The shared nginx edge proxies `/scim/v2` and its descendants unchanged,
-before the asset regex. Require the literal namespace in the original
-request target too; return 400 for a normalized-only match without
-forwarding. Only the backend decides license and authorization;
+The shared nginx edge proxies `/scim/v2` and its descendants before the
+asset regex. Prepend `/_edge/v1` to the original request target exactly;
+never probe or fall back to the public route. Reject whole SCIM dot
+segments before location selection and normalized-only namespace matches
+with 400, without forwarding. Only the backend decides license and authorization;
 `/api/admin/scim/` stays on the API proxy. Alias only `/health`, `/health/live`,
 `/health/ready` and `/health/start` to their `/api` counterparts. Match
 the original path literally and preserve the query. Unknown or normalized-only

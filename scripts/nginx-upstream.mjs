@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
 
 let requests = 0;
+let publicScimHits = 0;
 createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, 'http://backend');
   res.setHeader('X-Upstream-Target', req.url);
@@ -21,11 +22,19 @@ createServer(async (req, res) => {
     return send(200, { status: 'ok' });
   }
   if (pathname.startsWith('/api/admin/scim/')) return send(401, { message: 'Unauthorized' });
-  if (!decodeURIComponent(pathname).startsWith('/scim/v2')) return send(404, { statusCode: 404 });
+  // Both fixtures serve the public namespace. Only the current one also
+  // implements the versioned route. Count public hits even on denied writes.
+  const direct = /^\/scim\/v2(?:\/|$)/.test(pathname);
+  if (direct) publicScimHits++;
+  res.setHeader('X-Public-Scim-Hits', publicScimHits);
+  const versioned = /^\/_edge\/v1\/scim\/v2(?:\/|$)/.test(pathname);
+  if (!direct && !(versioned && process.env.NGINX_TEST_BACKEND === 'current')) {
+    return send(404, { statusCode: 404 });
+  }
 
   res.setHeader('Content-Type', 'application/scim+json');
   if (req.headers.authorization !== 'Bearer test-provisioning') return send(403, { status: '403' });
-  send(200, {
+  send(req.method === 'POST' ? 201 : 200, {
     method: req.method,
     body: await text(req),
     type: req.headers['content-type'],

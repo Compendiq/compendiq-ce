@@ -45,7 +45,7 @@ flowchart TB
     idp -- "HTTPS /scim/v2" --> fe
     probe -- "Health probes" --> fe
     fe  -- "REST + SSE<br/>/api/*" --> be
-    fe  -- "SCIM /scim/v2 unchanged<br/>Probe aliases → /api/health family" --> be
+    fe  -- "SCIM /_edge/v1/scim/v2<br/>Probe aliases → /api/health family" --> be
 
     be --> workers
     be --> backup_download
