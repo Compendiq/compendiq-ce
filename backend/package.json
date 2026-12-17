@@ -50,7 +50,7 @@
     "@tiptap/starter-kit": "3.30.5",
     "@tiptap/y-tiptap": "^3.0.2",
     "bcrypt": "^6.0.0",
-    "bullmq": "^5.76.5",
+    "bullmq": "^6.7.15",
     "eventsource-parser": "^3.0.8",
     "fastify": "^5.12.6",
     "fastify-plugin": "^5.0.1",
