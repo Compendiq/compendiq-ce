@@ -51,7 +51,7 @@
     "@tiptap/extension-bubble-menu": "3.30.5",
     "@tiptap/extension-floating-menu": "3.30.5",
     "happy-dom": "^21.0.4",
-    "protobufjs": "^7.5.5",
+    "protobufjs": "^7.6.6",
     "@fastify/static": "^10.1.11",
     "gaxios": {
       "rimraf": "6.1.4"

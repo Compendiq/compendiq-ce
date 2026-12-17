@@ -166,6 +166,11 @@ describe('npm advisory floors', () => {
     expect(belowFloor('@opentelemetry/instrumentation-http', '0.222.0')).toEqual([]);
   });
 
+  it('keeps protobufjs past the Any.fromObject recursion and wire boundary fixes (GHSA-vr58-973w-rrxh, GHSA-85hq-9rm8-3w8q)', () => {
+    expect(belowFloor('protobufjs', '7.6.6')).toEqual([]);
+    expect(inAffectedRange('protobufjs', '8.0.0', '8.8.0')).toEqual([]);
+  });
+
   it('resolves postcss-selector-parser past the quadratic flat-selector parse (GHSA-rj75-hqrm-r3gf)', () => {
     expect(belowFloor('postcss-selector-parser', '7.1.6')).toEqual([]);
   });
