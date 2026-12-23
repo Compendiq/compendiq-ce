@@ -98,6 +98,20 @@ describe('Docker workflow smoke-test catches demoted collab TipTap packages', ()
   });
 });
 
+describe('workflows guard the ioredis peer that BullMQ 6 no longer installs', () => {
+  it('loads ioredis from bullmq\'s location in the image smoke test', () => {
+    expect(smokeStep(dockerBuildWorkflow)).toContain(
+      "createRequire(createRequire(process.cwd() + '/').resolve('bullmq'))('ioredis')",
+    );
+  });
+
+  it('requires bullmq and ioredis at the root of the prod-only tree in PR Check', () => {
+    const loop = prCheckWorkflow.match(/for pkg in ([^\n;]+); do\s+test -d "\$T\/node_modules\/\$pkg"/);
+    expect(loop, 'prod-deps hoist loop not found').not.toBeNull();
+    expect(loop![1]!.split(/\s+/)).toEqual(expect.arrayContaining(['bullmq', 'ioredis']));
+  });
+});
+
 describe('backend image provisions ATTACHMENTS_DIR for the node user', () => {
   it('creates /opt/app/data/attachments in the CE image so a named volume copies a writable tree', () => {
     expect(dockerfile).toMatch(/mkdir -p \/opt\/app\/data\/attachments/);

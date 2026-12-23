@@ -139,6 +139,25 @@ function rangeAdmitsAtLeast(spec: string, floor: string): boolean {
   });
 }
 
+/**
+ * Whether every `||` alternative of `spec` has its own lower bound at or above
+ * `floor`. Hyphen ranges throw: split on spaces, their upper end would read as
+ * a lower bound.
+ */
+function rangeIsFlooredAt(spec: string, floor: string): boolean {
+  if (/\s-\s/.test(spec)) throw new Error(`unsupported hyphen range "${spec}"`);
+  const minimum = parsePartial(floor).version;
+  return spec.split('||').every((alternative) =>
+    alternative
+      .trim()
+      .split(/\s+/)
+      .some((comparator) => {
+        const { lower } = comparatorBounds(comparator);
+        return lower !== undefined && compareVersions(lower, minimum) >= 0;
+      }),
+  );
+}
+
 describe('npm advisory floors', () => {
   it('resolves smol-toml past the quadratic parseKey scan (GHSA-r4xh-jqrq-34v2)', () => {
     expect(belowFloor('smol-toml', '1.9.0')).toEqual([]);
@@ -248,17 +267,25 @@ describe('npm advisory floors', () => {
     const { overrides } = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as {
       overrides: { vite: string };
     };
-    // Every `||` alternative needs its own lower bound at or above the floor.
-    const floored = overrides.vite.split('||').every((alternative) =>
-      alternative
-        .trim()
-        .split(/\s+/)
-        .some((comparator) => {
-          const { lower } = comparatorBounds(comparator);
-          return lower !== undefined && compareVersions(lower, [8, 3, 7]) >= 0;
-        }),
-    );
-    expect(floored, `vite override ${overrides.vite} admits a version below 8.3.7`).toBe(true);
+    expect(
+      rangeIsFlooredAt(overrides.vite, '8.3.7'),
+      `vite override ${overrides.vite} admits a version below 8.3.7`,
+    ).toBe(true);
+  });
+
+  it.each([
+    ['^8.3.7', true],
+    ['>=8.3.7 <9', true],
+    ['^8.3.7 || ^9.0.0', true],
+    ['^8.0.16', false],
+    ['^8.3.7 || ^7.3.8', false],
+    ['*', false],
+  ] as const)('range %s is floored at 8.3.7: %s', (spec, floored) => {
+    expect(rangeIsFlooredAt(spec, '8.3.7')).toBe(floored);
+  });
+
+  it('refuses a hyphen range instead of reading its upper end as a floor', () => {
+    expect(() => rangeIsFlooredAt('8.0.0 - 8.9.0', '8.3.7')).toThrow(/unsupported/);
   });
 });
 
