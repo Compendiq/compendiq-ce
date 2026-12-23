@@ -42,7 +42,7 @@
     "@lhci/cli": {
       "chrome-launcher@^0.13.4": "^0.14.2"
     },
-    "vite": "^8.0.16",
+    "vite": "^8.3.7",
     "@tiptap/core": "3.30.5",
     "@tiptap/pm": "3.30.5",
     "@tiptap/starter-kit": "3.30.5",

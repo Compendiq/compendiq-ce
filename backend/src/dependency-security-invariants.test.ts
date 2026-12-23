@@ -47,8 +47,8 @@ function belowFloor(name: string, floor: string, lockfile?: string): string[] {
 }
 
 /** Installed versions of `name` inside an advisory's affected range `[from, patched)`. */
-function inAffectedRange(name: string, from: string, patched: string): string[] {
-  const versions = installed(lockPackages(), name);
+function inAffectedRange(name: string, from: string, patched: string, lockfile?: string): string[] {
+  const versions = installed(lockPackages(lockfile), name);
   expect(versions.length).toBeGreaterThan(0);
   return versions.filter(
     (version) => versionAtLeast(version, from) && !versionAtLeast(version, patched),
@@ -211,6 +211,39 @@ describe('npm advisory floors', () => {
   it('resolves cross-spawn past the Windows batch-file argument injection in both lockfiles (GHSA-ghv9-86vm-4v8m)', () => {
     expect(belowFloor('cross-spawn', '7.1.0')).toEqual([]);
     expect(belowFloor('cross-spawn', '7.1.0', sidecarLockfile)).toEqual([]);
+  });
+
+  it('installs no vite inside the dev-server code injection ranges in both lockfiles (GHSA-p4f5-76q4-ffq7)', () => {
+    // Each release line has its own patched release.
+    const ranges = [
+      ['8.3.0', '8.3.7'],
+      ['8.2.0', '8.2.5'],
+      ['8.0.0', '8.1.7'],
+      ['7.0.0', '7.3.8'],
+      ['4.0.0', '6.4.6'],
+    ] as const;
+    for (const lockfile of ['package-lock.json', sidecarLockfile]) {
+      for (const [from, patched] of ranges) {
+        expect(inAffectedRange('vite', from, patched, lockfile)).toEqual([]);
+      }
+    }
+  });
+
+  it('keeps the root vite override from admitting a version below 8.3.7 (GHSA-p4f5-76q4-ffq7)', () => {
+    const { overrides } = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as {
+      overrides: { vite: string };
+    };
+    // Every `||` alternative needs its own lower bound at or above the floor.
+    const floored = overrides.vite.split('||').every((alternative) =>
+      alternative
+        .trim()
+        .split(/\s+/)
+        .some((comparator) => {
+          const { lower } = comparatorBounds(comparator);
+          return lower !== undefined && compareVersions(lower, [8, 3, 7]) >= 0;
+        }),
+    );
+    expect(floored, `vite override ${overrides.vite} admits a version below 8.3.7`).toBe(true);
   });
 });
 
