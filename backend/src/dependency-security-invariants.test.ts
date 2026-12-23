@@ -182,6 +182,10 @@ describe('npm advisory floors', () => {
     expect(inAffectedRange('minimatch', '7.0.0', '11.0.10')).toEqual([]);
   });
 
+  it('resolves mammoth past the style-map tokeniser backtracking (GHSA-fp33-4hh4-xjj5)', () => {
+    expect(belowFloor('mammoth', '1.12.3')).toEqual([]);
+  });
+
   it('resolves react-router past the 7.18.3–7.18.5 security fixes on every path', () => {
     expect(belowFloor('react-router', '7.18.5')).toEqual([]);
   });

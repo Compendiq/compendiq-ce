@@ -197,6 +197,23 @@ describe('extractDocumentText', () => {
     expect(result.totalPages).toBeUndefined();
   });
 
+  it('extracts a docx with a pathological embedded style map without stalling (GHSA-fp33-4hh4-xjj5)', async () => {
+    // An unterminated quoted string of backslash escapes, which mammoth reads
+    // from the package itself. Before 1.12.3 the tokeniser backtracked
+    // exponentially over it. The regex is synchronous, so Vitest cannot
+    // interrupt it: the input is sized to overrun the bound by seconds on a
+    // vulnerable release, not to hang the run.
+    const docx = buildDocx([{ text: 'Body text survives.' }], {
+      'mammoth/style-map': strToU8(`'${'\\\\'.repeat(21)}`),
+    });
+
+    const startedAt = performance.now();
+    const result = await extractDocumentText(docx, 'styled.docx');
+
+    expect(performance.now() - startedAt).toBeLessThan(1000);
+    expect(result.text).toContain('Body text survives.');
+  }, 120_000);
+
   it('extracts odt headings, paragraphs and list items', async () => {
     const odt = buildOdt(
       '<text:h text:outline-level="1">Migration Plan</text:h>' +
