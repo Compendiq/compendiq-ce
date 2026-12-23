@@ -186,6 +186,17 @@ describe('npm advisory floors', () => {
     expect(belowFloor('mammoth', '1.12.3')).toEqual([]);
   });
 
+  it('installs no semver inside the quadratic range-parsing ranges (GHSA-rfgr-cjwv-66j6)', () => {
+    // The 5, 6 and 7 lines each have their own patched release.
+    expect(inAffectedRange('semver', '7.0.0', '7.8.6')).toEqual([]);
+    expect(inAffectedRange('semver', '6.0.0', '6.3.2')).toEqual([]);
+    expect(belowFloor('semver', '5.7.3')).toEqual([]);
+  });
+
+  it('resolves cron-parser past the uncapped wildcard-list expansion (GHSA-r9w7-75q6-r884)', () => {
+    expect(belowFloor('cron-parser', '5.10.1')).toEqual([]);
+  });
+
   it('resolves react-router past the 7.18.3–7.18.5 security fixes on every path', () => {
     expect(belowFloor('react-router', '7.18.5')).toEqual([]);
   });
