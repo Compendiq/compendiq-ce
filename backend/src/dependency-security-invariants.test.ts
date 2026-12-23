@@ -190,8 +190,8 @@ describe('npm advisory floors', () => {
     expect(inAffectedRange('protobufjs', '8.0.0', '8.8.0')).toEqual([]);
   });
 
-  it('resolves postcss-selector-parser past the quadratic flat-selector parse (GHSA-rj75-hqrm-r3gf)', () => {
-    expect(belowFloor('postcss-selector-parser', '7.1.6')).toEqual([]);
+  it('resolves postcss-selector-parser past the quadratic selector parsing paths (GHSA-rj75-hqrm-r3gf, GHSA-67xj-gfww-g738)', () => {
+    expect(belowFloor('postcss-selector-parser', '7.1.8')).toEqual([]);
   });
 
   it('keeps all glob and minimatch copies outside their affected ranges', () => {
@@ -305,7 +305,7 @@ const parentBlockedOverrides = [
   { dep: 'chrome-launcher', parent: '@lhci/cli', patched: '0.14.0', scoped: true, selector: 'chrome-launcher@^0.13.4' },
   { dep: 'katex', parent: 'mermaid', patched: '0.18.2' },
   { dep: 'rimraf', parent: 'gaxios', patched: '6.1.4', scoped: true },
-  { dep: 'postcss-selector-parser', parent: '@tailwindcss/typography', patched: '7.1.6' },
+  { dep: 'postcss-selector-parser', parent: '@tailwindcss/typography', patched: '7.1.8' },
 ];
 
 describe('root overrides waiting on a parent range', () => {
