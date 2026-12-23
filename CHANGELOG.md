@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Updated dependencies with published advisories: vite 8.4.5 (GHSA-p4f5-76q4-ffq7, development and build tooling), semver 7.8.6 (GHSA-rfgr-cjwv-66j6), mammoth 1.12.3 for `.docx` import (GHSA-fp33-4hh4-xjj5), and BullMQ 6.9.0 with cron-parser 5.10.7 (GHSA-r9w7-75q6-r884). BullMQ 6 no longer installs `ioredis` itself, so it is now a direct backend dependency.
+
+  **Upgrade note: BullMQ 5 to 6 needs no Redis migration.** An upgrade, a rollback and a mixed fleet of 5.x and 6.x replicas on one Redis were rehearsed without a duplicate scheduler iteration or a lost schedule. Upstream BullMQ does not state whether mixed fleets are supported.
+
 ## [0.11.1] - 2026-12-14
 
 ### Fixed
