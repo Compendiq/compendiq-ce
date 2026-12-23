@@ -212,6 +212,10 @@ describe('npm advisory floors', () => {
     expect(belowFloor('semver', '5.7.3')).toEqual([]);
   });
 
+  it('installs no es-toolkit inside the compat template code injection range (GHSA-mc5p-3gj7-h877)', () => {
+    expect(inAffectedRange('es-toolkit', '1.26.0', '1.53.1')).toEqual([]);
+  });
+
   it('resolves cron-parser past the uncapped wildcard-list expansion (GHSA-r9w7-75q6-r884)', () => {
     expect(belowFloor('cron-parser', '5.10.1')).toEqual([]);
   });
