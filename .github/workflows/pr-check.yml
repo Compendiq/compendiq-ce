@@ -112,9 +112,10 @@ jobs:
       # because a root devDep chain pins a conflicting major), the dep
       # disappears at runtime and the container crash-loops on boot —
       # invisible to `npm run build` and to `docker build` alike. Simulate
-      # the Docker prod-deps install in a tmpdir and assert the two
-      # historically-fragile packages and the PDF export's font engine stay
-      # at the root.
+      # the Docker prod-deps install in a tmpdir and assert that the
+      # historically-fragile packages, the PDF export's font engine, and
+      # bullmq with its optional peer ioredis (loaded only when a queue
+      # connects, so nothing fails earlier) stay at the root.
       - name: Verify prod-deps hoist runtime-critical packages to root
         run: |
           set -euo pipefail
@@ -126,16 +127,16 @@ jobs:
           cp frontend/package.json "$T/frontend/"
           (cd "$T" && npm ci --omit=dev -w backend -w @compendiq/contracts >/dev/null)
           missing=()
-          for pkg in p-limit ipaddr.js @pdf-lib/fontkit; do
+          for pkg in p-limit ipaddr.js @pdf-lib/fontkit bullmq ioredis; do
             test -d "$T/node_modules/$pkg" || missing+=("$pkg")
           done
           if [ "${#missing[@]}" -ne 0 ]; then
             echo "::error::Prod deps not hoisted to root node_modules: ${missing[*]}"
-            echo "  These are listed in root package.json 'dependencies' so npm hoists them."
-            echo "  See the //deps-note in package.json for context."
+            echo "  They are backend prod deps that must install at the root; a conflicting version there nests them."
+            echo "  See the //deps-note in package.json for context and the root mirror that forces hoisting."
             exit 1
           fi
-          echo "✓ p-limit + ipaddr.js + @pdf-lib/fontkit hoisted to root node_modules"
+          echo "✓ p-limit + ipaddr.js + @pdf-lib/fontkit + bullmq + ioredis hoisted to root node_modules"
 
       - name: Typecheck (contracts + backend + frontend)
         run: npm run typecheck
