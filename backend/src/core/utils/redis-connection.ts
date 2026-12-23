@@ -8,6 +8,9 @@
  * the two clients silently diverge (issue #742: TLS downgrade, wrong-user
  * auth failures, cross-db key collisions).
  *
+ * BullMQ builds an ioredis client from these options. ioredis is only an
+ * optional peer of BullMQ 6, so the backend declares it as its own dependency.
+ *
  * Supported URL surface (deliberately narrow):
  *   - `redis://` and `rediss://` schemes (`rediss:` enables TLS)
  *   - optional `user:pass@` userinfo, percent-decoded

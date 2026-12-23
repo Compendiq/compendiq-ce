@@ -5,7 +5,8 @@
  * Feature-flagged via USE_BULLMQ env var (default: true). When disabled, falls back
  * to the legacy setInterval workers.
  *
- * Uses ioredis (BullMQ's native client) which coexists with the existing node-redis client.
+ * BullMQ connects through ioredis, its optional peer dependency, which the backend
+ * declares directly. It coexists with the node-redis client used everywhere else.
  */
 
 import { randomUUID } from 'node:crypto';
