@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   **Upgrade note: BullMQ 5 to 6 needs no Redis migration.** An upgrade, a rollback and a mixed fleet of 5.x and 6.x replicas on one Redis were rehearsed without a duplicate scheduler iteration or a lost schedule. Upstream BullMQ does not state whether mixed fleets are supported.
 
+- **The HTML parser parse5 is updated to 8.1.1 in the backend and the MCP docs sidecar (#2221).** This fixes GHSA-wp8c-jm64-5g84. A page with two unpaired low surrogates in a row could not be converted or imported; it now is, with the text kept. Stored pages and the content sent to Confluence keep their format.
+
+  **Upgrade note: settle pending page writes first.** The new parser reads some rare HTML differently, for example an encoded carriage return (`&#13;`) between table tags, four or more identical formatting elements nested inside one of the same name with other attributes, or `template` content in SVG. The next sync may update such a page once. Before upgrading, drain the old backend with the quiescence procedure and reconcile every pending page write (restores, relocations, creations) on the current release; `GET /api/admin/page-write-recovery` lists them. Otherwise recovery of such a page can be refused with 409 `intent_restore_target_changed`, `intent_terminal_evidence_mismatch` or `intent_local_identity_changed`. The page then stays blocked locally, although Confluence already holds the version of a restore, and can only be recovered on the previous release after fencing the new backend, which has not been rehearsed. Steps: [Admin Guide](docs/ADMIN-GUIDE.md#before-the-upgrade-to-parse5-81-settle-pending-page-writes-2221).
+
 ## [0.11.1] - 2026-12-14
 
 ### Fixed
