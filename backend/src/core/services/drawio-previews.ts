@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import { JSDOM } from 'jsdom';
 import type { PoolClient } from 'pg';
 import { htmlToText, SILENT_PARSER_CONSOLE } from './content-converter.js';
+import { innerHtmlOf } from './html-serialization.js';
 import { invalidateCollabDocAfterBodyWrite } from './collab-guard.js';
 import { safeAttachmentPath } from './attachment-store.js';
 import { isValidPngFile } from './valid-png.js';
@@ -52,7 +53,7 @@ export async function materializeDrawioPreviews(html: string, pageId: string): P
       missingSources.push(`${name}.drawio`);
     }
   }
-  return { html: document.body.innerHTML, missing, missingSources };
+  return { html: innerHtmlOf(document.body), missing, missingSources };
 }
 
 /**
@@ -90,7 +91,7 @@ export async function publishSavedDrawioPreviews(
     }
   }
   if (!changed) return;
-  const rendered = document.body.innerHTML;
+  const rendered = innerHtmlOf(document.body);
   await invalidateCollabDocAfterBodyWrite(pageId, client);
   await client.query(
     `UPDATE pages SET body_html = $2, body_text = $3, embedding_dirty = TRUE WHERE id = $1`,

@@ -43,6 +43,7 @@ import {
   type ConfluenceLinkTarget,
 } from './confluence-link.js';
 import { readConfluenceStorage, resemblesStorageName, type StorageElement } from './confluence-storage-reader.js';
+import { innerHtmlOf } from './html-serialization.js';
 import type { StorageDerivationFeatures } from './storage-derivation.js';
 
 // ---------------------------------------------------------------------------
@@ -1170,13 +1171,13 @@ function runTarget(run: RunInfo): InlineTarget | null {
 function serializeNodes(doc: Document, nodes: readonly Node[]): string {
   const holder = doc.createElement('div');
   for (const node of nodes) holder.appendChild(node.cloneNode(true));
-  return holder.innerHTML;
+  return innerHtmlOf(holder);
 }
 
 function serializeStartTag(el: Element): string {
   const holder = el.ownerDocument.createElement('div');
   holder.appendChild(el.cloneNode(false));
-  const html = holder.innerHTML;
+  const html = innerHtmlOf(holder);
   const end = `</${el.localName}>`;
   return html.endsWith(end) ? html.slice(0, -end.length) : html;
 }
@@ -1942,7 +1943,7 @@ function reconcileMarked(
     // Invariant (review r1): every change made in the DOM is in the returned HTML. Read back, the result must be
     // exactly the changed document; otherwise nothing is reported and T is returned (`failed`).
     work.charge(html.length);
-    if (parseHtml(html).window.document.body.innerHTML !== tDoc.body.innerHTML) {
+    if (innerHtmlOf(parseHtml(html).window.document.body) !== innerHtmlOf(tDoc.body)) {
       throw new Error('carrier splice does not reproduce the changed document');
     }
     for (const region of ordered) {

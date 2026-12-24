@@ -437,6 +437,66 @@ Every other writer passes no set and derives with all features. The digest
 proves the derived storage and the effective title, not the historical row: the
 route compares the row's id, title and HTML before the provider PUT.
 
+**Serialised HTML is read only through `core/services/html-serialization.ts`
+(#2221).** parse5 8.1 (entities 9) writes `<` and `>` in an attribute value as
+`&lt;` / `&gt;`; 8.0 wrote them literally, and every string this backend has
+stored, hashed, compared or sent holds the 8.0 form. `innerHtmlOf` and
+`outerHtmlOf` give exactly those bytes back, whatever the parser version, so
+the parser update needed no feature name and rewrites no page for its
+serialisation. Never read `innerHTML` / `outerHTML`, a DOMPurify string or
+parse5's own serialiser elsewhere in `backend/src`: lint refuses the common
+forms (`no-restricted-syntax`, a guard and not a proof) and
+`html-serialization-boundaries.test.ts` pins the bytes at each boundary whose
+output depends on them; lint guards the rest. The escaping the helper removes
+is what the HTML Standard itself prescribes on serialisation (since 2025-05-20,
+whatwg/html#6362) as a measure against mutation XSS, so the output, that of
+`sanitizeHtml` and `sanitizeNotionHtml` included, is as safe as on parse5 8.0.1
+and not safer.
+Assignments to `innerHTML` stay. Dropping the helper, or letting it return the
+escaped form, changes what write-back derives and needs a feature like any
+other change. Two defects of the old form are kept on purpose: `alt="A > B"`
+on an image reaches Confluence as `alt="A  /> B"`, and a literal `<` in an
+ordinary attribute gives storage that is not well-formed.
+
+**Exception to the feature rule: the parser itself (#2221).** For some inputs
+parse5 8.1 builds another tree than 8.0, so write-back can derive other bytes
+from the same stored HTML, and no feature name is registered for that: a name
+could not select the old tree without shipping the parser of
+GHSA-wp8c-jm64-5g84. It is a class of inputs, not a closed list. Known
+examples:
+
+- a carriage-return reference (`&#13;`) between table tags or before the first
+  element;
+- four or more identical formatting elements (`b`, `i`, `em`, `strong`,
+  `code`, `u`, `s`, `font`, …) nested inside an element of the same name with
+  other attributes. This is well-nested HTML, and the 8.0 backend could store
+  such a string itself;
+- SVG `template` content, also well-nested, and some malformed SVG or MathML.
+
+For three kinds of input the tree is the same but the source positions differ:
+attributes written without a space between them (`a="1"b="2"`), text before an
+unfinished tag at the end of the input, and a non-BMP character after `<pre>`
+and CR LF. The carrier matcher reads positions, with the same outcome. The
+media-token placement of AI Improve (`locateMediaTokens`) reads them too: a
+token in text before an unfinished tag at the end was left without a
+placement, so its medium was appended, and is now placed where it stands;
+nothing stored and no pending write depends on that.
+
+Of generated documents that 8.0 had serialised, 0 of 300,000 parsed
+differently in one run and 11 of 200,000 in a run that favoured repeated
+formatting tags; how often stored pages do is unknown. The effect is a refusal
+or one rewrite, never a wrong replay: a recovery that derives or converts such
+a page compares the result with recorded evidence and answers 409
+(`intent_restore_target_changed` for a restore,
+`intent_terminal_evidence_mismatch` for a relocation,
+`intent_local_identity_changed` for a creation), and the next sync may rewrite
+such a page once. Operators settle pending page writes before the upgrade
+(`docs/ADMIN-GUIDE.md`). `IMPROVE_CONVERTER_VERSION` was not changed either,
+although its comment asks for that whenever what the Accept takes changes: a
+cache hit is served only after `canAcceptImproveOutput` accepts it with the
+current converter. The exception covers this parser update only. A later one
+needs its own comparison and decision.
+
 **A restore pins its inputs, and two names say so (#2146, migration 167).**
 `pinned-inputs` and `restore-carriers` gate no step of `htmlToConfluence`; they
 say where a replay takes its inputs from. Every new Confluence-mode restore

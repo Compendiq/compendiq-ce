@@ -220,6 +220,12 @@ describe('npm advisory floors', () => {
     expect(belowFloor('cron-parser', '5.10.1')).toEqual([]);
   });
 
+  it('resolves parse5 past the surrogate-pair RangeError in both lockfiles (GHSA-wp8c-jm64-5g84)', () => {
+    // The advisory covers 7.x too, which the type declarations of old @types/jsdom releases install.
+    expect(belowFloor('parse5', '8.1.1')).toEqual([]);
+    expect(belowFloor('parse5', '8.1.1', sidecarLockfile)).toEqual([]);
+  });
+
   it('resolves react-router past the 7.18.3–7.18.5 security fixes on every path', () => {
     expect(belowFloor('react-router', '7.18.5')).toEqual([]);
   });

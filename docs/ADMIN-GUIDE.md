@@ -1758,6 +1758,14 @@ stored URL is the final address. Check the connections of your users before
 or after the upgrade; see
 [A version restore is refused because the Confluence address redirects](#a-version-restore-is-refused-because-the-confluence-address-redirects).
 
+### Before the upgrade to parse5 8.1: settle pending page writes (#2221)
+
+Reconcile every pending version restore, relocation and page creation on the
+current release first. On a few rare pages the new HTML parser makes a later
+recovery impossible, which leaves the page blocked. The procedure stands beside
+the recovery codes under
+[Immutable Page Baseline Foundation](#immutable-page-baseline-foundation).
+
 ### Docker Compose Upgrade
 
 1. **Pull the latest images:**
@@ -1853,6 +1861,63 @@ ID before retrying. A failed provider read after an acknowledged page PUT keeps
 the acknowledgment and retries only observation/local publication, never PUT.
 Committed local changes and hard deletes also retain cache-publication work
 through Redis outages; the worker retries it after Redis returns.
+
+**Settle pending page writes before the upgrade to parse5 8.1 (#2221).** The
+release that brings parse5 8.1.1 (GHSA-wp8c-jm64-5g84) keeps the format of
+stored pages and of what is sent to Confluence, but its HTML parser reads some
+rare inputs differently. Known examples: an encoded carriage return (`&#13;`)
+between table tags or before the first element; four or more identical
+formatting elements (such as `<strong>`) nested inside one of the same name
+that has other attributes; `template` content in SVG and some malformed SVG or
+MathML. In three more cases it reads the same document but reports other source
+positions, which the recovery of details an older sync left out of a version
+(code-block titles, status options, link targets) uses, with the same outcome:
+attributes written without a space between them, text before an unfinished tag
+at the end, and a character such as an emoji after `<pre>` and a CR LF line
+break. Such a page may be updated once by the next sync. A page write that is
+still pending across the upgrade can no longer be recovered on the new release
+if its page holds such an input:
+
+| Pending write | Answer of the reconcile request |
+|---|---|
+| Version restore | 409 `intent_restore_target_changed` |
+| Relocation | 409 `intent_terminal_evidence_mismatch` |
+| Page creation in Confluence | 409 `intent_local_identity_changed` |
+
+A refusal publishes nothing and sends nothing again, but the intent stays
+pending and the page stays blocked locally. For a restore, Confluence already
+holds the restored version. Pending writes do not settle by themselves; only an
+administrator recovers them. Therefore, before the upgrade and with the current
+release:
+
+1. Drain and fence each old backend as described in
+   [Preferred: owning-process quiescence](runbooks/immutable-page-baselines.md#preferred-owning-process-quiescence).
+   A quiesced process accepts no new work, so keep one restarted or additional
+   backend of the current release for step 3, without user traffic.
+2. List what is pending with `GET /api/admin/page-write-recovery`.
+3. Reconcile every listed restore, relocation and creation with
+   `POST /api/admin/page-write-recovery/intents/<intentId>/reconcile`, see
+   [Reconciling a fenced intent](runbooks/immutable-page-baselines.md#reconciling-a-fenced-intent).
+4. When the list holds none of them, drain and fence that backend too, then
+   upgrade.
+
+If a write was left pending and is refused with one of these codes on the new
+release, the attempt has already made the new backend its owner. It can then
+only be recovered on a backend of the previous release, after the new runtime
+is fenced. This way back has not been rehearsed, and a release that also brings
+a database migration may rule it out. The three codes have other causes as
+well, so check those first.
+
+To estimate the carriage-return case before the upgrade, count the rows that
+hold such a reference anywhere (an upper bound; the other cases cannot be found
+with a query). HTML also accepts the reference without its semicolon, so the
+second pattern does not require one:
+
+```sql
+SELECT count(*) FROM pages WHERE body_storage ~ '&#(0*13|[xX]0*[dD]);';
+SELECT count(*) FROM page_versions
+ WHERE body_html ~ '&#(0*13([^0-9]|$)|[xX]0*[dD]([^0-9a-fA-F]|$))';
+```
 
 Migration 167 of this release adds a nullable column to `page_versions` and
 its CHECK constraint (`page_versions_source_storage_sha256_check`) as

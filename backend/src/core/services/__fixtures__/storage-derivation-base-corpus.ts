@@ -279,4 +279,12 @@ export const STORAGE_DERIVATION_BASE_CORPUS: readonly StorageDerivationBaseEntry
     storedBodyHtml: '<ul data-type="taskList"><li data-type="taskItem" data-checked="false" data-task-id="7">Go <a href="#confluence-anchor:See%20%3E%3C%2Fac%3Alink%3E%20here" data-confluence-link="anchor">See &gt;&lt;/ac:link&gt; here</a></li></ul>',
     storage: '<ac:task-list><ac:task><ac:task-id>8</ac:task-id><ac:task-status>incomplete</ac:task-status><ac:task-body>Go <ac:link ac:anchor="See /&gt; here"></ac:link></ac:task-body></ac:task></ac:task-list>',
   },
+  // #2221: `<` and `>` in ordinary attributes, literal on every path; parse5 8.1 alone would escape them.
+  {
+    name: 'brackets-in-ordinary-attributes',
+    targetHtml: '<p title="a > b &amp; <c>">p</p><table summary="a > b &amp; <c>"><tbody><tr><td data-note="a > b &amp; <c>">1</td></tr></tbody></table><div class="panel-info"><p title="a > b &amp; <c>">in a panel</p></div><ul data-type="taskList"><li data-type="taskItem" data-checked="false">Check <em title="a > b &amp; <c>">it</em></li></ul>',
+    previousStorage: '<p title="a &gt; b &amp; &lt;c&gt;">before</p><ac:task-list><ac:task><ac:task-id>7</ac:task-id><ac:task-status>incomplete</ac:task-status><ac:task-body>Check <em title="a &gt; b &amp; &lt;c&gt;">it</em></ac:task-body></ac:task></ac:task-list>',
+    storedBodyHtml: '<p title="a > b &amp; <c>">before</p><ul data-type="taskList"><li data-type="taskItem" data-checked="false" data-task-id="7">Check <em title="a > b &amp; <c>">it</em></li></ul>',
+    storage: '<p title="a > b &amp; <c>">p</p><table summary="a > b &amp; <c>"><tbody><tr><td data-note="a > b &amp; <c>">1</td></tr></tbody></table><ac:structured-macro ac:name="info"><ac:rich-text-body><p title="a > b &amp; <c>">in a panel</p></ac:rich-text-body></ac:structured-macro><ac:task-list><ac:task><ac:task-id>7</ac:task-id><ac:task-status>incomplete</ac:task-status><ac:task-body>Check <em title="a > b &amp; <c>">it</em></ac:task-body></ac:task></ac:task-list>',
+  },
 ];

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
 import { JSDOM } from 'jsdom';
+import { innerHtmlOf } from '../../../core/services/html-serialization.js';
 import { PageWriteError } from '../../../core/services/page-write-admission.js';
 import type { AttachmentImageMarker } from '../../../core/services/collab-schema.js';
 import type {
@@ -146,7 +147,7 @@ export async function planLocalImagesForConfluence(html: string): Promise<Pasted
   }
 
   return {
-    bodyHtml: changed ? doc.body.innerHTML : html,
+    bodyHtml: changed ? innerHtmlOf(doc.body) : html,
     images: [...imagesByFilename.values()],
     markers: [...markers.values()],
   };
