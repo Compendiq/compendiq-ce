@@ -14,8 +14,9 @@ import { randomBytes } from 'node:crypto';
  * Exact for every parsed HTML document. Three limits:
  * - HTML documents only. In an XML document JSDOM serialises with `w3c-xmlserializer`, which always escaped brackets.
  * - An `is` value given through the options of `createElement` is not an attribute and stays escaped.
- * - Depth. With a bracket in an attribute, `cloneNode` throws a `RangeError` between 6,000 and 8,000 nested elements
- *   (measured), where `innerHTML` alone still works. The parse5 8.0 serialiser already failed from 3,000.
+ * - Depth. With a bracket in an attribute, `cloneNode` throws a `RangeError` at about twice the nesting depth at which
+ *   the parse5 8.0 serialiser failed (in a plain Node 26 process between 3,500 and 4,000 elements against 2,000; the
+ *   figures depend on the stack size), where `innerHTML` alone still works.
  */
 export function innerHtmlOf(el: Element): string {
   const html = el.innerHTML;

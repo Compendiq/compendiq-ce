@@ -476,8 +476,11 @@ examples:
 For three kinds of input the tree is the same but the source positions differ:
 attributes written without a space between them (`a="1"b="2"`), text before an
 unfinished tag at the end of the input, and a non-BMP character after `<pre>`
-and CR LF. The media-token placement (`locateMediaTokens`) and the carrier
-matcher read positions, with the same outcome.
+and CR LF. The carrier matcher reads positions, with the same outcome. The
+media-token placement of AI Improve (`locateMediaTokens`) reads them too: a
+token in text before an unfinished tag at the end was left without a
+placement, so its medium was appended, and is now placed where it stands;
+nothing stored and no pending write depends on that.
 
 Of generated documents that 8.0 had serialised, 0 of 300,000 parsed
 differently in one run and 11 of 200,000 in a run that favoured repeated
