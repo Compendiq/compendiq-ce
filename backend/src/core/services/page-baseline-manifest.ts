@@ -11,6 +11,7 @@ import {
   type PageWriteIntent,
 } from './page-write-admission.js';
 import { userCanAccessPage } from './rbac-service.js';
+import { innerHtmlOf } from './html-serialization.js';
 import {
   CONFLUENCE_ATTACHMENT_HREF_PREFIX,
   isConfluenceLinkTargetWithoutFile,
@@ -675,7 +676,7 @@ export function renderBaselineBodyHtml(
       if (source) element.setAttribute(attribute.name, routeFor(source));
     }
   }
-  return document.body.innerHTML;
+  return innerHtmlOf(document.body);
 }
 
 async function bindFrozenMediaSource(

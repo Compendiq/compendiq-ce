@@ -59,6 +59,7 @@ import {
   confluenceToHtml,
   htmlToText,
 } from '../../../core/services/content-converter.js';
+import { innerHtmlOf } from '../../../core/services/html-serialization.js';
 import { materializeDrawioPreviews } from '../../../core/services/drawio-previews.js';
 import {
   listCachedAttachments,
@@ -393,7 +394,7 @@ export function rewriteAttachmentRefs(
   for (const anchor of doc.querySelectorAll('a[href]')) rewriteOne(anchor, 'href');
   for (const diagram of doc.querySelectorAll('.confluence-drawio[data-drawio-source]')) rewriteOne(diagram, 'data-drawio-source');
 
-  return { html: changed ? doc.body.innerHTML : html, refs: [...refs.values()] };
+  return { html: changed ? innerHtmlOf(doc.body) : html, refs: [...refs.values()] };
 }
 
 

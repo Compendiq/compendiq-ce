@@ -129,6 +129,12 @@ any change to the existing conflict policy.
 
 ### Round-trip notes (issue #300)
 
+- Every serialised string goes through `innerHtmlOf` / `outerHtmlOf`
+  (`core/services/html-serialization.ts`, #2221), which write `<` and `>` in an
+  attribute value literally. parse5 8.1 escapes them on its own, which would
+  change stored bodies, restore digests and the storage sent to Confluence. The
+  inputs parse5 8.1 parses differently are a documented exception to the
+  storage-derivation rule; see `docs/claude/content-pipeline.md`.
 - `<ri:user/>` is emitted by Confluence in self-closing form. Because we
   parse storage XHTML with JSDOM in `text/html` mode (void-element rules
   apply), adjacent self-closing `<ri:user/>` tags would nest and swallow
@@ -189,7 +195,7 @@ any change to the existing conflict policy.
   reverse pass converts placeholders after every loop that rebuilds a body by
   re-parsing and serializes each element self-closed, as Confluence stores it
   (`<ac:emoticon ac:name="tick" />`), escaping `<` and `>` in its attribute
-  values (JSDOM escapes only `"`, `&` and NBSP) and writing a tab, line feed
+  values (`innerHtmlOf` escapes only `"`, `&` and NBSP) and writing a tab, line feed
   or carriage return as `&#9;` / `&#10;` / `&#13;` (raw, XML attribute-value
   normalization would turn it into a space), so an unchanged emoticon goes back
   byte for byte. The carrier is always written (`{}` for an element without
@@ -527,7 +533,7 @@ any change to the existing conflict policy.
   all eight kinds is also checked against the stored page per occurrence. The
   write-back's own reading of the stored storage (the D19 run) records, for
   each pass, whether `legacyExpandLinear` and `expandEmptyElements` of that
-  pass's own input differ (JSDOM serialises a raw `>` in a value, so a later
+  pass's own input differ (`innerHtmlOf` writes a raw `>` in a value, so a later
   pass can spell `/>` where the stored string did not). When none differs the
   readings are today's and nothing more is done. Otherwise every `ac:link`
   start tag the storage reader reads in the stored string gets a random

@@ -58,6 +58,7 @@ import {
   type StorageLinkAnalysis,
   type StorageUrlLinkVerdict,
 } from './confluence-url-origin.js';
+import { innerHtmlOf } from './html-serialization.js';
 import { derivationHas, type StorageDerivationFeatures } from './storage-derivation.js';
 
 export {
@@ -283,7 +284,7 @@ export function confluenceLinkAnchor(
   if (built.bodyEl?.tagName.toLowerCase() === 'ac:link-body') {
     // Server-side JSDOM only (see the SECURITY note in content-converter.ts).
     // nosemgrep: javascript.browser.security.insecure-document-method.insecure-document-method
-    a.innerHTML = built.bodyEl.innerHTML;
+    a.innerHTML = innerHtmlOf(built.bodyEl);
   } else {
     a.textContent = built.text;
   }
@@ -509,7 +510,7 @@ export function materializeConfluenceUrlLinks(html: string): string {
     a.setAttribute('class', attributes.className);
     changed = true;
   }
-  return changed ? doc.body.innerHTML : html;
+  return changed ? innerHtmlOf(doc.body) : html;
 }
 
 /**
@@ -698,19 +699,20 @@ export function enforceConfluenceUrlLinkOrigin(
   return second;
 }
 
-/** What the reverse pass writes for a character JSDOM leaves raw in an attribute value, and for its `&nbsp;`. */
+/** What the reverse pass writes for a character innerHtmlOf leaves raw in an attribute value, and for its `&nbsp;`. */
 const LINK_VALUE_ESCAPES: Readonly<Record<string, string>> = {
   '<': '&lt;', '>': '&gt;', '\t': '&#9;', '\n': '&#10;', '\r': '&#13;', '&nbsp;': '&#160;',
 };
 
-/** The start tag of an `ac:link` or of any `ri:*` resource element, as JSDOM serializes it. */
+/** The start tag of an `ac:link` or of any `ri:*` resource element, as innerHtmlOf serializes it. */
 const LINK_START_TAG = /<(ac:link|ri:[a-z][a-z0-9-]*)((?: [^\s="]+="[^"]*")+)>/g;
 
 /**
  * `xhtml` with `<`, `>`, tab, line feed and carriage return escaped, and
  * `&nbsp;` written `&#160;`, in the attribute values of every `ac:link` and
- * `ri:*` start tag (#1748). JSDOM escapes only `"`, `&` and NBSP (as the HTML
- * entity `&nbsp;`, which XML does not predefine) there; XML forbids a raw `<`,
+ * `ri:*` start tag (#1748). `innerHtmlOf` (html-serialization.ts) escapes only
+ * `"`, `&` and NBSP (as the HTML entity `&nbsp;`, which XML does not
+ * predefine) there, whatever parse5 itself does; XML forbids a raw `<`,
  * and attribute-value normalization would turn a raw tab, line feed or
  * carriage return into a space. Must run before the void-element pass, which
  * would otherwise rewrite a `<br>` inside a value.

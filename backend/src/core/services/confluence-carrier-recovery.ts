@@ -29,6 +29,7 @@ import {
   type CarrierKindId,
   type CarrierReport,
 } from './confluence-carrier-reconcile.js';
+import { innerHtmlOf, outerHtmlOf } from './html-serialization.js';
 import type { PageVersionSource, RestoreCarrierWarning } from '@compendiq/contracts';
 import { PageWriteError } from './page-write-admission.js';
 import { ALL_STORAGE_DERIVATION_FEATURES, type StorageDerivationFeatures } from './storage-derivation.js';
@@ -379,7 +380,7 @@ export function legacyCodeApplicationHolds(beforeHtml: string, afterHtml: string
   for (let index = 0; index < afterBlocks.length; index += 1) {
     const was = beforeBlocks[index]!;
     const now = afterBlocks[index]!;
-    if (now.innerHTML !== was.innerHTML || otherAttributes(now) !== otherAttributes(was)) return false;
+    if (innerHtmlOf(now) !== innerHtmlOf(was) || otherAttributes(now) !== otherAttributes(was)) return false;
     const op = byOrdinal.get(index);
     if (op) {
       if (CODE_META_ATTRIBUTES.some((name) => was.hasAttribute(name))) return false;
@@ -392,5 +393,5 @@ export function legacyCodeApplicationHolds(beforeHtml: string, afterHtml: string
   const allBefore = [...before.querySelectorAll('pre')];
   const allAfter = [...after.querySelectorAll('pre')];
   if (allBefore.length !== allAfter.length) return false;
-  return allAfter.every((pre, index) => blocks.has(pre) || pre.outerHTML === allBefore[index]!.outerHTML);
+  return allAfter.every((pre, index) => blocks.has(pre) || outerHtmlOf(pre) === outerHtmlOf(allBefore[index]!));
 }

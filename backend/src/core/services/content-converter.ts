@@ -10,6 +10,7 @@ import {
   getLocalFilenameForImageSource,
 } from './image-references.js';
 import { isConfluenceTaskId, MAX_CONFLUENCE_TASK_ID } from './confluence-task-id.js';
+import { innerHtmlOf, outerHtmlOf } from './html-serialization.js';
 import { logger } from '../utils/logger.js';
 import {
   CONFLUENCE_LINK_KINDS_1748,
@@ -740,7 +741,7 @@ const DEDICATED_MACRO_NAMES: Record<string, true> = {
  */
 // nosemgrep: javascript.browser.security.insecure-document-method.insecure-document-method
 function transferInnerHtml(target: Element, source: Element | undefined | null, fallback = ''): void {
-  target.innerHTML = source?.innerHTML ?? fallback;
+  target.innerHTML = source ? innerHtmlOf(source) : fallback;
 }
 
 /**
@@ -1432,7 +1433,7 @@ export function assignTaskIds(
     return id;
   });
   // Unchanged HTML is returned as given, not re-serialized.
-  return { html: changed ? doc.body.innerHTML : html, taskIds };
+  return { html: changed ? innerHtmlOf(doc.body) : html, taskIds };
 }
 
 /**
@@ -1776,7 +1777,7 @@ function confluenceToHtmlPass(
   const stripped = stripCdata(kept ? kept.storage : storageXhtml);
   const emptyElements = derivationHas(features, 'empty-elements');
   const preprocessed = emptyElements ? expandEmptyElements(stripped) : legacyExpandLinear(stripped);
-  // #2147 r3 §3 (review r4 m4-1): this pass's input, as it is parsed, read with both expansions. JSDOM serialises a
+  // #2147 r3 §3 (review r4 m4-1): this pass's input, as it is parsed, read with both expansions. innerHtmlOf writes a
   // raw `>` in a value, so a later pass's input can spell `/>` where the stored string did not: checked every pass.
   let legacyExpanded: string | undefined;
   if (emptyElements && (trace || (carriers && firstPass))) {
@@ -2325,7 +2326,7 @@ function confluenceToHtmlPass(
 
   if (derivationHas(features, 'cell-align')) addCellAlignFromStyle(doc);
 
-  const html = doc.body.innerHTML;
+  const html = innerHtmlOf(doc.body);
   const macrosAfter = countRawStructuredMacros(doc.body);
   return { html, macrosBefore, macrosAfter, nestTasks: nest };
 }
@@ -3260,18 +3261,18 @@ export function _storedLinkReadingsForTest(storage: string, features: StorageDer
  * run over: its HTML serialisation, made XHTML.
  */
 function serialiseStorage(doc: Document): string {
-  let result = doc.body.innerHTML;
+  let result = innerHtmlOf(doc.body);
   // #1748: escape `<`, `>`, tab, LF and CR in ac:link / ri:* attribute values,
   // before the void-element pass below can rewrite a `<br>` inside one.
   result = escapeConfluenceLinkAttributes(result);
 
   // Post-process (#1750): write each emoticon self-closed, as Confluence
-  // stores it, so an unchanged one goes back byte for byte. JSDOM escapes `"`,
-  // `&` and NBSP in attribute values but not `<` or `>`; XML forbids a raw `<`
-  // there, so both are escaped here. A raw tab, line feed or carriage return
-  // would become a space under XML attribute-value normalization, so each is
-  // written as a character reference. Runs before the void-element pass,
-  // which would otherwise rewrite a `<br>` inside a value.
+  // stores it, so an unchanged one goes back byte for byte. innerHtmlOf
+  // escapes `"`, `&` and NBSP in attribute values but not `<` or `>`; XML
+  // forbids a raw `<` there, so both are escaped here. A raw tab, line feed or
+  // carriage return would become a space under XML attribute-value
+  // normalization, so each is written as a character reference. Runs before the
+  // void-element pass, which would otherwise rewrite a `<br>` inside a value.
   result = result.replace(
     /<ac:emoticon((?: [^\s="]+="[^"]*")*)><\/ac:emoticon>/g,
     (_, attrs: string) => `<ac:emoticon${attrs.replace(/[<>\t\n\r]/g, (ch) => EMOTICON_VALUE_ESCAPES[ch] ?? ch)} />`,
@@ -3325,7 +3326,7 @@ function pathBasename(urlString: string): string {
  */
 const EMOTICON_ATTRS = 'data-emoticon-attrs';
 
-/** What the reverse pass writes for a character JSDOM leaves raw in an emoticon attribute value. */
+/** What the reverse pass writes for a character innerHtmlOf leaves raw in an emoticon attribute value. */
 const EMOTICON_VALUE_ESCAPES: Readonly<Record<string, string>> = {
   '<': '&lt;', '>': '&gt;', '\t': '&#9;', '\n': '&#10;', '\r': '&#13;',
 };
@@ -4008,7 +4009,7 @@ export function protectMedia(html: string, options: { codeNonce?: string } = {})
   for (const node of nodes) {
     const code = carried && holdsAnnotatedCodeBlock(node as Element);
     const token = code && options.codeNonce !== undefined ? `${nonced(MACRO_TOKEN_PREFIX)}${media.length}` : `${MEDIA_TOKEN_PREFIX}${media.length}`;
-    const entry: ProtectedMedia = { token, html: (node as Element).outerHTML };
+    const entry: ProtectedMedia = { token, html: outerHtmlOf(node as Element) };
     if (code) {
       entry.code = true;
       const lineEnds = codeTextLineEndForm(node as Element);
@@ -4019,13 +4020,13 @@ export function protectMedia(html: string, options: { codeNonce?: string } = {})
   }
   const codePrefix = nonced(CODE_TOKEN_PREFIX);
   const frozenCode: ProtectedMedia[] = frozen.map((pre, index) => {
-    const entry: ProtectedMedia = { token: `${codePrefix}${index}`, html: pre.outerHTML, code: true };
+    const entry: ProtectedMedia = { token: `${codePrefix}${index}`, html: outerHtmlOf(pre), code: true };
     const lineEnds = codeTextLineEndForm(pre);
     if (lineEnds !== null) entry.lineEndForm = lineEnds;
     pre.replaceWith(doc.createTextNode(` ${entry.token} `));
     return entry;
   });
-  return { html: doc.body.innerHTML, media, frozenCode, carried };
+  return { html: innerHtmlOf(doc.body), media, frozenCode, carried };
 }
 
 function escapeRegExp(s: string): string {
@@ -4629,7 +4630,7 @@ function holdsAnnotatedCodeBlock(el: Element): boolean {
  * text node is normalised when it has a `code` ancestor, each node once.
  */
 function codeTextLineEndForm(el: Element): string | null {
-  if (!el.outerHTML.includes('\r')) return null;
+  if (!outerHtmlOf(el).includes('\r')) return null;
   const copy = el.cloneNode(true) as Element;
   let changed = false;
   const pending: Array<{ node: Node; insideCode: boolean }> = [{ node: copy, insideCode: false }];
@@ -4642,7 +4643,7 @@ function codeTextLineEndForm(el: Element): string | null {
     const below = insideCode || node.nodeName === 'CODE';
     for (let child = node.firstChild; child; child = child.nextSibling) pending.push({ node: child, insideCode: below });
   }
-  return changed ? copy.outerHTML : null;
+  return changed ? outerHtmlOf(copy) : null;
 }
 
 /** `llm_improvements.improve_code_nonce`: 64 random bits, lowercase hex (D28). */
@@ -5359,7 +5360,7 @@ function parseBody(html: string): Document {
 function outerHtmlWithout(el: Element, attribute: string): string {
   const copy = el.cloneNode(true) as Element;
   copy.removeAttribute(attribute);
-  return copy.outerHTML;
+  return outerHtmlOf(copy);
 }
 
 /** Elements carrying `attribute="<nonce>-<i>"` exactly once, by `i`, for the indices `known` accepts. */
@@ -5599,7 +5600,7 @@ export function finalizeCodeMetadata(html: string, codeMeta: CodeMetaAccept): Fi
   let finalFences = fenceMarkers;
   let finalRoots = replayMarkers;
   if (changed) {
-    out = doc.body.innerHTML;
+    out = innerHtmlOf(doc.body);
     doc = parseBody(out);
     finalFences = authenticMarkers(doc, FENCE_MARKER, nonce, (j) => fenceMarkers.has(j));
     finalRoots = authenticMarkers(doc, REPLAY_MARKER, nonce, (k) => replayMarkers.has(k));
@@ -5712,7 +5713,7 @@ export function admitLegacyCodeMetadata(allowance: CodeMacroAllowance, ops: Read
     if (block.className !== null) code.setAttribute('class', block.className);
     code.textContent = block.text;
     pre.appendChild(code);
-    state.units.push(pre.outerHTML);
+    state.units.push(outerHtmlOf(pre));
     admitted += 1;
   }
   return admitted;
@@ -5929,7 +5930,7 @@ export function assertLocalCodeMacroProjections(
   };
   const p1Options: HtmlToConfluenceOptions = { previousStorage: row.body_storage };
   judge(htmlToConfluence(html, p1Options), p1Options);
-  const reserialised = parseBody(html).body.innerHTML;
+  const reserialised = innerHtmlOf(parseBody(html).body);
   if (reserialised !== html || row.body_storage !== null) judge(htmlToConfluence(reserialised), {});
 }
 
@@ -7547,7 +7548,7 @@ export async function markdownToHtml(markdown: string, options?: MarkdownToHtmlO
         link.textContent = 'Edit in Confluence';
         div.appendChild(link);
       }
-      return div.outerHTML;
+      return outerHtmlOf(div);
     },
   );
 
@@ -7708,7 +7709,7 @@ function flattenTableCellsForEmbedding(html: string): string {
     const text = (cell.textContent ?? '').replace(/\s+/g, ' ').trim();
     cell.textContent = text;
   }
-  return doc.body.innerHTML;
+  return innerHtmlOf(doc.body);
 }
 
 /**

@@ -176,6 +176,19 @@ describe('convertNotionBlocks', () => {
     fetchSpy.mockRestore();
   });
 
+  it('keeps brackets in an image caption literal in the stored attribute (#2221)', () => {
+    const result = convert([
+      block('img', 'image', {
+        type: 'file',
+        file: { url: 'https://files.example.test/photo.png' },
+        caption: [rich('Load > 80 % & <critical>')],
+      }),
+    ]);
+    expect(result.bodyHtml).toBe(
+      '<img src="/api/local-attachments/42/img-photo.png" alt="Load > 80 % &amp; <critical>">',
+    );
+  });
+
   it('turns pdf blocks into local-attachment links and records download intents without fetching', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
     const sourceUrl = 'https://files.example.test/spec.pdf?sig=1';

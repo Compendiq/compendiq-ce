@@ -336,7 +336,10 @@ provider read, and an intent that records neither name keeps the live-row
 path. The destination identity form is frozen. Inputs are pinned, not bytes:
 for an intent that records `restore-carriers` the carrier matcher and the
 forward conversion are replay-critical, so a change to what either produces
-from the same inputs must be a new storage-derivation feature. A restore that
+from the same inputs must be a new storage-derivation feature. Read serialised
+HTML in `backend/src` only through `innerHtmlOf` / `outerHtmlOf`
+(`core/services/html-serialization.ts`, #2221): dropping them changes stored
+bytes and needs such a feature. A restore that
 decided to stay local reads nothing from Confluence, the lazy history fill
 included. See `docs/claude/content-pipeline.md`.
 

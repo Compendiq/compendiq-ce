@@ -15,6 +15,7 @@
 import path from 'node:path';
 import DOMPurify from 'isomorphic-dompurify';
 import { htmlToText } from '../../../core/services/content-converter.js';
+import { innerHtmlOf } from '../../../core/services/html-serialization.js';
 import { buildPageImageUrl } from '../../../core/services/image-references.js';
 import { canStoreLocalFilename } from '../../../core/services/local-attachment-service.js';
 
@@ -210,7 +211,11 @@ function notionWebUrl(id: string): string {
 }
 
 function sanitizeNotionHtml(html: string): string {
-  return DOMPurify.sanitize(html, SANITIZE_CONFIG);
+  // DOMPurify returns input without markup as it is; a DOM round trip would escape its `&`.
+  // eslint-disable-next-line no-restricted-syntax -- no tag, so no attribute value to serialise
+  if (!html.includes('<')) return DOMPurify.sanitize(html, SANITIZE_CONFIG);
+  const body = DOMPurify.sanitize(html, { ...SANITIZE_CONFIG, RETURN_DOM: true }) as Element | null;
+  return body ? innerHtmlOf(body) : '';
 }
 
 function convertSequence(blocks: readonly NotionBlock[], ctx: ConvertCtx): string {

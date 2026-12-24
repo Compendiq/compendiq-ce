@@ -23,6 +23,7 @@
 
 import { FastifyInstance } from 'fastify';
 import { markdownToHtml } from '../../core/services/content-converter.js';
+import { innerHtmlOf } from '../../core/services/html-serialization.js';
 import { z } from 'zod';
 import DOMPurify from 'isomorphic-dompurify';
 
@@ -227,8 +228,9 @@ const UNWRITABLE_DIAGRAM_NAME = /^\s*$|[\p{Cc}\u2028\u2029]|^```[`~]*$/u;
  * Strips all tags/attributes not explicitly permitted.
  */
 function sanitizeHtml(html: string): string {
-  // RETURN_DOM so the draw.io names get one more check below (#1754); the
-  // body's innerHTML is the string DOMPurify itself would have returned.
+  // RETURN_DOM so the draw.io names get one more check below (#1754) and the
+  // body is serialised by innerHtmlOf, which keeps `<` and `>` in an attribute
+  // value literal; DOMPurify's own string would escape them (#2221).
   const body = DOMPurify.sanitize(html, {
     RETURN_DOM: true,
     ALLOWED_TAGS: [
@@ -288,7 +290,7 @@ function sanitizeHtml(html: string): string {
       element.removeAttribute('align');
     }
   }
-  return body.innerHTML;
+  return innerHtmlOf(body);
 }
 
 /**
