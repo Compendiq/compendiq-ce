@@ -197,6 +197,26 @@ describe('extractDocumentText', () => {
     expect(result.totalPages).toBeUndefined();
   });
 
+  it('extracts a docx with a pathological embedded style map without stalling (GHSA-fp33-4hh4-xjj5)', async () => {
+    // An unterminated quoted string of backslash escapes, which mammoth reads
+    // from the package itself. Before 1.12.3 the tokeniser backtracked
+    // exponentially over it. The regex is synchronous, so Vitest cannot
+    // interrupt it. On 1.12.0, after an earlier conversion, this input has taken
+    // 4.6 s to 6.5 s; in a fresh process far longer (30 s to 52 s already for one
+    // repeat fewer). So one ordinary conversion runs first: a regression overruns
+    // the bound by seconds.
+    await extractDocumentText(buildDocx([{ text: 'Warm-up.' }]), 'warm-up.docx');
+    const docx = buildDocx([{ text: 'Body text survives.' }], {
+      'mammoth/style-map': strToU8(`'${'\\\\'.repeat(22)}`),
+    });
+
+    const startedAt = performance.now();
+    const result = await extractDocumentText(docx, 'styled.docx');
+
+    expect(performance.now() - startedAt).toBeLessThan(1000);
+    expect(result.text).toContain('Body text survives.');
+  }, 30_000);
+
   it('extracts odt headings, paragraphs and list items', async () => {
     const odt = buildOdt(
       '<text:h text:outline-level="1">Migration Plan</text:h>' +

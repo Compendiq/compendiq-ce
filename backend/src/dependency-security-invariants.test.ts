@@ -47,8 +47,8 @@ function belowFloor(name: string, floor: string, lockfile?: string): string[] {
 }
 
 /** Installed versions of `name` inside an advisory's affected range `[from, patched)`. */
-function inAffectedRange(name: string, from: string, patched: string): string[] {
-  const versions = installed(lockPackages(), name);
+function inAffectedRange(name: string, from: string, patched: string, lockfile?: string): string[] {
+  const versions = installed(lockPackages(lockfile), name);
   expect(versions.length).toBeGreaterThan(0);
   return versions.filter(
     (version) => versionAtLeast(version, from) && !versionAtLeast(version, patched),
@@ -139,6 +139,25 @@ function rangeAdmitsAtLeast(spec: string, floor: string): boolean {
   });
 }
 
+/**
+ * Whether every `||` alternative of `spec` has its own lower bound at or above
+ * `floor`. Hyphen ranges throw: split on spaces, their upper end would read as
+ * a lower bound.
+ */
+function rangeIsFlooredAt(spec: string, floor: string): boolean {
+  if (/\s-\s/.test(spec)) throw new Error(`unsupported hyphen range "${spec}"`);
+  const minimum = parsePartial(floor).version;
+  return spec.split('||').every((alternative) =>
+    alternative
+      .trim()
+      .split(/\s+/)
+      .some((comparator) => {
+        const { lower } = comparatorBounds(comparator);
+        return lower !== undefined && compareVersions(lower, minimum) >= 0;
+      }),
+  );
+}
+
 describe('npm advisory floors', () => {
   it('resolves smol-toml past the quadratic parseKey scan (GHSA-r4xh-jqrq-34v2)', () => {
     expect(belowFloor('smol-toml', '1.9.0')).toEqual([]);
@@ -153,9 +172,9 @@ describe('npm advisory floors', () => {
     expect(belowFloor('sharp', '0.35.5')).toEqual([]);
   });
 
-  it('resolves hono past the 4.13.16 advisories in both lockfiles (GHSA-46wx-v44x-9hh2, GHSA-4h7h-rv7c-7m2v, GHSA-4m76-xfj5-7975, GHSA-h7mg-cq63-vhpq, GHSA-3gg2-335m-rxc6)', () => {
-    expect(belowFloor('hono', '4.13.16')).toEqual([]);
-    expect(belowFloor('hono', '4.13.16', sidecarLockfile)).toEqual([]);
+  it('resolves hono past the 4.13.16 and Lambda Host header advisories in both lockfiles (GHSA-46wx-v44x-9hh2, GHSA-4h7h-rv7c-7m2v, GHSA-4m76-xfj5-7975, GHSA-h7mg-cq63-vhpq, GHSA-3gg2-335m-rxc6, GHSA-fchq-xxfc-3c5m)', () => {
+    expect(belowFloor('hono', '4.13.26')).toEqual([]);
+    expect(belowFloor('hono', '4.13.26', sidecarLockfile)).toEqual([]);
   });
 
   it('resolves shell-quote past the quote() comment injection (GHSA-pqg4-j6r4-53mv)', () => {
@@ -171,8 +190,8 @@ describe('npm advisory floors', () => {
     expect(inAffectedRange('protobufjs', '8.0.0', '8.8.0')).toEqual([]);
   });
 
-  it('resolves postcss-selector-parser past the quadratic flat-selector parse (GHSA-rj75-hqrm-r3gf)', () => {
-    expect(belowFloor('postcss-selector-parser', '7.1.6')).toEqual([]);
+  it('resolves postcss-selector-parser past the quadratic selector parsing paths (GHSA-rj75-hqrm-r3gf, GHSA-67xj-gfww-g738)', () => {
+    expect(belowFloor('postcss-selector-parser', '7.1.8')).toEqual([]);
   });
 
   it('keeps all glob and minimatch copies outside their affected ranges', () => {
@@ -180,6 +199,25 @@ describe('npm advisory floors', () => {
     expect(belowFloor('glob', '14.0.6')).toEqual([]);
     // Includes GHSA-3924-r96c-gp9w on 11.0.6–11.0.9.
     expect(inAffectedRange('minimatch', '7.0.0', '11.0.10')).toEqual([]);
+  });
+
+  it('resolves mammoth past the style-map tokeniser backtracking (GHSA-fp33-4hh4-xjj5)', () => {
+    expect(belowFloor('mammoth', '1.12.3')).toEqual([]);
+  });
+
+  it('installs no semver inside the quadratic range-parsing ranges (GHSA-rfgr-cjwv-66j6)', () => {
+    // The 5, 6 and 7 lines each have their own patched release.
+    expect(inAffectedRange('semver', '7.0.0', '7.8.6')).toEqual([]);
+    expect(inAffectedRange('semver', '6.0.0', '6.3.2')).toEqual([]);
+    expect(belowFloor('semver', '5.7.3')).toEqual([]);
+  });
+
+  it('installs no es-toolkit inside the compat template code injection range (GHSA-mc5p-3gj7-h877)', () => {
+    expect(inAffectedRange('es-toolkit', '1.26.0', '1.53.1')).toEqual([]);
+  });
+
+  it('resolves cron-parser past the uncapped wildcard-list expansion (GHSA-r9w7-75q6-r884)', () => {
+    expect(belowFloor('cron-parser', '5.10.1')).toEqual([]);
   });
 
   it('resolves react-router past the 7.18.3–7.18.5 security fixes on every path', () => {
@@ -212,6 +250,47 @@ describe('npm advisory floors', () => {
     expect(belowFloor('cross-spawn', '7.1.0')).toEqual([]);
     expect(belowFloor('cross-spawn', '7.1.0', sidecarLockfile)).toEqual([]);
   });
+
+  it('installs no vite inside the dev-server code injection ranges in both lockfiles (GHSA-p4f5-76q4-ffq7)', () => {
+    // Each release line has its own patched release.
+    const ranges = [
+      ['8.3.0', '8.3.7'],
+      ['8.2.0', '8.2.5'],
+      ['8.0.0', '8.1.7'],
+      ['7.0.0', '7.3.8'],
+      ['4.0.0', '6.4.6'],
+    ] as const;
+    for (const lockfile of ['package-lock.json', sidecarLockfile]) {
+      for (const [from, patched] of ranges) {
+        expect(inAffectedRange('vite', from, patched, lockfile)).toEqual([]);
+      }
+    }
+  });
+
+  it('keeps the root vite override from admitting a version below 8.3.7 (GHSA-p4f5-76q4-ffq7)', () => {
+    const { overrides } = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as {
+      overrides: { vite: string };
+    };
+    expect(
+      rangeIsFlooredAt(overrides.vite, '8.3.7'),
+      `vite override ${overrides.vite} admits a version below 8.3.7`,
+    ).toBe(true);
+  });
+
+  it.each([
+    ['^8.3.7', true],
+    ['>=8.3.7 <9', true],
+    ['^8.3.7 || ^9.0.0', true],
+    ['^8.0.16', false],
+    ['^8.3.7 || ^7.3.8', false],
+    ['*', false],
+  ] as const)('range %s is floored at 8.3.7: %s', (spec, floored) => {
+    expect(rangeIsFlooredAt(spec, '8.3.7')).toBe(floored);
+  });
+
+  it('refuses a hyphen range instead of reading its upper end as a floor', () => {
+    expect(() => rangeIsFlooredAt('8.0.0 - 8.9.0', '8.3.7')).toThrow(/unsupported/);
+  });
 });
 
 /**
@@ -226,7 +305,7 @@ const parentBlockedOverrides = [
   { dep: 'chrome-launcher', parent: '@lhci/cli', patched: '0.14.0', scoped: true, selector: 'chrome-launcher@^0.13.4' },
   { dep: 'katex', parent: 'mermaid', patched: '0.18.2' },
   { dep: 'rimraf', parent: 'gaxios', patched: '6.1.4', scoped: true },
-  { dep: 'postcss-selector-parser', parent: '@tailwindcss/typography', patched: '7.1.6' },
+  { dep: 'postcss-selector-parser', parent: '@tailwindcss/typography', patched: '7.1.8' },
 ];
 
 describe('root overrides waiting on a parent range', () => {
