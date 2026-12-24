@@ -25,12 +25,14 @@ describe('the html-serialization lint guard (#2221)', () => {
     ['a property read', 'export const f = (el: Element) => el.innerHTML;'],
     ['a read of outerHTML', 'export const f = (el: Element) => el.outerHTML.length;'],
     ['a computed read', "export const f = (el: Element) => el['innerHTML'];"],
+    ['a read by a template-literal key', 'export const f = (el: Element) => el[`innerHTML`];'],
     ['a destructured read', 'export const f = (el: Element) => { const { innerHTML } = el; return innerHTML; };'],
     ['a destructured parameter', 'export const f = ({ outerHTML: html }: Element) => html;'],
     ['a read that is assigned', 'export const f = (a: Element, b: Element) => { a.innerHTML = b.innerHTML; };'],
     ['a compound assignment, which reads first', "export const f = (el: Element) => { el.innerHTML += 'x'; };"],
     ['the parse5 serialiser', "import { serialize } from 'parse5';\nexport const f = serialize;"],
     ['the parse5 serialiser under another name', "import { serializeOuter as s } from 'parse5';\nexport const f = s;"],
+    ['a parse5 namespace import', "import * as parse5 from 'parse5';\nexport const f = parse5.serialize;"],
     ['a DOMPurify string', `${PURIFY}export const f = (html: string) => DOMPurify.sanitize(html, { ALLOWED_TAGS: ['p'] });`],
     ['a DOMPurify string by RETURN_DOM: false', `${PURIFY}export const f = (html: string) => DOMPurify.sanitize(html, { RETURN_DOM: false });`],
   ])('reports %s once', async (_name, source) => {
@@ -39,6 +41,7 @@ describe('the html-serialization lint guard (#2221)', () => {
 
   it.each([
     ['an assignment', "export const f = (el: Element) => { el.innerHTML = '<p></p>'; };"],
+    ['an assignment by a template-literal key', "export const f = (el: Element) => { el[`innerHTML`] = '<p></p>'; };"],
     ['another parse5 import', "import { parseFragment } from 'parse5';\nexport const f = parseFragment;"],
     ['a DOMPurify document', `${PURIFY}export const f = (html: string) => DOMPurify.sanitize(html, { RETURN_DOM: true });`],
   ])('accepts %s', async (_name, source) => {

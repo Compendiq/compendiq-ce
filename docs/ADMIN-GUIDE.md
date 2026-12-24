@@ -1869,9 +1869,14 @@ rare inputs differently. Known examples: an encoded carriage return (`&#13;`)
 between table tags or before the first element; four or more identical
 formatting elements (such as `<strong>`) nested inside one of the same name
 that has other attributes; `template` content in SVG and some malformed SVG or
-MathML. Such a page may be updated once by the next sync. A page write that is
-still pending across the upgrade can no longer be recovered on the new release
-if its page holds such an input:
+MathML. In three more cases it reads the same document but reports other source
+positions, which the placement of media in AI Improve and the recovery of
+details an older sync left out of a version (code-block titles, status options,
+link targets) use, with the same outcome: attributes written without a space
+between them, text before an unfinished tag at the end, and a character such as
+an emoji after `<pre>` and a CR LF line break. Such a page may be updated once
+by the next sync. A page write that is still pending across the upgrade can no
+longer be recovered on the new release if its page holds such an input:
 
 | Pending write | Answer of the reconcile request |
 |---|---|
@@ -1905,11 +1910,13 @@ well, so check those first.
 
 To estimate the carriage-return case before the upgrade, count the rows that
 hold such a reference anywhere (an upper bound; the other cases cannot be found
-with a query):
+with a query). HTML also accepts the reference without its semicolon, so the
+second pattern does not require one:
 
 ```sql
 SELECT count(*) FROM pages WHERE body_storage ~ '&#(0*13|[xX]0*[dD]);';
-SELECT count(*) FROM page_versions WHERE body_html ~ '&#(0*13|[xX]0*[dD]);';
+SELECT count(*) FROM page_versions
+ WHERE body_html ~ '&#(0*13([^0-9]|$)|[xX]0*[dD]([^0-9a-fA-F]|$))';
 ```
 
 Migration 167 of this release adds a nullable column to `page_versions` and

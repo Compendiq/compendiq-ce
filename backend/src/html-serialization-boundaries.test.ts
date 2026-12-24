@@ -27,9 +27,10 @@ import { rewriteAttachmentRefs } from './domains/knowledge/services/page-relocat
 import { pagesImportRoutes } from './routes/knowledge/pages-import.js';
 
 /**
- * #2221: every place that serialises HTML writes the bytes parse5 8.0.1 gave, through its public entry. The expected
- * strings were taken from the release before the parser update; one that fails means a read bypasses `innerHtmlOf` /
- * `outerHtmlOf`. `publishSavedDrawioPreviews` is covered in `drawio-previews.integration.test.ts`.
+ * #2221: HTML this backend serialises keeps the bytes parse5 8.0.1 gave. This file pins the bytes at each boundary whose
+ * output depends on them; lint guards the rest. The expected strings were taken from the release before the parser
+ * update; one that fails means a read bypasses `innerHtmlOf` / `outerHtmlOf`. `publishSavedDrawioPreviews` is covered in
+ * `drawio-previews.integration.test.ts`.
  */
 
 // The attachment root must be set before the import graph reads it.

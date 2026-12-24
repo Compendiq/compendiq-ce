@@ -171,22 +171,26 @@ export default tseslint.config(
       'no-restricted-syntax': [
         'error',
         ...[
-          // el.innerHTML and el['innerHTML'], anywhere but as the target of `=`.
-          ':not(AssignmentExpression) > MemberExpression[property.name=/^(inner|outer)HTML$/]',
-          ':not(AssignmentExpression) > MemberExpression[property.value=/^(inner|outer)HTML$/]',
-          'AssignmentExpression > MemberExpression.right[property.name=/^(inner|outer)HTML$/]',
-          'AssignmentExpression > MemberExpression.right[property.value=/^(inner|outer)HTML$/]',
-          'AssignmentExpression[operator!="="] > MemberExpression.left[property.name=/^(inner|outer)HTML$/]',
-          'AssignmentExpression[operator!="="] > MemberExpression.left[property.value=/^(inner|outer)HTML$/]',
-          // const { innerHTML } = el
-          'ObjectPattern > Property[key.name=/^(inner|outer)HTML$/]',
-          'ObjectPattern > Property[key.value=/^(inner|outer)HTML$/]',
+          // The key as innerHTML, 'innerHTML' and `innerHTML`.
+          ...['name', 'value', 'quasis.0.value.cooked'].flatMap((key) => [
+            // el.innerHTML, anywhere but as the target of `=`.
+            `:not(AssignmentExpression) > MemberExpression[property.${key}=/^(inner|outer)HTML$/]`,
+            `AssignmentExpression > MemberExpression.right[property.${key}=/^(inner|outer)HTML$/]`,
+            `AssignmentExpression[operator!="="] > MemberExpression.left[property.${key}=/^(inner|outer)HTML$/]`,
+            // const { innerHTML } = el
+            `ObjectPattern > Property[key.${key}=/^(inner|outer)HTML$/]`,
+          ]),
           'ImportDeclaration[source.value="parse5"] > ImportSpecifier[imported.name=/^serialize(Outer)?$/]',
         ].map((selector) => ({
           selector,
           message:
             'Read serialised HTML through innerHtmlOf / outerHtmlOf (core/services/html-serialization.ts): the raw string changes stored and sent bytes (#2221). This rule guards the common form of a read; it is not a proof.',
         })),
+        {
+          selector: 'ImportDeclaration[source.value="parse5"] > ImportNamespaceSpecifier',
+          message:
+            'Import from parse5 by name: a namespace import hides its serialiser from this rule, and serialised HTML is read only through core/services/html-serialization.ts (#2221).',
+        },
         {
           selector:
             'CallExpression[callee.object.name="DOMPurify"][callee.property.name="sanitize"]:not(:has(Property[key.name="RETURN_DOM"][value.value=true]))',

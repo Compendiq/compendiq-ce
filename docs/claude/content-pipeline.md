@@ -446,7 +446,12 @@ the parser update needed no feature name and rewrites no page for its
 serialisation. Never read `innerHTML` / `outerHTML`, a DOMPurify string or
 parse5's own serialiser elsewhere in `backend/src`: lint refuses the common
 forms (`no-restricted-syntax`, a guard and not a proof) and
-`html-serialization-boundaries.test.ts` pins the bytes at each boundary.
+`html-serialization-boundaries.test.ts` pins the bytes at each boundary whose
+output depends on them; lint guards the rest. The escaping the helper removes
+is what the HTML Standard itself prescribes on serialisation (since 2025-05-20,
+whatwg/html#6362) as a measure against mutation XSS, so the output, that of
+`sanitizeHtml` and `sanitizeNotionHtml` included, is as safe as on parse5 8.0.1
+and not safer.
 Assignments to `innerHTML` stay. Dropping the helper, or letting it return the
 escaped form, changes what write-back derives and needs a feature like any
 other change. Two defects of the old form are kept on purpose: `alt="A > B"`
@@ -467,6 +472,12 @@ examples:
   other attributes. This is well-nested HTML, and the 8.0 backend could store
   such a string itself;
 - SVG `template` content, also well-nested, and some malformed SVG or MathML.
+
+For three kinds of input the tree is the same but the source positions differ:
+attributes written without a space between them (`a="1"b="2"`), text before an
+unfinished tag at the end of the input, and a non-BMP character after `<pre>`
+and CR LF. The media-token placement (`locateMediaTokens`) and the carrier
+matcher read positions, with the same outcome.
 
 Of generated documents that 8.0 had serialised, 0 of 300,000 parsed
 differently in one run and 11 of 200,000 in a run that favoured repeated

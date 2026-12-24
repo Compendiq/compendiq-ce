@@ -8,9 +8,14 @@ import { randomBytes } from 'node:crypto';
  * derives them again to match a recorded digest, so both functions return that form. Only attribute values differ
  * between the two: text, raw text, comments and every other escape are the serialiser's own.
  *
- * Exact for every parsed HTML document. Two limits:
+ * The escaping they remove is what the HTML Standard itself prescribes on serialisation (whatwg/html#6362) as a measure
+ * against mutation XSS, so the output is as safe as on parse5 8.0.1 and not safer.
+ *
+ * Exact for every parsed HTML document. Three limits:
  * - HTML documents only. In an XML document JSDOM serialises with `w3c-xmlserializer`, which always escaped brackets.
  * - An `is` value given through the options of `createElement` is not an attribute and stays escaped.
+ * - Depth. With a bracket in an attribute, `cloneNode` throws a `RangeError` between 6,000 and 8,000 nested elements
+ *   (measured), where `innerHTML` alone still works. The parse5 8.0 serialiser already failed from 3,000.
  */
 export function innerHtmlOf(el: Element): string {
   const html = el.innerHTML;
