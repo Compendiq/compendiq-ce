@@ -201,12 +201,13 @@ describe('extractDocumentText', () => {
     // An unterminated quoted string of backslash escapes, which mammoth reads
     // from the package itself. Before 1.12.3 the tokeniser backtracked
     // exponentially over it. The regex is synchronous, so Vitest cannot
-    // interrupt it. On 1.12.0 this input has taken 30 s to 52 s in a fresh process
-    // but 2 s to 6.5 s after an earlier conversion, so one ordinary
-    // conversion runs first: a regression overruns the bound by seconds.
+    // interrupt it. On 1.12.0, after an earlier conversion, this input has taken
+    // 4.6 s to 6.5 s; in a fresh process far longer (30 s to 52 s already for one
+    // repeat fewer). So one ordinary conversion runs first: a regression overruns
+    // the bound by seconds.
     await extractDocumentText(buildDocx([{ text: 'Warm-up.' }]), 'warm-up.docx');
     const docx = buildDocx([{ text: 'Body text survives.' }], {
-      'mammoth/style-map': strToU8(`'${'\\\\'.repeat(21)}`),
+      'mammoth/style-map': strToU8(`'${'\\\\'.repeat(22)}`),
     });
 
     const startedAt = performance.now();
