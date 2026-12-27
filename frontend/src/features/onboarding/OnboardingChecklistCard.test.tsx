@@ -12,6 +12,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { SettingsResponse } from '@compendiq/contracts';
 import { OnboardingChecklistCard } from './OnboardingChecklistCard';
 import { useKeyboardShortcutsStore } from '../../stores/keyboard-shortcuts-store';
+import { useAuthStore } from '../../stores/auth-store';
+import { UserMenu } from '../../shared/components/layout/UserMenu';
+import { KeyboardShortcutsModal } from '../../shared/components/layout/KeyboardShortcutsModal';
 import { CONFLUENCE_SETTINGS_PATH, SPACES_SETTINGS_PATH } from '../../shared/lib/routes';
 
 const apiFetchMock = vi.fn();
@@ -48,6 +51,11 @@ function settingsFixture(
     inlineCompletionMode: 'word',
     inlineCompletionCodeOnly: false,
     confluencePatPromptDismissed: false,
+    clientInferenceEnabled: false,
+    clientInferenceWithoutServer: false,
+    clientInferenceAdminEnabled: false,
+    clientSpellcheckEnabled: false,
+    clientSpellcheckLanguages: [],
     ...overrides,
     onboardingState: {
       firstAiQueryMade: false,
@@ -117,6 +125,7 @@ function settingsPuts() {
 }
 
 beforeEach(() => {
+  useAuthStore.getState().setAuth('test', { id: '1', username: 'reader', role: 'user' });
   apiFetchMock.mockReset();
   apiFetchMock.mockResolvedValue({});
   mockNavigate.mockReset();
@@ -124,6 +133,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  useAuthStore.getState().clearAuth();
   vi.restoreAllMocks();
 });
 
@@ -318,6 +328,7 @@ describe('OnboardingChecklistCard — dismissal', () => {
     const onDismissed = vi.fn();
     renderCard(settingsFixture(), onDismissed);
 
+    screen.getByTestId('onboarding-dismiss').focus();
     fireEvent.click(screen.getByTestId('onboarding-dismiss'));
 
     // The card goes on the press, so the report — and `PagesPage`'s focus
@@ -558,7 +569,7 @@ describe('OnboardingChecklistCard — graduation', () => {
     // state stays on screen rather than deleting itself under the reader.
     await waitFor(() => expect(settingsPuts()).toHaveLength(1));
     await waitFor(() =>
-      expect(apiFetchMock.mock.calls.some(([p, i]) => p === '/settings' && !i)).toBe(true),
+      expect(apiFetchMock.mock.calls.some(([p, i]) => p === '/settings' && !i?.method)).toBe(true),
     );
     expect(screen.getByTestId('onboarding-complete')).toBeInTheDocument();
   });
@@ -705,4 +716,31 @@ describe('OnboardingChecklistCard — ADR-010 compliance', () => {
       expect(button.className).toMatch(/\bh-8\b/);
     }
   });
+});
+
+it('reopens a still visible celebration using the persisted dismissal and returns from Shortcuts', async () => {
+  const almost = settingsFixture({ confluenceEnabled: false }, {
+    firstAiQueryMade: true, pageCreatedOrEdited: true,
+  });
+  serveSettings(almost);
+  const { queryClient } = renderCard(almost, undefined, <><UserMenu /><KeyboardShortcutsModal /></>);
+  const shortcuts = screen.getByRole('button', { name: 'Show shortcuts' });
+  shortcuts.focus();
+  fireEvent.click(shortcuts);
+  expect(await screen.findByRole('textbox', { name: 'Search shortcuts' })).toHaveFocus();
+  await waitFor(() => expect(queryClient.getQueryData<SettingsResponse>(['settings'])?.onboardingState.dismissed).toBe(true));
+  expect(screen.getByTestId('onboarding-complete')).toBeInTheDocument();
+  fireEvent.keyDown(document, { key: 'Escape' });
+  await waitFor(() => expect(shortcuts).toHaveFocus());
+  const guide = screen.getByRole('region', { name: 'Getting started' });
+  guide.scrollIntoView = vi.fn();
+  fireEvent.pointerDown(screen.getByRole('button', { name: 'reader menu' }), { button: 0, pointerType: 'mouse' });
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Getting Started Guide' }));
+  await waitFor(() => expect(guide).toHaveFocus());
+  expect(guide.scrollIntoView).toHaveBeenCalledTimes(1);
+  expect(settingsPuts().map(([, init]) => JSON.parse(init.body).onboardingState)).toEqual([
+    { shortcutsModalViewed: true },
+    { completedAt: expect.any(String), dismissed: true },
+    { dismissed: false },
+  ]);
 });

@@ -23,6 +23,7 @@ let mockUser: { id?: string; username: string; role?: 'user' | 'admin' } | null 
 vi.mock('../../../stores/auth-store', () => ({
   useAuthStore: (selector: (s: Record<string, unknown>) => unknown) =>
     selector({
+      isAuthenticated: !!mockUser,
       user: mockUser,
     }),
 }));
@@ -71,7 +72,7 @@ describe('UserMenu', () => {
     mockNavigate.mockClear();
     mockOpenShortcuts.mockClear();
     // Default to a non-admin signed-in user; admin tests opt in.
-    mockUser = { username: 'testuser' };
+    mockUser = { id: 'editor', username: 'testuser' };
   });
 
   afterEach(() => {
@@ -178,17 +179,14 @@ describe('UserMenu', () => {
       expect(labels.indexOf('Getting Started Guide')).toBeLessThan(labels.indexOf('Sign out'));
     });
 
-    it('reopens the checklist and takes the user to the overview it lives on', async () => {
+    it('leaves the mounted overview alone, even while reading the guide fails', async () => {
       await openMenu();
       fireEvent.click(screen.getByText('Getting Started Guide'));
 
-      await waitFor(() =>
-        expect(mockApiFetch).toHaveBeenCalledWith('/settings', {
-          method: 'PUT',
-          body: JSON.stringify({ onboardingState: { dismissed: false } }),
-        }),
-      );
-      expect(mockNavigate).toHaveBeenCalledWith('/');
+      await waitFor(() => expect(mockApiFetch).toHaveBeenCalledWith('/settings', {
+        signal: expect.any(AbortSignal),
+      }));
+      expect(mockNavigate).not.toHaveBeenCalled();
     });
   });
 

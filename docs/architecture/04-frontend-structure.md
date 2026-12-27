@@ -1039,44 +1039,34 @@ There are **two independent `/llm/ask` send paths** and no shared send
 function, so both are wired; missing one would leave half of users without
 credit for the milestone.
 
-Every one of these writes is **silent** — `useUpdateSettings({ silent })`
-skips the "Settings saved" toast, and `{ silentErrors }` additionally
-suppresses the failure toast for background auto-marks nobody asked for. Every
-pre-existing Settings-panel Save keeps its confirmation.
+Guide writes use only the exact `['settings']` query. Background marks are
+silent and deduplicated per login even if their caller unmounts; a failed
+mark can be tried again on the next success. Ordinary Settings saves keep
+their confirmation. Page mutations carry their originating marker in the
+mutation context; both AI senders close over theirs at submission.
+`useClearCacheOnLogout` revokes the guide session and closes Shortcuts before
+removing or resetting queries. A new login gets a new lifetime even with the
+same account and QueryClient. Refresh of the same session keeps its lifetime.
 
-The auto-mark is also deduped **per session**, not only against the cache:
-`/ai` mounts nothing that calls `useSettings()`, so `['settings']` is genuinely
-absent there and a cache-only guard let every answered question fire another
-`PUT`. A `WeakMap<QueryClient, Set<flag>>` carries the record, and a failed
-write releases its entry so the next occurrence still retries.
+Ordinary graduation records `completedAt` with `dismissed: true` when all
+applicable steps first become complete. Show the note only if the guide was
+open, including on ordinary return after finishing elsewhere. **Getting
+Started Guide** is the exception (#2227): it takes precedence over automatic
+retirement. Read fresh settings after earlier local writes. Clear `dismissed`
+only when set (even during a visible celebration), and independently include
+a missing `completedAt` only when complete. Send both together if needed,
+neither otherwise. Do not celebrate replay. Recheck late marks without a
+second reopen. A later Dismiss supersedes unsent work and follows a sent save.
+This orders this login’s operations in one tab, not writes from other tabs.
+Aborting a request does not undo a server commit.
 
-Neither half of that is session-scoped by accident.
-
-- The QueryClient is **never rebuilt**: `main.tsx` builds one at module scope
-  and login is a pure SPA transition, so the record survives a sign-out the way
-  the query cache does (#885) and the next user in the tab had their milestones
-  skipped while their own flags were still false. `useClearCacheOnLogout` — the
-  single choke point every `clearAuth` path already flows through — calls
-  `resetOnboardingSessionWrites(queryClient)` beside its cache wipe.
-- The release-on-failure runs from the mutation's **hook-level** `onError`
-  (`useUpdateSettings({ onWriteError })`), never from `mutate`'s second
-  argument: react-query delivers those callbacks through the MutationObserver
-  that `useMutation` detaches on unmount, and `useCreatePage().onSuccess` marks
-  its milestone while `NewPagePage` navigates away, so the caller is normally
-  gone before the write settles.
-
-When every rendered step is true, `useOnboarding({ trackCompletion: true })` — mounted by
-the card and nowhere else — writes `completedAt` and `dismissed: true` once and
-never again. **The completion line is driven by that server fact, not by an
-in-mount transition**: most CTAs navigate away from `/` (three of the five, two
-of the standalone three), so the
-last milestone normally lands on another route and the overview is re-entered
-already-complete. The card congratulates whichever client finds every rendered step done
-with `completedAt` still null — and only while the guide is **not** dismissed,
-so a flag flipping behind a closed guide records the graduation without
-resurfacing the panel. **User Menu → Getting Started Guide** brings the
-finished list (not a second congratulation — `completedAt` is set by then) back
-at any time by clearing `dismissed`.
+The PUT response alone cannot confirm progress. Cancel older settings reads
+and verify a new GET, including retained flags. Retry reads first to resolve
+an uncertain save. `use-guide-replay` keeps focus separate from persistence:
+leave mounted Pages and its URL alone, otherwise push `/`. Only a current
+explicit intent can focus and scroll the visible guide after Radix closes.
+Moving on cancels that handoff, not a sent write. POP cancels it; the normal
+Pages search debounce replacement does not.
 
 The congratulation is an **addition, not a replacement**: it renders above the
 checked rows rather than instead of them. `shortcuts` is the one milestone

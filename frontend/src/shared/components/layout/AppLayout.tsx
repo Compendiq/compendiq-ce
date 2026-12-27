@@ -2,7 +2,8 @@ import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef
 import type { RefObject } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { m, AnimatePresence } from 'framer-motion';
-import { ListTree, Menu, X } from 'lucide-react';
+import { AlertTriangle, ListTree, Menu, X } from 'lucide-react';
+import { useGuideNotice, useGuideReplay } from '../../hooks/use-guide-replay';
 import { useCommandPaletteStore } from '../../../stores/command-palette-store';
 import { useKeyboardShortcutsStore } from '../../../stores/keyboard-shortcuts-store';
 import { useUiStore } from '../../../stores/ui-store';
@@ -96,6 +97,39 @@ function useOverlayFocusTrap(
       previouslyFocused?.focus?.();
     };
   }, [open, onClose, panelRef]);
+}
+
+const guideError = 'Could not open Getting started. Try again.';
+
+function GuideReplayNotice() {
+  const state = useGuideNotice();
+  const replay = useGuideReplay();
+  const [focused, setFocused] = useState(false);
+  const pending = state === 'retrying';
+  const failed = state === 'failed';
+  return (
+    <>
+      <span role="status" className="sr-only">{failed ? guideError : ''}</span>
+      {(failed || pending || focused) && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-sm">
+          <AlertTriangle size={16} className="shrink-0 text-warning" aria-hidden="true" />
+          <span aria-hidden="true" className="min-w-0 flex-1 basis-48">
+            {failed ? guideError : pending ? 'Opening Getting started…' : 'Getting started is open.'}
+          </span>
+          <button
+            type="button"
+            className="nm-button-ghost h-8 text-xs"
+            aria-disabled={pending}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            onClick={() => { if (!pending) replay(); }}
+          >
+            {pending ? 'Retrying…' : failed ? 'Retry' : 'Show guide'}
+          </button>
+        </div>
+      )}
+    </>
+  );
 }
 
 export function AppLayout({ children }: { children: ReactNode }) {
@@ -540,6 +574,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
         {/* #2182: the sign-out-did-not-complete state; first, because the
             user is acting on it. Its status node is always mounted. */}
         <SignOutIncompleteNotice />
+        <GuideReplayNotice />
         <ServiceStatus />
         <TrialBanner />
       </div>

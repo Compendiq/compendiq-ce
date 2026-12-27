@@ -7,6 +7,11 @@ import { PagesPage } from './PagesPage';
 import { FIND_LABEL, FIND_PLACEHOLDER } from './pages-find';
 import { installVirtualizerRectShim } from '../../test-utils';
 import { CONFLUENCE_SETTINGS_PATH, SPACES_SETTINGS_PATH } from '../../shared/lib/routes';
+import { useAuthStore } from '../../stores/auth-store';
+import { StrictMode } from 'react';
+import { UserMenu } from '../../shared/components/layout/UserMenu';
+import { useGuideNotice } from '../../shared/hooks/use-guide-replay';
+import { OnboardingChecklistCard } from '../onboarding/OnboardingChecklistCard';
 
 // No <Toaster/> is mounted in these unit tests (it lives at the app root,
 // main.tsx), so a real `toast()` call renders nothing this suite can query.
@@ -3585,14 +3590,79 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
 
   beforeEach(() => {
     localStorage.clear();
+    useAuthStore.getState().setAuth('test', { id: '1', username: 'editor', role: 'user' });
     mockFetchWithEmbeddingStatus(mockEmbeddingStatusIdle);
     restoreRects = installVirtualizerRectShim();
   });
 
   afterEach(() => {
+    useAuthStore.getState().clearAuth();
     vi.restoreAllMocks();
     restoreRects();
   });
+
+  const settings = {
+    confluenceUrl: null, hasConfluencePat: false, selectedSpaces: [], theme: 'paper', syncIntervalMin: 15,
+    confluenceConnected: false, confluenceEnabled: true, showSpaceHomeContent: true, customPrompts: {},
+    inlineCompletionEnabled: false, inlineCompletionDelay: 'balanced', inlineCompletionMode: 'word',
+    inlineCompletionCodeOnly: false, clientInferenceEnabled: false, clientInferenceWithoutServer: false,
+    clientInferenceAdminEnabled: false, clientSpellcheckEnabled: false, clientSpellcheckLanguages: [],
+    confluencePatPromptDismissed: false, onboardingState: { firstAiQueryMade: false, pageCreatedOrEdited: false,
+      shortcutsModalViewed: false, dismissed: false, completedAt: null },
+  };
+
+  it.each(['debounce', 'POP', 'discard', 'exit', 'Search then body', 'wheel', 'Tab', 'blur'])(
+    'consumes only a still-owned intent after %s', async event => {
+      const read = Promise.withResolvers<Response>();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      client.setQueryData(['settings'], settings);
+      vi.spyOn(globalThis, 'fetch').mockReturnValue(read.promise);
+      function Shell() {
+        const state = useGuideNotice();
+        const location = useLocation();
+        return <><UserMenu /><input aria-label="Search" /><output>{state}</output>
+          {location.pathname === '/' && <OnboardingChecklistCard />}</>;
+      }
+      const router = createMemoryRouter([{ path: '*', element: <Shell /> }], {
+        initialEntries: ['/?search=earlier', '/?search=runbook'],
+      });
+      render(<StrictMode><QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider></StrictMode>);
+      const trigger = screen.getByRole('button', { name: 'editor menu' });
+      const region = screen.getByRole('region', { name: 'Getting started' });
+      const focus = vi.spyOn(region, 'focus');
+      const scroll = vi.fn();
+      region.scrollIntoView = scroll;
+      fireEvent.keyDown(trigger, { key: 'Enter' });
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Getting Started Guide' }));
+      await waitFor(() => expect(trigger).toHaveFocus());
+      expect(router.state.location.search).toBe('?search=runbook');
+      expect(focus).not.toHaveBeenCalled();
+      const input = screen.getByRole('textbox');
+      if (event === 'debounce') await act(() => router.navigate('/?search=runbooks', { replace: true }));
+      if (event === 'POP') await act(() => router.navigate(-1));
+      if (event === 'exit') {
+        await act(() => router.navigate('/ai'));
+        await act(() => router.navigate('/'));
+      }
+      if (event === 'Search then body') { input.focus(); input.blur(); }
+      if (event === 'wheel') fireEvent.wheel(document);
+      if (event === 'Tab') fireEvent.keyDown(trigger, { key: 'Tab' });
+      if (event === 'blur') fireEvent.blur(window);
+      if (event === 'discard') {
+        const dialog = document.createElement('div');
+        dialog.setAttribute('role', 'alertdialog');
+        dialog.textContent = 'Discard draft and leave?';
+        await act(async () => { document.body.append(dialog); });
+        dialog.remove();
+      }
+      await act(async () => read.resolve(Response.json(settings)));
+      await screen.findByText('ready');
+      expect(focus).toHaveBeenCalledTimes(event === 'debounce' ? 1 : 0);
+      expect(scroll).toHaveBeenCalledTimes(event === 'debounce' ? 1 : 0);
+      if (event === 'debounce') expect(region).toHaveFocus();
+      else expect(screen.getByRole('region', { name: 'Getting started' })).not.toHaveFocus();
+    },
+  );
 
   it('sits between the Library heading and the search toolbar', async () => {
     render(<PagesPage />, { wrapper: createWrapper() });
@@ -3645,7 +3715,7 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
           }
           return json({});
         }
-        return json({ onboardingState: { dismissed } });
+        return json({ ...settings, onboardingState: { ...settings.onboardingState, dismissed } });
       }
       return json(mockPagesResponse);
     });
@@ -3693,7 +3763,7 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
           }
           return json({});
         }
-        return json({ onboardingState: { dismissed } });
+        return json({ ...settings, onboardingState: { ...settings.onboardingState, dismissed } });
       }
       return json(mockPagesResponse);
     });

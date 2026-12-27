@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Keyboard, Search, X } from 'lucide-react';
 import { useKeyboardShortcutsStore } from '../../../stores/keyboard-shortcuts-store';
-import { useOnboardingActions } from '../../hooks/use-onboarding';
+import { useGuideSession, useOnboardingActions } from '../../hooks/use-onboarding';
 import { getShortcutsByCategory, getCategoryLabel, formatKeysForPlatform, TIPTAP_SHORTCUTS } from '../../lib/shortcut-registry';
 import { isMac } from '../../lib/platform';
 
@@ -52,6 +52,8 @@ export function KeyboardShortcutsModal() {
   const close = useKeyboardShortcutsStore((s) => s.close);
   const categories = getShortcutsByCategory();
   const { markComplete } = useOnboardingActions();
+  const session = useGuideSession();
+  const origin = useRef<HTMLButtonElement | null>(null);
 
   // #1402, milestone 4. This modal is where every discovery path lands — `?`,
   // Ctrl+/, the User Menu item and the checklist's own CTA — so opening it is
@@ -139,7 +141,20 @@ export function KeyboardShortcutsModal() {
             // Radix would take the Close button — the first tabbable child —
             // which is the one control this dialog already has a key for.
             event.preventDefault();
+            const active = document.activeElement;
+            origin.current = active instanceof HTMLButtonElement && active.hasAttribute('data-guide-shortcuts')
+              ? active : null;
             searchRef.current?.focus();
+          }}
+          onCloseAutoFocus={event => {
+            const button = origin.current;
+            origin.current = null;
+            if (!button) return;
+            event.preventDefault();
+            if (session && !session.signal.aborted && button.isConnected
+              && document.activeElement === document.body && !useKeyboardShortcutsStore.getState().isOpen) {
+              button.focus({ preventScroll: true });
+            }
           }}
         >
           {/* The one thing this dialog says out loud. Mounted with the dialog

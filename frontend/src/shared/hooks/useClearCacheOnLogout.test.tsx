@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, act } from '@testing-library/react';
+import { render, renderHook, waitFor, act } from '@testing-library/react';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { useGuideSession } from './use-onboarding';
+import { useKeyboardShortcutsStore } from '../../stores/keyboard-shortcuts-store';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { createElement } from 'react';
 import { useClearCacheOnLogout } from './useClearCacheOnLogout';
@@ -165,5 +169,75 @@ describe('useClearCacheOnLogout', () => {
 
     expect(useUiStore.getState().treeSidebarSpaceKey).toBeUndefined();
     expect(localStorage.getItem('compendiq-ui')).not.toContain('ALICE-PRIVATE');
+  });
+
+  it.each(['switch', 'relogin', 'refresh'])('fences real 401 resends on %s', async transition => {
+    const user = { id: crypto.randomUUID(), username: 'reader', role: 'user' } as const;
+    const successor = transition === 'switch' ? { ...user, id: crypto.randomUUID() } : user;
+    useAuthStore.getState().setAuth('initial', user);
+    const client = new QueryClient();
+    const { result } = renderHook(() => {
+      useClearCacheOnLogout();
+      return useGuideSession()!;
+    }, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> });
+    const refreshing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const attempts: string[] = [];
+    const server = createServer(async (req, res) => {
+      req.resume();
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/auth/refresh') {
+        refreshing.resolve();
+        await resume.promise;
+        res.end(JSON.stringify({ accessToken: 'refreshed', user: successor }));
+        return;
+      }
+      attempts.push(req.method!);
+      if (attempts.length === 1) res.statusCode = 401;
+      res.end('{}');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('No loopback address');
+    const nativeFetch = globalThis.fetch;
+    const sends: Promise<Response>[] = [];
+    const transport = vi.spyOn(globalThis, 'fetch').mockImplementation((path, options) => {
+      const request = nativeFetch(`http://127.0.0.1:${address.port}${path}`, options);
+      sends.push(request);
+      return request;
+    });
+    try {
+      const origin = result.current;
+      useKeyboardShortcutsStore.getState().open();
+      act(() => origin.markComplete('firstAiQueryMade'));
+      await refreshing.promise;
+      await act(async () => {
+        if (transition === 'relogin') {
+          useAuthStore.getState().clearAuth();
+          useAuthStore.getState().setAuth('new-login', user);
+        }
+        resume.resolve();
+      });
+      await waitFor(() => expect(sends.length).toBeGreaterThanOrEqual(3));
+      if (transition === 'refresh') {
+        await waitFor(() => expect(attempts).toEqual(['PUT', 'PUT', 'GET']));
+        expect(result.current).toBe(origin);
+        expect(useKeyboardShortcutsStore.getState().isOpen).toBe(true);
+      } else {
+        await expect(sends[2]).rejects.toMatchObject({ name: 'AbortError' });
+        expect(attempts).toEqual(['PUT']);
+        expect(origin.signal.aborted).toBe(true);
+        expect(result.current).not.toBe(origin);
+        expect(useKeyboardShortcutsStore.getState().isOpen).toBe(false);
+        expect(client.getQueryData(['settings'])).toBeUndefined();
+      }
+    } finally {
+      resume.resolve();
+      transport.mockRestore();
+      useKeyboardShortcutsStore.getState().close();
+      server.closeAllConnections();
+      server.close();
+    }
   });
 });

@@ -1,9 +1,9 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { renderHook, waitFor, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createElement } from 'react';
 import type { SettingsResponse } from '@compendiq/contracts';
-import { useOnboarding, useOnboardingActions, ONBOARDING_STEP_IDS } from './use-onboarding';
+import { useOnboarding, useOnboardingActions, useGuideSession, ONBOARDING_STEP_IDS } from './use-onboarding';
 import { useClearCacheOnLogout } from './useClearCacheOnLogout';
 import { useAuthStore } from '../../stores/auth-store';
 
@@ -43,6 +43,11 @@ function settingsFixture(
     inlineCompletionMode: 'word',
     inlineCompletionCodeOnly: false,
     confluencePatPromptDismissed: false,
+    clientInferenceEnabled: false,
+    clientInferenceWithoutServer: false,
+    clientInferenceAdminEnabled: false,
+    clientSpellcheckEnabled: false,
+    clientSpellcheckLanguages: [],
     ...overrides,
     onboardingState: {
       firstAiQueryMade: false,
@@ -77,7 +82,11 @@ function putBodies(): unknown[] {
     .map(([, init]) => JSON.parse((init as { body: string }).body));
 }
 
+const reader = { id: '1', username: 'reader', role: 'user' } as const;
+beforeEach(() => useAuthStore.getState().setAuth('token', reader));
+
 afterEach(() => {
+  useAuthStore.getState().clearAuth();
   vi.restoreAllMocks();
   apiFetchMock.mockReset();
   toastSuccess.mockReset();
@@ -233,14 +242,33 @@ describe('useOnboarding — dismiss and reopen', () => {
     expect(toastSuccess).not.toHaveBeenCalled();
   });
 
-  it('reopen() persists dismissed:false, so the round-trip survives a reload', async () => {
-    apiFetchMock.mockResolvedValue({});
-    const { wrapper } = harness(settingsFixture({}, { dismissed: true }));
-    const { result } = renderHook(() => useOnboarding(), { wrapper });
-
-    act(() => result.current.reopen());
-
-    await waitFor(() => expect(putBodies()).toEqual([{ onboardingState: { dismissed: false } }]));
+  it.each([
+    { dismissed: false, complete: false, patch: undefined },
+    { dismissed: true, complete: false, patch: { dismissed: false } },
+    { dismissed: false, complete: true, patch: { completedAt: expect.any(String) } },
+    { dismissed: true, complete: true, patch: { dismissed: false, completedAt: expect.any(String) } },
+  ])('uses persisted dismissal=$dismissed and completion=$complete independently', async ({ dismissed, complete, patch }) => {
+    const current = settingsFixture({ confluenceEnabled: false }, {
+      firstAiQueryMade: true, pageCreatedOrEdited: true, shortcutsModalViewed: complete, dismissed,
+    });
+    const { wrapper, queryClient } = harness(settingsFixture({}, { dismissed: !dismissed }));
+    queryClient.setQueryData(['settings', 'other'], 123);
+    apiFetchMock.mockImplementation((_path, init) => {
+      if (init.method === 'PUT') {
+        Object.assign(current.onboardingState, JSON.parse(init.body).onboardingState);
+        return {};
+      }
+      return structuredClone(current);
+    });
+    const { result } = renderHook(useGuideSession, { wrapper });
+    act(() => {
+      result.current!.reopen();
+      result.current!.reopen();
+    });
+    await waitFor(() => expect(result.current!.snapshot().state).toBe('ready'));
+    expect(putBodies()).toEqual(patch ? [{ onboardingState: patch }] : []);
+    expect(queryClient.getQueryState(['settings', 'other'])?.isInvalidated).toBe(false);
+    expect(queryClient.getQueryData(['settings'])).toEqual(current);
     expect(toastSuccess).not.toHaveBeenCalled();
   });
 
@@ -251,7 +279,7 @@ describe('useOnboarding — dismiss and reopen', () => {
 
     act(() => result.current.dismiss());
 
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith('Network down'));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith('Could not dismiss the guide. Try again.'));
   });
 });
 
@@ -300,7 +328,7 @@ describe('useOnboardingActions — silent auto-marks', () => {
    * app, and every answered question fired another silent `PUT /settings`.
    */
   it('writes a flag once per session even with no settings observer to cache it', async () => {
-    apiFetchMock.mockResolvedValue({});
+    apiFetchMock.mockResolvedValueOnce({}).mockResolvedValue(settingsFixture({}, { firstAiQueryMade: true }));
     const { queryClient, wrapper } = harness(undefined);
     const { result } = renderHook(() => useOnboardingActions(), { wrapper });
 
@@ -311,8 +339,7 @@ describe('useOnboardingActions — silent auto-marks', () => {
 
     await Promise.resolve();
     expect(putBodies()).toEqual([{ onboardingState: { firstAiQueryMade: true } }]);
-    // The premise: nothing ever populated the cache the old guard read.
-    expect(queryClient.getQueryData(['settings'])).toBeUndefined();
+    expect(queryClient.getQueryData<SettingsResponse>(['settings'])?.onboardingState.firstAiQueryMade).toBe(true);
   });
 
   it('retries on the next occurrence when the write failed — the flag is not lost', async () => {
@@ -386,6 +413,7 @@ describe('useOnboardingActions — silent auto-marks', () => {
     // still be suppressing the next user's write.
     expect(queryClient.getQueryData(['settings'])).toBeUndefined();
 
+    act(() => useAuthStore.getState().setAuth('next', { ...reader, id: '2' }));
     const userB = renderHook(() => useOnboardingActions(), { wrapper });
     act(() => userB.result.current.markComplete('firstAiQueryMade'));
 
@@ -537,5 +565,194 @@ describe('useOnboarding — completion', () => {
     rerender();
     await Promise.resolve();
     expect(putBodies()).toHaveLength(1);
+  });
+});
+
+describe('ordered guide reconciliation', () => {
+  it('keeps a confirmation alive across route unmount but not across account reset', async () => {
+    const { wrapper, queryClient } = harness(settingsFixture({}, { dismissed: true }));
+    const { result } = renderHook(() => {
+      useClearCacheOnLogout();
+      return useGuideSession()!;
+    }, { wrapper });
+    const card = renderHook(() => useOnboarding(), { wrapper });
+    const read = Promise.withResolvers<SettingsResponse>();
+    const opened = settingsFixture({}, { firstAiQueryMade: true });
+    const successor = settingsFixture({}, { dismissed: true });
+    apiFetchMock.mockReturnValueOnce(read.promise);
+    act(() => result.current.reopen());
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledTimes(1));
+    card.unmount();
+    await act(async () => read.resolve(opened));
+    await waitFor(() => expect(result.current.snapshot().state).toBe('ready'));
+    expect(queryClient.getQueryData(['settings'])).toEqual(opened);
+    const other = renderHook(() => useOnboarding(), { wrapper });
+    const confirming = Promise.withResolvers<SettingsResponse>();
+    apiFetchMock.mockReset().mockReturnValueOnce(confirming.promise).mockResolvedValueOnce(successor);
+    act(() => result.current.reopen());
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledTimes(1));
+    act(() => useAuthStore.getState().setAuth('other', { ...reader, id: '2' }));
+    await act(async () => confirming.resolve(opened));
+    await waitFor(() => expect(other.result.current.dismissed).toBe(true));
+    expect(queryClient.getQueryData(['settings'])).toEqual(successor);
+  });
+
+  it('keeps late progress ahead of retirement, without a second reopen', async () => {
+    const server = settingsFixture({ confluenceEnabled: false }, {
+      dismissed: true, pageCreatedOrEdited: true, firstAiQueryMade: true,
+    });
+    const saved = Promise.withResolvers<void>();
+    apiFetchMock.mockImplementation(async (_path, init) => {
+      if (init.method !== 'PUT') return structuredClone(server);
+      const patch = JSON.parse(init.body).onboardingState;
+      if (patch.dismissed === false) await saved.promise;
+      Object.assign(server.onboardingState, patch);
+      return {};
+    });
+    const { wrapper } = harness(server);
+    const { result } = renderHook(() => {
+      useOnboarding({ trackCompletion: true });
+      return useGuideSession()!;
+    }, { wrapper });
+    act(() => result.current.reopen());
+    await waitFor(() => expect(putBodies()).toHaveLength(1));
+    await act(async () => {
+      result.current.markComplete('shortcutsModalViewed');
+      result.current.reopen();
+      saved.resolve();
+    });
+    await waitFor(() => expect(result.current.snapshot().state).toBe('ready'));
+    expect(putBodies()).toEqual([
+      { onboardingState: { dismissed: false } },
+      { onboardingState: { shortcutsModalViewed: true } },
+      { onboardingState: { completedAt: expect.any(String) } },
+    ]);
+  });
+
+  it.each(['wrong dismissal', 'missing dismissal', 'missing mark', 'read error'])(
+    'requires a real confirmation (%s), then reads first on retry', async failure => {
+      const original = settingsFixture({}, { dismissed: true, pageCreatedOrEdited: true });
+      const saved = settingsFixture({}, { pageCreatedOrEdited: true });
+      const wrong = structuredClone(saved);
+      if (failure === 'wrong dismissal') wrong.onboardingState.dismissed = true;
+      if (failure === 'missing dismissal') Reflect.deleteProperty(wrong.onboardingState, 'dismissed');
+      if (failure === 'missing mark') wrong.onboardingState.pageCreatedOrEdited = false;
+      const { wrapper } = harness(original);
+      apiFetchMock.mockResolvedValueOnce(original).mockResolvedValueOnce({ message: 'saved' });
+      if (failure === 'read error') apiFetchMock.mockRejectedValueOnce(new Error('unavailable'));
+      else apiFetchMock.mockResolvedValueOnce(wrong);
+      apiFetchMock.mockResolvedValue(saved);
+      const { result } = renderHook(useGuideSession, { wrapper });
+      act(() => result.current!.reopen());
+      await waitFor(() => expect(result.current!.snapshot().state).toBe('failed'));
+      expect(toastError).not.toHaveBeenCalled();
+      act(() => result.current!.reopen());
+      await waitFor(() => expect(result.current!.snapshot().state).toBe('ready'));
+      expect(apiFetchMock.mock.calls.map(([, init]) => init.method ?? 'GET')).toEqual(['GET', 'PUT', 'GET', 'GET']);
+    },
+  );
+
+  it('does not graduate a legacy five-step response on the three stored flags alone', async () => {
+    const legacy = settingsFixture({}, { pageCreatedOrEdited: true, firstAiQueryMade: true, shortcutsModalViewed: true });
+    Reflect.deleteProperty(legacy, 'confluenceEnabled');
+    apiFetchMock.mockResolvedValue(legacy);
+    const { wrapper } = harness(undefined);
+    const { result } = renderHook(useGuideSession, { wrapper });
+    act(() => result.current!.reopen());
+    await waitFor(() => expect(result.current!.snapshot().state).toBe('ready'));
+    expect(putBodies()).toEqual([]);
+  });
+
+  it.each(['read', 'write'])('lets later dismissal win during the replay %s', async stage => {
+    const server = settingsFixture({}, { dismissed: true });
+    const gate = Promise.withResolvers<void>();
+    apiFetchMock.mockImplementation(async (_path, init) => {
+      if (init.method === 'PUT') {
+        const patch = JSON.parse(init.body).onboardingState;
+        if (stage === 'write' && !patch.dismissed) await gate.promise;
+        Object.assign(server.onboardingState, patch);
+        return {};
+      }
+      if (stage === 'read') await gate.promise;
+      return structuredClone(server);
+    });
+    const { wrapper, queryClient } = harness(undefined);
+    const { result } = renderHook(useGuideSession, { wrapper });
+    act(() => result.current!.reopen());
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledTimes(stage === 'read' ? 1 : 2));
+    await act(async () => {
+      result.current!.dismiss();
+      gate.resolve();
+    });
+    await waitFor(() => expect(queryClient.getQueryData<SettingsResponse>(['settings'])?.onboardingState.dismissed).toBe(true));
+    expect(putBodies()).toEqual([
+      ...(stage === 'write' ? [{ onboardingState: { dismissed: false } }] : []),
+      { onboardingState: { dismissed: true } },
+    ]);
+    expect(result.current!.snapshot().state).toBe('idle');
+  });
+
+  it('waits for earlier dismissal and fences a pre-save GET', async () => {
+    const earlier = Promise.withResolvers<void>();
+    const stale = Promise.withResolvers<SettingsResponse>();
+    const { wrapper, queryClient } = harness(settingsFixture());
+    const { result } = renderHook(useGuideSession, { wrapper });
+    apiFetchMock.mockReturnValueOnce(earlier.promise)
+      .mockResolvedValueOnce(settingsFixture({}, { dismissed: true }))
+      .mockResolvedValueOnce(settingsFixture({}, { dismissed: true }))
+      .mockResolvedValueOnce({}).mockResolvedValueOnce(settingsFixture());
+    act(() => {
+      result.current!.dismiss();
+      result.current!.reopen();
+    });
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledTimes(1));
+    const old = queryClient.fetchQuery({ queryKey: ['settings'], queryFn: () => stale.promise }).catch(() => undefined);
+    await act(async () => earlier.resolve());
+    await waitFor(() => expect(result.current!.snapshot().state).toBe('ready'));
+    stale.resolve(settingsFixture({}, { dismissed: true }));
+    await old;
+    expect(putBodies()).toEqual([{ onboardingState: { dismissed: true } }, { onboardingState: { dismissed: false } }]);
+    expect(queryClient.getQueryData<SettingsResponse>(['settings'])?.onboardingState.dismissed).toBe(false);
+  });
+
+  it.each(['read', 'mark', 'write', 'confirmation'].flatMap(stage =>
+    ['switch', 'relogin'].flatMap(transition => [true, false].map(reject => ({ stage, transition, reject }))),
+  ))('isolates stale $stage after $transition (rejected: $reject)', async ({ stage, transition, reject }) => {
+    const { wrapper, queryClient } = harness(undefined);
+    const { result } = renderHook(() => {
+      useClearCacheOnLogout();
+      return useGuideSession()!;
+    }, { wrapper });
+    const pending = Promise.withResolvers<unknown>();
+    const next = Promise.withResolvers<unknown>();
+    if (stage === 'write' || stage === 'confirmation') apiFetchMock.mockResolvedValueOnce(settingsFixture({}, { dismissed: true }));
+    if (stage === 'confirmation') apiFetchMock.mockResolvedValueOnce({});
+    apiFetchMock.mockReturnValueOnce(pending.promise).mockReturnValueOnce(next.promise);
+    const old = result.current;
+    act(() => {
+      if (stage === 'mark') old.markComplete('pageCreatedOrEdited');
+      else old.reopen();
+    });
+    await waitFor(() => expect(apiFetchMock.mock.results.at(-1)?.value).toBe(pending.promise));
+    const count = apiFetchMock.mock.calls.length;
+    const signal = apiFetchMock.mock.calls.at(-1)![1].signal;
+    act(() => {
+      if (transition === 'relogin') useAuthStore.getState().clearAuth();
+      useAuthStore.getState().setAuth('next', transition === 'switch' ? { ...reader, id: '2' } : reader);
+    });
+    expect(signal.aborted).toBe(true);
+    await act(async () => {
+      result.current.markComplete('pageCreatedOrEdited');
+      old.markComplete('firstAiQueryMade');
+      old.reopen();
+      if (reject) pending.reject(new Error('obsolete'));
+      else pending.resolve(settingsFixture({}, { dismissed: true }));
+    });
+    await act(async () => result.current.markComplete('pageCreatedOrEdited'));
+    expect(apiFetchMock).toHaveBeenCalledTimes(count + 1);
+    expect(queryClient.getQueryData(['settings'])).toBeUndefined();
+    expect(result.current.snapshot().state).toBe('idle');
+    expect(toastError).not.toHaveBeenCalled();
+    next.resolve({});
   });
 });

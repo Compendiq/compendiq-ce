@@ -100,21 +100,27 @@ progress line counts out of three, and it completes when you have done them:
 3. Create or edit a page
 
 Each outstanding step carries a button that takes you straight to it. The
-checklist never blocks the page list, and **Dismiss guide** hides it for good —
-once hidden it stays hidden, even when a later step completes behind it.
+checklist never blocks the page list. **Dismiss guide** hides it until you
+reopen it, even if you finish another step in the meantime.
 
 When the last step lands, a short note appears above the checked milestones,
 saying so and telling you where to find the guide afterwards. The note and
 completed checklist stay until you leave the overview or dismiss them.
-They appear when you return to the overview even if the final step was completed
-somewhere else — you do not have to be looking at the checklist at the time.
+If you finish elsewhere without dismissing the guide, the note appears when
+you next visit Pages.
 
 Switching **Sync with Confluence** off never ticks anything for you: a
 standalone user who has done nothing yet reads `0 of 3 done` and still has to
 ask a question, look at the shortcuts and create or edit a page.
 
 To bring it back at any time — finished or dismissed — open the account menu in
-the top right and choose **Getting Started Guide**.
+the top right and choose **Getting Started Guide**. On Pages this keeps your
+search, including text you just typed, filters, sort and results page. From
+elsewhere it opens Pages. Your completed steps stay checked.
+
+Focus moves to the guide when it opens. Press **Tab** to reach **Dismiss
+guide**. If you move on while it opens, it won’t pull you back. If opening
+fails, use **Retry** below the header without clearing your search.
 
 ### Creating a Confluence PAT
 

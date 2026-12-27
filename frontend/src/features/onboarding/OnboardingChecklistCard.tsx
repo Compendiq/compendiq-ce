@@ -5,6 +5,7 @@ import {
   useOnboarding,
   type OnboardingStepId,
 } from '../../shared/hooks/use-onboarding';
+import { useGuideTarget } from '../../shared/hooks/use-guide-replay';
 import { useKeyboardShortcutsStore } from '../../stores/keyboard-shortcuts-store';
 import { CONFLUENCE_SETTINGS_PATH, SPACES_SETTINGS_PATH } from '../../shared/lib/routes';
 
@@ -64,7 +65,7 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
   const openShortcuts = useKeyboardShortcutsStore((s) => s.open);
   // This is the one mount that records `completedAt` — see the hook's
   // `trackCompletion` note for why exactly one instance may.
-  const { ready, steps, completedCount, allComplete, graduated, visible, dismissed, dismiss } =
+  const { ready, steps, completedCount, allComplete, graduated, visible, dismissed, dismiss, replaying, replayed } =
     useOnboarding({ trackCompletion: true });
 
   /**
@@ -100,8 +101,8 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
   const [celebrating, setCelebrating] = useState(false);
   useEffect(() => {
     if (!ready) return;
-    if (allComplete && !graduated && !dismissed) setCelebrating(true);
-  }, [ready, allComplete, graduated, dismissed]);
+    if (!replaying && allComplete && !graduated && !dismissed) setCelebrating(true);
+  }, [ready, allComplete, graduated, dismissed, replaying]);
 
   /**
    * Steps whose CTA the user has activated on this mount.
@@ -118,8 +119,8 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
   /**
    * Dismiss removes the card on the press, not a round-trip later.
    *
-   * `dismiss()` is a `PUT /settings` plus the `['settings']` refetch it
-   * invalidates, and waiting for both left the one control the user pressed
+   * `dismiss()` is a `PUT /settings` plus a settings read. Waiting for
+   * both left the one control the user pressed
    * with no pending state, no disabled state and no visible effect for that
    * whole window — so a second and third press each fired another PUT. Worse,
    * on the celebration the press cleared `celebrating` while `dismissed` was
@@ -127,15 +128,16 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
    * user pressed Dismiss on a congratulation and got the checklist.
    *
    * Optimistic, and rolled back if the write fails — the card returns and
-   * `dismiss()`'s own error toast (it is `silent`, never `silentErrors`) says
-   * why. Once the server reports the dismissal the override is dropped again,
+   * `dismiss()` reports the failure. Once the server reports the dismissal
+   * the override is dropped again,
    * or a User Menu reopen would find the card locally hidden forever.
    */
   const [dismissing, setDismissing] = useState(false);
   const onScreen = !dismissing && (visible || celebrating);
+  const guide = useGuideTarget(onScreen && visible && replayed);
   useEffect(() => {
-    if (dismissed && dismissing) setDismissing(false);
-  }, [dismissed, dismissing]);
+    if ((dismissed || replayed) && dismissing) setDismissing(false);
+  }, [dismissed, dismissing, replayed]);
 
   /**
    * If the optimistic dismissal rolls back, return a keyboard user to the
@@ -152,7 +154,7 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
     if (!onScreen || !restoreFocusAfterRollback.current) return;
     restoreFocusAfterRollback.current = false;
     const currentFocus = document.activeElement;
-    if (currentFocus === focusAfterDismissal.current || currentFocus === document.body) {
+    if (currentFocus === focusAfterDismissal.current) {
       dismissButtonRef.current?.focus();
     }
     focusAfterDismissal.current = null;
@@ -169,6 +171,9 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
     dismissPressed.current = false;
     onDismissed?.();
     focusAfterDismissal.current = document.activeElement;
+    const moved = () => { focusAfterDismissal.current = null; };
+    document.addEventListener('focusin', moved, { once: true });
+    return () => document.removeEventListener('focusin', moved);
   }, [onScreen, onDismissed]);
 
   if (!ready) return null;
@@ -194,7 +199,7 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
 
   const handleDismiss = () => {
     dismissalRemovedFocusedButton.current = document.activeElement === dismissButtonRef.current;
-    dismissPressed.current = true;
+    dismissPressed.current = dismissalRemovedFocusedButton.current;
     setCelebrating(false);
     setDismissing(true);
     dismiss({
@@ -207,16 +212,18 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
 
   return (
     <section
+      ref={guide}
+      tabIndex={-1}
       aria-labelledby="onboarding-checklist-heading"
       data-testid="onboarding-checklist"
-      className="nm-card p-4"
+      className="nm-card nm-focus-ring scroll-mt-5 p-4"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
           <Compass size={15} className="shrink-0 text-muted-foreground" aria-hidden="true" />
           <h2
             id="onboarding-checklist-heading"
-            className="truncate text-sm font-semibold text-foreground"
+            className="text-sm font-semibold text-foreground"
           >
             Getting started
           </h2>
@@ -305,6 +312,7 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
                 <button
                   type="button"
                   onClick={() => runStep(step.id)}
+                  data-guide-shortcuts={step.id === 'shortcuts' ? '' : undefined}
                   data-testid={`onboarding-cta-${step.id}`}
                   /* The visible label stays the accessible name (WCAG 2.5.3),
                      but "Connect" and "New page" say nothing on their own to

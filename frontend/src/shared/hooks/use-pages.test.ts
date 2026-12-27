@@ -23,15 +23,8 @@ import type { PageFilters } from './use-pages';
 import { ApiError } from '../lib/api';
 import type * as ApiModule from '../lib/api';
 
-// Mock auth store
-vi.mock('../../stores/auth-store', () => ({
-  useAuthStore: Object.assign(
-    () => ({ accessToken: 'test-token' }),
-    {
-      getState: () => ({ accessToken: 'test-token', setAuth: vi.fn(), clearAuth: vi.fn() }),
-    },
-  ),
-}));
+import { useAuthStore } from '../../stores/auth-store';
+import { useClearCacheOnLogout } from './useClearCacheOnLogout';
 
 // The hoisted mock loads the real module through Vitest so ApiError retains
 // its identity while only the request implementation is replaced.
@@ -539,6 +532,33 @@ describe('useReembedPage', () => {
  * paths only.
  */
 describe('onboarding milestone: create or edit a page (#1402)', () => {
+  const author = { id: '1', username: 'author', role: 'user' } as const;
+  beforeEach(() => useAuthStore.getState().setAuth('first', author));
+  afterEach(() => useAuthStore.getState().clearAuth());
+
+  it.each(['create', 'edit'])('does not credit a new login with a deferred %s', async kind => {
+    const save = Promise.withResolvers<unknown>();
+    apiFetchMock.mockReturnValueOnce(save.promise);
+    const { wrapper } = createQueryClientAndWrapper();
+    const { result } = renderHook(() => {
+      useClearCacheOnLogout();
+      return { create: useCreatePage(), edit: useUpdatePage() };
+    }, { wrapper });
+    const page = { title: 'Draft', bodyHtml: '<p>page</p>' };
+    act(() => {
+      if (kind === 'edit') result.current.edit.mutate({ ...page, id: '1' });
+      else result.current.create.mutate({ ...page, spaceKey: 'DEV' });
+    });
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledTimes(1));
+    act(() => {
+      useAuthStore.getState().clearAuth();
+      useAuthStore.getState().setAuth('next', author);
+    });
+    await act(async () => save.resolve({ id: 1, title: page.title, version: 2, source: 'standalone' }));
+    await waitFor(() => expect(kind === 'edit' ? result.current.edit.isSuccess : result.current.create.isSuccess).toBe(true));
+    expect(settingsPuts()).toEqual([]);
+  });
+
   function settingsPuts() {
     return apiFetchMock.mock.calls.filter(
       ([path, init]) =>
