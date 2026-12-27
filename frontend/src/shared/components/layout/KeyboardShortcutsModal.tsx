@@ -3,6 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog';
 import { Keyboard, Search, X } from 'lucide-react';
 import { useKeyboardShortcutsStore } from '../../../stores/keyboard-shortcuts-store';
 import { useGuideSession, useOnboardingActions } from '../../hooks/use-onboarding';
+import { afterGuidePaint } from '../../hooks/use-guide-replay';
 import { getShortcutsByCategory, getCategoryLabel, formatKeysForPlatform, TIPTAP_SHORTCUTS } from '../../lib/shortcut-registry';
 import { isMac } from '../../lib/platform';
 
@@ -54,6 +55,8 @@ export function KeyboardShortcutsModal() {
   const { markComplete } = useOnboardingActions();
   const session = useGuideSession();
   const origin = useRef<HTMLButtonElement | null>(null);
+  const returning = useRef<AbortController | null>(null);
+  useEffect(() => () => returning.current?.abort(), [isOpen, session]);
 
   // #1402, milestone 4. This modal is where every discovery path lands — `?`,
   // Ctrl+/, the User Menu item and the checklist's own CTA — so opening it is
@@ -151,10 +154,26 @@ export function KeyboardShortcutsModal() {
             origin.current = null;
             if (!button) return;
             event.preventDefault();
-            if (session && !session.signal.aborted && button.isConnected
-              && document.activeElement === document.body && !useKeyboardShortcutsStore.getState().isOpen) {
-              button.focus({ preventScroll: true });
+            if (!session || session.signal.aborted || !button.isConnected
+              || document.activeElement !== document.body || useKeyboardShortcutsStore.getState().isOpen) return;
+
+            // Let removal of the dialog and its text caret reach the browser
+            // before returning to the CTA. Any newer interaction wins.
+            const owner = new AbortController();
+            returning.current = owner;
+            const cancel = () => owner.abort();
+            const options = { capture: true, signal: owner.signal };
+            for (const type of ['focusin', 'keydown', 'pointerdown', 'wheel']) {
+              document.addEventListener(type, cancel, options);
             }
+            window.addEventListener('blur', cancel, { signal: owner.signal });
+            session.signal.addEventListener('abort', cancel, { signal: owner.signal });
+            const stop = afterGuidePaint(() => {
+              owner.abort();
+              if (button.isConnected && document.activeElement === document.body
+                && !useKeyboardShortcutsStore.getState().isOpen) button.focus({ preventScroll: true });
+            });
+            owner.signal.addEventListener('abort', stop, { once: true });
           }}
         >
           {/* The one thing this dialog says out loud. Mounted with the dialog

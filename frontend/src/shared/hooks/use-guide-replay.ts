@@ -21,6 +21,13 @@ export function closeGuideMenu(event: Event) {
 
 const dialog = '[role="dialog"], [role="alertdialog"]';
 
+// Separate accessibility-tree changes by a rendering opportunity. A single
+// frame callback can still run before the current commit's first paint.
+export function afterGuidePaint(run: () => void) {
+  let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(run); });
+  return () => cancelAnimationFrame(frame);
+}
+
 export function useGuideReplay() {
   const session = useGuideSession();
   const location = useLocation();
@@ -72,7 +79,11 @@ export function useGuideReplay() {
         parking = true;
         trigger?.focus({ preventScroll: true });
         parking = false;
-        session.menuClosed(intent);
+        // The collapsed trigger and the guide must not claim focus in one
+        // paint: presenting the menu's collapse can otherwise take it back.
+        if (listeners.signal.aborted) return;
+        const stop = afterGuidePaint(() => session.menuClosed(intent));
+        listeners.signal.addEventListener('abort', stop, { once: true });
       });
     }
     session.reopen(intent);

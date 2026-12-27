@@ -331,9 +331,34 @@ test('replay owns focus only until the user moves on, and retries uncertain save
         await route.continue();
       }
     });
+    const message = 'Could not open Getting started. Try again.';
+    const feedback = await page.evaluateHandle(text => {
+      const regions = new Set(document.querySelectorAll('[aria-live="polite"][aria-atomic="true"]'));
+      const events: string[] = [];
+      let retry: Element | null = null;
+      const observer = new MutationObserver(records => {
+        for (const { target } of records) {
+          if (target.textContent === text && regions.has(target as Element)) events.push(text);
+        }
+      });
+      for (const region of regions) observer.observe(region, { childList: true, characterData: true, subtree: true });
+      document.addEventListener('focusin', event => {
+        if (event.target instanceof Element && event.target.textContent === 'Retry') retry = event.target;
+        if (event.target instanceof Element && event.target.matches('[data-testid=onboarding-checklist]')) {
+          requestAnimationFrame(() => {
+            events.push(retry?.isConnected && retry.getAttribute('aria-disabled') === 'true'
+              ? 'handoff' : 'lost retry');
+          });
+        }
+      });
+      return { events };
+    }, message);
     await replay(page);
-    const error = page.getByRole('status').filter({ hasText: 'Could not open Getting started' });
+    const error = page.locator('[aria-live], [role=status], [role=alert]').filter({ hasText: message });
     await expect(error).toHaveCount(1);
+    await expect(error).toHaveAttribute('aria-live', 'polite');
+    await expect(error).toHaveAttribute('aria-atomic', 'true');
+    await expect(page.locator('[data-session-menu-trigger]')).toBeFocused();
     const retry = page.getByRole('button', { name: 'Retry', exact: true });
     await expect(retry).toBeVisible();
     await page.screenshot({ path: info.outputPath('retry-narrow.png') });
@@ -341,13 +366,17 @@ test('replay owns focus only until the user moves on, and retries uncertain save
     const pending = page.getByRole('button', { name: 'Retrying…' });
     await expect(pending).toBeFocused();
     await expect(pending).toHaveAttribute('aria-disabled', 'true');
+    await expect(error).toHaveCount(0);
     await page.keyboard.press('Space');
     read.resolve();
     await expect(retry).toBeFocused();
     await expect(error).toHaveCount(1);
+    expect(await feedback.jsonValue()).toEqual({ events: [message, message] });
     await page.keyboard.press('Enter');
     await expect(guide(page)).toBeFocused();
     await expect(retry).toHaveCount(0);
+    await expect(pending).toHaveCount(0);
+    expect(await feedback.jsonValue()).toEqual({ events: [message, message, 'handoff'] });
     expect(methods).toEqual(['GET', 'PUT', 'GET', 'PUT', 'GET']);
     await expect(page).toHaveURL(guideURL);
     expect(faults.filter(fault => fault === 'HTTP 503')).toHaveLength(2);

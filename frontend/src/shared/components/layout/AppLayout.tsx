@@ -3,7 +3,7 @@ import type { RefObject } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { m, AnimatePresence } from 'framer-motion';
 import { AlertTriangle, ListTree, Menu, X } from 'lucide-react';
-import { useGuideNotice, useGuideReplay } from '../../hooks/use-guide-replay';
+import { afterGuidePaint, useGuideNotice, useGuideReplay } from '../../hooks/use-guide-replay';
 import { useCommandPaletteStore } from '../../../stores/command-palette-store';
 import { useKeyboardShortcutsStore } from '../../../stores/keyboard-shortcuts-store';
 import { useUiStore } from '../../../stores/ui-store';
@@ -105,11 +105,25 @@ function GuideReplayNotice() {
   const state = useGuideNotice();
   const replay = useGuideReplay();
   const [focused, setFocused] = useState(false);
-  const pending = state === 'retrying';
+  // Let the empty live region reach the accessibility tree even on an
+  // immediate second refusal. On success, let the guide take focus in a
+  // painted tree that still contains the old, disabled Retry button.
+  const [presented, setPresented] = useState(state);
+  useEffect(() => {
+    if (state === 'failed' || state === 'ready') {
+      return afterGuidePaint(() => setPresented(state));
+    }
+    setPresented(state);
+  }, [state]);
+  const pending = state === 'retrying' || (state === 'ready' && presented === 'retrying');
   const failed = state === 'failed';
   return (
     <>
-      <span role="status" className="sr-only">{failed ? guideError : ''}</span>
+      {/* Explicit live semantics keep this node exposed during Radix's
+          hideOthers and avoid a status-bar event amid the menu teardown. */}
+      <div aria-live="polite" aria-atomic="true" className="sr-only">
+        {failed && presented === 'failed' ? guideError : ''}
+      </div>
       {(failed || pending || focused) && (
         <div className="flex flex-wrap items-center gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-sm">
           <AlertTriangle size={16} className="shrink-0 text-warning" aria-hidden="true" />

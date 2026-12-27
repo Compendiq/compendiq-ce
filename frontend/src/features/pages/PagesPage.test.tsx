@@ -3611,7 +3611,7 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
       shortcutsModalViewed: false, dismissed: false, completedAt: null },
   };
 
-  it.each(['debounce', 'POP', 'discard', 'exit', 'Search then body', 'wheel', 'Tab', 'blur'])(
+  it.each(['fast read', 'debounce', 'POP', 'discard', 'exit', 'Search then body', 'wheel', 'Tab', 'blur'])(
     'consumes only a still-owned intent after %s', async event => {
       const read = Promise.withResolvers<Response>();
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -3632,6 +3632,9 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
       const focus = vi.spyOn(region, 'focus');
       const scroll = vi.fn();
       region.scrollIntoView = scroll;
+      const frames: FrameRequestCallback[] = [];
+      vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => frames.push(callback));
+      const paint = () => act(() => { frames.splice(0).forEach(callback => callback(performance.now())); });
       fireEvent.keyDown(trigger, { key: 'Enter' });
       fireEvent.click(await screen.findByRole('menuitem', { name: 'Getting Started Guide' }));
       await waitFor(() => expect(trigger).toHaveFocus());
@@ -3655,12 +3658,24 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
         await act(async () => { document.body.append(dialog); });
         dialog.remove();
       }
+      if (event !== 'fast read') {
+        paint();
+        paint();
+        expect(focus).not.toHaveBeenCalled();
+      }
       await act(async () => read.resolve(Response.json(settings)));
       await screen.findByText('ready');
-      expect(focus).toHaveBeenCalledTimes(event === 'debounce' ? 1 : 0);
-      expect(scroll).toHaveBeenCalledTimes(event === 'debounce' ? 1 : 0);
-      if (event === 'debounce') expect(region).toHaveFocus();
+      if (event === 'fast read') {
+        paint();
+        expect(trigger).toHaveFocus();
+        expect(scroll).not.toHaveBeenCalled();
+        paint();
+      }
+      const owned = event === 'debounce' || event === 'fast read';
+      if (owned) expect(region).toHaveFocus();
       else expect(screen.getByRole('region', { name: 'Getting started' })).not.toHaveFocus();
+      expect(focus).toHaveBeenCalledTimes(owned ? 1 : 0);
+      expect(scroll).toHaveBeenCalledTimes(owned ? 1 : 0);
     },
   );
 

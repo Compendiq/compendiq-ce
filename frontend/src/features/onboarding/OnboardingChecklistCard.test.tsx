@@ -718,6 +718,32 @@ describe('OnboardingChecklistCard — ADR-010 compliance', () => {
   });
 });
 
+it('does not reclaim focus after the user moves on during the Shortcuts close', async () => {
+  const settings = settingsFixture();
+  serveSettings(settings);
+  renderCard(settings, undefined, <><KeyboardShortcutsModal /><input aria-label="Library search" /></>);
+  const shortcuts = screen.getByRole('button', { name: 'Show shortcuts' });
+  const search = screen.getByRole('textbox', { name: 'Library search' });
+  shortcuts.focus();
+  fireEvent.click(shortcuts);
+  expect(await screen.findByRole('textbox', { name: 'Search shortcuts' })).toHaveFocus();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+  try {
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(document.body).toHaveFocus();
+    search.focus();
+    search.blur();
+    act(() => {
+      vi.advanceTimersToNextFrame();
+      vi.advanceTimersToNextFrame();
+    });
+    expect(document.body).toHaveFocus();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('reopens a still visible celebration using the persisted dismissal and returns from Shortcuts', async () => {
   const almost = settingsFixture({ confluenceEnabled: false }, {
     firstAiQueryMade: true, pageCreatedOrEdited: true,
