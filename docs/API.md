@@ -74,11 +74,16 @@ repaired by this new-creation fix.
 
 ### Ordered Getting Started saves
 
-**Upgrade prerequisite for every deployment.** Before **any** upgraded
-settings write, including untagged traffic, stop admission to servers that
-do not understand the stamp, drain their requests, jobs, database sessions
-and transactions, and remove those writers. Shutdown grace alone is not
-proof. Admit only upgraded writers; upgrade readers before clients opt in.
+**Upgrade prerequisite for every deployment.** Stop admission to old
+backends. Without user traffic, finish recovery of pending restores,
+relocations and creations on the current release. Drain requests and jobs,
+end database sessions and transactions, and stop and fence every old
+backend **before starting the upgrade or running migration 171**, not just
+before the first settings write. Include the last recovery process and
+stamp-aware writers from before #2231. Neither shutdown grace nor the
+migration lock proves that writers have stopped. Admit only fixed writers,
+even for untagged traffic; upgrade readers before clients opt in. Rolling
+back to a stamp-aware pre-fix writer restores the bug.
 Mixed clients are supported, mixed writers are not. Never roll back to an
 unaware writer over stamped data: its merge could reopen an automatically
 hidden guide while leaving the stamp unchanged, or leave a plausible but
@@ -137,13 +142,22 @@ An older choice, including one displaced by an automatic hide at its order,
 returns 409 `superseded` with the current pair. None of these repeats writes
 again. Failed or zero-row writes never confirm a choice. Lost replies or
 commit acknowledgments do not prove rollback: retry the unchanged payload.
+An unacknowledged commit can persist without its best-effort audit event.
+If the retry changes nothing, it does not write or backfill the audit.
 
 A 200 `completion` receipt adds `completion: "recorded" | "already_present"`
-and `hide: "applied" | "skipped"`. Only the first non-null completion can
-hide a visible guide, and only with the exact observed base. A hide changes
+and `hide: "applied" | "skipped"`. The server records the first non-null
+completion and merges earned progress even when it skips hiding the guide.
+It hides only on that first completion, with an exact base **and no stored
+`dismissed` key**. GET shows both an absent key and a saved `false` as
+visible. Even a matching base after reload preserves an explicit open
+(including pre-stamp `false`) or dismissal. A stale base also skips hiding.
+Skipping leaves the visibility and stamp unchanged, so repeating the current
+manual choice at its original order still returns `retry`. A hide changes
 only the stamp's last component to true, leaving the next choice available.
-A stale completion still merges earned progress. Neither null nor a later
-timestamp replaces the first time; replay cannot re-hide a reopened guide.
+No earlier or later timestamp, or `null`, replaces the first time. A valid
+completion replay returns `already_present` and `skipped` with the current
+pair. A future base is refused even if completion is already recorded.
 
 The current web app sends untagged saves. Untagged clients keep sparse
 mixed settings and `{message: "Settings updated"}` on success. Manual

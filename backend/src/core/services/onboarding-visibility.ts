@@ -65,11 +65,11 @@ function decide(userId: string, raw: Row['onboarding_state'], patch: GuidePatch)
   const first = completedAt != null && raw.completedAt == null;
   if (first) delta.completedAt = completedAt;
   if (completedAt != null && dismissed === true) {
-    // The untagged pair could have been earned before the reopen. Only an
-    // exact tagged observation can distinguish a genuinely later graduation.
+    // Even an exact base can come from a reload after a reopen. Only the
+    // absence of a saved choice lets completion hide the guide.
     const rank = action ? compare(action.base, stamp) : undefined;
     if (rank !== undefined && rank > 0) throw new GuideRejected('guide_future');
-    const hide = first && !current.dismissed && (action ? rank === 0 : raw.dismissed === undefined);
+    const hide = first && raw.dismissed === undefined && (!action || rank === 0);
     if (hide) {
       delta.dismissed = true;
       delta.guideStamp = { ...stamp, automatic: true };

@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   **Upgrade note: no mixed backend writers.** Stop, drain and remove all old writers before **any** upgraded settings write. Never roll back to old writers over stamped data. See the [Admin Guide](docs/ADMIN-GUIDE.md#upgrade-procedure).
 
+### Fixed
+
+- **Recording completion keeps a reopened Getting Started guide open (#2231).** Even when a tagged completion matches the latest visibility stamp after reload, the server preserves the saved choice. First completion still hides the guide when no choice was saved. Stop all old backends, including the last recovery process and stamp-aware servers from before this fix, before starting the upgrade or migration 171.
+
 ## [0.11.1] - 2026-12-14
 
 ### Fixed

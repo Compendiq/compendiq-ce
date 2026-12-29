@@ -7,10 +7,14 @@ Guidance for Claude Code working in this repo. Codex and other AI tools also rea
 **Compendiq** — AI knowledge-base app over Confluence Data Center, multi-LLM (Ollama, OpenAI-compatible). Confluence is **per-user optional**: with `user_settings.confluence_enabled` off the app runs standalone — every feature works against the local corpus and nothing syncs (#1623; see *Confluence Integration Toggle*). Monorepo: `backend/` (Fastify 5 + Postgres + Redis), `frontend/` (React 19 + Vite), `packages/contracts/` (shared Zod schemas).
 
 Getting Started visibility (#2228) shares one committed settings snapshot
-with its optional `guideStamp`. A legacy reopen protects against an untagged
-completion hide, not against recording progress. The server upgrade requires
-drained unaware writers before **any** upgraded settings write, even one
-from a legacy client; unaware rollback is unsafe. See `docs/API.md`.
+with its optional `guideStamp`. First completion records progress but hides
+only without a stored `dismissed` key and, if tagged, with an exact base
+(#2231). Even pre-stamp `false` is an explicit open. Stop admission and
+finish pending page-write recovery on the current release. Drain and fence
+all old backends, including the last recovery process and stamp-aware
+pre-fix servers, **before starting the upgrade or migration 171**. Only
+fixed writers may serve even legacy clients. Unaware rollback is unsafe;
+pre-fix writers can still hide a reopened guide. See `docs/API.md`.
 
 Trash distinguishes a failed read from a successful empty list. A failed
 refresh retains cached results with a stale warning; retry keeps its control
