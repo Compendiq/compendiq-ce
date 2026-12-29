@@ -641,6 +641,18 @@ A token bucket rate limiter protects your Confluence Data Center instance from b
 - **Behavior:** When the rate limit is hit, requests are queued (not dropped). They resume automatically as tokens refill.
 - **Applied to:** All Confluence API calls including page fetches and attachment downloads
 
+### Space access follows Confluence
+
+When a user selects spaces with their own Confluence token, Compendiq rechecks that access at every sync of that user (`SYNC_INTERVAL_MIN`, default 15 minutes).
+
+- **Access removed in Confluence:** the user loses the space in page views, search and AI answers at their next sync. The synced pages stay for the users who still have access.
+- **Confluence cannot be checked:** if Confluence is unreachable or rejects the token (for example expired, revoked, or the Confluence account is deactivated), access stays for 3 days after the first failed check and then ends. A successful check in between resets the 3 days. Afterwards the user has to select the spaces again.
+- **Never removed by this check:** access that an administrator gave to the user, group access and OIDC group mappings. Remove those in Compendiq.
+- **Standalone mode:** while a user has **Sync with Confluence** off, nothing is checked and the user keeps the spaces they have. When someone leaves, also deactivate their Compendiq account.
+- **Audit log:** each removal writes `ROLE_REVOKED` and `SPACE_ACCESS_REVOKED` with the reason `confluence_access_lost` or `confluence_unverified`.
+
+On upgrade, existing editor access of users with Confluence credentials counts as their own selection, unless the audit log shows that an administrator assigned it. Older administrator grants without such an entry (assigned before these entries existed, or already deleted by audit retention) also count as a selection. If a user loses such a space, assign the role again. Stop all old backends before starting the new version: a selection saved by an old backend is not rechecked.
+
 ### Security and Encryption
 
 | Variable | Default | Description |

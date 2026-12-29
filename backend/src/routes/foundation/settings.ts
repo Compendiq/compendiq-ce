@@ -468,12 +468,16 @@ export async function settingsRoutes(fastify: FastifyInstance) {
           [request.userId, newSpaces, editorRoleId],
         );
 
-        // Insert new space assignments (idempotent)
+        // Insert new space assignments (idempotent). The PAT check above just
+        // proved access, so mark the grant for sync to recheck (migration
+        // 171). An administrator's grant on the same space stays unmarked.
         for (const spaceKey of newSpaces) {
           await query(
-            `INSERT INTO space_role_assignments (space_key, principal_type, principal_id, role_id)
-             VALUES ($1, 'user', $2, $3)
-             ON CONFLICT (space_key, principal_type, principal_id) DO NOTHING`,
+            `INSERT INTO space_role_assignments (space_key, principal_type, principal_id, role_id, confluence_verified_at)
+             VALUES ($1, 'user', $2, $3, NOW())
+             ON CONFLICT (space_key, principal_type, principal_id) DO UPDATE
+               SET confluence_verified_at = NOW(), confluence_unverified_since = NULL
+               WHERE space_role_assignments.confluence_verified_at IS NOT NULL`,
             [spaceKey, request.userId, editorRoleId],
           );
         }

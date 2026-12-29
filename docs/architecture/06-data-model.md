@@ -597,6 +597,8 @@ erDiagram
         bigint role_id FK
         text principal_type "user | group"
         text principal_id
+        timestamptz confluence_verified_at "own selection; NULL = not Confluence-bound"
+        timestamptz confluence_unverified_since "first failed check, 3-day grace"
     }
 
     local_attachments {

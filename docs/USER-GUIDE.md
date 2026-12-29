@@ -150,6 +150,8 @@ After configuring your Confluence connection:
 
 Synced spaces are periodically updated in the background (default: every 15 minutes) for as long as **Sync with Confluence** is on. In standalone mode that schedule does not run, and **Fetch Spaces**, **Sync Selected** and the sync overview are not offered; the spaces you already have stay listed and your selection stays editable, so nothing you configured is lost when you switch back on.
 
+Compendiq checks at each sync that you can still open your selected spaces in Confluence. A space you no longer have access to disappears from Compendiq. If Confluence cannot be reached or your token has expired, you keep your spaces for 3 days. Save a valid token under **Settings → Confluence** and select your spaces again if they are gone.
+
 Only one synchronization runs at a time across the whole installation. While the background sync or another user's sync is running, **Sync Now** and **Sync Selected** start nothing and show *A Confluence sync is currently running. Wait for it to finish and try again.* — start yours again once that sync has finished. While your own sync is running, **Sync Now** is unavailable and reads *Syncing...*.
 
 If local space settings cannot load, use **Try again** to retry the read. A
