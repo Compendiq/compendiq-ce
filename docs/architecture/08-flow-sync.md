@@ -1189,6 +1189,34 @@ readable spaces solely from those rows. Deselection (an empty set, handled by th
 DELETE path) is always safe and skips the PAT lookup. Cross-user space grants remain
 the exclusive domain of the admin-managed RBAC routes.
 
+### Rechecking self-selected spaces (`space-access-recheck.ts`)
+
+A selection is stored with `confluence_verified_at` (migration 171), which marks
+the grant as depending on Confluence. Each `syncUser` run rechecks these grants
+before it walks the spaces:
+
+```mermaid
+flowchart TD
+  A[Read marked grants] --> B{GET /space listing}
+  B -- fails, any reason --> G[Set confluence_unverified_since if empty]
+  B -- ok --> C{Space listed?}
+  C -- yes --> V[Refresh verified_at, clear unverified_since]
+  C -- no --> D{"GET /space/{key}"}
+  D -- 200 --> V
+  D -- 403 or 404 --> R[Delete grant, clear caches, audit]
+  D -- other --> G
+  G --> E{Older than 3 days after the scheduled cycle?}
+  E -- yes --> R
+  E -- no --> K[Keep access]
+```
+
+- The delete compares the `confluence_verified_at` read before the request, so a
+  selection saved meanwhile survives.
+- Expiry runs only after a scheduled cycle has tried every user. A backend that
+  was down for days therefore asks Confluence before it removes anything.
+- Grants without `confluence_verified_at` (administrator, group, OIDC) are never
+  removed here. Standalone users are neither checked nor expired.
+
 ## Sync-overview read path (#887)
 
 `GET /api/settings/sync-overview` (`getSyncOverview`) reports, per accessible

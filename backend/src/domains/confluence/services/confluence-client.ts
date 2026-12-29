@@ -448,6 +448,21 @@ export class ConfluenceClient {
   }
 
   /**
+   * Whether this token can see one space of any type or status. Confluence
+   * answers 404 for a space that is missing or hidden from the user. Every
+   * other failure is thrown: it says nothing about access.
+   */
+  async canSeeSpace(spaceKey: string): Promise<boolean> {
+    try {
+      await this.fetch(`/rest/api/space/${encodeURIComponent(spaceKey)}`);
+      return true;
+    } catch (err) {
+      if (err instanceof ConfluenceError && (err.statusCode === 403 || err.statusCode === 404)) return false;
+      throw err;
+    }
+  }
+
+  /**
    * Fetch the configured audit-log retention period.
    * Requires the Confluence administrator permission.
    */
