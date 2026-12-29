@@ -1721,12 +1721,22 @@ proxies, queues, servers and open transactions. A GET, timeout or browser
 data wipe cannot prove this. Recovery protects one signed-in ordered client
 against earlier ordered sends, not against other devices or untagged saves.
 
-**Never roll back to a backend that cannot maintain guide ordering over
-stamped data**, even for page recovery. It can change visibility without
-updating the order, and not every mismatch is detectable. If writers
-overlap, stop writes and reconcile affected rows and outstanding traffic
-under quiescence, or use a separately authorized consistent restore with
-stale retries fenced. Never reset metadata. See
+**After any guide recovery, never roll back to a build without recovery
+support (#2237), even for page recovery.** Keep old writers fenced and
+roll forward to recovery-capable readers and writers. The older #2231
+server understands stamps, but its strict parser rejects the retained
+recovery marker. Affected settings GETs omit `guideStamp`. Saves with
+`dismissed` or `completedAt` return 409 `guide_state_invalid`, including
+the current web app's dismiss, reopen and first completion saves. A
+milestone-only patch cannot clear the marker. Never strip metadata or
+assume traffic has drained.
+
+Never run stamp-unaware writers over stamped data, even for page recovery.
+They can change visibility without updating the order, and not every
+mismatch is detectable. If writers overlap, stop writes and reconcile
+affected rows and outstanding traffic under quiescence, or use a separately
+authorized consistent restore with stale retries fenced. Never reset
+metadata. See
 [Ordered Getting Started saves](API.md#ordered-getting-started-saves).
 
 ### Breaking change: `FTS_LANGUAGE` is removed

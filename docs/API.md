@@ -82,12 +82,24 @@ backend **before starting the upgrade or running migration 171**, not just
 before the first settings write. Include the last recovery process and
 stamp-aware writers from before #2231 or recovery support (#2237). Neither shutdown grace nor the
 migration lock proves that writers have stopped. Admit only fixed writers,
-even for untagged traffic; upgrade readers before clients opt in. Rolling
-back to a stamp-aware pre-fix writer restores the bug.
-Mixed clients are supported, mixed writers are not. Never roll back to an
-unaware writer over stamped data: its merge could reopen an automatically
-hidden guide while leaving the stamp unchanged, or leave a plausible but
-wrong pair. Not all interference is detectable. If writers overlap, quiesce
+even for untagged traffic; upgrade readers before clients opt in. Mixed
+clients are supported, mixed writers are not.
+
+**After any guide recovery, never roll back to a build without recovery
+support (#2237).** Even a stamp-aware #2231 server strictly parses the
+stamp and rejects the retained recovery marker. For affected accounts,
+`GET /api/settings` omits `guideStamp` and writes with `dismissed` or
+`completedAt` fail with 409 `guide_state_invalid`, including the current
+web app's manual choices and first completion. A milestone-only patch
+leaves the marker intact. Keep old writers fenced and roll forward to
+recovery-capable readers and writers. Never strip metadata or assume
+traffic has drained.
+
+Even without recovery, stamp-aware writers predating #2231 can hide a
+reopened guide. Never roll back to a stamp-unaware writer over stamped
+data: its merge could reopen an automatically hidden guide without
+updating the stamp, or leave a plausible but wrong pair. Not all
+interference is detectable. If writers overlap, quiesce
 writes until affected rows **and outstanding client orders** are verified
 and reconciled, or use a separately approved consistent restore with stale
 retries fenced. Do not reset metadata or infer repairs.
