@@ -100,14 +100,18 @@ progress line counts out of three, and it completes when you have done them:
 3. Create or edit a page
 
 Each outstanding step carries a button that takes you straight to it. The
-checklist never blocks the page list, and **Dismiss guide** hides it for good —
-once hidden it stays hidden, even when a later step completes behind it.
+checklist never blocks the page list. **Dismiss guide** hides it until you
+reopen it, even if you finish the remaining steps while it is hidden.
 
-When the last step lands, a short note appears above the checked milestones,
-saying so and telling you where to find the guide afterwards. The note and
-completed checklist stay until you leave the overview or dismiss them.
-They appear when you return to the overview even if the final step was completed
-somewhere else — you do not have to be looking at the checklist at the time.
+When you finish with the guide open, an **All done** note appears above the
+checked steps. If you finished elsewhere, you see it when you return to the
+Pages overview. The note stays until you leave the overview or dismiss the
+guide. Normally the completed checklist disappears with it.
+
+If you chose **Getting Started Guide** from the account menu before you
+finished, the completed checklist comes back on later visits until you
+select **Dismiss guide**. The note does not repeat. This also applies if
+you saved that choice before the upgrade.
 
 Switching **Sync with Confluence** off never ticks anything for you: a
 standalone user who has done nothing yet reads `0 of 3 done` and still has to

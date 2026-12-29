@@ -1684,6 +1684,28 @@ trust. The old container path setting is no longer used.
 
 ## Upgrade Procedure
 
+### Before upgrading Getting Started saves: no mixed backend writers (#2228)
+
+Do not overlap old and upgraded writers, even during a rolling or blue-green
+update. Complete the steps below **before starting an upgraded backend**,
+including with `docker compose up -d` during password rotation. Even the
+unchanged web app can cause an upgraded backend to write guide ordering data.
+
+Stop sending work to the old backends. Complete any required
+[page-write recovery](#immutable-page-baseline-foundation) on the old release
+without user traffic, then drain and fence the last recovery backend too.
+Before **any upgraded settings write**, verify that all old requests and jobs
+have drained, all old database sessions and transactions have ended, and
+every old writer has been removed. Neither a shutdown grace period nor a
+`pg_stat_activity` check alone proves this. Admit only upgraded writers and
+upgrade all readers before clients opt in to ordered saves.
+
+**Never roll back to a backend that cannot maintain guide ordering over
+stamped data**, even for page recovery. It can change visibility without
+updating the order, and not every mismatch is detectable. If writers
+overlap, stop writes and follow the recovery requirements in
+[Ordered Getting Started saves](API.md#ordered-getting-started-saves).
+
 ### Breaking change: `FTS_LANGUAGE` is removed
 
 The keyword-index language is now set **only** in
@@ -1904,9 +1926,10 @@ release:
 If a write was left pending and is refused with one of these codes on the new
 release, the attempt has already made the new backend its owner. It can then
 only be recovered on a backend of the previous release, after the new runtime
-is fenced. This way back has not been rehearsed, and a release that also brings
-a database migration may rule it out. The three codes have other causes as
-well, so check those first.
+is fenced. This way back has not been rehearsed. A database migration may
+rule it out, and fencing does not permit an old backend to run over stamped
+Getting Started data (see [Upgrade Procedure](#upgrade-procedure)). The
+three codes have other causes as well, so check those first.
 
 To estimate the carriage-return case before the upgrade, count the rows that
 hold such a reference anywhere (an upper bound; the other cases cannot be found

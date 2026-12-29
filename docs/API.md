@@ -72,6 +72,108 @@ The same-local-space check, ownership-agnostic parent validation and separate
 cascade owner/source guards are unchanged. Existing padded parent rows are not
 repaired by this new-creation fix.
 
+### Ordered Getting Started saves
+
+**Upgrade prerequisite for every deployment.** Before **any** upgraded
+settings write, including untagged traffic, stop admission to servers that
+do not understand the stamp, drain their requests, jobs, database sessions
+and transactions, and remove those writers. Shutdown grace alone is not
+proof. Admit only upgraded writers; upgrade readers before clients opt in.
+Mixed clients are supported, mixed writers are not. Never roll back to an
+unaware writer over stamped data: its merge could reopen an automatically
+hidden guide while leaving the stamp unchanged, or leave a plausible but
+wrong pair. Not all interference is detectable. If writers overlap, quiesce
+writes until affected rows **and outstanding client orders** are verified
+and reconciled, or use a separately approved consistent restore with stale
+retries fenced. Do not reset metadata or infer repairs.
+
+`GET /api/settings` returns `onboardingState.dismissed` and, when supported
+and readable, a top-level `guideStamp: {userId, epoch, order, automatic}`
+from the same authenticated settings row. Missing stamp means unavailable,
+not order zero. Old rows without metadata start at `(0,0,false)` with
+their original visibility. Compare only for the same account, then compare
+`(epoch, order, automatic)` lexicographically, false before true. Ignore
+older snapshots even if the booleans match; reject inconsistent visibility
+at the same stamp. Neither timestamps nor reply order determine authority.
+
+For one signed-in client, start from an authoritative GET. **Before any
+await or send**, reserve `max(localIssued, observedOrder) + 1` synchronously
+in action order per account and epoch, even when choosing the initial or
+current value. Durably save each pending payload and advance the high-water
+mark before sending. Serialize storage or use atomic max and distinct
+pending entries so reversed saves cannot lower the mark or lose another
+choice. Never reuse an order or retag a retry, including after token refresh.
+On reload combine a fresh authenticated GET with the saved high-water mark.
+Abandon older-epoch manual choices, but replay earned completion for that
+same account with its original base, timestamp and flags. Never replay
+across accounts. If local state is lost, drain outstanding sends before
+reinitializing: GET cannot see them. No cross-device arbitration is implied.
+
+Opt in on `PUT /api/settings` with **only** `onboardingState`, containing:
+
+- Choice: `dismissed` (boolean) and `guideAction: {kind: "choice",
+  expectedUserId, epoch, order}`. Counters are nonnegative safe JSON integers;
+  choice order is positive. Gaps through 1,000,000 above the current order
+  are allowed. Stop at exhaustion; never wrap.
+- Completion: `completedAt` (ISO UTC), `dismissed: true` and `guideAction:
+  {kind: "completion", expectedUserId, base: {epoch, order, automatic}}`.
+  Capture the base at the earning observation, not on delivery or retry.
+  Optional earned `firstAiQueryMade`, `shortcutsModalViewed` and
+  `pageCreatedOrEdited` may be `true` only.
+
+The nested tag makes an old strict server reject an ordered request.
+Malformed or mixed envelopes and client-supplied stamps are 400.
+`expectedUserId` is a UUID precondition, never a row selector. A different
+bearer account gets 409 `{code: "guide_account_mismatch"}` without state.
+Other ordered requests can return 409 `guide_future` (future epoch or
+completion base) or `guide_order_gap` (choice too far ahead).
+
+Choice receipts contain only `{outcome, userId, dismissed, stamp}`; `stamp`
+has the three comparison fields. A higher current-epoch choice commits
+`(epoch, order, false)` and returns 200 `applied`, even for an unchanged
+boolean. It attests only to that commit. An exact current manual repeat
+returns 200 `retry`; the opposite value at that order returns 409 `conflict`.
+An older choice, including one displaced by an automatic hide at its order,
+returns 409 `superseded` with the current pair. None of these repeats writes
+again. Failed or zero-row writes never confirm a choice. Lost replies or
+commit acknowledgments do not prove rollback: retry the unchanged payload.
+
+A 200 `completion` receipt adds `completion: "recorded" | "already_present"`
+and `hide: "applied" | "skipped"`. Only the first non-null completion can
+hide a visible guide, and only with the exact observed base. A hide changes
+only the stamp's last component to true, leaving the next choice available.
+A stale completion still merges earned progress. Neither null nor a later
+timestamp replaces the first time; replay cannot re-hide a reopened guide.
+
+The current web app sends untagged saves. Untagged clients keep sparse
+mixed settings and `{message: "Settings updated"}` on success. Manual
+visibility advances the epoch and resets order and automatic, even
+for a same-value choice. An untagged non-null completion with `dismissed:
+true` is automatic instead: it hides on ordinary first graduation, but not
+after an explicit reopen (including pre-stamp stored false). Earning before
+reopen with delayed delivery and earning after reopen look identical, so
+both stay open. In either mode progress is retained; integration, PAT and
+space eligibility checks are unchanged.
+
+For tagged and untagged saves, invalid stored guide state gives 409
+`guide_state_invalid` when the patch includes `dismissed` or `completedAt`
+(even `completedAt: null`). Only an untagged manual choice that must
+advance an already maximal epoch gives 409 `guide_epoch_exhausted`.
+Milestone-only patches and unrelated settings skip both checks.
+
+When an untagged save combines `dismissed` or `completedAt` with other
+settings, authorization precedes guide preflight. Checking a nonempty
+`selectedSpaces` can add the **already configured** Confluence origin to
+the allowlist and broadcast it to other backends, even if the save is
+refused. An empty selection needs no such check. A guide refusal or read
+failure at preflight stops the whole save before applying the requested
+changes, including registering a replacement origin, removing the old one
+or changing grants and invalidating their caches.
+
+Preflight does not reserve the row. The server decides again under lock.
+A concurrent change after preflight or a later database failure can leave
+external grant, cache and allowlist changes in place.
+
 ### Closing a progress stream
 
 - `POST /api/embeddings/process` and `POST /api/embeddings/retry-failed` report on a shared backlog. Once the scan starts (or failed pages are reset), closing the stream stops progress delivery, not indexing.
@@ -862,7 +964,7 @@ Exceeding the rate limit returns `429 Too Many Requests`.
 
 ## Error Responses
 
-Errors follow a consistent format:
+A common error response is:
 
 ```json
 {
@@ -871,6 +973,12 @@ Errors follow a consistent format:
   "message": "Description of what went wrong"
 }
 ```
+
+For [Ordered Getting Started saves](#ordered-getting-started-saves), a
+409 `guide_*` refusal contains only `{code}`. The 409 `superseded` and
+`conflict` responses instead carry a choice receipt with the current
+visibility and stamp. Neither format applies to input validation,
+authentication or permission errors.
 
 Common status codes:
 
