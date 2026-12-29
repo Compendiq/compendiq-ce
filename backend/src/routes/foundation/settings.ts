@@ -6,7 +6,9 @@ import {
   OnboardingStateSchema,
 } from '@compendiq/contracts';
 import type { ClientSpellcheckLanguage, GuideReceipt, GuideRefusal } from '@compendiq/contracts';
-import { GuideRejected, preflightGuide, readGuideStamp, saveGuide } from '../../core/services/onboarding-visibility.js';
+import {
+  GuideAccessDenied, GuideRejected, guideColumns, preflightGuide, readGuideStamp, saveGuide,
+} from '../../core/services/onboarding-visibility.js';
 import { query } from '../../core/db/postgres.js';
 import { RedisCache } from '../../core/services/redis-cache.js';
 import { encryptPat, decryptPat } from '../../core/utils/crypto.js';
@@ -81,6 +83,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       client_spellcheck_enabled: boolean;
       client_spellcheck_languages: ClientSpellcheckLanguage[] | null;
       onboarding_state: Record<string, unknown> | null;
+      fractional_counter: boolean;
       confluence_enabled: boolean;
     }>(
       `SELECT confluence_url, confluence_pat, theme, sync_interval_min,
@@ -90,7 +93,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
               inline_completion_mode, inline_completion_code_only,
               client_inference_enabled, client_inference_without_server,
               client_spellcheck_enabled, client_spellcheck_languages,
-              onboarding_state, confluence_enabled
+              ${guideColumns}, confluence_enabled
          FROM user_settings WHERE user_id = $1`,
       [request.userId],
     );
@@ -139,7 +142,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     }
 
     const row = result.rows[0]!;
-    const stamp = readGuideStamp(row.onboarding_state);
+    const stamp = readGuideStamp(request.userId, row);
     return {
       confluenceUrl: row.confluence_url,
       hasConfluencePat: !!row.confluence_pat,
@@ -162,7 +165,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       clientSpellcheckLanguages: row.client_spellcheck_languages?.length
         ? row.client_spellcheck_languages
         : CLIENT_SPELLCHECK_DEFAULT,
-      guideStamp: stamp && { ...stamp, userId: request.userId },
+      guideStamp: stamp && { userId: request.userId, epoch: stamp.epoch, order: stamp.order, automatic: stamp.automatic },
       // #1402: always fully defaulted — a row that predates this migration (or
       // predates a given flag being added) still returns every key. Uses
       // safeParse (not .parse) so an unreadable stored value — a bad out-of-band
@@ -173,7 +176,6 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         const parsed = OnboardingStateSchema.safeParse(row.onboarding_state ?? {});
         if (!parsed.success) {
           logger.warn(
-            { userId: request.userId, issues: parsed.error.issues },
             'Stored onboarding_state failed validation; returning defaults',
           );
           return OnboardingStateSchema.parse({});
@@ -490,11 +492,15 @@ export async function settingsRoutes(fastify: FastifyInstance) {
 
     let receipt: GuideReceipt | undefined;
     if (visibility) {
-      const result = await saveGuide(request.userId, patch, updates, values).catch(guideRefusal);
+      const result = await saveGuide(request.userId, request.userRole, patch, updates, values).catch(err => {
+        if (err instanceof GuideAccessDenied) throw fastify.httpErrors.unauthorized('Invalid or expired token');
+        return guideRefusal(err);
+      });
       if ('code' in result) return reply.code(409).send(result);
       receipt = result.receipt;
       if (!result.changed && body.selectedSpaces === undefined) {
-        const conflict = receipt?.outcome === 'superseded' || receipt?.outcome === 'conflict';
+        const conflict = receipt?.outcome === 'superseded' || receipt?.outcome === 'conflict'
+          || receipt?.outcome === 'recovery_stale' || receipt?.outcome === 'recovery_displaced';
         return reply.code(conflict ? 409 : 200).send(receipt ?? { message: 'Settings updated' });
       }
     } else if (updates.length > 0) {

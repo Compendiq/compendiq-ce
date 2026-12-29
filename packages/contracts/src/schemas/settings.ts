@@ -108,6 +108,12 @@ export const GuideStampSchema = z.strictObject({
 });
 export type GuideStamp = z.infer<typeof GuideStampSchema>;
 
+// Correlation, never authority. The decimal and bit have one spelling; each
+// attempt (including a replacement after a proven loss) has a fresh nonce.
+const attemptId = z.string().max(92).regex(
+  /^[0-9a-f-]{36}:(0|[1-9][0-9]{0,15}):[01]:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+);
+
 const guideAction = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('choice'),
@@ -120,6 +126,12 @@ const guideAction = z.discriminatedUnion('kind', [
     expectedUserId: z.uuid(),
     base: GuideStampSchema,
   }),
+  z.strictObject({
+    kind: z.literal('recover'),
+    expectedUserId: z.uuid(),
+    baseEpoch: counter,
+    attemptId,
+  }),
 ]);
 
 // Keep the tag inside the historically strict patch: an older server must
@@ -128,8 +140,10 @@ const guidePatch = OnboardingStatePatchSchema.extend({
   guideAction: guideAction.optional(),
 }).refine(({ guideAction: action, dismissed, completedAt, ...flags }) => {
   if (!action) return true;
-  if (action.kind === 'choice') {
-    return dismissed !== undefined && completedAt === undefined && !Object.keys(flags).length;
+  if (action.kind !== 'completion') {
+    if (dismissed === undefined || completedAt !== undefined || Object.keys(flags).length) return false;
+    return action.kind === 'choice'
+      || action.attemptId.startsWith(`${action.expectedUserId}:${action.baseEpoch}:${Number(dismissed)}:`);
   }
   return dismissed === true && completedAt != null && Object.values(flags).every(value => value === true);
 }, 'Invalid guide action fields');
@@ -140,6 +154,16 @@ export const GuideReceiptSchema = z.union([
   z.strictObject({ ...pair, outcome: z.enum(['applied', 'retry', 'conflict']) })
     .refine(r => !r.stamp.automatic && r.stamp.order > 0),
   z.strictObject({ ...pair, outcome: z.literal('superseded') }),
+  z.strictObject({
+    ...pair, attemptId,
+    outcome: z.enum(['recovered', 'recovery_retry', 'recovery_stale', 'recovery_displaced']),
+  }).refine(r => {
+    const [owner, base, bit] = r.attemptId.split(':');
+    if (owner !== r.userId || !(Number(base) < r.stamp.epoch)) return false;
+    if (r.outcome === 'recovery_displaced') return true;
+    if (r.stamp.epoch - 1 !== Number(base) || r.stamp.order !== 0 || r.stamp.automatic) return false;
+    return r.outcome === 'recovery_stale' || r.dismissed === (bit === '1');
+  }),
   z.strictObject({
     ...pair,
     outcome: z.literal('completion'),

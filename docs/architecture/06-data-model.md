@@ -1424,15 +1424,26 @@ together, which matters most for #1114's query-side prefix.
   together in that object. An unstamped row retains its visibility at
   `(0,0,false)`; a stamp requires a stored boolean, and `automatic: true`
   also requires `dismissed: true` and a valid `completedAt`. Invalid pairs
-  have no ordering authority. The action itself is not stored.
-  Visibility and completion writers ensure then lock the authenticated row
-  in a READ COMMITTED transaction. They merge only the effective delta
+  have no ordering authority. Ordinary visibility and completion writers
+  ensure then lock the authenticated row in a READ COMMITTED transaction.
+  Recovery (#2237) instead locks the active, role-matching user FOR SHARE,
+  then the **existing** settings row FOR UPDATE. It replaces the stamp with
+  `(epoch+1,0,false)` and one private `recoveryId` in the same merge as the
+  explicit boolean. The marker must bind this owner, previous epoch and
+  choice; no other stamp shape may carry it. Fractional counters are invalid
+  even if they would round to integers on decoding. GET and receipts expose
+  only comparison fields in the stamp, plus the owner in GET. A matching
+  marker proves replay, a different immediate successor marker proves loss;
+  after displacement neither conclusion is safe. A manual write replaces
+  the stamp, while milestones and nonhiding completions retain it.
+  All visibility writers merge only the effective delta
   (`jsonb ||`) beside sibling settings, check the returned object and
   acknowledge only after COMMIT. Independent milestone patches still use
   atomic sparse merge. The first non-null completion survives later writes.
   Mixed server writers can silently break the pair: the
   [writer drain](../API.md#ordered-getting-started-saves) precedes even
-  untagged writes by upgraded servers. No unaware rollback.
+  the upgrade and migration 171. Separately drain or fence untagged client
+  traffic before relying on ordering. No unaware rollback.
 - **The Confluence toggle is a mode, not a credential state (#1623,
   migration 119).** `user_settings.confluence_enabled` is `BOOLEAN NOT NULL
   DEFAULT TRUE`, so every row that predates the column keeps behaving exactly

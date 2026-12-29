@@ -14,7 +14,13 @@ finish pending page-write recovery on the current release. Drain and fence
 all old backends, including the last recovery process and stamp-aware
 pre-fix servers, **before starting the upgrade or migration 171**. Only
 fixed writers may serve even legacy clients. Unaware rollback is unsafe;
-pre-fix writers can still hide a reopened guide. See `docs/API.md`.
+pre-fix writers can still hide a reopened guide. Recovery (#2237) needs
+one ordered producer, a live account-bound GET and an explicit choice.
+Lock the active user before existing settings, never insert for recovery,
+keep the last recovery marker private and confirm only after COMMIT. Retry
+the same attempt; only proven stale, never displaced, permits replacement.
+Fence even stamp-aware old writers. Separately retire untagged producers
+and drain or fence their traffic before opt-in. See `docs/API.md`.
 
 Trash distinguishes a failed read from a successful empty list. A failed
 refresh retains cached results with a stale warning; retry keeps its control

@@ -68,6 +68,7 @@ describe('client inference / spellcheck settings (#1418)', () => {
     expect(SettingsResponseSchema.parse({ ...base, guideStamp }).guideStamp).toEqual(guideStamp);
     expect(SettingsResponseSchema.safeParse({ ...base, guideStamp: { ...guideStamp, order: -1 } }).success).toBe(false);
     expect(SettingsResponseSchema.safeParse({ ...base, guideStamp: { ...guideStamp, userId: 'user' } }).success).toBe(false);
+    expect(SettingsResponseSchema.safeParse({ ...base, guideStamp: { ...guideStamp, recoveryId: 'private' } }).success).toBe(false);
     const { clientInferenceEnabled: _drop, ...without } = base;
     expect(() => SettingsResponseSchema.parse(without)).toThrow();
   });
@@ -141,6 +142,47 @@ describe('ordered guide saves', () => {
     guideAction: { kind: 'completion', expectedUserId: userId, base: stamp },
   };
   const pair = { stamp, dismissed: false, userId };
+  const nonce = '2f936fa5-746f-49be-bb89-f456744b79b5';
+  const attemptId = `${userId}:0:0:${nonce}`;
+  const recover = { kind: 'recover', expectedUserId: userId, baseEpoch: 0, attemptId };
+  const recovery = { dismissed: false, guideAction: recover };
+
+  it('binds one closed recovery to the canonical owner, base, choice and UUIDv4 nonce', () => {
+    const payload = { onboardingState: recovery };
+    expect(UpdateSettingsSchema.parse(payload)).toEqual(payload);
+    expect(OnboardingStatePatchSchema.safeParse(recovery).success).toBe(false);
+    for (const sibling of ['theme', 'unknown', 'recoveryId', 'selectedSpaces']) {
+      expect(UpdateSettingsSchema.safeParse({ ...payload, [sibling]: null }).success).toBe(false);
+    }
+    for (const invalid of [
+      { dismissed: true }, { dismissed: undefined }, { completedAt: null }, { shortcutsModalViewed: true },
+      { recoveryId: attemptId }, { guideStamp: stamp },
+      ...[
+        { order: 1 }, { recoveryId: attemptId }, { baseEpoch: 1 }, { baseEpoch: -1 }, { baseEpoch: 0.1 },
+        { baseEpoch: Number.MAX_SAFE_INTEGER + 1 }, { baseEpoch: '0' }, { expectedUserId: nonce },
+        ...[undefined, '', `${userId}:00:0:${nonce}`, `${userId}:0:1:${nonce}`, `${userId}:0:0:${nonce.toUpperCase()}`,
+          attemptId.replace('-49be', '-19be'), attemptId.replace('-bb89', '-7b89'), `${attemptId}:extra`,
+        ].map(attemptId => ({ attemptId })),
+      ].map(fields => ({ guideAction: { ...recover, ...fields } })),
+    ]) expect(UpdateSettingsSchema.safeParse({ onboardingState: { ...recovery, ...invalid } }).success).toBe(false);
+  });
+
+  it('requires the exact successor and choice for recovery confirmation, not for a displaced attempt', () => {
+    const successor = { epoch: 1, order: 0, automatic: false };
+    const success = { ...pair, stamp: successor, attemptId, outcome: 'recovered' };
+    const stale = { ...success, outcome: 'recovery_stale', dismissed: true };
+    const displaced = { ...stale, outcome: 'recovery_displaced', stamp: { ...successor, epoch: 2, order: 3 } };
+    for (const valid of [success, { ...success, outcome: 'recovery_retry' }, stale, displaced]) {
+      expect(GuideReceiptSchema.parse(valid)).toEqual(valid);
+    }
+    for (const invalid of [
+      { ...success, dismissed: true }, { ...success, attemptId: null }, { ...success, userId: nonce },
+      { ...success, attemptId: attemptId.toUpperCase() }, { ...success, recoveryId: attemptId },
+      { ...success, stamp: { ...successor, userId } }, { ...success, stamp: { ...successor, recoveryId: attemptId } },
+      { ...stale, stamp: { ...successor, automatic: true } }, { ...stale, stamp: displaced.stamp },
+      { ...displaced, stamp }, { ...success, outcome: 'retry' }, { ...success, stamp: { ...successor, order: 1 } },
+    ]) expect(GuideReceiptSchema.safeParse(invalid).success).toBe(false);
+  });
 
   it('keeps sparse legacy writes and both strict payloads; an old strict patch rejects the tag', () => {
     for (const onboardingState of [choice, completion, { completedAt: null }, { dismissed: false }]) {

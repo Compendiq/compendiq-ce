@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The settings API can fence older Getting Started choices after loss of local history (#2237).** One signed-in ordered client can recover its next explicit choice and retry a lost reply without guessing from the displayed value. The web app still sends untagged saves. Fence all old backends before the upgrade or migration 171, then separately drain or fence untagged traffic before relying on ordering. See the [API guide](docs/API.md#ordered-getting-started-saves).
+
 - **Getting Started visibility saves can be ordered and confirmed (#2228).** `PUT /api/settings` accepts an optional `onboardingState.guideAction` and confirms the committed visibility and order. `GET /api/settings` can return a `guideStamp`. The web app still sends untagged saves: ordinary first completion hides the guide, but an explicit reopen keeps the completed checklist visible until **Dismiss guide**. For all clients, the first non-null `completedAt` is kept; even `null` no longer clears it.
 
   **Upgrade note: no mixed backend writers.** Stop, drain and remove all old writers before **any** upgraded settings write. Never roll back to old writers over stamped data. See the [Admin Guide](docs/ADMIN-GUIDE.md#upgrade-procedure).

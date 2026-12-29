@@ -80,7 +80,7 @@ relocations and creations on the current release. Drain requests and jobs,
 end database sessions and transactions, and stop and fence every old
 backend **before starting the upgrade or running migration 171**, not just
 before the first settings write. Include the last recovery process and
-stamp-aware writers from before #2231. Neither shutdown grace nor the
+stamp-aware writers from before #2231 or recovery support (#2237). Neither shutdown grace nor the
 migration lock proves that writers have stopped. Admit only fixed writers,
 even for untagged traffic; upgrade readers before clients opt in. Rolling
 back to a stamp-aware pre-fix writer restores the bug.
@@ -92,7 +92,15 @@ writes until affected rows **and outstanding client orders** are verified
 and reconciled, or use a separately approved consistent restore with stale
 retries fenced. Do not reset metadata or infer repairs.
 
-`GET /api/settings` returns `onboardingState.dismissed` and, when supported
+**Separate opt-in gate.** Retire old tabs and offline producers for the
+account. Prohibit replays and positively drain or fence outstanding untagged
+traffic at ingress, in proxies and queues, and on backend servers, including
+in-flight transactions. A timeout, storage wipe, GET or migration lock proves
+no such drain. Recovery fences ordered requests, not untagged writes or
+independent devices. Verify the actual synced CE revision of any other
+distribution before separate opt-in; never mix its older writers into the fleet.
+
+Primary `GET /api/settings` returns `onboardingState.dismissed` and, when supported
 and readable, a top-level `guideStamp: {userId, epoch, order, automatic}`
 from the same authenticated settings row. Missing stamp means unavailable,
 not order zero. Old rows without metadata start at `(0,0,false)` with
@@ -101,8 +109,20 @@ their original visibility. Compare only for the same account, then compare
 older snapshots even if the booleans match; reject inconsistent visibility
 at the same stamp. Neither timestamps nor reply order determine authority.
 
-For one signed-in client, start from an authoritative GET. **Before any
-await or send**, reserve `max(localIssued, observedOrder) + 1` synchronously
+Run one ordered producer per signed-in account. On reset or account change
+retire the old generation, callbacks and unsent packets. Start a fresh GET
+with the independently known signed-in UUID and generation captured at
+issuance. At acceptance and again atomically before journaling or using the
+result, require that same live generation, same signed-in account and valid
+stamp with its `userId` equal to that UUID. A missing, malformed or foreign
+stamp authorizes nothing: no journal change, order, attempt, fallback or
+write. Equal epochs, a switch away and back, a refreshed bearer and a later
+PUT do not establish ownership. Require a new valid read. Recheck ownership
+after every asynchronous step and compare the live generation, current
+intent and pending request before sending or processing a reply.
+
+With intact issued history, **before any await or send**, reserve
+`max(localIssued, observedOrder) + 1` synchronously
 in action order per account and epoch, even when choosing the initial or
 current value. Durably save each pending payload and advance the high-water
 mark before sending. Serialize storage or use atomic max and distinct
@@ -111,11 +131,18 @@ choice. Never reuse an order or retag a retry, including after token refresh.
 On reload combine a fresh authenticated GET with the saved high-water mark.
 Abandon older-epoch manual choices, but replay earned completion for that
 same account with its original base, timestamp and flags. Never replay
-across accounts. If local state is lost, drain outstanding sends before
-reinitializing: GET cannot see them. No cross-device arbitration is implied.
+across accounts. Without trustworthy issued history, use recovery below.
 
 Opt in on `PUT /api/settings` with **only** `onboardingState`, containing:
 
+- Recovery (first use or lost history): wait for an explicit choice, even
+  if equal to the display. Send `dismissed: D` and `guideAction: {kind:
+  "recover", expectedUserId: U, baseEpoch: E, attemptId: T}`. Use the
+  post-retirement GET epoch, not its order. `T` is the lowercase account
+  UUID, canonical decimal epoch, `1` for dismissed or `0` for open and a
+  fresh lowercase UUIDv4, joined with colons. No flags, completion, order,
+  marker or other fields. This identifier correlates replies; it grants
+  no access. Initialization itself must not send a choice.
 - Choice: `dismissed` (boolean) and `guideAction: {kind: "choice",
   expectedUserId, epoch, order}`. Counters are nonnegative safe JSON integers;
   choice order is positive. Gaps through 1,000,000 above the current order
@@ -132,6 +159,38 @@ Malformed or mixed envelopes and client-supplied stamps are 400.
 bearer account gets 409 `{code: "guide_account_mismatch"}` without state.
 Other ordered requests can return 409 `guide_future` (future epoch or
 completion base) or `guide_order_gap` (choice too far ahead).
+
+Recovery rechecks the active account and role, then locks the existing
+settings row. It never creates one; missing or corrupt state gives 409
+`guide_state_invalid`. At epoch `E` it commits the choice and `(E+1,0,false)`
+together, regardless of intervening order changes. All earlier ordered
+packets now lose, even if still in transit. Recovery receipts contain only
+`{outcome, userId, attemptId, dismissed, stamp}`. The stamp contains only
+`epoch`, `order`, `automatic`; visibility and stamp describe that decision,
+not necessarily the latest state at delivery. Only the submitted attempt is
+echoed. Validate status, shape, account, exact outstanding attempt, outcome,
+stamp and choice together:
+
+- 200 `recovered` or `recovery_retry`: original commit or exact replay.
+  Require `(E+1,0,false)` and `D`. Durably enter that epoch with issued
+  order zero before numbering any queued choices.
+- 409 `recovery_stale`: a different recovery holds the immediate successor
+  `(E+1,0,false)`, proving this attempt lost. Only for the still-current
+  intent, atomically replace that exact pending request once with a fresh
+  attempt based on the winner's epoch. Persist before sending. Duplicate
+  replies cannot replace it again. If superseded, only the newer queued
+  choice may start its own recovery after a fresh read.
+- 409 `recovery_displaced`: no current proof either way, for example after
+  another manual save. Retire the attempt; **never rebase it**. Neither
+  matching visibility nor a GET confirms a lost reply.
+
+Capture intent synchronously and persist the account, generation, intent
+and immutable request atomically before sending. Fail closed on storage
+failure. While recovery is pending, queue or coalesce later choices without
+orders; preserve them through confirmation. Never speculate on a successor
+epoch. On restart with a surviving attempt or an ambiguous reply, retry only
+the same bytes. Total loss erases the intent: wait for another explicit
+choice. Never correct on reload or downgrade on rejection by an older server.
 
 Choice receipts contain only `{outcome, userId, dismissed, stamp}`; `stamp`
 has the three comparison fields. A higher current-epoch choice commits
@@ -171,8 +230,9 @@ space eligibility checks are unchanged.
 
 For tagged and untagged saves, invalid stored guide state gives 409
 `guide_state_invalid` when the patch includes `dismissed` or `completedAt`
-(even `completedAt: null`). Only an untagged manual choice that must
-advance an already maximal epoch gives 409 `guide_epoch_exhausted`.
+(even `completedAt: null`). Recovery or an untagged manual choice that must
+advance an already maximal epoch gives 409 `guide_epoch_exhausted`. Exact
+recovery replay at the maximum remains valid.
 Milestone-only patches and unrelated settings skip both checks.
 
 When an untagged save combines `dismissed` or `completedAt` with other
