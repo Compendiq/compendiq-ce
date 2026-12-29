@@ -8,6 +8,7 @@ import { GuideReceiptSchema, SettingsResponseSchema, type GuideStamp } from '@co
 import { buildApp } from '../../app.js';
 import { closePool } from '../../core/db/postgres.js';
 import { generateAccessToken } from '../../core/plugins/auth.js';
+import { encryptPat } from '../../core/utils/crypto.js';
 import { addAllowedBaseUrlSilent, removeAllowedBaseUrlSilent, SsrfError, validateUrl } from '../../core/utils/ssrf-guard.js';
 import { setupTestDb, teardownTestDb, truncateAllTables, waitWhilePending } from '../../test-db-helper.js';
 import { withPostgresWireFault } from '../../test-pg-wire-fault.js';
@@ -43,7 +44,10 @@ afterAll(async () => {
   await teardownTestDb();
 });
 
+// Give each scenario its own injected client, not one shared minute bucket.
+let client = 0;
 beforeEach(async () => {
+  client++;
   await truncateAllTables();
 });
 
@@ -73,7 +77,7 @@ function completion({ userId }: User, base: GuideStamp, flags: Json = {}) {
 
 async function send({ token }: User, payload?: Json, held = false) {
   return app.inject({
-    method: payload ? 'PUT' : 'GET', url, payload,
+    method: payload ? 'PUT' : 'GET', url, payload, remoteAddress: `127.0.0.${client}`,
     headers: { authorization: `Bearer ${token}`, ...(held && { 'x-hold-guide': '1' }) },
   });
 }
@@ -96,16 +100,24 @@ async function snapshot({ userId }: User) {
     settings: (Json & { onboarding_state: Json }) | null;
     audits: { action: string; metadata: Json }[];
     grants: string[];
+    assignments: Json[];
+    revocations: Json[];
   }>(`SELECT (SELECT to_jsonb(s) FROM user_settings s WHERE user_id = $1::uuid) AS settings,
        ARRAY(SELECT jsonb_build_object('action', action, 'metadata', metadata) FROM audit_log
          WHERE user_id = $1::uuid AND action IN ('SETTINGS_CHANGED','PAT_UPDATED') ORDER BY id) AS audits,
-       ARRAY(SELECT space_key FROM space_role_assignments a JOIN roles r ON a.role_id = r.id
-         WHERE principal_type = 'user' AND principal_id = $1::uuid::text AND r.name = 'editor' ORDER BY space_key) AS grants`,
+       ARRAY(SELECT a.space_key FROM space_role_assignments a JOIN roles r ON a.role_id = r.id
+         JOIN spaces s ON s.space_key = a.space_key
+         WHERE principal_type = 'user' AND principal_id = $1::uuid::text AND r.name = 'editor' ORDER BY a.space_key) AS grants,
+       -- Keep every assignment, including alternate access. JSON preserves
+       -- both verification timestamps at database precision, unlike JS Date.
+       ARRAY(SELECT to_jsonb(a) FROM space_role_assignments a ORDER BY a.id) AS assignments,
+       ARRAY(SELECT to_jsonb(e) FROM audit_log e
+         WHERE action IN ('ROLE_REVOKED','SPACE_ACCESS_REVOKED') ORDER BY id) AS revocations`,
   [userId]);
   return result.rows[0]!;
 }
 
-async function verify(account: User, state: Json, audits: number) {
+async function reload(account: User, state: Json, audits: number) {
   const raw = await snapshot(account);
   expect(raw.settings?.onboarding_state).toEqual(state);
   expect(raw.audits.filter(row => row.action === 'SETTINGS_CHANGED')).toHaveLength(audits);
@@ -119,21 +131,30 @@ async function verify(account: User, state: Json, audits: number) {
     dismissed: false, completedAt: null, firstAiQueryMade: false,
     shortcutsModalViewed: false, pageCreatedOrEdited: false, ...progress,
   });
-  expect(body.confluenceEnabled).toBe(raw.settings?.confluence_enabled);
+  expect(body).toMatchObject({
+    confluenceEnabled: raw.settings?.confluence_enabled, hasConfluencePat: !!raw.settings?.confluence_pat,
+    confluenceUrl: raw.settings?.confluence_url, theme: raw.settings?.theme, customPrompts: raw.settings?.custom_prompts,
+  });
   expect(body.selectedSpaces).toEqual(raw.grants);
   expect(body).not.toHaveProperty('confluencePat');
+  const { epoch, order, automatic } = body.guideStamp;
+  return { raw, base: { epoch, order, automatic } };
+}
+
+async function verify(account: User, state: Json, audits: number) {
+  const { raw } = await reload(account, state, audits);
   return raw;
 }
 
 // A sequence witnesses execution even when the transaction is rolled back.
 // Install and remove on the worker database only; DDL never races a held lock.
-async function trigger(when: 'insert' | 'update' | 'commit', body: string) {
+async function trigger(when: 'insert' | 'update' | 'commit', body: string, later = 'NULL;') {
   const event = when === 'commit' ? 'CONSTRAINT TRIGGER guide_probe AFTER UPDATE ON user_settings DEFERRABLE INITIALLY DEFERRED'
     : `TRIGGER guide_probe BEFORE ${when === 'insert' ? 'INSERT' : 'UPDATE'} ON user_settings`;
   await observer.query(`CREATE SEQUENCE guide_calls;
     CREATE FUNCTION guide_probe() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
-      IF nextval('guide_calls') = 1 THEN ${body} END IF;
+      IF nextval('guide_calls') = 1 THEN ${body} ELSE ${later} END IF;
       RETURN NEW;
     END $$;
     CREATE ${event} FOR EACH ROW EXECUTE FUNCTION guide_probe()`);
@@ -145,24 +166,33 @@ async function trigger(when: 'insert' | 'update' | 'commit', body: string) {
 // The first INSERT stalls before ON CONFLICT and before the row lock. A
 // deferred trigger instead stalls COMMIT while the first writer owns the row.
 async function blocked(when: 'insert' | 'commit', run: () => Promise<Response>,
-  during: (pid: number) => Promise<void>) {
-  await trigger(when, `SET LOCAL lock_timeout = '12s'; PERFORM pg_advisory_xact_lock(2228, 1);`);
+  during: (pid: number) => Promise<void>, afterFirst?: (result: Response) => Promise<void>) {
+  const gate = (key: number) => `SET LOCAL lock_timeout = '12s'; PERFORM pg_advisory_xact_lock(2228, ${key});`;
+  await trigger(when, gate(1), afterFirst ? gate(2) : undefined);
   await observer.query('SELECT pg_advisory_lock(2228, 1)');
+  if (afterFirst) await observer.query('SELECT pg_advisory_lock(2228, 2)');
   const request = run();
   try {
-    let pid = 0;
-    await waitWhilePending(request, `guide ${when} barrier`, async () => {
-      const { rows } = await observer.query<{ pid: number }>(
-        `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
-         AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`,
-      );
-      pid = rows[0]?.pid ?? 0;
-      return pid !== 0;
-    });
-    await during(pid);
+    try {
+      let pid = 0;
+      await waitWhilePending(request, `guide ${when} barrier`, async () => {
+        const { rows } = await observer.query<{ pid: number }>(
+          `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+           AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`,
+        );
+        pid = rows[0]?.pid ?? 0;
+        return pid !== 0;
+      });
+      await during(pid);
+    } finally {
+      await observer.query('SELECT pg_advisory_unlock(2228, 1)');
+      await request;
+    }
+    // The second writer can take the row now, but not publish over the
+    // first commit before the independent read and authenticated GET.
+    if (afterFirst) await afterFirst(await request);
   } finally {
-    await observer.query('SELECT pg_advisory_unlock(2228, 1)');
-    await request;
+    if (afterFirst) await observer.query('SELECT pg_advisory_unlock(2228, 2)');
   }
   return request;
 }
@@ -186,8 +216,81 @@ async function delayed(account: User, payload: Json | undefined, during: () => P
   return request;
 }
 
+async function wikiFixture() {
+  let requests = 0;
+  let probes = 0;
+  const wiki = createServer((req, res) => {
+    requests++;
+    if (req.url?.startsWith('/rest/api/space?') && req.headers.authorization) probes++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ results: [{ key: 'ENG' }] }));
+  });
+  wiki.listen(0, '127.0.0.1');
+  await once(wiki, 'listening');
+  const address = wiki.address();
+  if (!address || typeof address === 'string') throw new Error('Missing test wiki port');
+  const confluenceUrl = `http://127.0.0.1:${address.port}`;
+  onTestFinished(async () => {
+    removeAllowedBaseUrlSilent(confluenceUrl);
+    wiki.close();
+    wiki.closeAllConnections();
+    await once(wiki, 'close');
+  });
+  return { confluenceUrl, probes: () => probes, requests: () => requests };
+}
+
+const prior = { firstAiQueryMade: true, shortcutsModalViewed: true };
+const finalStep = { pageCreatedOrEdited: true };
+const automatic = { ...initial, automatic: true };
+const manual = { ...initial, order: 1 };
+const recorded = { outcome: 'completion', completion: 'recorded', hide: 'skipped' };
+const replay = { ...recorded, completion: 'already_present' };
+
 for (const enabled of [false, true]) {
   describe(enabled ? 'Confluence' : 'standalone', () => {
+    // Model an eligible reader without making PAT or space checks part of completion.
+    async function reader(state: Json) {
+      const a = await user(state, enabled);
+      const other = await user({ dismissed: true }, !enabled);
+      // Standalone users can retain credentials and pending grants.
+      const wiki = await wikiFixture();
+      const pat = encryptPat(randomUUID());
+      await observer.query(`UPDATE user_settings SET theme = 'paper', custom_prompts = '{"generate":"keep"}',
+        confluence_url = $1, confluence_pat = $2 WHERE user_id = $3`, [wiki.confluenceUrl, pat, a.userId]);
+      await observer.query(`INSERT INTO roles (name, display_name, permissions)
+          VALUES ('editor','Editor','{read,edit}'), ('viewer','Viewer','{read}');
+        INSERT INTO spaces (space_key, space_name) VALUES ('ENG','Engineering'), ('OPS','Operations');
+        INSERT INTO groups (name) VALUES ('Readers')`);
+      await observer.query(`INSERT INTO group_memberships (group_id, user_id)
+        SELECT id, $1 FROM groups WHERE name = 'Readers'`, [a.userId]);
+      await observer.query(`INSERT INTO space_role_assignments
+          (space_key, principal_type, principal_id, role_id, confluence_verified_at, confluence_unverified_since)
+        SELECT 'ENG', 'user', $1, id, '2026-01-01 00:00:00.123456+00'::timestamptz, NOW() FROM roles WHERE name = 'editor'
+        UNION ALL SELECT 'OPS', 'user', $1, id, NULL, NULL FROM roles WHERE name = 'editor'
+        UNION ALL SELECT 'ENG', 'group', g.id::text, r.id, NULL, NULL
+          FROM groups g, roles r WHERE g.name = 'Readers' AND r.name = 'viewer'`, [a.userId]);
+      const before = await snapshot(a);
+      const untouched = await snapshot(other);
+      expect(before.settings?.confluence_enabled).toBe(enabled);
+      expect(before.grants).toEqual(['ENG', 'OPS']);
+      expect(before.assignments).toHaveLength(3);
+      expect(before.revocations).toEqual([]);
+      async function check(expected: Json, audits: number, requests = 0) {
+        const { raw, base } = await reload(a, expected, audits);
+        expect(raw.settings).toEqual({ ...before.settings, onboarding_state: expected, updated_at: raw.settings?.updated_at });
+        expect(raw.grants).toEqual(before.grants);
+        expect(raw.assignments).toEqual(before.assignments);
+        expect(raw.revocations).toEqual(before.revocations);
+        expect(await snapshot(other)).toEqual(untouched);
+        expect(wiki.requests()).toBe(requests);
+        expect(raw.audits).toEqual(Array(audits).fill({
+          action: 'SETTINGS_CHANGED', metadata: { changedFields: ['onboardingState'] },
+        }));
+        return { raw, base };
+      }
+      return { a, check, wiki };
+    }
+
     for (const dismissed of [false, true]) {
       const direction = dismissed ? 'open then dismiss' : 'dismiss then open';
       const one = { ...initial, order: 1 };
@@ -262,32 +365,304 @@ for (const enabled of [false, true]) {
       await verify(a, { ...open, ...flags, completedAt }, 3);
     });
 
-    it('protects raw pre-stamp false but honors a matching tagged first completion', async () => {
+    it('preserves a pre-stamp open on legacy completion', async () => {
       const a = await user({ dismissed: false }, enabled);
       await legacy(a, graduation);
       await verify(a, { dismissed: false, completedAt }, 1);
-      const b = await user({}, enabled);
-      const stamp = { ...initial, order: 1 };
-      const reopen = choice(b, 1, false);
-      receipt(await send(b, reopen), { userId: b.userId, outcome: 'applied', dismissed: false, stamp });
-      await verify(b, { dismissed: false, guideStamp: stamp }, 1);
-      const auto = { ...stamp, automatic: true };
-      receipt(await send(b, completion(b, stamp)), {
-        userId: b.userId, dismissed: true, stamp: auto, outcome: 'completion', completion: 'recorded', hide: 'applied',
+    });
+
+    it.each([true, false])('matching base after reload: final milestone before reopen = %s', async earnFirst => {
+      const { a, check } = await reader(prior);
+      const reopen = choice(a, 1, false);
+      const pair = { userId: a.userId, dismissed: false, stamp: manual };
+      const open = { ...prior, dismissed: false, guideStamp: manual };
+      if (earnFirst) {
+        await legacy(a, finalStep);
+        await check({ ...prior, ...finalStep }, 1);
+      }
+      receipt(await send(a, reopen), { ...pair, outcome: 'applied' });
+      if (!earnFirst) {
+        await check(open, 1);
+        await legacy(a, finalStep);
+      }
+      const { base } = await check({ ...open, ...finalStep }, 2);
+      const payload = completion(a, base);
+      receipt(await send(a, payload), { ...pair, ...recorded });
+      const visible = { ...open, ...finalStep, completedAt };
+      const original = await check(visible, 3);
+      receipt(await send(a, reopen), { ...pair, outcome: 'retry' });
+      expect(await check(visible, 3)).toEqual(original);
+      receipt(await send(a, choice(a, 1, true)), { ...pair, outcome: 'conflict' });
+      expect(await check(visible, 3)).toEqual(original);
+      receipt(await send(a, completion(a, base, { completedAt: '2025-01-01T00:00:00Z' })), { ...pair, ...replay });
+      expect(await check(visible, 3)).toEqual(original);
+      receipt(await send(a, completion(a, base, { completedAt: '2030-01-01T00:00:00Z' })), { ...pair, ...replay });
+      expect(await check(visible, 3)).toEqual(original);
+      await legacy(a, { completedAt: null });
+      expect(await check(visible, 3)).toEqual(original);
+      await legacy(a, graduation);
+      expect(await check(visible, 3)).toEqual(original);
+    });
+
+    it.each([undefined, false, true])('matching initial base with pre-stamp dismissed = %s', async dismissed => {
+      const state = dismissed === undefined ? prior : { ...prior, dismissed };
+      const { a, check } = await reader(state);
+      const { base } = await check(state, 0);
+      const payload = completion(a, base, finalStep);
+      const hide = dismissed === undefined;
+      const pair = { userId: a.userId, dismissed: hide || dismissed, stamp: hide ? automatic : initial };
+      receipt(await send(a, payload), { ...pair, ...recorded, hide: hide ? 'applied' : 'skipped' });
+      const expected = { ...state, ...finalStep, completedAt, ...(hide && { dismissed: true, guideStamp: automatic }) };
+      const saved = await check(expected, 1);
+      receipt(await send(a, payload), { ...pair, ...replay });
+      expect(await check(expected, 1)).toEqual(saved);
+    });
+
+    it.each([false, true])('tagged completion preserves untagged choice dismissed = %s', async dismissed => {
+      const { a, check } = await reader(prior);
+      await legacy(a, { dismissed });
+      const state = { ...prior, dismissed, guideStamp: reopened };
+      const { base } = await check(state, 1);
+      receipt(await send(a, completion(a, base, finalStep)), { ...recorded, userId: a.userId, dismissed, stamp: reopened });
+      await check({ ...state, ...finalStep, completedAt }, 2);
+    });
+
+    for (const dismissed of [false, true]) {
+      it.each([false, true])(`locked race with dismissed=${dismissed}: completion commits first = %s`, async earnFirst => {
+        const { a, check } = await reader(prior);
+        const earned = completion(a, initial, finalStep);
+        const action = choice(a, 1, dismissed);
+        const pair = { userId: a.userId, dismissed, stamp: manual };
+        const chosen = { ...prior, dismissed, guideStamp: manual };
+        const applied = { ...pair, outcome: 'applied' };
+        let second!: Promise<Response>;
+        await blocked('commit', () => send(a, earnFirst ? earned : action), async pid => {
+          second = send(a, earnFirst ? action : earned);
+          await waitWhilePending(second, 'second guide writer behind first', async () => {
+            const waiters = await observer.query(`SELECT 1 FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'
+                AND $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%user_settings%'`, [pid]);
+            return waiters.rowCount === 1;
+          });
+          await check(prior, 0);
+        }, async first => {
+          if (earnFirst) {
+            receipt(first, { ...recorded, userId: a.userId, dismissed: true, stamp: automatic, hide: 'applied' });
+            await check({ ...prior, ...finalStep, ...graduation, guideStamp: automatic }, 1);
+          } else {
+            receipt(first, applied);
+            await check(chosen, 1);
+          }
+        });
+        receipt(await second, earnFirst ? applied : { ...recorded, ...pair });
+        const saved = await check({ ...chosen, ...finalStep, completedAt }, 2);
+        receipt(await send(a, earned), { ...replay, ...pair });
+        expect(await check({ ...chosen, ...finalStep, completedAt }, 2)).toEqual(saved);
+        receipt(await send(a, action), { ...pair, outcome: 'retry' });
+        expect(await check({ ...chosen, ...finalStep, completedAt }, 2)).toEqual(saved);
       });
-      const hidden = await verify(b, { ...graduation, guideStamp: auto }, 2);
-      receipt(await send(b, reopen), { userId: b.userId, dismissed: true, stamp: auto, outcome: 'superseded' });
-      expect(await verify(b, { ...graduation, guideStamp: auto }, 2)).toEqual(hidden);
-      const next = { ...initial, order: 2 };
-      receipt(await send(b, choice(b, 2, false)), { userId: b.userId, outcome: 'applied', dismissed: false, stamp: next });
-      const visible = { dismissed: false, completedAt, guideStamp: next };
-      const original = await verify(b, visible, 3);
-      receipt(await send(b, completion(b, next, { completedAt: '2025-01-01T00:00:00Z' })), {
-        userId: b.userId, dismissed: false, stamp: next, outcome: 'completion', completion: 'already_present', hide: 'skipped',
+    }
+
+    it('leaves a matching manual dismissal at its original order', async () => {
+      const { a, check } = await reader(prior);
+      const dismiss = choice(a, 1, true);
+      const pair = { userId: a.userId, dismissed: true, stamp: manual };
+      receipt(await send(a, dismiss), { ...pair, outcome: 'applied' });
+      const hidden = { ...prior, dismissed: true, guideStamp: manual };
+      const { base } = await check(hidden, 1);
+      receipt(await send(a, completion(a, base, finalStep)), { ...pair, ...recorded });
+      const finished = { ...hidden, ...finalStep, completedAt };
+      const saved = await check(finished, 2);
+      receipt(await send(a, dismiss), { ...pair, outcome: 'retry' });
+      expect(await check(finished, 2)).toEqual(saved);
+    });
+
+    it('merges a delayed older-epoch completion with concurrent milestones and a legacy reopen', async () => {
+      const { a, check } = await reader({});
+      const result = await blocked('insert', () => send(a, completion(a, initial, finalStep)), async () => {
+        await Promise.all([legacy(a, { firstAiQueryMade: true }), legacy(a, { shortcutsModalViewed: true })]);
+        await check(prior, 2);
+        await legacy(a, { dismissed: false });
+        await check({ ...prior, dismissed: false, guideStamp: reopened }, 3);
       });
-      await legacy(b, { completedAt: null });
-      await legacy(b, graduation);
-      expect(await verify(b, visible, 3)).toEqual(original);
+      receipt(result, { ...recorded, userId: a.userId, dismissed: false, stamp: reopened });
+      await check({ ...prior, ...finalStep, dismissed: false, guideStamp: reopened, completedAt }, 4);
+    });
+
+    it('reloads without the committed completion reply and retries unchanged before and after reopening', async () => {
+      const { a, check } = await reader(prior);
+      const payload = completion(a, initial, finalStep);
+      const hidden = { ...prior, ...finalStep, ...graduation, guideStamp: automatic };
+      const pair = { userId: a.userId, dismissed: true, stamp: automatic };
+      const lost = await delayed(a, payload, async () => {
+        const committed = await check(hidden, 1);
+        receipt(await send(a, payload), { ...pair, ...replay });
+        expect(await check(hidden, 1)).toEqual(committed);
+        const open = { userId: a.userId, dismissed: false, stamp: manual };
+        receipt(await send(a, choice(a, 1, false)), { ...open, outcome: 'applied' });
+        const visible = { ...hidden, dismissed: false, guideStamp: manual };
+        const saved = await check(visible, 2);
+        receipt(await send(a, payload), { ...open, ...replay });
+        expect(await check(visible, 2)).toEqual(saved);
+      });
+      receipt(lost, { ...pair, ...recorded, hide: 'applied' });
+    });
+
+    it('retries an unseen skipped hide against the reopened pair, then the newer dismissal', async () => {
+      const { a, check } = await reader(prior);
+      const open = { userId: a.userId, dismissed: false, stamp: manual };
+      receipt(await send(a, choice(a, 1, false)), { ...open, outcome: 'applied' });
+      const state = { ...prior, dismissed: false, guideStamp: manual };
+      const { base } = await check(state, 1);
+      const payload = completion(a, base, finalStep);
+      const lost = await delayed(a, payload, async () => {
+        const finished = { ...state, ...finalStep, completedAt };
+        const visible = await check(finished, 2);
+        receipt(await send(a, payload), { ...open, ...replay });
+        expect(await check(finished, 2)).toEqual(visible);
+        const closed = { userId: a.userId, dismissed: true, stamp: { ...manual, order: 2 } };
+        receipt(await send(a, choice(a, 2, true)), { ...closed, outcome: 'applied' });
+        const hidden = { ...finished, dismissed: true, guideStamp: closed.stamp };
+        const saved = await check(hidden, 3);
+        receipt(await send(a, payload), { ...closed, ...replay });
+        expect(await check(hidden, 3)).toEqual(saved);
+      });
+      receipt(lost, { ...open, ...recorded });
+    });
+
+    it('recovers completion after PostgreSQL loses the COMMIT acknowledgment', async () => {
+      const state = { ...prior, dismissed: false, guideStamp: manual };
+      const { a, check } = await reader(state);
+      const payload = completion(a, manual, finalStep);
+      const lost = await withPostgresWireFault({
+        kind: 'lose-commit-acknowledgment', onConnectionCarrying: 'RETURNING onboarding_state',
+      }, async () => {
+        const failed = await send(a, payload);
+        expect(failed.statusCode).toBe(500);
+        expect(failed.json()).not.toHaveProperty('outcome');
+      });
+      expect(lost).toBe(true);
+      const expected = { ...state, ...finalStep, completedAt };
+      const committed = await check(expected, 0);
+      receipt(await send(a, payload), { ...replay, userId: a.userId, dismissed: false, stamp: manual });
+      expect(await check(expected, 0)).toEqual(committed);
+    });
+
+    it('leaves a missing row absent on INSERT failure; retry creates it with the database default mode', async () => {
+      // No row has no mode. Keep an existing mode-bearing account as a control.
+      const { check } = await reader(prior);
+      const control = await check(prior, 0);
+      const a = await user(null);
+      const before = await snapshot(a);
+      expect(before.settings).toBeNull();
+      const payload = completion(a, initial, finalStep);
+      await trigger('insert', `RAISE EXCEPTION 'insert refused';`);
+      const failed = await send(a, payload);
+      expect(failed.statusCode).toBe(500);
+      expect(failed.json()).not.toHaveProperty('outcome');
+      expect((await observer.query('SELECT is_called FROM guide_calls')).rows).toEqual([{ is_called: true }]);
+      expect(await snapshot(a)).toEqual(before);
+      const pair = { userId: a.userId, dismissed: true, stamp: automatic };
+      receipt(await send(a, payload), { ...pair, ...recorded, hide: 'applied' });
+      const saved = await verify(a, { ...finalStep, ...graduation, guideStamp: automatic }, 1);
+      expect(saved.settings?.confluence_enabled).toBe(true);
+      expect(await check(prior, 0)).toEqual(control);
+    });
+
+    it.each([
+      ['failed ensure on an existing row', 'insert', `RAISE EXCEPTION 'ensure refused';`],
+      ['wrong RETURNING progress', 'update', `NEW.onboarding_state = NEW.onboarding_state - 'pageCreatedOrEdited';`],
+      ['zero affected rows', 'update', 'RETURN NULL;'],
+      ['failed UPDATE', 'update', `RAISE EXCEPTION 'write refused';`],
+      ['deferred failure', 'commit', `RAISE EXCEPTION 'commit refused';`],
+    ] as const)('does not confirm completion on %s', async (_name, when, body) => {
+      const state = { ...prior, dismissed: false, guideStamp: manual };
+      const { a, check } = await reader(state);
+      const before = await check(state, 0);
+      await trigger(when, body);
+      const payload = completion(a, before.base, finalStep);
+      const failed = await send(a, payload);
+      expect(failed.statusCode).toBe(500);
+      expect(failed.json()).not.toHaveProperty('outcome');
+      expect((await observer.query('SELECT is_called FROM guide_calls')).rows).toEqual([{ is_called: true }]);
+      expect(await check(state, 0)).toEqual(before);
+      const pair = { userId: a.userId, dismissed: false, stamp: manual };
+      receipt(await send(a, payload), { ...pair, ...recorded });
+      const finished = { ...state, ...finalStep, completedAt };
+      const saved = await check(finished, 1);
+      receipt(await send(a, payload), { ...pair, ...replay });
+      expect(await check(finished, 1)).toEqual(saved);
+    });
+
+    it('rejects a future automatic bit before and after recording completion, even with new earnings', async () => {
+      const state = { dismissed: false, guideStamp: manual };
+      const { a, check } = await reader(state);
+      const future = completion(a, { ...manual, automatic: true }, finalStep);
+      for (const completed of [false, true]) {
+        if (completed) {
+          receipt(await send(a, completion(a, manual)), { ...recorded, userId: a.userId, dismissed: false, stamp: manual });
+        }
+        const expected = completed ? { ...state, completedAt } : state;
+        const before = await check(expected, Number(completed));
+        const denied = await send(a, future);
+        expect(denied.statusCode).toBe(409);
+        expect(denied.json()).toEqual({ code: 'guide_future' });
+        expect(await check(expected, Number(completed))).toEqual(before);
+      }
+    });
+
+    it('refuses future, wrong-account, malformed, mixed and corrupt completions without side effects', async () => {
+      const { a, check, wiki } = await reader(prior);
+      const b = await user({ dismissed: true }, enabled);
+      const first = await check(prior, 0);
+      const other = await verify(b, { dismissed: true }, 0);
+      const payload = completion(a, initial, finalStep);
+      expect((await app.inject({ method: 'PUT', url, payload })).statusCode).toBe(401);
+      const disabled = await user({}, enabled);
+      await observer.query('UPDATE users SET deactivated_at = NOW() WHERE id = $1', [disabled.userId]);
+      const inactive = await snapshot(disabled);
+      expect((await send(disabled, completion(disabled, initial))).statusCode).toBe(401);
+      expect(await snapshot(disabled)).toEqual(inactive);
+      for (const invalid of [completion(a, initial, { firstAiQueryMade: false }), { ...payload, selectedSpaces: [] }]) {
+        expect((await send(a, invalid)).statusCode).toBe(400);
+        expect(await check(prior, 0)).toEqual(first);
+      }
+      for (const [subject, request, code] of [
+        [a, completion(a, manual, finalStep), 'guide_future'],
+        [b, payload, 'guide_account_mismatch'],
+      ] as const) {
+        const failed = await send(subject, request);
+        expect(failed.statusCode).toBe(409);
+        expect(failed.json()).toEqual({ code });
+        expect(await check(prior, 0)).toEqual(first);
+        expect(await verify(b, { dismissed: true }, 0)).toEqual(other);
+      }
+      await observer.query(`UPDATE user_settings SET onboarding_state = '{"dismissed":"false"}' WHERE user_id = $1`, [a.userId]);
+      const corrupt = await snapshot(a);
+      const read = await send(a);
+      expect(read.statusCode).toBe(200);
+      expect(read.json()).not.toHaveProperty('guideStamp');
+      const failed = await send(a, payload);
+      expect(failed.statusCode).toBe(409);
+      expect(failed.json()).toEqual({ code: 'guide_state_invalid' });
+      expect(await snapshot(a)).toEqual(corrupt);
+      expect(await verify(b, { dismissed: true }, 0)).toEqual(other);
+      expect(wiki.requests()).toBe(0);
+    });
+
+    it('retains mode and permission denials for mixed legacy saves', async () => {
+      const { a, check, wiki } = await reader(prior);
+      const before = await check(prior, 0);
+      const mixed = { selectedSpaces: ['DENIED'], onboardingState: graduation };
+      expect((await send(a, { ...mixed, clientInferenceEnabled: true })).statusCode).toBe(422);
+      expect((await send(a, mixed)).statusCode).toBe(enabled ? 403 : 422);
+      expect(await check(prior, 0, enabled ? 1 : 0)).toEqual(before);
+      if (enabled) {
+        expect(wiki.probes()).toBe(1);
+        const unconfigured = await user({}, enabled);
+        expect((await send(unconfigured, mixed)).statusCode).toBe(400);
+        await verify(unconfigured, {}, 0);
+      }
     });
   });
 }
@@ -487,7 +862,7 @@ it('rolls back row creation and mixed sibling settings on a failed update', asyn
   const failed = await send(a, { theme: 'paper', onboardingState: { dismissed: true } });
   expect(failed.statusCode).toBe(500);
   expect((await observer.query('SELECT is_called FROM guide_calls')).rows).toEqual([{ is_called: true }]);
-  expect(await snapshot(a)).toEqual({ settings: null, audits: [], grants: [] });
+  expect(await snapshot(a)).toEqual({ settings: null, audits: [], grants: [], assignments: [], revocations: [] });
   const read = await send(a);
   expect(read.json().guideStamp).toEqual({ ...initial, userId: a.userId });
   await verify(a, {}, 0);
@@ -512,7 +887,7 @@ it('warm deletion is a legacy no-op only; neither GET nor ordered PUT claims a p
   const res = await send(a, choice(a, 1, true));
   expect(res.statusCode).toBe(500);
   expect(res.json()).not.toHaveProperty('outcome');
-  expect(await snapshot(a)).toEqual({ settings: null, audits: [], grants: [] });
+  expect(await snapshot(a)).toEqual({ settings: null, audits: [], grants: [], assignments: [], revocations: [] });
   const read = await send(a);
   expect(read.statusCode).toBe(200);
   expect(read.json()).not.toHaveProperty('guideStamp');
@@ -528,7 +903,7 @@ it('rejects future bases and excessive gaps without creating a row; safe integer
     const refusal = await send(a, payload);
     expect(refusal.statusCode).toBe(409);
     expect(refusal.json()).toEqual({ code });
-    expect(await snapshot(a)).toEqual({ settings: null, audits: [], grants: [] });
+    expect(await snapshot(a)).toEqual({ settings: null, audits: [], grants: [], assignments: [], revocations: [] });
   }
   const stamp = { ...initial, order: 1_000_000 };
   receipt(await send(a, choice(a, stamp.order, true)), { userId: a.userId, dismissed: true, stamp, outcome: 'applied' });
@@ -768,30 +1143,13 @@ it('preserves standalone, missing credential, PAT visibility and admin denials o
   expect((await send(a, { confluenceEnabled: true })).json()).toEqual(legacySuccess);
   expect((await send(a, payload)).statusCode).toBe(400);
   await verify(a, {}, 1);
-  let probes = 0;
-  const wiki = createServer((req, res) => {
-    if (req.url?.startsWith('/rest/api/space?') && req.headers.authorization) probes++;
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ results: [{ key: 'ENG' }] }));
-  });
-  wiki.listen(0, '127.0.0.1');
-  await once(wiki, 'listening');
-  const address = wiki.address();
-  if (!address || typeof address === 'string') throw new Error('Missing test wiki port');
-  const confluenceUrl = `http://127.0.0.1:${address.port}`;
-  try {
-    expect((await send(a, { confluenceUrl, confluencePat: randomUUID() })).json()).toEqual(legacySuccess);
-    const before = await verify(a, {}, 2);
-    const forbidden = await send(a, payload);
-    expect(probes).toBe(1);
-    expect(forbidden.statusCode).toBe(403);
-    expect(forbidden.json().message).toContain('not visible');
-    expect((await send(a, { ...payload, clientInferenceEnabled: true })).statusCode).toBe(422);
-    expect(await verify(a, {}, 2)).toEqual(before);
-  } finally {
-    removeAllowedBaseUrlSilent(confluenceUrl);
-    wiki.close();
-    wiki.closeAllConnections();
-    await once(wiki, 'close');
-  }
+  const { confluenceUrl, probes } = await wikiFixture();
+  expect((await send(a, { confluenceUrl, confluencePat: randomUUID() })).json()).toEqual(legacySuccess);
+  const before = await verify(a, {}, 2);
+  const forbidden = await send(a, payload);
+  expect(probes()).toBe(1);
+  expect(forbidden.statusCode).toBe(403);
+  expect(forbidden.json().message).toContain('not visible');
+  expect((await send(a, { ...payload, clientInferenceEnabled: true })).statusCode).toBe(422);
+  expect(await verify(a, {}, 2)).toEqual(before);
 });
