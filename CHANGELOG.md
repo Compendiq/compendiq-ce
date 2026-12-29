@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   **Upgrade note: settle pending page writes first.** The new parser reads some rare HTML differently, for example an encoded carriage return (`&#13;`) between table tags, four or more identical formatting elements nested inside one of the same name with other attributes, or `template` content in SVG. The next sync may update such a page once. Before upgrading, drain the old backend with the quiescence procedure and reconcile every pending page write (restores, relocations, creations) on the current release; `GET /api/admin/page-write-recovery` lists them. Otherwise recovery of such a page can be refused with 409 `intent_restore_target_changed`, `intent_terminal_evidence_mismatch` or `intent_local_identity_changed`. The page then stays blocked locally, although Confluence already holds the version of a restore, and can only be recovered on the previous release after fencing the new backend, which has not been rehearsed. Steps: [Admin Guide](docs/ADMIN-GUIDE.md#before-the-upgrade-to-parse5-81-settle-pending-page-writes-2221).
 
+### Changed
+
+- **Getting Started visibility saves can be ordered and confirmed (#2228).** `PUT /api/settings` accepts an optional `onboardingState.guideAction` and confirms the committed visibility and order. `GET /api/settings` can return a `guideStamp`. The web app still sends untagged saves: ordinary first completion hides the guide, but an explicit reopen keeps the completed checklist visible until **Dismiss guide**. For all clients, the first non-null `completedAt` is kept; even `null` no longer clears it.
+
+  **Upgrade note: no mixed backend writers.** Stop, drain and remove all old writers before **any** upgraded settings write. Never roll back to old writers over stamped data. See the [Admin Guide](docs/ADMIN-GUIDE.md#upgrade-procedure).
+
 ## [0.11.1] - 2026-12-14
 
 ### Fixed
