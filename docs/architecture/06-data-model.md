@@ -88,7 +88,7 @@ erDiagram
         text inline_completion_delay "fast | balanced | deliberate | manual (#1417)"
         text inline_completion_mode "word | full (personal default)"
         bool inline_completion_code_only "suppress suggestions outside code blocks (#1417)"
-        jsonb onboarding_state "checklist flags, merge-not-overwrite on write (#1402)"
+        jsonb onboarding_state "sparse progress, dismissed and guideStamp (#1402, #2228)"
         text notion_integration_token "AES-256-GCM Notion internal integration token (#1462)"
     }
 
@@ -1416,6 +1416,21 @@ together, which matters most for #1114's query-side prefix.
   top-K nearest-neighbour edges from this index scoped to the changed pages,
   instead of AVG-ing the whole `page_embeddings` table and doing an index-less
   pairwise scan on every embedding run.
+- **Getting Started visibility (#2228).** Migration 100's non-null JSONB
+  defaults to `{}`, not an explicit reopen. No migration or clock table.
+  `dismissed` and server-only `guideStamp: {epoch, order, automatic}` live
+  together in that object. An unstamped row retains its visibility at
+  `(0,0,false)`; a stamp requires a stored boolean, and `automatic: true`
+  also requires `dismissed: true` and a valid `completedAt`. Invalid pairs
+  have no ordering authority. The action itself is not stored.
+  Visibility and completion writers ensure then lock the authenticated row
+  in a READ COMMITTED transaction. They merge only the effective delta
+  (`jsonb ||`) beside sibling settings, check the returned object and
+  acknowledge only after COMMIT. Independent milestone patches still use
+  atomic sparse merge. The first non-null completion survives later writes.
+  Mixed server writers can silently break the pair: the
+  [writer drain](../API.md#ordered-getting-started-saves) precedes even
+  untagged writes by upgraded servers. No unaware rollback.
 - **The Confluence toggle is a mode, not a credential state (#1623,
   migration 119).** `user_settings.confluence_enabled` is `BOOLEAN NOT NULL
   DEFAULT TRUE`, so every row that predates the column keeps behaving exactly
