@@ -651,7 +651,7 @@ When a user selects spaces with their own Confluence token, Compendiq rechecks t
 - **Standalone mode:** while a user has **Sync with Confluence** off, nothing is checked and the user keeps the spaces they have. When someone leaves, also deactivate their Compendiq account.
 - **Audit log:** each removal writes `ROLE_REVOKED` and `SPACE_ACCESS_REVOKED` with the reason `confluence_access_lost` or `confluence_unverified`.
 
-On upgrade, existing editor access of users with Confluence credentials counts as their own selection, unless the audit log shows that an administrator assigned it. If such an audit entry has already been deleted, assign the role again after the user loses the space.
+On upgrade, existing editor access of users with Confluence credentials counts as their own selection, unless the audit log shows that an administrator assigned it. Older administrator grants without such an entry (assigned before these entries existed, or already deleted by audit retention) also count as a selection. If a user loses such a space, assign the role again. Stop all old backends before starting the new version: a selection saved by an old backend is not rechecked.
 
 ### Security and Encryption
 

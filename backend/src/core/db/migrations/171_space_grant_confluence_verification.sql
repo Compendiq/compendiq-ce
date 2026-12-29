@@ -13,7 +13,8 @@ ALTER TABLE space_role_assignments
 
 -- Existing rows do not say who made them. A selection is always a direct
 -- editor grant of a user with Confluence credentials on a non-local space, and
--- an administrator's grant leaves a ROLE_ASSIGNED audit event with its id.
+-- an administrator's grant leaves an audit event with its id: ROLE_ASSIGNED
+-- (space roles) or ADMIN_ACTION on a role_assignment (Enterprise role admin).
 UPDATE space_role_assignments sra
    SET confluence_verified_at = NOW()
  WHERE sra.confluence_verified_at IS NULL
@@ -30,4 +31,9 @@ UPDATE space_role_assignments sra
    AND NOT EXISTS (
      SELECT 1 FROM audit_log a
       WHERE a.action = 'ROLE_ASSIGNED' AND a.metadata->>'assignmentId' = sra.id::TEXT
+   )
+   AND NOT EXISTS (
+     SELECT 1 FROM audit_log a
+      WHERE a.action = 'ADMIN_ACTION' AND a.resource_type = 'role_assignment'
+        AND a.resource_id = sra.id::TEXT
    );

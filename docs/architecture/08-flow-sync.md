@@ -1203,17 +1203,17 @@ flowchart TD
   C -- yes --> V[Refresh verified_at, clear unverified_since]
   C -- no --> D{"GET /space/{key}"}
   D -- 200 --> V
-  D -- 403 or 404 --> R[Delete grant, clear caches, audit]
+  D -- 404 --> R[Delete grant, clear caches, audit]
   D -- other --> G
-  G --> E{Older than 3 days after the scheduled cycle?}
+  G --> E{First failure more than 3 days ago?}
   E -- yes --> R
   E -- no --> K[Keep access]
 ```
 
 - The delete compares the `confluence_verified_at` read before the request, so a
   selection saved meanwhile survives.
-- Expiry runs only after a scheduled cycle has tried every user. A backend that
-  was down for days therefore asks Confluence before it removes anything.
+- Expiry only follows a failed check of the same user. A backend that was down
+  for days therefore asks Confluence before it removes anything.
 - Grants without `confluence_verified_at` (administrator, group, OIDC) are never
   removed here. Standalone users are neither checked nor expired.
 

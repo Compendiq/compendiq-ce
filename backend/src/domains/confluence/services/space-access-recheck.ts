@@ -79,8 +79,8 @@ export async function applySpaceListing(
       [visible],
     );
   }
-  if (unverified.length > 0) await markSpaceGrantsUnverified(userId, unverified);
-  if (lost.length === 0) return [];
+  const expired = unverified.length > 0 ? await recordFailedSpaceCheck(userId, unverified) : [];
+  if (lost.length === 0) return expired;
 
   const removed = await query<RemovedGrant>(
     `DELETE FROM space_role_assignments sra
@@ -91,11 +91,16 @@ export async function applySpaceListing(
     [lost.map((grant) => grant.id), lost.map((grant) => grant.verifiedAt)],
   );
   await afterRemoval(removed.rows, 'confluence_access_lost');
-  return removed.rows.map((row) => row.space_key);
+  return [...expired, ...removed.rows.map((row) => row.space_key)];
 }
 
-/** Confluence gave no usable answer for this user, or for these grants only: start the grace period. */
-export async function markSpaceGrantsUnverified(userId: string, ids: number[] | null = null): Promise<void> {
+/**
+ * Confluence just gave no usable answer for this user (or for `ids` only).
+ * Starts the grace period, or ends grants whose grace period is over. Removal
+ * always follows a failed check of the same user, so a backend that was down
+ * for days asks Confluence first. Returns the space keys whose grant ended.
+ */
+export async function recordFailedSpaceCheck(userId: string, ids: number[] | null = null): Promise<string[]> {
   await query(
     `UPDATE space_role_assignments
         SET confluence_unverified_since = NOW()
@@ -105,26 +110,17 @@ export async function markSpaceGrantsUnverified(userId: string, ids: number[] | 
         AND ($2::int[] IS NULL OR id = ANY($2::int[]))`,
     [userId, ids],
   );
-}
-
-/**
- * End grants whose grace period is over. Runs after a scheduled cycle has tried
- * every user, so a server that was down for days checks before it removes.
- * Standalone users (#1623) are skipped: nothing is checked for them.
- */
-export async function expireUnverifiedSpaceGrants(): Promise<number> {
   const removed = await query<RemovedGrant>(
-    `DELETE FROM space_role_assignments sra
-      USING user_settings us
-      WHERE sra.principal_type = 'user' AND sra.principal_id = us.user_id::TEXT
-        AND us.confluence_enabled
-        AND sra.confluence_verified_at IS NOT NULL
-        AND sra.confluence_unverified_since < NOW() - make_interval(days => $1)
-      RETURNING sra.id, sra.space_key, sra.principal_id, sra.role_id`,
-    [SPACE_ACCESS_GRACE_DAYS],
+    `DELETE FROM space_role_assignments
+      WHERE principal_type = 'user' AND principal_id = $1
+        AND confluence_verified_at IS NOT NULL
+        AND confluence_unverified_since < NOW() - make_interval(days => $3)
+        AND ($2::int[] IS NULL OR id = ANY($2::int[]))
+      RETURNING id, space_key, principal_id, role_id`,
+    [userId, ids, SPACE_ACCESS_GRACE_DAYS],
   );
   await afterRemoval(removed.rows, 'confluence_unverified');
-  return removed.rows.length;
+  return removed.rows.map((row) => row.space_key);
 }
 
 async function afterRemoval(rows: RemovedGrant[], reason: RemovalReason): Promise<void> {

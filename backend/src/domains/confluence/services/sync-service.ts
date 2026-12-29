@@ -18,9 +18,8 @@ import {
 } from './restriction-change-tracker.js';
 import {
   applySpaceListing,
-  expireUnverifiedSpaceGrants,
   loadManagedSpaceGrants,
-  markSpaceGrantsUnverified,
+  recordFailedSpaceCheck,
 } from './space-access-recheck.js';
 import { confluenceToHtml, htmlToText } from '../../../core/services/content-converter.js';
 import { syncDrawioAttachments, syncImageAttachments, cleanPageAttachments, getMissingAttachments } from './attachment-handler.js';
@@ -391,8 +390,8 @@ export async function getClientForUser(
 }
 
 /** Bookkeeping only: a failure here must not replace the sync's own error. */
-async function startSpaceAccessGrace(userId: string): Promise<void> {
-  await markSpaceGrantsUnverified(userId).catch((err) => {
+async function recordFailedAccessCheck(userId: string): Promise<void> {
+  await recordFailedSpaceCheck(userId).catch((err) => {
     logger.error({ err, userId }, 'Could not record the failed space access check');
   });
 }
@@ -415,7 +414,7 @@ export async function syncUser(userId: string): Promise<void> {
     client = await getClientForUser(userId);
   } catch (err) {
     // An unreadable stored token cannot prove access any more than an outage can.
-    await startSpaceAccessGrace(userId);
+    await recordFailedAccessCheck(userId);
     throw err;
   }
   if (!client) {
@@ -472,7 +471,7 @@ export async function syncUser(userId: string): Promise<void> {
     try {
       allSpaces = await client.getAllSpaces();
     } catch (err) {
-      await startSpaceAccessGrace(userId);
+      await recordFailedAccessCheck(userId);
       throw err;
     }
     const lostSpaces = await applySpaceListing(
@@ -3017,7 +3016,6 @@ export async function runScheduledSync(): Promise<number> {
         logger.error({ err, userId: user_id }, 'Background sync failed for user');
       }
     }
-    await expireUnverifiedSpaceGrants();
     return users.rows.length;
   } catch (err) {
     logger.error({ err }, 'Background sync worker error');
@@ -3065,7 +3063,6 @@ export function startSyncWorker(intervalMinutes = 15): void {
           logger.error({ err, userId: user_id }, 'Background sync failed for user');
         }
       }
-      await expireUnverifiedSpaceGrants();
     } catch (err) {
       logger.error({ err }, 'Background sync worker error');
     } finally {

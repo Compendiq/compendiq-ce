@@ -56,6 +56,12 @@ describe.skipIf(!dbAvailable)('Migration 171 marks only existing own selections'
       `INSERT INTO audit_log (action, resource_type, resource_id, metadata) VALUES ('ROLE_ASSIGNED', 'space', 'ADMIN', $1)`,
       [JSON.stringify({ assignmentId: byAdmin })],
     );
+    const byEnterpriseAdmin = await grant('EE', 'user', alice, editor);
+    await query(
+      `INSERT INTO audit_log (action, resource_type, resource_id, metadata)
+       VALUES ('ADMIN_ACTION', 'role_assignment', $1, '{"action":"assign_role"}')`,
+      [String(byEnterpriseAdmin)],
+    );
     await grant('VIEW', 'user', alice, viewer);
     await grant('LOCAL', 'user', alice, editor);
     await grant('GROUP', 'group', '7', editor);

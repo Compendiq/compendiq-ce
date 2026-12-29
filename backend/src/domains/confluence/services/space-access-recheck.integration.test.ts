@@ -245,13 +245,17 @@ describe.skipIf(!dbAvailable || !redisAvailable)('space access follows Confluenc
     expect(await pending(userId)).toEqual([]);
   });
 
-  it('starts the grace period only for the space whose own check failed', async () => {
+  it.each([500, 403])('starts the grace period only for the space whose own check answered %i', async (status) => {
     const userId = await seedUser({ selected: ['DOCS', 'TEAM'] });
     listed.delete('TEAM');
-    spaceStatus.set('TEAM', 500);
+    spaceStatus.set('TEAM', status);
     await runSync(userId);
     expect(await spaces(userId)).toEqual(['DOCS', 'TEAM']);
     expect(await pending(userId)).toEqual(['TEAM']);
+
+    await ageGrace(userId, '73 hours');
+    await runSync(userId);
+    expect(await spaces(userId)).toEqual(['DOCS']);
   });
 
   it.each([['an outage', 500], ['a rejected token', 401]])('keeps access for three days after %s, then ends it', async (_name, status) => {
