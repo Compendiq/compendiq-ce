@@ -1706,16 +1706,37 @@ unchanged web app can cause an upgraded backend to write guide ordering data.
 Stop sending work to the old backends. Complete any required
 [page-write recovery](#immutable-page-baseline-foundation) on the old release
 without user traffic, then drain and fence the last recovery backend too.
-Before **any upgraded settings write**, verify that all old requests and jobs
+Before **starting the upgrade or migration 171**, verify that all old requests and jobs
 have drained, all old database sessions and transactions have ended, and
-every old writer has been removed. Neither a shutdown grace period nor a
+every old writer has been removed, including stamp-aware backends without
+recovery support. Neither a shutdown grace period, the migration lock nor a
 `pg_stat_activity` check alone proves this. Admit only upgraded writers and
-upgrade all readers before clients opt in to ordered saves.
+upgrade all readers before clients opt in to ordered saves. Verify the actual
+synced CE revision before any separate opt-in on another distribution.
 
-**Never roll back to a backend that cannot maintain guide ordering over
-stamped data**, even for page recovery. It can change visibility without
-updating the order, and not every mismatch is detectable. If writers
-overlap, stop writes and follow the recovery requirements in
+**Ordering needs a separate traffic drain (#2237).** The current web app
+still sends untagged saves. Retire old tabs and offline producers, prevent
+retries and positively drain or fence untagged writes through ingress,
+proxies, queues, servers and open transactions. A GET, timeout or browser
+data wipe cannot prove this. Recovery protects one signed-in ordered client
+against earlier ordered sends, not against other devices or untagged saves.
+
+**After any guide recovery, never roll back to a build without recovery
+support (#2237), even for page recovery.** Keep old writers fenced and
+roll forward to recovery-capable readers and writers. The older #2231
+server understands stamps, but its strict parser rejects the retained
+recovery marker. Affected settings GETs omit `guideStamp`. Saves with
+`dismissed` or `completedAt` return 409 `guide_state_invalid`, including
+the current web app's dismiss, reopen and first completion saves. A
+milestone-only patch cannot clear the marker. Never strip metadata or
+assume traffic has drained.
+
+Never run stamp-unaware writers over stamped data, even for page recovery.
+They can change visibility without updating the order, and not every
+mismatch is detectable. If writers overlap, stop writes and reconcile
+affected rows and outstanding traffic under quiescence, or use a separately
+authorized consistent restore with stale retries fenced. Never reset
+metadata. See
 [Ordered Getting Started saves](API.md#ordered-getting-started-saves).
 
 ### Breaking change: `FTS_LANGUAGE` is removed
