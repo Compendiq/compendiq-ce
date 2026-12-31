@@ -641,6 +641,18 @@ A token bucket rate limiter protects your Confluence Data Center instance from b
 - **Behavior:** When the rate limit is hit, requests are queued (not dropped). They resume automatically as tokens refill.
 - **Applied to:** All Confluence API calls including page fetches and attachment downloads
 
+### Space access follows Confluence
+
+When a user selects spaces with their own Confluence token, Compendiq rechecks that access at every sync of that user (`SYNC_INTERVAL_MIN`, default 15 minutes).
+
+- **Access removed in Confluence:** the user loses the space in page views, search and AI answers at their next sync. The synced pages stay for the users who still have access.
+- **Confluence cannot be checked:** if Confluence is unreachable or rejects the token (for example expired, revoked, or the Confluence account is deactivated), access stays for 3 days after the first failed check and then ends. A successful check in between resets the 3 days. Afterwards the user has to select the spaces again.
+- **Never removed by this check:** access that an administrator gave to the user, group access and OIDC group mappings. Remove those in Compendiq.
+- **Standalone mode:** while a user has **Sync with Confluence** off, nothing is checked and the user keeps the spaces they have. When someone leaves, also deactivate their Compendiq account.
+- **Audit log:** each removal writes `ROLE_REVOKED` and `SPACE_ACCESS_REVOKED` with the reason `confluence_access_lost` or `confluence_unverified`.
+
+On upgrade, existing editor access of users with Confluence credentials counts as their own selection, unless the audit log shows that an administrator assigned it. Older administrator grants without such an entry (assigned before these entries existed, or already deleted by audit retention) also count as a selection. If a user loses such a space, assign the role again. Stop all old backends before starting the new version: a selection saved by an old backend is not rechecked.
+
 ### Security and Encryption
 
 | Variable | Default | Description |
@@ -1684,6 +1696,49 @@ trust. The old container path setting is no longer used.
 
 ## Upgrade Procedure
 
+### Before upgrading Getting Started saves: no mixed backend writers (#2228)
+
+Do not overlap old and upgraded writers, even during a rolling or blue-green
+update. Complete the steps below **before starting an upgraded backend**,
+including with `docker compose up -d` during password rotation. Even the
+unchanged web app can cause an upgraded backend to write guide ordering data.
+
+Stop sending work to the old backends. Complete any required
+[page-write recovery](#immutable-page-baseline-foundation) on the old release
+without user traffic, then drain and fence the last recovery backend too.
+Before **starting the upgrade or migration 171**, verify that all old requests and jobs
+have drained, all old database sessions and transactions have ended, and
+every old writer has been removed, including stamp-aware backends without
+recovery support. Neither a shutdown grace period, the migration lock nor a
+`pg_stat_activity` check alone proves this. Admit only upgraded writers and
+upgrade all readers before clients opt in to ordered saves. Verify the actual
+synced CE revision before any separate opt-in on another distribution.
+
+**Ordering needs a separate traffic drain (#2237).** The current web app
+still sends untagged saves. Retire old tabs and offline producers, prevent
+retries and positively drain or fence untagged writes through ingress,
+proxies, queues, servers and open transactions. A GET, timeout or browser
+data wipe cannot prove this. Recovery protects one signed-in ordered client
+against earlier ordered sends, not against other devices or untagged saves.
+
+**After any guide recovery, never roll back to a build without recovery
+support (#2237), even for page recovery.** Keep old writers fenced and
+roll forward to recovery-capable readers and writers. The older #2231
+server understands stamps, but its strict parser rejects the retained
+recovery marker. Affected settings GETs omit `guideStamp`. Saves with
+`dismissed` or `completedAt` return 409 `guide_state_invalid`, including
+the current web app's dismiss, reopen and first completion saves. A
+milestone-only patch cannot clear the marker. Never strip metadata or
+assume traffic has drained.
+
+Never run stamp-unaware writers over stamped data, even for page recovery.
+They can change visibility without updating the order, and not every
+mismatch is detectable. If writers overlap, stop writes and reconcile
+affected rows and outstanding traffic under quiescence, or use a separately
+authorized consistent restore with stale retries fenced. Never reset
+metadata. See
+[Ordered Getting Started saves](API.md#ordered-getting-started-saves).
+
 ### Breaking change: `FTS_LANGUAGE` is removed
 
 The keyword-index language is now set **only** in
@@ -1904,9 +1959,10 @@ release:
 If a write was left pending and is refused with one of these codes on the new
 release, the attempt has already made the new backend its owner. It can then
 only be recovered on a backend of the previous release, after the new runtime
-is fenced. This way back has not been rehearsed, and a release that also brings
-a database migration may rule it out. The three codes have other causes as
-well, so check those first.
+is fenced. This way back has not been rehearsed. A database migration may
+rule it out, and fencing does not permit an old backend to run over stamped
+Getting Started data (see [Upgrade Procedure](#upgrade-procedure)). The
+three codes have other causes as well, so check those first.
 
 To estimate the carriage-return case before the upgrade, count the rows that
 hold such a reference anywhere (an upper bound; the other cases cannot be found

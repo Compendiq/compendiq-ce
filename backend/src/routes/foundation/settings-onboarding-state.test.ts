@@ -191,14 +191,19 @@ describe.skipIf(!dbAvailable)('Onboarding checklist state — real-Postgres roun
       [userId],
     );
     expect(row.rows).toHaveLength(1);
-    expect(row.rows[0]!.onboarding_state).toEqual({ dismissed: true });
+    const guideStamp = { epoch: 1, order: 0, automatic: false };
+    expect(row.rows[0]!.onboarding_state).toEqual({ dismissed: true, guideStamp });
 
     const get = await app.inject({
       method: 'GET',
       url: '/api/settings',
       headers: { authorization: `Bearer ${token}` },
     });
-    expect(get.json().onboardingState).toMatchObject({ dismissed: true });
+    expect(get.json().guideStamp).toEqual({ ...guideStamp, userId });
+    expect(get.json().onboardingState).toEqual({
+      dismissed: true, completedAt: null, firstAiQueryMade: false,
+      shortcutsModalViewed: false, pageCreatedOrEdited: false,
+    });
   });
 
   // #1402 (review r1): the row-ensure INSERT added for the no-pre-existing-row

@@ -101,13 +101,17 @@ progress line counts out of three, and it completes when you have done them:
 
 Each outstanding step carries a button that takes you straight to it. The
 checklist never blocks the page list. **Dismiss guide** hides it until you
-reopen it, even if you finish another step in the meantime.
+reopen it, even if you finish the remaining steps while it is hidden.
 
-When the last step lands, a short note appears above the checked milestones,
-saying so and telling you where to find the guide afterwards. The note and
-completed checklist stay until you leave the overview or dismiss them.
-If you finish elsewhere without dismissing the guide, the note appears when
-you next visit Pages.
+When you finish with the guide open, an **All done** note appears above the
+checked steps. If you finished elsewhere, you see it when you return to the
+Pages overview. The note stays until you leave the overview or dismiss the
+guide. Normally the completed checklist disappears with it.
+
+If you chose **Getting Started Guide** from the account menu before you
+finished, the completed checklist comes back on later visits until you
+select **Dismiss guide**. The note does not repeat. This also applies if
+you saved that choice before the upgrade.
 
 Switching **Sync with Confluence** off never ticks anything for you: a
 standalone user who has done nothing yet reads `0 of 3 done` and still has to
@@ -151,6 +155,8 @@ After configuring your Confluence connection:
 5. Click **Sync** to start the initial synchronization.
 
 Synced spaces are periodically updated in the background (default: every 15 minutes) for as long as **Sync with Confluence** is on. In standalone mode that schedule does not run, and **Fetch Spaces**, **Sync Selected** and the sync overview are not offered; the spaces you already have stay listed and your selection stays editable, so nothing you configured is lost when you switch back on.
+
+Compendiq checks at each sync that you can still open your selected spaces in Confluence. A space you no longer have access to disappears from Compendiq. If Confluence cannot be reached or your token has expired, you keep your spaces for 3 days. Save a valid token under **Settings → Confluence** and select your spaces again if they are gone.
 
 Only one synchronization runs at a time across the whole installation. While the background sync or another user's sync is running, **Sync Now** and **Sync Selected** start nothing and show *A Confluence sync is currently running. Wait for it to finish and try again.* — start yours again once that sync has finished. While your own sync is running, **Sync Now** is unavailable and reads *Syncing...*.
 

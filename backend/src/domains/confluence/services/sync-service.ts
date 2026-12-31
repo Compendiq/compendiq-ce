@@ -16,6 +16,11 @@ import {
   restrictionRefreshIntervalMs,
   type RestrictionChangeSet,
 } from './restriction-change-tracker.js';
+import {
+  applySpaceListing,
+  loadManagedSpaceGrants,
+  recordFailedSpaceCheck,
+} from './space-access-recheck.js';
 import { confluenceToHtml, htmlToText } from '../../../core/services/content-converter.js';
 import { syncDrawioAttachments, syncImageAttachments, cleanPageAttachments, getMissingAttachments } from './attachment-handler.js';
 import { pruneVersionJumpAttachmentCache } from './version-jump-attachment-cleanup.js';
@@ -384,6 +389,13 @@ export async function getClientForUser(
   return new ConfluenceClient(row.confluence_url, pat);
 }
 
+/** Bookkeeping only: a failure here must not replace the sync's own error. */
+async function recordFailedAccessCheck(userId: string): Promise<void> {
+  await recordFailedSpaceCheck(userId).catch((err) => {
+    logger.error({ err, userId }, 'Could not record the failed space access check');
+  });
+}
+
 /**
  * Sync all pages from a user's selected spaces.
  */
@@ -397,7 +409,14 @@ export async function syncUser(userId: string): Promise<void> {
     return;
   }
 
-  const client = await getClientForUser(userId);
+  let client: ConfluenceClient | null;
+  try {
+    client = await getClientForUser(userId);
+  } catch (err) {
+    // An unreadable stored token cannot prove access any more than an outage can.
+    await recordFailedAccessCheck(userId);
+    throw err;
+  }
   if (!client) {
     logger.warn({ userId }, 'No Confluence credentials configured, skipping sync');
     await setSyncStatus(userId, { userId, status: 'idle' });
@@ -405,7 +424,7 @@ export async function syncUser(userId: string): Promise<void> {
   }
 
   // Read accessible spaces from RBAC
-  const spaces = await getUserAccessibleSpaces(userId);
+  let spaces = await getUserAccessibleSpaces(userId);
   if (spaces.length === 0) {
     logger.info({ userId }, 'No spaces selected, skipping sync');
     await setSyncStatus(userId, { userId, status: 'idle' });
@@ -447,7 +466,25 @@ export async function syncUser(userId: string): Promise<void> {
 
   try {
     // Fetch all spaces once to avoid redundant API calls per space
-    const allSpaces = await client.getAllSpaces();
+    const managedGrants = await loadManagedSpaceGrants(userId);
+    let allSpaces: ConfluenceSpace[];
+    try {
+      allSpaces = await client.getAllSpaces();
+    } catch (err) {
+      await recordFailedAccessCheck(userId);
+      throw err;
+    }
+    const lostSpaces = await applySpaceListing(
+      client, userId, managedGrants, new Set(allSpaces.map((s) => s.key)),
+    );
+    if (lostSpaces.length > 0) {
+      // Re-read: a group or administrator may still grant the space.
+      spaces = await getUserAccessibleSpaces(userId);
+      if (spaces.length === 0) {
+        await setSyncStatus(userId, { userId, status: 'idle' });
+        return;
+      }
+    }
     const spacesByKey = new Map(allSpaces.map((s) => [s.key, s]));
 
     // A space-specific upstream failure must not block refresh in other

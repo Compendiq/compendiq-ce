@@ -88,7 +88,7 @@ erDiagram
         text inline_completion_delay "fast | balanced | deliberate | manual (#1417)"
         text inline_completion_mode "word | full (personal default)"
         bool inline_completion_code_only "suppress suggestions outside code blocks (#1417)"
-        jsonb onboarding_state "checklist flags, merge-not-overwrite on write (#1402)"
+        jsonb onboarding_state "sparse progress, dismissed and guideStamp (#1402, #2228)"
         text notion_integration_token "AES-256-GCM Notion internal integration token (#1462)"
     }
 
@@ -597,6 +597,8 @@ erDiagram
         bigint role_id FK
         text principal_type "user | group"
         text principal_id
+        timestamptz confluence_verified_at "own selection; NULL = not Confluence-bound"
+        timestamptz confluence_unverified_since "first failed check, 3-day grace"
     }
 
     local_attachments {
@@ -1416,6 +1418,32 @@ together, which matters most for #1114's query-side prefix.
   top-K nearest-neighbour edges from this index scoped to the changed pages,
   instead of AVG-ing the whole `page_embeddings` table and doing an index-less
   pairwise scan on every embedding run.
+- **Getting Started visibility (#2228).** Migration 100's non-null JSONB
+  defaults to `{}`, not an explicit reopen. No migration or clock table.
+  `dismissed` and server-only `guideStamp: {epoch, order, automatic}` live
+  together in that object. An unstamped row retains its visibility at
+  `(0,0,false)`; a stamp requires a stored boolean, and `automatic: true`
+  also requires `dismissed: true` and a valid `completedAt`. Invalid pairs
+  have no ordering authority. Ordinary visibility and completion writers
+  ensure then lock the authenticated row in a READ COMMITTED transaction.
+  Recovery (#2237) instead locks the active, role-matching user FOR SHARE,
+  then the **existing** settings row FOR UPDATE. It replaces the stamp with
+  `(epoch+1,0,false)` and one private `recoveryId` in the same merge as the
+  explicit boolean. The marker must bind this owner, previous epoch and
+  choice; no other stamp shape may carry it. Fractional counters are invalid
+  even if they would round to integers on decoding. GET and receipts expose
+  only comparison fields in the stamp, plus the owner in GET. A matching
+  marker proves replay, a different immediate successor marker proves loss;
+  after displacement neither conclusion is safe. A manual write replaces
+  the stamp, while milestones and nonhiding completions retain it.
+  All visibility writers merge only the effective delta
+  (`jsonb ||`) beside sibling settings, check the returned object and
+  acknowledge only after COMMIT. Independent milestone patches still use
+  atomic sparse merge. The first non-null completion survives later writes.
+  Mixed server writers can silently break the pair: the
+  [writer drain](../API.md#ordered-getting-started-saves) precedes even
+  the upgrade and migration 171. Separately drain or fence untagged client
+  traffic before relying on ordering. No unaware rollback.
 - **The Confluence toggle is a mode, not a credential state (#1623,
   migration 119).** `user_settings.confluence_enabled` is `BOOLEAN NOT NULL
   DEFAULT TRUE`, so every row that predates the column keeps behaving exactly

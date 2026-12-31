@@ -871,20 +871,26 @@ describe('Settings routes – GET/PUT settings (shared tables)', () => {
   // from the row-ensure INSERT (e.g. a connection drop) must surface as a
   // 500, not a silent 200 with nothing written.
   it('PUT /settings surfaces a non-FK row-ensure failure as a 500 (#1402 review r1)', async () => {
+    const failure = Object.assign(new Error('terminating connection due to administrator command'), { code: '57P01' });
+    const insert = vi.fn(async () => { throw failure; });
     mockQuery.mockImplementationOnce(async (sql: string) => {
-      if (typeof sql === 'string' && sql.includes('INSERT INTO user_settings')) {
-        throw Object.assign(new Error('terminating connection due to administrator command'), { code: '57P01' });
-      }
+      if (sql.includes('INSERT INTO user_settings')) return insert();
       return { rows: [], rowCount: 0 };
     });
-
-    const response = await app.inject({
-      method: 'PUT',
-      url: '/api/settings',
-      payload: { onboardingState: { dismissed: true } },
-    });
-
-    expect(response.statusCode).toBe(500);
+    try {
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/api/settings',
+        payload: { onboardingState: { firstAiQueryMade: true } },
+      });
+      expect(insert).toHaveBeenCalledOnce();
+      expect(insert.mock.settledResults[0]).toEqual({ type: 'rejected', value: failure });
+      expect(mockQuery.mock.calls.some(([sql]) => sql.includes('UPDATE user_settings'))).toBe(false);
+      expect(response.statusCode).toBe(500);
+      expect(response.json().error).toBe(failure.message);
+    } finally {
+      mockQuery.mockReset();
+    }
   });
 
   it('PUT /settings clears the stored PAT when confluencePat is null (#924)', async () => {

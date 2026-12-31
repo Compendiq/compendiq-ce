@@ -72,6 +72,194 @@ The same-local-space check, ownership-agnostic parent validation and separate
 cascade owner/source guards are unchanged. Existing padded parent rows are not
 repaired by this new-creation fix.
 
+### Ordered Getting Started saves
+
+**Upgrade prerequisite for every deployment.** Stop admission to old
+backends. Without user traffic, finish recovery of pending restores,
+relocations and creations on the current release. Drain requests and jobs,
+end database sessions and transactions, and stop and fence every old
+backend **before starting the upgrade or running migration 171**, not just
+before the first settings write. Include the last recovery process and
+stamp-aware writers from before #2231 or recovery support (#2237). Neither shutdown grace nor the
+migration lock proves that writers have stopped. Admit only fixed writers,
+even for untagged traffic; upgrade readers before clients opt in. Mixed
+clients are supported, mixed writers are not.
+
+**After any guide recovery, never roll back to a build without recovery
+support (#2237).** Even a stamp-aware #2231 server strictly parses the
+stamp and rejects the retained recovery marker. For affected accounts,
+`GET /api/settings` omits `guideStamp` and writes with `dismissed` or
+`completedAt` fail with 409 `guide_state_invalid`, including the current
+web app's manual choices and first completion. A milestone-only patch
+leaves the marker intact. Keep old writers fenced and roll forward to
+recovery-capable readers and writers. Never strip metadata or assume
+traffic has drained.
+
+Even without recovery, stamp-aware writers predating #2231 can hide a
+reopened guide. Never roll back to a stamp-unaware writer over stamped
+data: its merge could reopen an automatically hidden guide without
+updating the stamp, or leave a plausible but wrong pair. Not all
+interference is detectable. If writers overlap, quiesce
+writes until affected rows **and outstanding client orders** are verified
+and reconciled, or use a separately approved consistent restore with stale
+retries fenced. Do not reset metadata or infer repairs.
+
+**Separate opt-in gate.** Retire old tabs and offline producers for the
+account. Prohibit replays and positively drain or fence outstanding untagged
+traffic at ingress, in proxies and queues, and on backend servers, including
+in-flight transactions. A timeout, storage wipe, GET or migration lock proves
+no such drain. Recovery fences ordered requests, not untagged writes or
+independent devices. Verify the actual synced CE revision of any other
+distribution before separate opt-in; never mix its older writers into the fleet.
+
+Primary `GET /api/settings` returns `onboardingState.dismissed` and, when supported
+and readable, a top-level `guideStamp: {userId, epoch, order, automatic}`
+from the same authenticated settings row. Missing stamp means unavailable,
+not order zero. Old rows without metadata start at `(0,0,false)` with
+their original visibility. Compare only for the same account, then compare
+`(epoch, order, automatic)` lexicographically, false before true. Ignore
+older snapshots even if the booleans match; reject inconsistent visibility
+at the same stamp. Neither timestamps nor reply order determine authority.
+
+Run one ordered producer per signed-in account. On reset or account change
+retire the old generation, callbacks and unsent packets. Start a fresh GET
+with the independently known signed-in UUID and generation captured at
+issuance. At acceptance and again atomically before journaling or using the
+result, require that same live generation, same signed-in account and valid
+stamp with its `userId` equal to that UUID. A missing, malformed or foreign
+stamp authorizes nothing: no journal change, order, attempt, fallback or
+write. Equal epochs, a switch away and back, a refreshed bearer and a later
+PUT do not establish ownership. Require a new valid read. Recheck ownership
+after every asynchronous step and compare the live generation, current
+intent and pending request before sending or processing a reply.
+
+With intact issued history, **before any await or send**, reserve
+`max(localIssued, observedOrder) + 1` synchronously
+in action order per account and epoch, even when choosing the initial or
+current value. Durably save each pending payload and advance the high-water
+mark before sending. Serialize storage or use atomic max and distinct
+pending entries so reversed saves cannot lower the mark or lose another
+choice. Never reuse an order or retag a retry, including after token refresh.
+On reload combine a fresh authenticated GET with the saved high-water mark.
+Abandon older-epoch manual choices, but replay earned completion for that
+same account with its original base, timestamp and flags. Never replay
+across accounts. Without trustworthy issued history, use recovery below.
+
+Opt in on `PUT /api/settings` with **only** `onboardingState`, containing:
+
+- Recovery (first use or lost history): wait for an explicit choice, even
+  if equal to the display. Send `dismissed: D` and `guideAction: {kind:
+  "recover", expectedUserId: U, baseEpoch: E, attemptId: T}`. Use the
+  post-retirement GET epoch, not its order. `T` is the lowercase account
+  UUID, canonical decimal epoch, `1` for dismissed or `0` for open and a
+  fresh lowercase UUIDv4, joined with colons. No flags, completion, order,
+  marker or other fields. This identifier correlates replies; it grants
+  no access. Initialization itself must not send a choice.
+- Choice: `dismissed` (boolean) and `guideAction: {kind: "choice",
+  expectedUserId, epoch, order}`. Counters are nonnegative safe JSON integers;
+  choice order is positive. Gaps through 1,000,000 above the current order
+  are allowed. Stop at exhaustion; never wrap.
+- Completion: `completedAt` (ISO UTC), `dismissed: true` and `guideAction:
+  {kind: "completion", expectedUserId, base: {epoch, order, automatic}}`.
+  Capture the base at the earning observation, not on delivery or retry.
+  Optional earned `firstAiQueryMade`, `shortcutsModalViewed` and
+  `pageCreatedOrEdited` may be `true` only.
+
+The nested tag makes an old strict server reject an ordered request.
+Malformed or mixed envelopes and client-supplied stamps are 400.
+`expectedUserId` is a UUID precondition, never a row selector. A different
+bearer account gets 409 `{code: "guide_account_mismatch"}` without state.
+Other ordered requests can return 409 `guide_future` (future epoch or
+completion base) or `guide_order_gap` (choice too far ahead).
+
+Recovery rechecks the active account and role, then locks the existing
+settings row. It never creates one; missing or corrupt state gives 409
+`guide_state_invalid`. At epoch `E` it commits the choice and `(E+1,0,false)`
+together, regardless of intervening order changes. All earlier ordered
+packets now lose, even if still in transit. Recovery receipts contain only
+`{outcome, userId, attemptId, dismissed, stamp}`. The stamp contains only
+`epoch`, `order`, `automatic`; visibility and stamp describe that decision,
+not necessarily the latest state at delivery. Only the submitted attempt is
+echoed. Validate status, shape, account, exact outstanding attempt, outcome,
+stamp and choice together:
+
+- 200 `recovered` or `recovery_retry`: original commit or exact replay.
+  Require `(E+1,0,false)` and `D`. Durably enter that epoch with issued
+  order zero before numbering any queued choices.
+- 409 `recovery_stale`: a different recovery holds the immediate successor
+  `(E+1,0,false)`, proving this attempt lost. Only for the still-current
+  intent, atomically replace that exact pending request once with a fresh
+  attempt based on the winner's epoch. Persist before sending. Duplicate
+  replies cannot replace it again. If superseded, only the newer queued
+  choice may start its own recovery after a fresh read.
+- 409 `recovery_displaced`: no current proof either way, for example after
+  another manual save. Retire the attempt; **never rebase it**. Neither
+  matching visibility nor a GET confirms a lost reply.
+
+Capture intent synchronously and persist the account, generation, intent
+and immutable request atomically before sending. Fail closed on storage
+failure. While recovery is pending, queue or coalesce later choices without
+orders; preserve them through confirmation. Never speculate on a successor
+epoch. On restart with a surviving attempt or an ambiguous reply, retry only
+the same bytes. Total loss erases the intent: wait for another explicit
+choice. Never correct on reload or downgrade on rejection by an older server.
+
+Choice receipts contain only `{outcome, userId, dismissed, stamp}`; `stamp`
+has the three comparison fields. A higher current-epoch choice commits
+`(epoch, order, false)` and returns 200 `applied`, even for an unchanged
+boolean. It attests only to that commit. An exact current manual repeat
+returns 200 `retry`; the opposite value at that order returns 409 `conflict`.
+An older choice, including one displaced by an automatic hide at its order,
+returns 409 `superseded` with the current pair. None of these repeats writes
+again. Failed or zero-row writes never confirm a choice. Lost replies or
+commit acknowledgments do not prove rollback: retry the unchanged payload.
+An unacknowledged commit can persist without its best-effort audit event.
+If the retry changes nothing, it does not write or backfill the audit.
+
+A 200 `completion` receipt adds `completion: "recorded" | "already_present"`
+and `hide: "applied" | "skipped"`. The server records the first non-null
+completion and merges earned progress even when it skips hiding the guide.
+It hides only on that first completion, with an exact base **and no stored
+`dismissed` key**. GET shows both an absent key and a saved `false` as
+visible. Even a matching base after reload preserves an explicit open
+(including pre-stamp `false`) or dismissal. A stale base also skips hiding.
+Skipping leaves the visibility and stamp unchanged, so repeating the current
+manual choice at its original order still returns `retry`. A hide changes
+only the stamp's last component to true, leaving the next choice available.
+No earlier or later timestamp, or `null`, replaces the first time. A valid
+completion replay returns `already_present` and `skipped` with the current
+pair. A future base is refused even if completion is already recorded.
+
+The current web app sends untagged saves. Untagged clients keep sparse
+mixed settings and `{message: "Settings updated"}` on success. Manual
+visibility advances the epoch and resets order and automatic, even
+for a same-value choice. An untagged non-null completion with `dismissed:
+true` is automatic instead: it hides on ordinary first graduation, but not
+after an explicit reopen (including pre-stamp stored false). Earning before
+reopen with delayed delivery and earning after reopen look identical, so
+both stay open. In either mode progress is retained; integration, PAT and
+space eligibility checks are unchanged.
+
+For tagged and untagged saves, invalid stored guide state gives 409
+`guide_state_invalid` when the patch includes `dismissed` or `completedAt`
+(even `completedAt: null`). Recovery or an untagged manual choice that must
+advance an already maximal epoch gives 409 `guide_epoch_exhausted`. Exact
+recovery replay at the maximum remains valid.
+Milestone-only patches and unrelated settings skip both checks.
+
+When an untagged save combines `dismissed` or `completedAt` with other
+settings, authorization precedes guide preflight. Checking a nonempty
+`selectedSpaces` can add the **already configured** Confluence origin to
+the allowlist and broadcast it to other backends, even if the save is
+refused. An empty selection needs no such check. A guide refusal or read
+failure at preflight stops the whole save before applying the requested
+changes, including registering a replacement origin, removing the old one
+or changing grants and invalidating their caches.
+
+Preflight does not reserve the row. The server decides again under lock.
+A concurrent change after preflight or a later database failure can leave
+external grant, cache and allowlist changes in place.
+
 ### Closing a progress stream
 
 - `POST /api/embeddings/process` and `POST /api/embeddings/retry-failed` report on a shared backlog. Once the scan starts (or failed pages are reset), closing the stream stops progress delivery, not indexing.
@@ -862,7 +1050,7 @@ Exceeding the rate limit returns `429 Too Many Requests`.
 
 ## Error Responses
 
-Errors follow a consistent format:
+A common error response is:
 
 ```json
 {
@@ -871,6 +1059,12 @@ Errors follow a consistent format:
   "message": "Description of what went wrong"
 }
 ```
+
+For [Ordered Getting Started saves](#ordered-getting-started-saves), a
+409 `guide_*` refusal contains only `{code}`. The 409 `superseded` and
+`conflict` responses instead carry a choice receipt with the current
+visibility and stamp. Neither format applies to input validation,
+authentication or permission errors.
 
 Common status codes:
 

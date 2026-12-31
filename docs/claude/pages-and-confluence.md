@@ -402,6 +402,13 @@ pulled from Confluence. Six rules fall out, and none of them is negotiable.
    read *unknown* as *off* — the one misreading that silently makes a connected
    user's workspace standalone.
 
+**Self-selected spaces are rechecked by sync (migration 171).** Only a route
+that has just proved access with the user's own PAT may write
+`space_role_assignments.confluence_verified_at`; administrator, group and OIDC
+writers leave it NULL and sync never removes their rows. A missing listing
+entry alone never removes a grant: `canSeeSpace` confirms it. Standalone users
+are neither checked nor expired (rule 1).
+
 The settings mode switch awaits the parent's `mutateAsync` callback (#1808),
 then awaits the authoritative settings read (`refetch` with `cancelRefetch:
 false` joins the mutation's invalidation; `throwOnError: true` exposes failure).

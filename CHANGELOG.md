@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Space access now ends when Confluence access ends.** At each sync, Compendiq checks that a user can still see the spaces they selected in Confluence, and removes access to those they cannot. If Confluence cannot be reached or rejects the token, access stays for 3 days and then ends. Access given by an administrator or a group is not affected, and users in standalone mode are not checked. See the [Admin Guide](docs/ADMIN-GUIDE.md#space-access-follows-confluence).
+
+  **Upgrade note:** existing editor access of users with Confluence credentials is treated as their own selection unless the audit log shows an administrator assigned it. Stop all old backends before starting the new version.
+
 - **Seven dependencies with published advisories are updated (#2215, #2216, #2217, #2218, #2222, #2223, #2224).** They are vite 8.4.5 (GHSA-p4f5-76q4-ffq7, development and build tooling), semver 7.8.6 (GHSA-rfgr-cjwv-66j6), mammoth 1.12.3 for `.docx` import (GHSA-fp33-4hh4-xjj5), cron-parser 5.10.7 with BullMQ 6.9.0 (GHSA-r9w7-75q6-r884), es-toolkit 1.54.0 in the browser bundle (GHSA-mc5p-3gj7-h877), hono 4.13.28 in the backend and the MCP docs sidecar (GHSA-fchq-xxfc-3c5m), and the build-time postcss-selector-parser 7.1.8 (GHSA-67xj-gfww-g738). Before mammoth 1.12.3 a signed-in user could block the backend process by uploading a crafted `.docx` (#2217). BullMQ 6 no longer installs `ioredis` itself, so it is now a direct backend dependency.
 
   **Upgrade note: BullMQ 5 to 6 needs no Redis migration.** An upgrade, a rollback and a mixed fleet of 5.x and 6.x replicas on one Redis were rehearsed without a duplicate scheduler iteration or a lost schedule. Upstream BullMQ does not state whether mixed fleets are supported.
@@ -16,6 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The HTML parser parse5 is updated to 8.1.1 in the backend and the MCP docs sidecar (#2221).** This fixes GHSA-wp8c-jm64-5g84. A page with two unpaired low surrogates in a row could not be converted or imported; it now is, with the text kept. Stored pages and the content sent to Confluence keep their format.
 
   **Upgrade note: settle pending page writes first.** The new parser reads some rare HTML differently, for example an encoded carriage return (`&#13;`) between table tags, four or more identical formatting elements nested inside one of the same name with other attributes, or `template` content in SVG. The next sync may update such a page once. Before upgrading, drain the old backend with the quiescence procedure and reconcile every pending page write (restores, relocations, creations) on the current release; `GET /api/admin/page-write-recovery` lists them. Otherwise recovery of such a page can be refused with 409 `intent_restore_target_changed`, `intent_terminal_evidence_mismatch` or `intent_local_identity_changed`. The page then stays blocked locally, although Confluence already holds the version of a restore, and can only be recovered on the previous release after fencing the new backend, which has not been rehearsed. Steps: [Admin Guide](docs/ADMIN-GUIDE.md#before-the-upgrade-to-parse5-81-settle-pending-page-writes-2221).
+
+### Changed
+
+- **The settings API can fence older Getting Started choices after loss of local history (#2237).** One signed-in ordered client can recover its next explicit choice and retry a lost reply without guessing from the displayed value. The web app still sends untagged saves. Fence all old backends before the upgrade or migration 171, then separately drain or fence untagged traffic before relying on ordering. After any guide recovery, never roll back to a server without #2237. Even the stamp-aware #2231 server rejects the retained recovery marker: affected settings GETs omit `guideStamp` and saves with `dismissed` or `completedAt` (including **Dismiss guide**) fail with 409 `guide_state_invalid`. Keep old writers fenced and roll forward to recovery-capable readers and writers. Never strip metadata. See the [API guide](docs/API.md#ordered-getting-started-saves).
+
+- **Getting Started visibility saves can be ordered and confirmed (#2228).** `PUT /api/settings` accepts an optional `onboardingState.guideAction` and confirms the committed visibility and order. `GET /api/settings` can return a `guideStamp`. The web app still sends untagged saves: ordinary first completion hides the guide, but an explicit reopen keeps the completed checklist visible until **Dismiss guide**. For all clients, the first non-null `completedAt` is kept; even `null` no longer clears it.
+
+  **Upgrade note: no mixed backend writers.** Stop, drain and remove all old writers before **any** upgraded settings write. Never roll back to old writers over stamped data. See the [Admin Guide](docs/ADMIN-GUIDE.md#upgrade-procedure).
+
+### Fixed
+
+- **Recording completion keeps a reopened Getting Started guide open (#2231).** Even when a tagged completion matches the latest visibility stamp after reload, the server preserves the saved choice. First completion still hides the guide when no choice was saved. Stop all old backends, including the last recovery process and stamp-aware servers from before this fix, before starting the upgrade or migration 171.
 
 ## [0.11.1] - 2026-12-14
 

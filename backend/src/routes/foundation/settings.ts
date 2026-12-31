@@ -5,7 +5,10 @@ import {
   TestConfluenceSchema,
   OnboardingStateSchema,
 } from '@compendiq/contracts';
-import type { ClientSpellcheckLanguage } from '@compendiq/contracts';
+import type { ClientSpellcheckLanguage, GuideReceipt, GuideRefusal } from '@compendiq/contracts';
+import {
+  GuideAccessDenied, GuideRejected, guideColumns, preflightGuide, readGuideStamp, saveGuide,
+} from '../../core/services/onboarding-visibility.js';
 import { query } from '../../core/db/postgres.js';
 import { RedisCache } from '../../core/services/redis-cache.js';
 import { encryptPat, decryptPat } from '../../core/utils/crypto.js';
@@ -52,13 +55,18 @@ async function ensureUserSettingsRow(userId: string): Promise<void> {
   }
 }
 
+function guideRefusal(err: unknown): GuideRefusal {
+  if (err instanceof GuideRejected) return { code: err.code };
+  throw err;
+}
+
 export async function settingsRoutes(fastify: FastifyInstance) {
   // All settings routes require auth
   fastify.addHook('onRequest', fastify.authenticate);
   const cache = new RedisCache(fastify.redis);
 
   fastify.get('/settings', async (request) => {
-    const result = await query<{
+    const readSettings = () => query<{
       confluence_url: string | null;
       confluence_pat: string | null;
       theme: string;
@@ -75,6 +83,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       client_spellcheck_enabled: boolean;
       client_spellcheck_languages: ClientSpellcheckLanguage[] | null;
       onboarding_state: Record<string, unknown> | null;
+      fractional_counter: boolean;
       confluence_enabled: boolean;
     }>(
       `SELECT confluence_url, confluence_pat, theme, sync_interval_min,
@@ -84,10 +93,17 @@ export async function settingsRoutes(fastify: FastifyInstance) {
               inline_completion_mode, inline_completion_code_only,
               client_inference_enabled, client_inference_without_server,
               client_spellcheck_enabled, client_spellcheck_languages,
-              onboarding_state, confluence_enabled
+              ${guideColumns}, confluence_enabled
          FROM user_settings WHERE user_id = $1`,
       [request.userId],
     );
+    let result = await readSettings();
+    if (!result.rows.length) {
+      await ensureUserSettingsRow(request.userId);
+      // Another request can win the INSERT. Only the row itself can attest
+      // to a visibility and stamp, never the defaults below.
+      result = await readSettings();
+    }
     const clientInferenceAdminEnabled = await readClientInferenceAdminEnabled();
     // #721: Use explicit editor assignments rather than getUserAccessibleSpaces
     // so that admins see only the spaces they've chosen to sync — not every
@@ -96,8 +112,6 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     selectedSpaces.sort();
 
     if (result.rows.length === 0) {
-      // Create default settings if missing
-      await ensureUserSettingsRow(request.userId);
       return {
         confluenceUrl: null,
         hasConfluencePat: false,
@@ -128,6 +142,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     }
 
     const row = result.rows[0]!;
+    const stamp = readGuideStamp(request.userId, row);
     return {
       confluenceUrl: row.confluence_url,
       hasConfluencePat: !!row.confluence_pat,
@@ -150,6 +165,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       clientSpellcheckLanguages: row.client_spellcheck_languages?.length
         ? row.client_spellcheck_languages
         : CLIENT_SPELLCHECK_DEFAULT,
+      guideStamp: stamp && { userId: request.userId, epoch: stamp.epoch, order: stamp.order, automatic: stamp.automatic },
       // #1402: always fully defaulted — a row that predates this migration (or
       // predates a given flag being added) still returns every key. Uses
       // safeParse (not .parse) so an unreadable stored value — a bad out-of-band
@@ -160,7 +176,6 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         const parsed = OnboardingStateSchema.safeParse(row.onboarding_state ?? {});
         if (!parsed.success) {
           logger.warn(
-            { userId: request.userId, issues: parsed.error.issues },
             'Stored onboarding_state failed validation; returning defaults',
           );
           return OnboardingStateSchema.parse({});
@@ -203,33 +218,21 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     };
   });
 
-  fastify.put('/settings', async (request) => {
+  fastify.put('/settings', async (request, reply) => {
     const body = UpdateSettingsSchema.parse(request.body);
+    const patch = body.onboardingState;
+    const visibility = patch && (patch.dismissed !== undefined || patch.completedAt !== undefined);
+    if (patch?.guideAction && patch.guideAction.expectedUserId !== request.userId) {
+      return reply.code(409).send({ code: 'guide_account_mismatch' } satisfies GuideRefusal);
+    }
 
     const updates: string[] = [];
     const values: unknown[] = [];
     let paramIdx = 1;
 
     if (body.confluenceUrl !== undefined) {
-      // When the Confluence URL changes, remove the old origin from the SSRF
-      // allowlist so stale entries don't accumulate (#481).
-      const oldUrlResult = await query<{ confluence_url: string | null }>(
-        'SELECT confluence_url FROM user_settings WHERE user_id = $1',
-        [request.userId],
-      );
-      const oldUrl = oldUrlResult.rows[0]?.confluence_url;
-      if (oldUrl && oldUrl !== body.confluenceUrl) {
-        removeAllowedBaseUrl(oldUrl);
-      }
-
       updates.push(`confluence_url = $${paramIdx++}`);
       values.push(body.confluenceUrl);
-
-      // Register the new Confluence URL so the SSRF guard allows requests
-      // to it even when it lives on a private network (#480).
-      if (body.confluenceUrl) {
-        addAllowedBaseUrl(body.confluenceUrl);
-      }
     }
 
     if (body.confluencePat !== undefined) {
@@ -363,9 +366,9 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     // set by an earlier PUT survive. Do NOT copy custom_prompts' full-replace
     // pattern here — that would silently clear every other onboarding flag on
     // the next unrelated PATCH.
-    if (body.onboardingState !== undefined) {
+    if (patch && !visibility) {
       updates.push(`onboarding_state = onboarding_state || $${paramIdx++}::jsonb`);
-      values.push(JSON.stringify(body.onboardingState));
+      values.push(JSON.stringify(patch));
     }
 
     // #771: dismissal of the Confluence-PAT onboarding banner. The client
@@ -418,7 +421,36 @@ export async function settingsRoutes(fastify: FastifyInstance) {
           );
         }
       }
+    }
 
+    // Preserve the permission denials above. Reject a deterministically
+    // invalid mixed save before grants, allowlist broadcasts or cache effects.
+    if (visibility && Object.keys(body).length > 1) {
+      const refusal = await preflightGuide(request.userId, patch).catch(guideRefusal);
+      if (refusal) return reply.code(409).send(refusal);
+    }
+
+    if (body.confluenceUrl !== undefined) {
+      // When the Confluence URL changes, remove the old origin from the SSRF
+      // allowlist so stale entries don't accumulate (#481).
+      const oldUrlResult = await query<{ confluence_url: string | null }>(
+        'SELECT confluence_url FROM user_settings WHERE user_id = $1',
+        [request.userId],
+      );
+      const oldUrl = oldUrlResult.rows[0]?.confluence_url;
+      if (oldUrl && oldUrl !== body.confluenceUrl) {
+        removeAllowedBaseUrl(oldUrl);
+      }
+
+      // Register the new Confluence URL so the SSRF guard allows requests
+      // to it even when it lives on a private network (#480).
+      if (body.confluenceUrl) {
+        addAllowedBaseUrl(body.confluenceUrl);
+      }
+    }
+
+    if (body.selectedSpaces !== undefined) {
+      const newSpaces = body.selectedSpaces;
       // Get the editor role ID for default assignment
       const editorRoleResult = await query<{ id: number }>(
         "SELECT id FROM roles WHERE name = 'editor' LIMIT 1",
@@ -438,12 +470,16 @@ export async function settingsRoutes(fastify: FastifyInstance) {
           [request.userId, newSpaces, editorRoleId],
         );
 
-        // Insert new space assignments (idempotent)
+        // Insert new space assignments (idempotent). The PAT check above just
+        // proved access, so mark the grant for sync to recheck (migration
+        // 171). An administrator's grant on the same space stays unmarked.
         for (const spaceKey of newSpaces) {
           await query(
-            `INSERT INTO space_role_assignments (space_key, principal_type, principal_id, role_id)
-             VALUES ($1, 'user', $2, $3)
-             ON CONFLICT (space_key, principal_type, principal_id) DO NOTHING`,
+            `INSERT INTO space_role_assignments (space_key, principal_type, principal_id, role_id, confluence_verified_at)
+             VALUES ($1, 'user', $2, $3, NOW())
+             ON CONFLICT (space_key, principal_type, principal_id) DO UPDATE
+               SET confluence_verified_at = NOW(), confluence_unverified_since = NULL
+               WHERE space_role_assignments.confluence_verified_at IS NOT NULL`,
             [spaceKey, request.userId, editorRoleId],
           );
         }
@@ -454,7 +490,20 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       }
     }
 
-    if (updates.length > 0) {
+    let receipt: GuideReceipt | undefined;
+    if (visibility) {
+      const result = await saveGuide(request.userId, request.userRole, patch, updates, values).catch(err => {
+        if (err instanceof GuideAccessDenied) throw fastify.httpErrors.unauthorized('Invalid or expired token');
+        return guideRefusal(err);
+      });
+      if ('code' in result) return reply.code(409).send(result);
+      receipt = result.receipt;
+      if (!result.changed && body.selectedSpaces === undefined) {
+        const conflict = receipt?.outcome === 'superseded' || receipt?.outcome === 'conflict'
+          || receipt?.outcome === 'recovery_stale' || receipt?.outcome === 'recovery_displaced';
+        return reply.code(conflict ? 409 : 200).send(receipt ?? { message: 'Settings updated' });
+      }
+    } else if (updates.length > 0) {
       // #1402 (review, external round): ensure the row exists before the
       // UPDATE. Phase 2 fires onboardingState PUTs from background events
       // (first AI question, shortcuts modal opened, page created/edited)
@@ -491,7 +540,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     }
     await logAuditEvent(request.userId, 'SETTINGS_CHANGED', 'settings', request.userId, { changedFields }, request);
 
-    return { message: 'Settings updated' };
+    return receipt ?? { message: 'Settings updated' };
   });
 
   fastify.post('/settings/test-confluence', async (request) => {

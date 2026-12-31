@@ -100,6 +100,85 @@ export const OnboardingStatePatchSchema = z.object({
 }).strict();
 export type OnboardingStatePatch = z.infer<typeof OnboardingStatePatchSchema>;
 
+const counter = z.int().nonnegative();
+export const GuideStampSchema = z.strictObject({
+  epoch: counter,
+  order: counter,
+  automatic: z.boolean(),
+});
+export type GuideStamp = z.infer<typeof GuideStampSchema>;
+
+// Correlation, never authority. The decimal and bit have one spelling; each
+// attempt (including a replacement after a proven loss) has a fresh nonce.
+const attemptId = z.string().max(92).regex(
+  /^[0-9a-f-]{36}:(0|[1-9][0-9]{0,15}):[01]:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+);
+
+const guideAction = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('choice'),
+    expectedUserId: z.uuid(),
+    epoch: counter,
+    order: counter.positive(),
+  }),
+  z.strictObject({
+    kind: z.literal('completion'),
+    expectedUserId: z.uuid(),
+    base: GuideStampSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('recover'),
+    expectedUserId: z.uuid(),
+    baseEpoch: counter,
+    attemptId,
+  }),
+]);
+
+// Keep the tag inside the historically strict patch: an older server must
+// reject it, not silently turn an ordered choice into an unordered one.
+const guidePatch = OnboardingStatePatchSchema.extend({
+  guideAction: guideAction.optional(),
+}).refine(({ guideAction: action, dismissed, completedAt, ...flags }) => {
+  if (!action) return true;
+  if (action.kind !== 'completion') {
+    if (dismissed === undefined || completedAt !== undefined || Object.keys(flags).length) return false;
+    return action.kind === 'choice'
+      || action.attemptId.startsWith(`${action.expectedUserId}:${action.baseEpoch}:${Number(dismissed)}:`);
+  }
+  return dismissed === true && completedAt != null && Object.values(flags).every(value => value === true);
+}, 'Invalid guide action fields');
+export type GuidePatch = z.infer<typeof guidePatch>;
+
+const pair = { userId: z.uuid(), dismissed: z.boolean(), stamp: GuideStampSchema };
+export const GuideReceiptSchema = z.union([
+  z.strictObject({ ...pair, outcome: z.enum(['applied', 'retry', 'conflict']) })
+    .refine(r => !r.stamp.automatic && r.stamp.order > 0),
+  z.strictObject({ ...pair, outcome: z.literal('superseded') }),
+  z.strictObject({
+    ...pair, attemptId,
+    outcome: z.enum(['recovered', 'recovery_retry', 'recovery_stale', 'recovery_displaced']),
+  }).refine(r => {
+    const [owner, base, bit] = r.attemptId.split(':');
+    if (owner !== r.userId || !(Number(base) < r.stamp.epoch)) return false;
+    if (r.outcome === 'recovery_displaced') return true;
+    if (r.stamp.epoch - 1 !== Number(base) || r.stamp.order !== 0 || r.stamp.automatic) return false;
+    return r.outcome === 'recovery_stale' || r.dismissed === (bit === '1');
+  }),
+  z.strictObject({
+    ...pair,
+    outcome: z.literal('completion'),
+    completion: z.enum(['recorded', 'already_present']),
+    hide: z.enum(['applied', 'skipped']),
+  }).refine(r => r.completion === 'recorded' ? (r.hide === 'applied') === r.stamp.automatic : r.hide === 'skipped'),
+]).refine(r => !r.stamp.automatic || r.dismissed);
+export type GuideReceipt = z.infer<typeof GuideReceiptSchema>;
+
+export const GuideRefusalSchema = z.strictObject({
+  code: z.enum(['guide_account_mismatch', 'guide_state_invalid', 'guide_epoch_exhausted',
+    'guide_future', 'guide_order_gap']),
+});
+export type GuideRefusal = z.infer<typeof GuideRefusalSchema>;
+
 export const UserSettingsSchema = z.object({
   confluenceUrl: z.string().url().nullable(),
   // #1623: FALSE = standalone mode. Not a credential state — the URL/PAT
@@ -125,7 +204,18 @@ export const UserSettingsSchema = z.object({
   onboardingState: OnboardingStateSchema,
 });
 
-export const UpdateSettingsSchema = z.object({
+// Inspect the original envelope before the legacy object strips unknown
+// settings. Even an unrecognised sibling must not ride along on a tagged PUT.
+export const UpdateSettingsSchema = z.preprocess((input, ctx) => {
+  if (input && typeof input === 'object') {
+    const patch = 'onboardingState' in input && input.onboardingState;
+    const tagged = patch && typeof patch === 'object' && 'guideAction' in patch;
+    if ('guideStamp' in input || 'guideAction' in input || (tagged && Object.keys(input).length !== 1)) {
+      ctx.addIssue({ code: 'custom', message: 'Invalid guide save envelope' });
+    }
+  }
+  return input;
+}, z.object({
   confluenceUrl: z.string().url().nullable().optional(),
   confluencePat: z.string().nullable().optional(),
   // #1623: the toggle. Optional like every other key here — an omitted key
@@ -159,8 +249,8 @@ export const UpdateSettingsSchema = z.object({
   // OnboardingStatePatchSchema, not OnboardingStateSchema.partial() — see the
   // comment on OnboardingStatePatchSchema above for why the latter reintroduces
   // the overwrite bug this field exists to avoid.
-  onboardingState: OnboardingStatePatchSchema.optional(),
-});
+  onboardingState: guidePatch.optional(),
+}));
 
 export const SettingsResponseSchema = z.object({
   confluenceUrl: z.string().url().nullable(),
@@ -197,6 +287,7 @@ export const SettingsResponseSchema = z.object({
   // migration or predates a given flag — the route parses the stored `{}` (or
   // partial object) through OnboardingStateSchema on every read.
   onboardingState: OnboardingStateSchema,
+  guideStamp: GuideStampSchema.extend({ userId: z.uuid() }).optional(),
 });
 
 export const SyncProgressSchema = z.object({
