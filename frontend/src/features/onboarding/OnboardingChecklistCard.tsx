@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   useGuideSession,
   useOnboarding,
+  type GuideSession,
   type OnboardingStepId,
 } from '../../shared/hooks/use-onboarding';
 import { useGuideTarget } from '../../shared/hooks/use-guide-replay';
@@ -67,7 +68,7 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
   // This is the one mount that records `completedAt` — see the hook's
   // `trackCompletion` note for why exactly one instance may.
   const session = useGuideSession();
-  const { ready, steps, completedCount, allComplete, canGraduate, visible, dismissed, dismiss, replayed } =
+  const { ready, steps, completedCount, allComplete, graduated, canGraduate, visible, dismissed, dismiss, replayed } =
     useOnboarding({ trackCompletion: true });
 
   /**
@@ -100,13 +101,17 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
    * from the User Menu shows the checked list rather than a second
    * congratulation — by then `completedAt` is set.
    */
-  // An auth refresh retires work, not the controls under the user's focus.
-  // Scope transient UI to the same authority as the operation that set it.
-  const [celebration, setCelebration] = useState<AbortSignal>();
-  const celebrating = allComplete && !!celebration && celebration === session?.signal;
+  // Until confirmation the note belongs to this sign-in. Once saved it
+  // belongs to the account's mounted overview, not the credential that
+  // happened to be current. Neither transition needs to move focus.
+  const [celebration, setCelebration] = useState<AbortSignal | GuideSession['display']>();
+  const celebrating = allComplete && !!celebration &&
+    (celebration === session?.signal || (graduated && celebration === session?.display));
   useEffect(() => {
-    if (canGraduate && !dismissed) setCelebration(session?.signal);
-  }, [canGraduate, dismissed, session]);
+    if (!session) return;
+    if (canGraduate && !dismissed) setCelebration(session.signal);
+    else if (graduated && celebration === session.signal) setCelebration(session.display);
+  }, [canGraduate, dismissed, session, graduated, celebration]);
 
   /**
    * Steps whose CTA the user has activated on this mount.

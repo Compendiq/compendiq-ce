@@ -9,7 +9,7 @@ const key = `compendiq-guide:u:${guideUser}`;
 function login() {
   const client = new QueryClient();
   const controller = new AbortController();
-  const { reserve, save } = guideWriter(client, guideUser, controller.signal);
+  const { reserve, save } = guideWriter(client, { userId: guideUser }, controller.signal);
   const writer = { save: (dismissed: boolean) => save(dismissed, reserve(live)) };
   return { client, controller, writer };
 }

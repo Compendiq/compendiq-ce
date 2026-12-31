@@ -435,9 +435,18 @@ test('replay owns focus only until the user moves on, and retries uncertain save
   }
 });
 
-test('a real refresh leaves the focused Dismiss button connected', async ({ page }, info) => {
+for (const scenario of ['idle', 'Connect', 'All done']) test(`a real refresh leaves focus on the settled guide: ${scenario}`, async ({ page }, info) => {
   const user = await registerUser(page.request, uniqueUsername('guide_refresh'));
   await authenticateContext(page.context(), user);
+  const headers = bearerHeaders(user);
+  const complete = scenario === 'All done';
+  if (scenario !== 'idle') {
+    const initial = await page.request.put('/api/settings', { headers, data: {
+      confluenceEnabled: false, confluencePatPromptDismissed: true,
+      ...(complete ? { onboardingState: { firstAiQueryMade: true, shortcutsModalViewed: true, pageCreatedOrEdited: true } } : {}),
+    } });
+    expect(initial.ok()).toBe(true);
+  }
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   await page.route('**/api/pages?*', async route => {
@@ -446,14 +455,28 @@ test('a real refresh leaves the focused Dismiss button connected', async ({ page
     await route.fulfill({ status: 401, json: { error: 'Expired' } });
   }, { times: 1 });
   try {
+    const completed = complete && page.waitForResponse(async response =>
+      isSettings(response.request()) && response.request().method() === 'GET' &&
+      response.ok() && !!(await response.json()).onboardingState.completedAt);
     await page.goto('/?mode=keyword&search=refresh');
     await started.promise;
+    if (completed) {
+      await completed;
+      await expect(page.getByTestId('onboarding-complete')).toBeVisible();
+    }
+    if (scenario === 'Connect') {
+      await expect(guide(page).getByRole('listitem')).toHaveCount(3);
+      expect((await page.request.put('/api/settings', { headers, data: { confluenceEnabled: true } })).ok()).toBe(true);
+    }
     await replay(page);
     await expect(guide(page)).toBeFocused();
     await page.keyboard.press('Tab');
     const dismiss = page.getByTestId('onboarding-dismiss');
     await expect(dismiss).toBeFocused();
-    const original = await dismiss.evaluateHandle(button => {
+    if (scenario === 'Connect') await page.keyboard.press('Tab');
+    const target = scenario === 'Connect' ? guide(page).getByRole('button', { name: 'Connect' }) : dismiss;
+    await expect(target).toBeFocused();
+    const original = await target.evaluateHandle(button => {
       const probe = { button, lost: false };
       button.addEventListener('blur', () => { probe.lost = true; }, { once: true });
       return probe;
@@ -465,9 +488,13 @@ test('a real refresh leaves the focused Dismiss button connected', async ({ page
     await retried;
     await settle(page);
     expect(await original.evaluate(({ button, lost }) => !lost && button.isConnected && document.activeElement === button)).toBe(true);
-    await expect(dismiss).toBeFocused();
+    await expect(target).toBeFocused();
+    await expect(guide(page).getByRole('listitem')).toHaveCount(complete ? 3 : 5);
+    if (complete) await expect(page.getByTestId('onboarding-complete')).toBeVisible();
     await expect(search(page)).toHaveValue('refresh');
     if (process.env.GUIDE_CAPTURE && !process.env.CI) await page.screenshot({ path: info.outputPath('refresh-focus.png') });
+    if (scenario === 'Connect') await page.keyboard.press('Shift+Tab');
+    await expect(dismiss).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(guide(page)).toHaveCount(0);
     await expect(page.getByRole('heading', { name: 'Library', exact: true })).toBeFocused();

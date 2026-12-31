@@ -87,21 +87,34 @@ async function json(response: Response): Promise<unknown> {
 
 interface Attempt {
   patch: OrderedPatch;
-  replaced: boolean;
+  replaces?: string;
   verify: () => void;
   receipt?: GuideReceipt;
 }
 
+// Confirmed facts only. This can survive a same-account credential refresh;
+// the writer, its queue, retry packet and focus intent never do.
+export interface GuideDisplay {
+  readonly userId: string;
+  observation?: { revision: number; settings: SettingsResponse };
+}
+
+interface Completion {
+  settings: SettingsResponse;
+  eligible: (current: SettingsResponse) => boolean;
+}
+
 /** One writer per login. A new login may use an issued number as a floor,
  * never as permission to finish, resend or display the previous intent. */
-export function guideWriter(client: QueryClient, userId: string, signal: AbortSignal, changed?: () => void) {
+export function guideWriter(client: QueryClient, display: GuideDisplay, signal: AbortSignal, changed?: () => void) {
+  const { userId } = display;
   let retry: Attempt | undefined;
   const cached = () => client.getQueryData<SettingsResponse>(settingsKey);
   const revision = () => client.getQueryState(settingsKey)?.dataUpdateCount;
   // A guide confirmation has its own coherent view of the live steps. It
   // neither changes ordinary Settings nor outlives the next Settings commit.
-  let observation: { revision: number; settings: SettingsResponse } | undefined;
   function evidence(settings = cached()) {
+    const { observation } = display;
     return observation && observation.revision === revision() && settings === cached()
       ? observation.settings : settings;
   }
@@ -146,7 +159,7 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
     const state = client.getQueryState(settingsKey);
     const current = before === state?.dataUpdateCount;
     client.setQueryData(settingsKey, next, { updatedAt: state?.isInvalidated ? 0 : state?.dataUpdatedAt });
-    observation = current ? { revision: revision()!, settings } : undefined;
+    display.observation = current ? { revision: revision()!, settings } : undefined;
     changed?.();
     return current ? settings : next;
   }
@@ -159,13 +172,35 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
     return guideSlot(userId, guideNonce(), check);
   }
 
-  async function save(dismissed: boolean, slot: GuideSlot, earned?: {
-    settings: SettingsResponse; eligible: (current: SettingsResponse) => boolean;
-  }) {
+  async function save(dismissed: boolean, slot: GuideSlot, earned?: Completion) {
+    const result = await send(dismissed, slot, earned);
+    if (result) return result;
+
+    // A Settings commit overtook a completion before dispatch. There has
+    // been no PUT. Revalidate once, outside the lock, under the original
+    // choice and session. A refetch must never become a retry loop.
+    slot.verify();
+    const current = evidence();
+    if (!earned || !current) throw invalid();
+    if (current.onboardingState.completedAt || !earned.eligible(current)) return current;
+    const confirmed = await send(dismissed, slot, earned, true);
+    if (!confirmed) throw invalid();
+    return confirmed;
+  }
+
+  async function send(dismissed: boolean, slot: GuideSlot, earned?: Completion, rechecked = false) {
     const preflight = await read(slot.verify);
     const fresh = preflight.settings;
     slot.verify();
     const stamp = fresh.guideStamp;
+    // An unchanged refetch can race even the second read. Only proceed
+    // when both observations still independently qualify at the same stamp.
+    function stillCurrent() {
+      if (!earned || preflight.before === revision()) return true;
+      const latest = evidence();
+      return rechecked && latest?.guideStamp?.userId === userId &&
+        !compare(latest.guideStamp, stamp) && !latest.onboardingState.completedAt && earned.eligible(latest);
+    }
     // A selection made *after* takeover is a fresh choice, not permission
     // to replay the old producer's ambiguous packet. This slot itself has
     // already proved that ownership has not changed since selection.
@@ -179,7 +214,8 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
     if (earned) {
       // Mode, PAT and selected spaces can change independently of the stamp.
       // Never retire from an earlier observation of those live steps.
-      if (fresh.onboardingState.completedAt || !earned.eligible(fresh) || preflight.before !== revision()) {
+      if (!stillCurrent()) return;
+      if (fresh.onboardingState.completedAt || !earned.eligible(fresh)) {
         return publish(preflight, slot.verify);
       }
       const base = settingsSchema.parse(earned.settings).guideStamp;
@@ -188,7 +224,7 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
         patch: { completedAt: new Date().toISOString(), dismissed: true,
           guideAction: { kind: 'completion', expectedUserId: userId,
             base: { epoch: base.epoch, order: base.order, automatic: base.automatic } } },
-        replaced: false, verify: slot.verifyStorage,
+        verify: slot.verifyStorage,
       };
     } else if (retry && retry.patch.dismissed === dismissed) {
       // An ambiguous result is not a refusal. GET alone cannot prove that
@@ -209,7 +245,7 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
       const patch: OrderedPatch = fence?.epoch === stamp.epoch
         ? { dismissed, guideAction: { kind: 'choice', expectedUserId: userId, epoch: stamp.epoch, order } }
         : recover(userId, stamp.epoch, dismissed);
-      attempt = { patch, replaced: false, verify: slot.verifyStorage };
+      attempt = { patch, verify: slot.verifyStorage };
     }
 
     for (;;) {
@@ -217,12 +253,16 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
       const action = patch.guideAction;
       const body = JSON.stringify(UpdateSettingsSchema.parse({ onboardingState: patch }));
       const { response } = await slot.run(store => {
-        if (earned && preflight.before !== revision()) return { response: undefined };
+        if (!stillCurrent()) return { response: undefined };
         if (action.kind === 'recover' && slot.fence && slot.fence.epoch > action.baseEpoch) throw invalid();
         const fence = action.kind === 'choice'
           ? { epoch: action.epoch, order: action.order, automatic: false } : slot.fence;
-        store(fence, body);
-        if (!earned) retry = attempt;
+        // Completion is conditional on a base and never orders visibility.
+        // Verify ownership at entry, but do not claim the explicit-choice slot.
+        if (action.kind !== 'completion') {
+          store(fence, body, attempt.replaces);
+          retry = attempt;
+        }
         // Web Locks can deliver their result after fetch has settled. Revoke
         // stale reads at refusal headers, not after lock delivery or decoding.
         const response = guideRequest(userId, signal, body, slot.verify).then(reply => {
@@ -235,11 +275,7 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
         void response.catch(() => {});
         return { response };
       });
-      if (!response) {
-        const current = evidence();
-        if (!current) throw invalid();
-        return current;
-      }
+      if (!response) return;
       const reply = await response;
       slot.verify();
       if (reply.status !== 200 && reply.status !== 409) throw invalid();
@@ -252,13 +288,16 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
       const receipt = receiptFor(reply.status, raw, patch);
       if (reply.status === 409) {
         retry = undefined;
-        if (receipt.outcome === 'recovery_stale' && !attempt.replaced) {
-          attempt = { patch: recover(userId, receipt.stamp.epoch, dismissed), replaced: true, verify: slot.verifyStorage };
+        if (receipt.outcome === 'recovery_stale' && !attempt.replaces) {
+          attempt = { patch: recover(userId, receipt.stamp.epoch, dismissed),
+            replaces: receipt.attemptId, verify: slot.verifyStorage };
           continue;
         }
         throw invalid();
       }
-      await slot.run(store => store(action.kind === 'recover' ? receipt.stamp : slot.fence));
+      if (action.kind !== 'completion') {
+        await slot.run(store => store(action.kind === 'recover' ? receipt.stamp : slot.fence, undefined, attempt.replaces));
+      }
       slot.verify();
       attempt.receipt = receipt;
       const confirmed = await read(slot.verify, receipt);

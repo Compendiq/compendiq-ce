@@ -58,7 +58,9 @@ export function useClearCacheOnLogout(): void {
     // login continuity, even for identical credentials. Retire guide work
     // inside the publication, before any queued continuation can run. The
     // ordinary cache and shell still survive a same-account refresh.
-    if (previous.isAuthenticated) resetGuideSession(queryClient);
+    if (previous.isAuthenticated) {
+      resetGuideSession(queryClient, state.isAuthenticated && userId !== null && previousUserId === userId);
+    }
     if (!loggedOut && !switchedAccount) return;
 
     // Close before resetQueries can start reads for the successor.

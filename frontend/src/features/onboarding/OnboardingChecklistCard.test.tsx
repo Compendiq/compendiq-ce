@@ -15,6 +15,7 @@ import { OnboardingChecklistCard } from './OnboardingChecklistCard';
 import { useKeyboardShortcutsStore } from '../../stores/keyboard-shortcuts-store';
 import { useAuthStore } from '../../stores/auth-store';
 import { useClearCacheOnLogout } from '../../shared/hooks/useClearCacheOnLogout';
+import { useGuideSession, type GuideSession } from '../../shared/hooks/use-onboarding';
 import { UserMenu } from '../../shared/components/layout/UserMenu';
 import { KeyboardShortcutsModal } from '../../shared/components/layout/KeyboardShortcutsModal';
 import { CONFLUENCE_SETTINGS_PATH, SPACES_SETTINGS_PATH } from '../../shared/lib/routes';
@@ -298,6 +299,60 @@ describe('OnboardingChecklistCard — CTAs', () => {
     renderCard(settingsFixture());
     fireEvent.click(screen.getByTestId('onboarding-cta-create-page'));
     expect(mockNavigate).toHaveBeenCalledWith('/pages/new');
+  });
+});
+
+describe('settled guide display across credential publications', () => {
+  it.each(['Connect', 'All done', 'reopened All done'])('preserves %s and the actual focused node only within the account', async kind => {
+    const completed = kind !== 'Connect';
+    const initial = settingsFixture({ confluenceEnabled: false }, {
+      firstAiQueryMade: completed, pageCreatedOrEdited: completed, shortcutsModalViewed: completed,
+    });
+    const server = serveSettings(completed ? initial : settingsFixture());
+    let session: GuideSession;
+    function Guard() {
+      useClearCacheOnLogout();
+      session = useGuideSession()!;
+      return null;
+    }
+    const { queryClient } = renderCard(initial, undefined, <Guard />);
+    if (completed) {
+      await waitFor(() => expect(queryClient.getQueryData<SettingsResponse>(['settings'])?.onboardingState.dismissed).toBe(true));
+      expect(screen.getByTestId('onboarding-complete')).toBeVisible();
+    }
+    if (kind !== 'All done') {
+      act(() => session.reopen());
+      await waitFor(() => expect(session.snapshot().state).toBe('ready'));
+    }
+    const control = await screen.findByRole('button', { name: completed ? 'Dismiss guide' : 'Connect' });
+    control.focus();
+    const blur = vi.fn();
+    control.addEventListener('blur', blur);
+    const focus = vi.spyOn(control, 'focus');
+    const calls = apiFetchMock.mock.calls.length;
+    const user = useAuthStore.getState().user!;
+    for (const token of ['renewed', 'renewed']) {
+      const origin = session!;
+      await act(async () => useAuthStore.getState().setAuth(token, user));
+      expect(origin.signal.aborted).toBe(true);
+      expect(session!.snapshot().state).toBe('idle');
+      expect(control).toHaveFocus();
+      expect(blur).not.toHaveBeenCalled();
+      expect(focus).not.toHaveBeenCalled();
+      expect(screen.getByTestId('onboarding-progress')).toHaveTextContent(completed ? '3 of 3' : '0 of 5');
+      if (completed) expect(screen.getByTestId('onboarding-complete')).toBeVisible();
+      expect(apiFetchMock).toHaveBeenCalledTimes(calls);
+    }
+    const other = { ...user, id: '00000000-0000-4000-8000-000000000002' };
+    server(settingsFixture({ confluenceEnabled: false, guideStamp: { ...initialStamp, userId: other.id } }));
+    await act(async () => useAuthStore.getState().setAuth('other', other));
+    await waitFor(() => expect(screen.getByTestId('onboarding-progress')).toHaveTextContent('0 of 3'));
+    expect(screen.queryByTestId('onboarding-complete')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Connect' })).toBeNull();
+    server(settingsFixture({ confluenceEnabled: false }));
+    await act(async () => useAuthStore.getState().setAuth('return', user));
+    expect(await screen.findByTestId('onboarding-progress')).toHaveTextContent('0 of 3');
+    expect(screen.queryByTestId('onboarding-complete')).toBeNull();
   });
 });
 

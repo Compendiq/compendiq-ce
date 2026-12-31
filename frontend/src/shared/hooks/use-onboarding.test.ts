@@ -506,6 +506,80 @@ describe('useOnboarding — completion', () => {
     expect(server.onboardingState.dismissed).toBe(path === 'ordinary');
   });
 
+  it.each(['read', 'admission'].flatMap(at =>
+    ['unchanged', 'mode', 'twice', 'lost', 'revoked', 'superseded'].map(change => ({ at, change })),
+  ))('re-evaluates $change settings during completion $at without repeating a PUT', async ({ at, change }) => {
+    const initial = settingsFixture({
+      confluenceEnabled: change !== 'mode', hasConfluencePat: true, selectedSpaces: ['DEV'],
+    }, { firstAiQueryMade: true, pageCreatedOrEdited: true, shortcutsModalViewed: true });
+    const { wrapper } = harness(initial);
+    const server = structuredClone(initial);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let reads = 0;
+    let admissions = 0;
+    async function pause(turn: number) {
+      if (turn === 1) {
+        entered.resolve();
+        await release.promise;
+      } else if (turn === 2 && change === 'twice') {
+        second.resolve();
+        await finish.promise;
+      }
+    }
+    installGuideLocks(async (_, work) => {
+      if (at === 'admission') await pause(++admissions);
+      return work();
+    });
+    apiFetchMock.mockImplementation(async (_, init) => {
+      if (init.body) {
+        const patch = JSON.parse(init.body);
+        if (patch.onboardingState) return applyGuidePatch(server, init.body);
+        Object.assign(server, patch);
+        return {};
+      }
+      const snapshot = structuredClone(server);
+      if (init.headers && at === 'read') await pause(++reads);
+      return snapshot;
+    });
+    const { result } = renderHook(() => {
+      useClearCacheOnLogout();
+      return { settings: useSettings(), update: useUpdateSettings(), guide: useOnboarding({ trackCompletion: true }) };
+    }, { wrapper });
+    await entered.promise;
+    await act(async () => {
+      if (change === 'mode') await result.current.update.mutateAsync({ confluenceEnabled: true });
+      if (change === 'lost') server.selectedSpaces = [];
+      await result.current.settings.refetch({ cancelRefetch: false, throwOnError: true });
+      if (change === 'revoked') useAuthStore.getState().setAuth('renewed', reader);
+      if (change === 'superseded') result.current.guide.dismiss();
+      release.resolve();
+    });
+    if (change === 'twice') {
+      await second.promise;
+      await act(async () => {
+        await result.current.settings.refetch({ throwOnError: true });
+        finish.resolve();
+      });
+    }
+    const expected = ['unchanged', 'mode', 'twice'].includes(change);
+    if (expected) {
+      await waitFor(() => expect(result.current.guide.graduated).toBe(true));
+      expect(result.current.guide.completedCount).toBe(5);
+      expect(server.onboardingState.dismissed).toBe(true);
+    } else {
+      if (change === 'superseded') await waitFor(() => expect(result.current.guide.dismissed).toBe(true));
+      expect(server.onboardingState.completedAt).toBeNull();
+    }
+    const patches = putBodies() as Array<{ onboardingState?: { completedAt?: string } }>;
+    expect(patches.filter(p => p.onboardingState?.completedAt)).toHaveLength(Number(expected));
+    // Two preflights at most, then one confirmation; never re-admit a sent completion.
+    if (at === 'read') expect(reads).toBeLessThanOrEqual(3);
+    else expect(admissions).toBeLessThanOrEqual(3);
+  });
+
   it('does not send a queued completion after Settings confirms more required steps', async () => {
     const marks = { firstAiQueryMade: true, shortcutsModalViewed: true, pageCreatedOrEdited: true };
     const initial = settingsFixture({ confluenceEnabled: false }, marks);
@@ -731,6 +805,95 @@ describe('ordered guide reconciliation', () => {
       { onboardingState: { dismissed: false, guideAction: { kind: 'choice', epoch: 1, order: 1 } } },
     ]);
     expect(server.onboardingState.dismissed).toBe(false);
+  });
+
+  it.each(['recovery', 'completion'].flatMap(kind =>
+    ['before', 'during', 'after'].map(order => ({ kind, order })),
+  ))('keeps a later open when its GET returns $order the earlier $kind continuation', async ({ kind, order }) => {
+    const complete = kind === 'completion';
+    const server = settingsFixture({ confluenceEnabled: false }, {
+      firstAiQueryMade: complete, shortcutsModalViewed: complete, pageCreatedOrEdited: complete,
+    });
+    const a = harness(structuredClone(server));
+    const b = harness(structuredClone(server));
+    const first = renderHook(useGuideSession, { wrapper: a.wrapper }).result.current!;
+    const second = renderHook(useGuideSession, { wrapper: b.wrapper }).result.current!;
+    const pending = Promise.withResolvers<void>();
+    const acknowledge = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const continuing = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let reads = 0;
+    let writes = 0;
+    apiFetchMock.mockImplementation(async (_, init) => {
+      if (!init.body) {
+        if (++reads === 2) {
+          reading.resolve();
+          await resume.promise;
+        }
+        return structuredClone(server);
+      }
+      const receipt = applyGuidePatch(server, init.body);
+      if (++writes === 1) {
+        pending.resolve();
+        await acknowledge.promise;
+        return complete ? receipt : Response.json({ ...receipt, outcome: 'recovery_stale' }, { status: 409 });
+      }
+      if (writes === 2 && order !== 'before') {
+        continuing.resolve();
+        await finish.promise;
+      }
+      return receipt;
+    });
+    act(() => complete ? first.reopen() : first.dismiss());
+    await pending.promise;
+    const focus = { cancelled: false, closed: true, cancel: vi.fn(), visit: vi.fn() };
+    act(() => second.reopen(focus));
+    await reading.promise;
+    if (order !== 'before') {
+      await act(async () => acknowledge.resolve());
+      await continuing.promise;
+      expect(putBodies()[1]).toMatchObject({ onboardingState: { guideAction: { kind: complete ? 'completion' : 'recover' } } });
+      if (order === 'after') await act(async () => finish.resolve());
+    }
+    await act(async () => resume.resolve());
+    await waitFor(() => expect(second.snapshot().state).toBe('ready'));
+    const winner = localStorage.getItem(`compendiq-guide:u:${guideUser}`);
+    await act(async () => {
+      acknowledge.resolve();
+      finish.resolve();
+    });
+    expect(second.snapshot().focus).toBe(focus);
+    expect(focus.cancel).not.toHaveBeenCalled();
+    expect(localStorage.getItem(`compendiq-guide:u:${guideUser}`)).toBe(winner);
+    expect(server.onboardingState.dismissed).toBe(false);
+    expect(server.onboardingState.completedAt != null).toBe(complete);
+    expect(putBodies()).toHaveLength(order === 'before' && !complete ? 2 : 3);
+    expect(putBodies()[order === 'before' ? 1 : 2]).toMatchObject({ onboardingState: { dismissed: false } });
+  });
+
+  it.each(['pending', 'confirmed'])('does not mistake a different %s choice under a reused producer for a continuation', async kind => {
+    const initial = settingsFixture();
+    const { wrapper } = harness(initial);
+    const session = renderHook(useGuideSession, { wrapper }).result.current!;
+    const key = `compendiq-guide:u:${guideUser}`;
+    const pending = (epoch: number) => JSON.stringify({ onboardingState: {
+      dismissed: true, guideAction: { kind: 'recover', expectedUserId: guideUser,
+        baseEpoch: epoch, attemptId: `${guideUser}:${epoch}:1:${crypto.randomUUID()}` },
+    } });
+    localStorage.setItem(key, JSON.stringify({ userId: guideUser, producer: 'same', pending: pending(0) }));
+    const held = Promise.withResolvers<SettingsResponse>();
+    apiFetchMock.mockReturnValueOnce(held.promise);
+    act(() => session.reopen());
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledOnce());
+    const later = JSON.stringify({ userId: guideUser, producer: 'same', ...(kind === 'pending'
+      ? { pending: pending(1) } : { fence: { epoch: 1, order: 1, automatic: false } }) });
+    localStorage.setItem(key, later);
+    await act(async () => held.resolve(initial));
+    expect(session.snapshot().state).toBe('idle');
+    expect(localStorage.getItem(key)).toBe(later);
+    expect(putBodies()).toEqual([]);
   });
 
   it.each(['queue', 'admission', 'navigation'])('retires an older choice on producer takeover during %s', async stage => {

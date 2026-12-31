@@ -3,7 +3,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { SettingsResponse } from '@compendiq/contracts';
 import { toast } from 'sonner';
 import { useAuthStore } from '../../stores/auth-store';
-import { guideWriter } from '../lib/guide-writer';
+import { guideWriter, type GuideDisplay } from '../lib/guide-writer';
 import { guideNonce, GuideSuperseded, type GuideSlot } from '../lib/guide-storage';
 import { useSettings } from './use-settings';
 import type { GuideFocus } from './use-guide-replay';
@@ -86,6 +86,7 @@ export interface OnboardingActions {
 
 export interface GuideSession extends OnboardingActions {
   readonly id: string;
+  readonly display: GuideDisplay;
   evidence: (settings: SettingsResponse) => SettingsResponse | undefined;
   signal: AbortSignal;
   graduate: () => void;
@@ -100,10 +101,10 @@ export interface GuideSession extends OnboardingActions {
 
 // One queue per login, not per mount. The callbacks close over this exact
 // lifetime, including when a page mutation or AI stream outlives its caller.
-function createSession(client: QueryClient, userId: string): GuideSession {
+function createSession(client: QueryClient, display: GuideDisplay): GuideSession {
   const controller = new AbortController();
   const { signal } = controller;
-  const writer = guideWriter(client, userId, signal, () => publish(status.state));
+  const writer = guideWriter(client, display, signal, () => publish(status.state));
   let graduating = false;
   let choice: object | undefined;
   const listeners = new Set<() => void>();
@@ -240,6 +241,7 @@ function createSession(client: QueryClient, userId: string): GuideSession {
 
   return {
     id: guideNonce(),
+    display,
     evidence: writer.evidence,
     signal, markComplete, dismiss, graduate, prepareReopen, reopen: intent => prepareReopen()(intent),
     snapshot: () => status,
@@ -267,6 +269,7 @@ function createSession(client: QueryClient, userId: string): GuideSession {
 }
 
 const sessions = new WeakMap<QueryClient, GuideSession>();
+const displays = new WeakMap<QueryClient, GuideDisplay>();
 // An auth publication can retire guide work without invalidating Settings.
 // That cached observation is still useful for display, but cannot re-earn
 // a cancelled completion or announce it again in the successor session.
@@ -275,13 +278,19 @@ const retiredObservations = new WeakSet<SettingsResponse>();
 function sessionFor(client: QueryClient, userId: string) {
   let session = sessions.get(client);
   if (!session) {
-    session = createSession(client, userId);
+    let display = displays.get(client);
+    if (display?.userId !== userId) {
+      display = { userId };
+      displays.set(client, display);
+    }
+    session = createSession(client, display);
     sessions.set(client, session);
   }
   return session;
 }
 
-export function resetGuideSession(client: QueryClient) {
+export function resetGuideSession(client: QueryClient, sameAccount: boolean) {
+  if (!sameAccount) displays.delete(client);
   const session = sessions.get(client);
   const settings = client.getQueryData<SettingsResponse>(['settings']);
   if (session && settings) retiredObservations.add(settings);

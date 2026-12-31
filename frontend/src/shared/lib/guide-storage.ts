@@ -1,4 +1,4 @@
-import { GuideStampSchema, type GuideStamp } from '@compendiq/contracts';
+import { GuideStampSchema, UpdateSettingsSchema, type GuideStamp } from '@compendiq/contracts';
 
 /** randomUUID and Web Locks are unavailable on plain HTTP. */
 export function guideNonce() {
@@ -46,9 +46,20 @@ function recordFor(raw: string | null, userId: string) {
   const fence = GuideStampSchema.safeParse(record.fence);
   return {
     producer: record.producer as string,
-    pending: typeof record.pending === 'string',
+    pending: typeof record.pending === 'string' ? record.pending as string : undefined,
+    replaces: typeof record.replaces === 'string' ? record.replaces as string : undefined,
     fence: fence.success && !fence.data.automatic ? fence.data : undefined,
   };
+}
+
+// Parse only when a predecessor's record changes. Never send stored bytes.
+function pendingChoice(raw: string) {
+  let value;
+  try { value = JSON.parse(raw); } catch { return; }
+  const patch = UpdateSettingsSchema.safeParse(value).data?.onboardingState;
+  if (patch?.guideAction && patch.guideAction.kind !== 'completion') {
+    return { action: patch.guideAction, dismissed: patch.dismissed };
+  }
 }
 
 export class GuideSuperseded extends Error {}
@@ -57,7 +68,7 @@ export interface GuideSlot {
   verify: () => void;
   verifyStorage: () => void;
   readonly fence: GuideStamp | undefined;
-  run<T>(work: (save: (next: GuideStamp | undefined, pending?: string) => void) => T): Promise<T>;
+  run<T>(work: (save: (next: GuideStamp | undefined, pending?: string, replaces?: string) => void) => T): Promise<T>;
 }
 
 // Capture at selection, before any queue, route or dialog can defer work.
@@ -74,12 +85,30 @@ export function guideSlot(userId: string, producer: string, check: () => void): 
     if (latest === snapshot) return;
     const previous = recordFor(snapshot, userId);
     const next = recordFor(latest, userId);
-    // The predecessor may finish its already-issued choice while our
-    // preflight is in flight. Clearing its pending bytes is not a new
-    // choice. Adopt only its issued fence, never its intent or retry.
+    // A predecessor may acknowledge its packet or replace one proven
+    // recovery loss. A matching producer alone never proves continuity.
     if (!previous?.pending || previous.producer === producer || !next ||
-        next.producer !== previous.producer || next.pending) throw new GuideSuperseded();
-    if (!next.fence && previous.fence) throw new Error('Guide confirmation lost its ordering fence');
+        next.producer !== previous.producer) throw new GuideSuperseded();
+    const before = pendingChoice(previous.pending);
+    if (!before || before.action.expectedUserId !== userId) throw new GuideSuperseded();
+    if (next.pending) {
+      const after = pendingChoice(next.pending);
+      if (before.action.kind !== 'recover' || after?.action.kind !== 'recover' ||
+          previous.replaces || next.replaces !== before.action.attemptId || after.action.expectedUserId !== userId ||
+          after.action.baseEpoch !== before.action.baseEpoch + 1 || before.dismissed !== after.dismissed) {
+        throw new GuideSuperseded();
+      }
+    } else {
+      // A completed *different* choice from the same producer is also a
+      // takeover. Match the acknowledgement to the original issued tuple
+      // or to its one identified recovery replacement.
+      if (!next.fence) throw new Error('Guide confirmation lost its ordering fence');
+      const action = before.action;
+      const acknowledged = action.kind === 'choice'
+        ? next.fence.epoch === action.epoch && next.fence.order === action.order
+        : next.fence.order === 0 && next.fence.epoch === action.baseEpoch + (next.replaces === action.attemptId ? 2 : 1);
+      if (!acknowledged) throw new GuideSuperseded();
+    }
     snapshot = latest;
     fence = next.fence;
   }
@@ -91,12 +120,12 @@ export function guideSlot(userId: string, producer: string, check: () => void): 
     verify,
     verifyStorage,
     get fence() { return fence; },
-    run<T>(work: (save: (next: GuideStamp | undefined, pending?: string) => void) => T) {
+    run(work) {
       return exclusive(key, () => {
         verify();
-        return work((next, pending) => {
+        return work((next, pending, replaces) => {
           verify();
-          const raw = JSON.stringify({ userId, producer, fence: next, pending });
+          const raw = JSON.stringify({ userId, producer, fence: next, pending, replaces });
           localStorage.setItem(key, raw);
           snapshot = raw;
           fence = next;
