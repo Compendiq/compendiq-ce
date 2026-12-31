@@ -4,6 +4,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { m, AnimatePresence } from 'framer-motion';
 import { AlertTriangle, ListTree, Menu, X } from 'lucide-react';
 import { afterGuidePaint, useGuideNotice, useGuideReplay } from '../../hooks/use-guide-replay';
+import { useGuideSession } from '../../hooks/use-onboarding';
 import { useCommandPaletteStore } from '../../../stores/command-palette-store';
 import { useKeyboardShortcutsStore } from '../../../stores/keyboard-shortcuts-store';
 import { useUiStore } from '../../../stores/ui-store';
@@ -147,6 +148,7 @@ function GuideReplayNotice() {
 }
 
 export function AppLayout({ children }: { children: ReactNode }) {
+  const guideSession = useGuideSession();
   const location = useLocation();
   const navigate = useNavigate();
   const openCommandPalette = useCommandPaletteStore((s) => s.open);
@@ -588,7 +590,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
         {/* #2182: the sign-out-did-not-complete state; first, because the
             user is acting on it. Its status node is always mounted. */}
         <SignOutIncompleteNotice />
-        <GuideReplayNotice />
+        <GuideReplayNotice key={guideSession?.id} />
         <ServiceStatus />
         <TrialBanner />
       </div>

@@ -1,11 +1,6 @@
-import { QueryObserver, queryOptions, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import {
-  OnboardingStatePatchSchema,
-  SettingsResponseSchema,
-  type OnboardingStatePatch,
-  type SettingsResponse,
-} from '@compendiq/contracts';
+import type { SettingsResponse } from '@compendiq/contracts';
 import { apiFetch } from '../lib/api';
 
 const settingsQuery = queryOptions({
@@ -16,66 +11,6 @@ const settingsQuery = queryOptions({
 
 export function useSettings() {
   return useQuery(settingsQuery);
-}
-
-// Never use defaulted flags as evidence of a successful write. Older servers
-// without the integration switch still have the connected five-step list.
-const guideSettings = SettingsResponseSchema.extend({
-  confluenceEnabled: SettingsResponseSchema.shape.confluenceEnabled.default(true),
-  onboardingState: OnboardingStatePatchSchema.required(),
-});
-
-/** A guide operation needs a new read, even on routes with no settings observer. */
-export async function reconcileGuide(
-  client: QueryClient,
-  origin: AbortSignal,
-  patch?: OnboardingStatePatch,
-): Promise<SettingsResponse> {
-  origin.throwIfAborted();
-  const previous = client.getQueryData<SettingsResponse>(['settings'])?.onboardingState;
-  if (patch) {
-    await apiFetch('/settings', {
-      method: 'PUT', body: JSON.stringify({ onboardingState: patch }), signal: origin,
-    });
-    origin.throwIfAborted();
-  }
-
-  // Cancel synchronously, without yielding a window for another pre-write
-  // request to become the fetchQuery promise. Never invalidate result queries.
-  void client.cancelQueries({ queryKey: ['settings'], exact: true });
-  const confirmation = client.fetchQuery({
-    queryKey: settingsQuery.queryKey,
-    networkMode: 'always',
-    staleTime: 0,
-    retry: false,
-    queryFn: async ({ signal }) => {
-      const lifetime = AbortSignal.any([signal, origin]);
-      lifetime.throwIfAborted();
-      const raw = await apiFetch('/settings', { signal: lifetime });
-      lifetime.throwIfAborted();
-      const settings = guideSettings.parse(raw);
-      const state = settings.onboardingState;
-      if (
-        (patch && Object.entries(patch).some(([key, value]) => state[key as keyof typeof state] !== value))
-        || (previous?.completedAt && previous.completedAt !== state.completedAt)
-        || (previous?.firstAiQueryMade && !state.firstAiQueryMade)
-        || (previous?.pageCreatedOrEdited && !state.pageCreatedOrEdited)
-        || (previous?.shortcutsModalViewed && !state.shortcutsModalViewed)
-      ) throw new Error('Guide update not confirmed');
-      return settings;
-    },
-  });
-
-  // fetchQuery keeps its queryFn for subsequent invalidations, even an
-  // account-switch reset. Restore ordinary options immediately after dispatch
-  // and keep the read observed if the initiating route unmounts mid-flight.
-  const observer = new QueryObserver(client, { ...settingsQuery, enabled: false });
-  const unsubscribe = observer.subscribe(() => {});
-  try {
-    return await confirmation;
-  } finally {
-    unsubscribe();
-  }
 }
 
 /**

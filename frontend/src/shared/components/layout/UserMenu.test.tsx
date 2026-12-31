@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { UserMenu } from './UserMenu';
+import { serveGuide } from '../../../guide-test-utils';
 
 const mockRequestSignOut = vi.fn();
 const mockApiFetch = vi.fn();
@@ -21,11 +22,10 @@ let mockUser: { id?: string; username: string; role?: 'user' | 'admin' } | null 
   username: 'testuser',
 };
 vi.mock('../../../stores/auth-store', () => ({
-  useAuthStore: (selector: (s: Record<string, unknown>) => unknown) =>
-    selector({
-      isAuthenticated: !!mockUser,
-      user: mockUser,
-    }),
+  useAuthStore: Object.assign(
+    (selector: (s: Record<string, unknown>) => unknown) => selector({ isAuthenticated: !!mockUser, user: mockUser }),
+    { getState: () => ({ isAuthenticated: !!mockUser, user: mockUser, accessToken: 'test' }) },
+  ),
 }));
 
 const mockOpenShortcuts = vi.fn();
@@ -181,11 +181,12 @@ describe('UserMenu', () => {
 
     it('leaves the mounted overview alone, even while reading the guide fails', async () => {
       await openMenu();
+      serveGuide(mockApiFetch);
       fireEvent.click(screen.getByText('Getting Started Guide'));
 
-      await waitFor(() => expect(mockApiFetch).toHaveBeenCalledWith('/settings', {
+      await waitFor(() => expect(mockApiFetch).toHaveBeenCalledWith('/settings', expect.objectContaining({
         signal: expect.any(AbortSignal),
-      }));
+      })));
       expect(mockNavigate).not.toHaveBeenCalled();
     });
   });

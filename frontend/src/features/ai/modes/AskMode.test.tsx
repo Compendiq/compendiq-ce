@@ -7,6 +7,7 @@ import { AskModeInput, AskExamplePrompts, ASK_EMPTY_TITLE, ASK_EMPTY_SUBTITLE } 
 import { ASK_FALLBACK_PROMPTS } from './ask-example-prompts';
 import { AiProvider, useAiContext } from '../AiContext';
 import { useAuthStore } from '../../../stores/auth-store';
+import { serveGuide } from '../../../guide-test-utils';
 import { useClearCacheOnLogout } from '../../../shared/hooks/useClearCacheOnLogout';
 import { ApiError } from '../../../shared/lib/api';
 
@@ -1405,6 +1406,8 @@ describe('AskMode', () => {
    * half of users never get credit for asking their first question.
    */
   describe('onboarding milestone: first AI question (#1402)', () => {
+    beforeEach(() => { serveGuide(apiFetchMock); });
+    afterEach(() => vi.restoreAllMocks());
     function settingsPuts() {
       return apiFetchMock.mock.calls.filter(
         ([path, init]: [string, { method?: string } | undefined]) =>

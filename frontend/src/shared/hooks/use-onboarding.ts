@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
-import type { OnboardingStatePatch, SettingsResponse } from '@compendiq/contracts';
+import type { SettingsResponse } from '@compendiq/contracts';
 import { toast } from 'sonner';
 import { useAuthStore } from '../../stores/auth-store';
-import { reconcileGuide, useSettings } from './use-settings';
+import { guideWriter } from '../lib/guide-writer';
+import { guideNonce } from '../lib/guide-storage';
+import { useSettings } from './use-settings';
 import type { GuideFocus } from './use-guide-replay';
 
 /**
@@ -81,6 +83,7 @@ export interface OnboardingActions {
 }
 
 export interface GuideSession extends OnboardingActions {
+  readonly id: string;
   signal: AbortSignal;
   graduate: () => void;
   reopen: (intent?: GuideFocus) => void;
@@ -93,9 +96,11 @@ export interface GuideSession extends OnboardingActions {
 
 // One queue per login, not per mount. The callbacks close over this exact
 // lifetime, including when a page mutation or AI stream outlives its caller.
-function createSession(client: QueryClient): GuideSession {
+function createSession(client: QueryClient, userId: string): GuideSession {
   const controller = new AbortController();
   const { signal } = controller;
+  const writer = guideWriter(client, userId, signal);
+  let choice: object | undefined;
   const listeners = new Set<() => void>();
   let status: { state: ReplayState; focus?: GuideFocus } = { state: 'idle' };
   let replay: object | undefined;
@@ -127,7 +132,7 @@ function createSession(client: QueryClient): GuideSession {
     queuedMarks++;
     enqueue(async () => {
       queuedMarks--;
-      if (!cached()?.onboardingState?.[flag]) await reconcileGuide(client, signal, { [flag]: true });
+      if (!cached()?.onboardingState?.[flag]) await writer.mark(flag);
     }, () => written.delete(flag));
   }
 
@@ -135,21 +140,25 @@ function createSession(client: QueryClient): GuideSession {
     if (signal.aborted) return;
     status.focus?.cancel();
     replay = undefined;
+    const operation = {};
+    choice = operation;
     publish('idle');
     enqueue(async () => {
-      await reconcileGuide(client, signal, { dismissed: true });
+      await writer.save(true, () => choice === operation);
     }, () => {
+      if (choice !== operation) return;
       options?.onError?.();
       if (!replay) toast.error('Could not dismiss the guide. Try again.');
     });
   }
 
   function graduate() {
+    const earned = cached();
+    if (!earned || earned.onboardingState?.completedAt || !stepsFor(earned).every(step => step.complete)) return;
+    const origin = choice;
     enqueue(async () => {
-      const settings = cached();
-      if (replay || status.state === 'failed' || !settings || settings.onboardingState?.completedAt
-        || !stepsFor(settings).every(step => step.complete)) return;
-      await reconcileGuide(client, signal, { completedAt: new Date().toISOString(), dismissed: true });
+      if (replay || status.state === 'failed' || choice !== origin) return;
+      await writer.save(true, () => choice === origin, earned);
     });
   }
 
@@ -162,40 +171,39 @@ function createSession(client: QueryClient): GuideSession {
     }
     const operation = {};
     replay = operation;
+    choice = operation;
     publish(status.state === 'failed' ? 'retrying' : 'opening', intent);
     const owns = () => !signal.aborted && replay === operation;
-    let reopened = false;
+    let opened = false;
     const fail = () => {
       if (!owns()) return;
       replay = undefined;
-      status.focus?.cancel();
+      // A fast refusal can arrive before Radix restores the trigger. Keep
+      // only that return trip alive; a failed save never focuses the guide.
+      if (status.focus?.closed) status.focus.cancel();
       publish('failed');
     };
 
     async function reconcile() {
       if (!owns()) return;
-      let settings = await reconcileGuide(client, signal);
-      if (!owns()) return;
-      const patch: OnboardingStatePatch = {};
-      if (settings.onboardingState.dismissed) {
-        if (reopened) return fail();
-        patch.dismissed = false;
-        reopened = true;
-      }
-      if (!settings.onboardingState.completedAt && stepsFor(settings).every(step => step.complete)) {
-        patch.completedAt = new Date().toISOString();
-      }
-      if (patch.dismissed === false || patch.completedAt) {
-        settings = await reconcileGuide(client, signal, patch);
+      if (!opened) {
+        await writer.save(false, owns);
         if (!owns()) return;
+        opened = true;
       }
-      // A mark admitted during either read or the save runs next. Keep
-      // retirement blocked until its own confirmation, then decide again.
-      if (queuedMarks || (!settings.onboardingState.completedAt && stepsFor(settings).every(step => step.complete))) {
+      // Let marks admitted during the save finish before deciding whether
+      // to record completion. Never repeat the explicit choice.
+      if (queuedMarks) {
         enqueue(reconcile, fail);
         return;
       }
-      if (settings.onboardingState.dismissed) return fail();
+      const settings = cached();
+      if (!settings || settings.onboardingState.dismissed) return fail();
+      if (!settings.onboardingState.completedAt && stepsFor(settings).every(step => step.complete)) {
+        const completed = await writer.save(true, owns, settings);
+        if (!owns()) return;
+        if (completed.onboardingState.dismissed) return fail();
+      }
       replay = undefined;
       publish('ready');
     }
@@ -203,6 +211,7 @@ function createSession(client: QueryClient): GuideSession {
   }
 
   return {
+    id: guideNonce(),
     signal, markComplete, dismiss, graduate, reopen,
     snapshot: () => status,
     subscribe(listener: () => void) {
@@ -217,6 +226,7 @@ function createSession(client: QueryClient): GuideSession {
     menuClosed(intent) {
       if (status.focus !== intent || signal.aborted) return;
       intent.closed = true;
+      if (status.state === 'failed') return intent.cancel();
       publish(status.state);
     },
     revoke() {
@@ -229,10 +239,10 @@ function createSession(client: QueryClient): GuideSession {
 
 const sessions = new WeakMap<QueryClient, GuideSession>();
 
-function sessionFor(client: QueryClient) {
+function sessionFor(client: QueryClient, userId: string) {
   let session = sessions.get(client);
   if (!session) {
-    session = createSession(client);
+    session = createSession(client, userId);
     sessions.set(client, session);
   }
   return session;
@@ -248,10 +258,9 @@ export function resetGuideSession(client: QueryClient) {
 // login can finish with exactly the same user id and the same QueryClient.
 export function useGuideSession() {
   const client = useQueryClient();
-  const signedIn = useAuthStore(s => s.isAuthenticated && !!s.user?.id);
-  const session = sessionFor(client);
-  const current = useSyncExternalStore(session.subscribe, () => sessionFor(client));
-  return signedIn ? current : undefined;
+  const userId = useAuthStore(s => s.isAuthenticated ? s.user?.id : undefined);
+  const session = userId ? sessionFor(client, userId) : undefined;
+  return useSyncExternalStore(session?.subscribe ?? emptySubscription, () => sessions.get(client));
 }
 
 export function useOnboardingActions(): OnboardingActions {

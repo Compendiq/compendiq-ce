@@ -1048,24 +1048,26 @@ mutation context; both AI senders close over theirs at submission.
 removing or resetting queries. A new login gets a new lifetime even with the
 same account and QueryClient. Refresh of the same session keeps its lifetime.
 
-Ordinary graduation records `completedAt` with `dismissed: true` when all
-applicable steps first become complete. Show the note only if the guide was
-open, including on ordinary return after finishing elsewhere. **Getting
-Started Guide** is the exception (#2227): it takes precedence over automatic
-retirement. Read fresh settings after earlier local writes. Clear `dismissed`
-only when set (even during a visible celebration), and independently include
-a missing `completedAt` only when complete. Send both together if needed,
-neither otherwise. Do not celebrate replay. Recheck late marks without a
-second reopen. A later Dismiss supersedes unsent work and follows a sent save.
-This orders this login’s operations in one tab, not writes from other tabs.
-Aborting a request does not undo a server commit.
+Ordinary graduation records `completedAt` with the stamp at which the
+applicable steps were earned. Only a first completion without a saved
+visibility choice can retire the guide. A menu selection saves an explicit
+open even if the guide is already visible. Record missing completion
+separately; never repeat the celebration on replay.
 
-The PUT response alone cannot confirm progress. Cancel older settings reads
-and verify a new GET, including retained flags. Retry reads first to resolve
-an uncertain save. `use-guide-replay` keeps focus separate from persistence:
-leave mounted Pages and its URL alone, otherwise push `/`. Only a current
-explicit intent can focus and scroll the visible guide after Radix closes.
-Moving on cancels that handoff, not a sent write. POP cancels it; the normal
+Guide requests are single sends with the current login’s bearer, without
+automatic refresh. Revocation cancels unsent work, reads and callbacks;
+an already sent save can finish only for its original account. Check the
+exact status and matching receipt, then confirm progress on a fresh settings
+read. Never use an older read after refusal. The per-account journal reserves
+orders under a Web Lock (IndexedDB transaction on plain HTTP) through fetch
+entry only. A retry in the same login can repeat the original packet. A new
+login or reload inherits only the issued-order fence, not an intent or retry.
+See [Ordered Getting Started saves](../API.md#ordered-getting-started-saves).
+
+Leave mounted Pages and its URL alone. Elsewhere only the matching PUSH
+that mounts Pages consumes the request. Keeping a guarded draft cancels it;
+discarding it hands focus back to the accepted navigation. Moving on cancels
+the focus and scroll handoff, not a sent write. POP cancels it; the normal
 Pages search debounce replacement does not.
 
 The congratulation is an **addition, not a replacement**: it renders above the

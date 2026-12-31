@@ -12,6 +12,7 @@ import { StrictMode } from 'react';
 import { UserMenu } from '../../shared/components/layout/UserMenu';
 import { useGuideNotice } from '../../shared/hooks/use-guide-replay';
 import { OnboardingChecklistCard } from '../onboarding/OnboardingChecklistCard';
+import { applyGuidePatch, guideFixture, guideUser, installGuideLocks } from '../../guide-test-utils';
 
 // No <Toaster/> is mounted in these unit tests (it lives at the app root,
 // main.tsx), so a real `toast()` call renders nothing this suite can query.
@@ -3590,7 +3591,8 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
 
   beforeEach(() => {
     localStorage.clear();
-    useAuthStore.getState().setAuth('test', { id: '1', username: 'editor', role: 'user' });
+    installGuideLocks();
+    useAuthStore.getState().setAuth('test', { id: guideUser, username: 'editor', role: 'user' });
     mockFetchWithEmbeddingStatus(mockEmbeddingStatusIdle);
     restoreRects = installVirtualizerRectShim();
   });
@@ -3598,25 +3600,20 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
   afterEach(() => {
     useAuthStore.getState().clearAuth();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     restoreRects();
   });
 
-  const settings = {
-    confluenceUrl: null, hasConfluencePat: false, selectedSpaces: [], theme: 'paper', syncIntervalMin: 15,
-    confluenceConnected: false, confluenceEnabled: true, showSpaceHomeContent: true, customPrompts: {},
-    inlineCompletionEnabled: false, inlineCompletionDelay: 'balanced', inlineCompletionMode: 'word',
-    inlineCompletionCodeOnly: false, clientInferenceEnabled: false, clientInferenceWithoutServer: false,
-    clientInferenceAdminEnabled: false, clientSpellcheckEnabled: false, clientSpellcheckLanguages: [],
-    confluencePatPromptDismissed: false, onboardingState: { firstAiQueryMade: false, pageCreatedOrEdited: false,
-      shortcutsModalViewed: false, dismissed: false, completedAt: null },
-  };
+  const settings = guideFixture(false);
 
   it.each(['fast read', 'debounce', 'POP', 'discard', 'exit', 'Search then body', 'wheel', 'Tab', 'blur'])(
     'consumes only a still-owned intent after %s', async event => {
       const read = Promise.withResolvers<Response>();
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       client.setQueryData(['settings'], settings);
-      vi.spyOn(globalThis, 'fetch').mockReturnValue(read.promise);
+      const server = structuredClone(settings);
+      vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(read.promise).mockImplementation(async (_, init) =>
+        Response.json(init?.body ? applyGuidePatch(server, String(init.body)) : server));
       function Shell() {
         const state = useGuideNotice();
         const location = useLocation();
@@ -3710,7 +3707,7 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
   it('hands focus to the Library heading when the checklist removes itself', async () => {
     // The shared mock answers `{}` for `/settings` on every method, so a
     // dismissal could never come back dismissed. This one persists it.
-    let dismissed = false;
+    const server = structuredClone(settings);
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : (input as Request).url;
       const json = (body: unknown) =>
@@ -3721,16 +3718,7 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
       if (url.includes('/sync/status')) return json({ status: 'idle' });
       if (url.includes('/pages/pinned')) return json({ items: [], total: 0 });
       if (url.includes('/settings')) {
-        if (init?.method === 'PUT') {
-          const patch = JSON.parse(String(init.body)) as {
-            onboardingState?: { dismissed?: boolean };
-          };
-          if (patch.onboardingState?.dismissed !== undefined) {
-            dismissed = patch.onboardingState.dismissed;
-          }
-          return json({});
-        }
-        return json({ ...settings, onboardingState: { ...settings.onboardingState, dismissed } });
+        return json(init?.body ? applyGuidePatch(server, String(init.body)) : server);
       }
       return json(mockPagesResponse);
     });
@@ -3758,7 +3746,7 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
    * is a worse interruption than the one the rehome exists to fix.
    */
   it('leaves focus alone when the dismissal did not take it', async () => {
-    let dismissed = false;
+    const server = structuredClone(settings);
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : (input as Request).url;
       const json = (body: unknown) =>
@@ -3769,16 +3757,7 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
       if (url.includes('/sync/status')) return json({ status: 'idle' });
       if (url.includes('/pages/pinned')) return json({ items: [], total: 0 });
       if (url.includes('/settings')) {
-        if (init?.method === 'PUT') {
-          const patch = JSON.parse(String(init.body)) as {
-            onboardingState?: { dismissed?: boolean };
-          };
-          if (patch.onboardingState?.dismissed !== undefined) {
-            dismissed = patch.onboardingState.dismissed;
-          }
-          return json({});
-        }
-        return json({ ...settings, onboardingState: { ...settings.onboardingState, dismissed } });
+        return json(init?.body ? applyGuidePatch(server, String(init.body)) : server);
       }
       return json(mockPagesResponse);
     });

@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, renderHook, waitFor, act } from '@testing-library/react';
-import { createServer } from 'node:http';
-import { once } from 'node:events';
+import { render, renderHook, act } from '@testing-library/react';
+import { applyGuidePatch, guideFixture, guideUser, installGuideLocks } from '../../guide-test-utils';
 import { useGuideSession } from './use-onboarding';
 import { useKeyboardShortcutsStore } from '../../stores/keyboard-shortcuts-store';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
@@ -171,73 +170,59 @@ describe('useClearCacheOnLogout', () => {
     expect(localStorage.getItem('compendiq-ui')).not.toContain('ALICE-PRIVATE');
   });
 
-  it.each(['switch', 'relogin', 'refresh'])('fences real 401 resends on %s', async transition => {
-    const user = { id: crypto.randomUUID(), username: 'reader', role: 'user' } as const;
+  it.each(['logout', 'switch', 'relogin'].flatMap(transition =>
+    ['before send', '401', 'success'].map(stage => ({ transition, stage })),
+  ))('isolates a guide save at $stage across $transition', async ({ transition, stage }) => {
+    const user = { id: guideUser, username: 'reader', role: 'user' } as const;
     const successor = transition === 'switch' ? { ...user, id: crypto.randomUUID() } : user;
     useAuthStore.getState().setAuth('initial', user);
     const client = new QueryClient();
     const { result } = renderHook(() => {
       useClearCacheOnLogout();
-      return useGuideSession()!;
+      return useGuideSession();
     }, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> });
-    const refreshing = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
-    const attempts: string[] = [];
-    const server = createServer(async (req, res) => {
-      req.resume();
-      res.setHeader('Content-Type', 'application/json');
-      if (req.url === '/api/auth/refresh') {
-        refreshing.resolve();
-        await resume.promise;
-        res.end(JSON.stringify({ accessToken: 'refreshed', user: successor }));
-        return;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const settings = guideFixture();
+    installGuideLocks(async (_, work) => {
+      if (stage === 'before send') {
+        entered.resolve();
+        await release.promise;
       }
-      attempts.push(req.method!);
-      if (attempts.length === 1) res.statusCode = 401;
-      res.end('{}');
+      return work();
     });
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    const address = server.address();
-    if (!address || typeof address === 'string') throw new Error('No loopback address');
-    const nativeFetch = globalThis.fetch;
-    const sends: Promise<Response>[] = [];
-    const transport = vi.spyOn(globalThis, 'fetch').mockImplementation((path, options) => {
-      const request = nativeFetch(`http://127.0.0.1:${address.port}${path}`, options);
-      sends.push(request);
-      return request;
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+      if (!init?.body) return Response.json(settings);
+      entered.resolve();
+      await release.promise;
+      return stage === '401' ? Response.json({}, { status: 401 })
+        : Response.json(applyGuidePatch(settings, String(init.body)));
     });
     try {
-      const origin = result.current;
-      useKeyboardShortcutsStore.getState().open();
-      act(() => origin.markComplete('firstAiQueryMade'));
-      await refreshing.promise;
-      await act(async () => {
-        if (transition === 'relogin') {
-          useAuthStore.getState().clearAuth();
-          useAuthStore.getState().setAuth('new-login', user);
-        }
-        resume.resolve();
+      const origin = result.current!;
+      act(() => {
+        useKeyboardShortcutsStore.getState().open();
+        origin.reopen();
       });
-      await waitFor(() => expect(sends.length).toBeGreaterThanOrEqual(3));
-      if (transition === 'refresh') {
-        await waitFor(() => expect(attempts).toEqual(['PUT', 'PUT', 'GET']));
-        expect(result.current).toBe(origin);
-        expect(useKeyboardShortcutsStore.getState().isOpen).toBe(true);
-      } else {
-        await expect(sends[2]).rejects.toMatchObject({ name: 'AbortError' });
-        expect(attempts).toEqual(['PUT']);
-        expect(origin.signal.aborted).toBe(true);
-        expect(result.current).not.toBe(origin);
-        expect(useKeyboardShortcutsStore.getState().isOpen).toBe(false);
-        expect(client.getQueryData(['settings'])).toBeUndefined();
-      }
+      await entered.promise;
+      await act(async () => {
+        if (transition !== 'switch') useAuthStore.getState().clearAuth();
+        if (transition !== 'logout') useAuthStore.getState().setAuth('new-login', successor);
+        release.resolve();
+      });
+      expect(fetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET', new Headers(init?.headers).get('Authorization')]))
+        .toEqual([['/api/settings', 'GET', 'Bearer initial'],
+          ...(stage === 'before send' ? [] : [['/api/settings', 'PUT', 'Bearer initial']])]);
+      expect(useAuthStore.getState().accessToken).toBe(transition === 'logout' ? null : 'new-login');
+      expect(origin.signal.aborted).toBe(true);
+      expect(result.current).not.toBe(origin);
+      expect(result.current?.snapshot().state ?? 'idle').toBe('idle');
+      expect(useKeyboardShortcutsStore.getState().isOpen).toBe(false);
+      expect(client.getQueryData(['settings'])).toBeUndefined();
     } finally {
-      resume.resolve();
-      transport.mockRestore();
-      useKeyboardShortcutsStore.getState().close();
-      server.closeAllConnections();
-      server.close();
+      release.resolve();
+      fetch.mockRestore();
+      vi.unstubAllGlobals();
     }
   });
 });

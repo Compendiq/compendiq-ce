@@ -6,6 +6,7 @@ import type { SettingsResponse } from '@compendiq/contracts';
 import { useOnboarding, useOnboardingActions, useGuideSession, ONBOARDING_STEP_IDS } from './use-onboarding';
 import { useClearCacheOnLogout } from './useClearCacheOnLogout';
 import { useAuthStore } from '../../stores/auth-store';
+import { applyGuidePatch, guideUser, initialStamp, installGuideLocks, serveGuide } from '../../guide-test-utils';
 
 // Network boundary only.
 const apiFetchMock = vi.fn();
@@ -48,6 +49,7 @@ function settingsFixture(
     clientInferenceAdminEnabled: false,
     clientSpellcheckEnabled: false,
     clientSpellcheckLanguages: [],
+    guideStamp: initialStamp,
     ...overrides,
     onboardingState: {
       firstAiQueryMade: false,
@@ -82,12 +84,25 @@ function putBodies(): unknown[] {
     .map(([, init]) => JSON.parse((init as { body: string }).body));
 }
 
-const reader = { id: '1', username: 'reader', role: 'user' } as const;
-beforeEach(() => useAuthStore.getState().setAuth('token', reader));
+const reader = { id: guideUser, username: 'reader', role: 'user' } as const;
+beforeEach(() => {
+  localStorage.clear();
+  installGuideLocks();
+  serveGuide(apiFetchMock);
+  useAuthStore.getState().setAuth('token', reader);
+});
+
+function serve(settings: SettingsResponse) {
+  const current = structuredClone(settings);
+  apiFetchMock.mockImplementation((_path, init) =>
+    init?.body ? applyGuidePatch(current, init.body) : structuredClone(current));
+  return current;
+}
 
 afterEach(() => {
   useAuthStore.getState().clearAuth();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   apiFetchMock.mockReset();
   toastSuccess.mockReset();
   toastError.mockReset();
@@ -232,43 +247,39 @@ describe('useOnboarding — dismiss and reopen', () => {
   });
 
   it('dismiss() persists dismissed:true without a "Settings saved" toast', async () => {
-    apiFetchMock.mockResolvedValue({});
+    serve(settingsFixture());
     const { wrapper } = harness(settingsFixture());
     const { result } = renderHook(() => useOnboarding(), { wrapper });
 
     act(() => result.current.dismiss());
 
-    await waitFor(() => expect(putBodies()).toEqual([{ onboardingState: { dismissed: true } }]));
+    await waitFor(() => expect(putBodies()).toEqual([{ onboardingState: {
+      dismissed: true, guideAction: expect.objectContaining({ kind: 'recover', expectedUserId: guideUser }),
+    } }]));
     expect(toastSuccess).not.toHaveBeenCalled();
   });
 
-  it.each([
-    { dismissed: false, complete: false, patch: undefined },
-    { dismissed: true, complete: false, patch: { dismissed: false } },
-    { dismissed: false, complete: true, patch: { completedAt: expect.any(String) } },
-    { dismissed: true, complete: true, patch: { dismissed: false, completedAt: expect.any(String) } },
-  ])('uses persisted dismissal=$dismissed and completion=$complete independently', async ({ dismissed, complete, patch }) => {
+  it.each([true, false].flatMap(dismissed => [true, false].map(complete => ({ dismissed, complete }))))(
+    'uses persisted dismissal=$dismissed and completion=$complete independently', async ({ dismissed, complete }) => {
     const current = settingsFixture({ confluenceEnabled: false }, {
       firstAiQueryMade: true, pageCreatedOrEdited: true, shortcutsModalViewed: complete, dismissed,
     });
-    const { wrapper, queryClient } = harness(settingsFixture({}, { dismissed: !dismissed }));
+    const { wrapper, queryClient } = harness(undefined);
     queryClient.setQueryData(['settings', 'other'], 123);
-    apiFetchMock.mockImplementation((_path, init) => {
-      if (init.method === 'PUT') {
-        Object.assign(current.onboardingState, JSON.parse(init.body).onboardingState);
-        return {};
-      }
-      return structuredClone(current);
-    });
+    const server = serve(current);
     const { result } = renderHook(useGuideSession, { wrapper });
     act(() => {
       result.current!.reopen();
       result.current!.reopen();
     });
     await waitFor(() => expect(result.current!.snapshot().state).toBe('ready'));
-    expect(putBodies()).toEqual(patch ? [{ onboardingState: patch }] : []);
+    expect(putBodies()).toEqual([
+      { onboardingState: { dismissed: false, guideAction: expect.objectContaining({ kind: 'recover' }) } },
+      ...(complete ? [{ onboardingState: { dismissed: true, completedAt: expect.any(String),
+        guideAction: expect.objectContaining({ kind: 'completion' }) } }] : []),
+    ]);
     expect(queryClient.getQueryState(['settings', 'other'])?.isInvalidated).toBe(false);
-    expect(queryClient.getQueryData(['settings'])).toEqual(current);
+    expect(queryClient.getQueryData(['settings'])).toEqual(server);
     expect(toastSuccess).not.toHaveBeenCalled();
   });
 
@@ -424,7 +435,8 @@ describe('useOnboardingActions — silent auto-marks', () => {
 
 describe('useOnboarding — completion', () => {
   it('records completedAt exactly once on the transition to all-complete, and retires the card', async () => {
-    apiFetchMock.mockResolvedValue({});
+    const marks = { firstAiQueryMade: true, shortcutsModalViewed: true, pageCreatedOrEdited: true };
+    serve(settingsFixture({ hasConfluencePat: true, selectedSpaces: ['ENG'] }, marks));
     const complete = settingsFixture({ hasConfluencePat: true, selectedSpaces: ['ENG'] }, {
       firstAiQueryMade: true,
       shortcutsModalViewed: true,
@@ -471,13 +483,14 @@ describe('useOnboarding — completion', () => {
    */
   it('records completedAt once even when all-complete is re-entered before the write lands', async () => {
     // The PUT never settles, so nothing can invalidate the guard for us.
-    apiFetchMock.mockReturnValue(new Promise(() => {}));
+    const pending = Promise.withResolvers<void>();
     const base = { hasConfluencePat: true, selectedSpaces: ['ENG'] };
     const marks = {
       firstAiQueryMade: true,
       shortcutsModalViewed: true,
       pageCreatedOrEdited: true,
     };
+    apiFetchMock.mockResolvedValueOnce(settingsFixture(base, marks)).mockReturnValue(pending.promise);
     const { queryClient, wrapper } = harness(settingsFixture(base, marks));
     const { result } = renderHook(() => useOnboarding({ trackCompletion: true }), { wrapper });
 
@@ -539,12 +552,13 @@ describe('useOnboarding — completion', () => {
    * a congratulation they can never reach, forever.
    */
   it('graduates a standalone user on the three steps their list has, exactly once', async () => {
-    apiFetchMock.mockResolvedValue({});
+    const standalone = { confluenceEnabled: false };
     const marks = {
       firstAiQueryMade: true,
       shortcutsModalViewed: true,
       pageCreatedOrEdited: true,
     };
+    serve(settingsFixture(standalone, marks));
     const { queryClient, wrapper } = harness(
       settingsFixture({ confluenceEnabled: false }, { ...marks, pageCreatedOrEdited: false }),
     );
@@ -577,7 +591,8 @@ describe('ordered guide reconciliation', () => {
     }, { wrapper });
     const card = renderHook(() => useOnboarding(), { wrapper });
     const read = Promise.withResolvers<SettingsResponse>();
-    const opened = settingsFixture({}, { firstAiQueryMade: true });
+    const opened = settingsFixture({}, { firstAiQueryMade: true, dismissed: true });
+    const server = serve(opened);
     const successor = settingsFixture({}, { dismissed: true });
     apiFetchMock.mockReturnValueOnce(read.promise);
     act(() => result.current.reopen());
@@ -585,7 +600,7 @@ describe('ordered guide reconciliation', () => {
     card.unmount();
     await act(async () => read.resolve(opened));
     await waitFor(() => expect(result.current.snapshot().state).toBe('ready'));
-    expect(queryClient.getQueryData(['settings'])).toEqual(opened);
+    expect(queryClient.getQueryData(['settings'])).toEqual(server);
     const other = renderHook(() => useOnboarding(), { wrapper });
     const confirming = Promise.withResolvers<SettingsResponse>();
     apiFetchMock.mockReset().mockReturnValueOnce(confirming.promise).mockResolvedValueOnce(successor);
@@ -606,10 +621,9 @@ describe('ordered guide reconciliation', () => {
       if (init.method !== 'PUT') return structuredClone(server);
       const patch = JSON.parse(init.body).onboardingState;
       if (patch.dismissed === false) await saved.promise;
-      Object.assign(server.onboardingState, patch);
-      return {};
+      return applyGuidePatch(server, init.body);
     });
-    const { wrapper } = harness(server);
+    const { wrapper } = harness(structuredClone(server));
     const { result } = renderHook(() => {
       useOnboarding({ trackCompletion: true });
       return useGuideSession()!;
@@ -623,22 +637,24 @@ describe('ordered guide reconciliation', () => {
     });
     await waitFor(() => expect(result.current.snapshot().state).toBe('ready'));
     expect(putBodies()).toEqual([
-      { onboardingState: { dismissed: false } },
+      { onboardingState: { dismissed: false, guideAction: expect.objectContaining({ kind: 'recover' }) } },
       { onboardingState: { shortcutsModalViewed: true } },
-      { onboardingState: { completedAt: expect.any(String) } },
+      { onboardingState: { completedAt: expect.any(String), dismissed: true,
+        guideAction: expect.objectContaining({ kind: 'completion' }) } },
     ]);
   });
 
   it.each(['wrong dismissal', 'missing dismissal', 'missing mark', 'read error'])(
     'requires a real confirmation (%s), then reads first on retry', async failure => {
       const original = settingsFixture({}, { dismissed: true, pageCreatedOrEdited: true });
-      const saved = settingsFixture({}, { pageCreatedOrEdited: true });
+      const saved = settingsFixture({ guideStamp: { ...initialStamp, epoch: 1 } }, { pageCreatedOrEdited: true });
       const wrong = structuredClone(saved);
       if (failure === 'wrong dismissal') wrong.onboardingState.dismissed = true;
       if (failure === 'missing dismissal') Reflect.deleteProperty(wrong.onboardingState, 'dismissed');
       if (failure === 'missing mark') wrong.onboardingState.pageCreatedOrEdited = false;
       const { wrapper } = harness(original);
-      apiFetchMock.mockResolvedValueOnce(original).mockResolvedValueOnce({ message: 'saved' });
+      apiFetchMock.mockResolvedValueOnce(original).mockImplementationOnce((_path, init) =>
+        applyGuidePatch(structuredClone(original), init.body));
       if (failure === 'read error') apiFetchMock.mockRejectedValueOnce(new Error('unavailable'));
       else apiFetchMock.mockResolvedValueOnce(wrong);
       apiFetchMock.mockResolvedValue(saved);
@@ -655,12 +671,12 @@ describe('ordered guide reconciliation', () => {
   it('does not graduate a legacy five-step response on the three stored flags alone', async () => {
     const legacy = settingsFixture({}, { pageCreatedOrEdited: true, firstAiQueryMade: true, shortcutsModalViewed: true });
     Reflect.deleteProperty(legacy, 'confluenceEnabled');
-    apiFetchMock.mockResolvedValue(legacy);
+    serve(legacy);
     const { wrapper } = harness(undefined);
     const { result } = renderHook(useGuideSession, { wrapper });
     act(() => result.current!.reopen());
     await waitFor(() => expect(result.current!.snapshot().state).toBe('ready'));
-    expect(putBodies()).toEqual([]);
+    expect(putBodies()).toEqual([{ onboardingState: { dismissed: false, guideAction: expect.any(Object) } }]);
   });
 
   it.each(['read', 'write'])('lets later dismissal win during the replay %s', async stage => {
@@ -670,8 +686,7 @@ describe('ordered guide reconciliation', () => {
       if (init.method === 'PUT') {
         const patch = JSON.parse(init.body).onboardingState;
         if (stage === 'write' && !patch.dismissed) await gate.promise;
-        Object.assign(server.onboardingState, patch);
-        return {};
+        return applyGuidePatch(server, init.body);
       }
       if (stage === 'read') await gate.promise;
       return structuredClone(server);
@@ -686,8 +701,8 @@ describe('ordered guide reconciliation', () => {
     });
     await waitFor(() => expect(queryClient.getQueryData<SettingsResponse>(['settings'])?.onboardingState.dismissed).toBe(true));
     expect(putBodies()).toEqual([
-      ...(stage === 'write' ? [{ onboardingState: { dismissed: false } }] : []),
-      { onboardingState: { dismissed: true } },
+      ...(stage === 'write' ? [{ onboardingState: { dismissed: false, guideAction: expect.any(Object) } }] : []),
+      { onboardingState: { dismissed: true, guideAction: expect.any(Object) } },
     ]);
     expect(result.current!.snapshot().state).toBe('idle');
   });
@@ -697,21 +712,22 @@ describe('ordered guide reconciliation', () => {
     const stale = Promise.withResolvers<SettingsResponse>();
     const { wrapper, queryClient } = harness(settingsFixture());
     const { result } = renderHook(useGuideSession, { wrapper });
-    apiFetchMock.mockReturnValueOnce(earlier.promise)
-      .mockResolvedValueOnce(settingsFixture({}, { dismissed: true }))
-      .mockResolvedValueOnce(settingsFixture({}, { dismissed: true }))
-      .mockResolvedValueOnce({}).mockResolvedValueOnce(settingsFixture());
+    const server = serve(settingsFixture());
+    apiFetchMock.mockImplementationOnce(async () => {
+      await earlier.promise;
+      return structuredClone(server);
+    });
     act(() => {
       result.current!.dismiss();
-      result.current!.reopen();
     });
     await waitFor(() => expect(apiFetchMock).toHaveBeenCalledTimes(1));
+    act(() => result.current!.reopen());
     const old = queryClient.fetchQuery({ queryKey: ['settings'], queryFn: () => stale.promise }).catch(() => undefined);
     await act(async () => earlier.resolve());
     await waitFor(() => expect(result.current!.snapshot().state).toBe('ready'));
     stale.resolve(settingsFixture({}, { dismissed: true }));
     await old;
-    expect(putBodies()).toEqual([{ onboardingState: { dismissed: true } }, { onboardingState: { dismissed: false } }]);
+    expect(putBodies()).toEqual([{ onboardingState: { dismissed: false, guideAction: expect.any(Object) } }]);
     expect(queryClient.getQueryData<SettingsResponse>(['settings'])?.onboardingState.dismissed).toBe(false);
   });
 
@@ -726,7 +742,8 @@ describe('ordered guide reconciliation', () => {
     const pending = Promise.withResolvers<unknown>();
     const next = Promise.withResolvers<unknown>();
     if (stage === 'write' || stage === 'confirmation') apiFetchMock.mockResolvedValueOnce(settingsFixture({}, { dismissed: true }));
-    if (stage === 'confirmation') apiFetchMock.mockResolvedValueOnce({});
+    if (stage === 'confirmation') apiFetchMock.mockImplementationOnce((_path, init) =>
+      applyGuidePatch(settingsFixture({}, { dismissed: true }), init.body));
     apiFetchMock.mockReturnValueOnce(pending.promise).mockReturnValueOnce(next.promise);
     const old = result.current;
     act(() => {
@@ -740,7 +757,8 @@ describe('ordered guide reconciliation', () => {
       if (transition === 'relogin') useAuthStore.getState().clearAuth();
       useAuthStore.getState().setAuth('next', transition === 'switch' ? { ...reader, id: '2' } : reader);
     });
-    expect(signal.aborted).toBe(true);
+    if (stage === 'read' || stage === 'confirmation') expect(signal.aborted).toBe(true);
+    else expect(signal).toBeUndefined();
     await act(async () => {
       result.current.markComplete('pageCreatedOrEdited');
       old.markComplete('firstAiQueryMade');

@@ -15,6 +15,7 @@ import { AiProvider, useAiContext } from '../AiContext';
 import { DockPanel } from './DockPanel';
 import { useAiDockStore } from '../../../stores/ai-dock-store';
 import { expectComposerFocusOrder } from '../../../test-utils';
+import { serveGuide } from '../../../guide-test-utils';
 import { useAuthStore } from '../../../stores/auth-store';
 import { useClearCacheOnLogout } from '../../../shared/hooks/useClearCacheOnLogout';
 
@@ -861,6 +862,8 @@ describe('AiDock (#1126)', () => {
    * to hook once, so the milestone is marked in both and asserted in both.
    */
   describe('onboarding milestone: first AI question (#1402)', () => {
+    beforeEach(() => { serveGuide(apiFetchMock); });
+    afterEach(() => vi.restoreAllMocks());
     beforeEach(() => useAuthStore.getState().setAuth('test', { id: '1', username: 'reader', role: 'user' }));
     afterEach(() => useAuthStore.getState().clearAuth());
 

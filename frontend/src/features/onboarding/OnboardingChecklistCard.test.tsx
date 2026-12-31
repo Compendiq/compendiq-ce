@@ -10,6 +10,7 @@ import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { SettingsResponse } from '@compendiq/contracts';
+import { applyGuidePatch, guideUser, initialStamp, installGuideLocks, serveGuide } from '../../guide-test-utils';
 import { OnboardingChecklistCard } from './OnboardingChecklistCard';
 import { useKeyboardShortcutsStore } from '../../stores/keyboard-shortcuts-store';
 import { useAuthStore } from '../../stores/auth-store';
@@ -56,6 +57,7 @@ function settingsFixture(
     clientInferenceAdminEnabled: false,
     clientSpellcheckEnabled: false,
     clientSpellcheckLanguages: [],
+    guideStamp: initialStamp,
     ...overrides,
     onboardingState: {
       firstAiQueryMade: false,
@@ -97,23 +99,17 @@ function renderCard(
  * stub rather than the card.
  */
 function serveSettings(initial: SettingsResponse) {
-  let current = initial;
+  let current = structuredClone(initial);
   apiFetchMock.mockImplementation((path: string, init?: { method?: string; body?: string }) => {
     if (path !== '/settings') return Promise.resolve({});
     if (init?.method === 'PUT') {
-      const patch = JSON.parse(init.body ?? '{}') as Partial<SettingsResponse>;
-      current = {
-        ...current,
-        ...patch,
-        onboardingState: { ...current.onboardingState, ...(patch.onboardingState ?? {}) },
-      };
-      return Promise.resolve({});
+      return Promise.resolve(applyGuidePatch(current, init.body!));
     }
     return Promise.resolve(current);
   });
   /** Move the served row on, for a milestone that landed somewhere else. */
   return (next: SettingsResponse) => {
-    current = next;
+    current = structuredClone(next);
   };
 }
 
@@ -125,7 +121,10 @@ function settingsPuts() {
 }
 
 beforeEach(() => {
-  useAuthStore.getState().setAuth('test', { id: '1', username: 'reader', role: 'user' });
+  localStorage.clear();
+  installGuideLocks();
+  serveGuide(apiFetchMock);
+  useAuthStore.getState().setAuth('test', { id: guideUser, username: 'reader', role: 'user' });
   apiFetchMock.mockReset();
   apiFetchMock.mockResolvedValue({});
   mockNavigate.mockReset();
@@ -135,6 +134,7 @@ beforeEach(() => {
 afterEach(() => {
   useAuthStore.getState().clearAuth();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('OnboardingChecklistCard — presence', () => {
@@ -302,12 +302,13 @@ describe('OnboardingChecklistCard — CTAs', () => {
 
 describe('OnboardingChecklistCard — dismissal', () => {
   it('hides itself and persists the dismissal', async () => {
+    serveSettings(settingsFixture());
     renderCard(settingsFixture());
     fireEvent.click(screen.getByTestId('onboarding-dismiss'));
 
     await waitFor(() =>
       expect(JSON.parse((settingsPuts()[0]![1] as { body: string }).body)).toEqual({
-        onboardingState: { dismissed: true },
+        onboardingState: { dismissed: true, guideAction: expect.objectContaining({ kind: 'recover' }) },
       }),
     );
   });
@@ -347,7 +348,7 @@ describe('OnboardingChecklistCard — dismissal', () => {
    * write.
    */
   it('takes the card away on the press, and cannot be pressed twice', async () => {
-    apiFetchMock.mockReturnValue(new Promise(() => {}));
+    apiFetchMock.mockResolvedValueOnce(settingsFixture()).mockReturnValue(new Promise(() => {}));
     renderCard(settingsFixture());
 
     fireEvent.click(screen.getByTestId('onboarding-dismiss'));
@@ -585,15 +586,17 @@ describe('OnboardingChecklistCard — graduation', () => {
       pageCreatedOrEdited: true,
       dismissed: true,
     });
-    serveSettings(dismissed);
+    const update = serveSettings(dismissed);
     const { queryClient } = renderCard(dismissed);
     expect(screen.queryByTestId('onboarding-checklist')).not.toBeInTheDocument();
 
     act(() => {
-      queryClient.setQueryData(['settings'], {
+      const earned = {
         ...dismissed,
         onboardingState: { ...dismissed.onboardingState, shortcutsModalViewed: true },
-      });
+      };
+      update(earned);
+      queryClient.setQueryData(['settings'], earned);
     });
 
     // Graduation is still recorded — it just does not resurface the card.
@@ -639,6 +642,9 @@ describe('OnboardingChecklistCard — graduation', () => {
   });
 
   it('lets the reopened, finished guide be closed again', async () => {
+    serveSettings(settingsFixture({ hasConfluencePat: true, selectedSpaces: ['ENG'] }, {
+      firstAiQueryMade: true, shortcutsModalViewed: true, pageCreatedOrEdited: true, completedAt: '2026-01-01T00:00:00.000Z',
+    }));
     renderCard(
       settingsFixture({ hasConfluencePat: true, selectedSpaces: ['ENG'] }, {
         firstAiQueryMade: true,
@@ -766,7 +772,7 @@ it('reopens a still visible celebration using the persisted dismissal and return
   expect(guide.scrollIntoView).toHaveBeenCalledTimes(1);
   expect(settingsPuts().map(([, init]) => JSON.parse(init.body).onboardingState)).toEqual([
     { shortcutsModalViewed: true },
-    { completedAt: expect.any(String), dismissed: true },
-    { dismissed: false },
+    { completedAt: expect.any(String), dismissed: true, guideAction: expect.objectContaining({ kind: 'completion' }) },
+    { dismissed: false, guideAction: expect.objectContaining({ kind: 'recover' }) },
   ]);
 });

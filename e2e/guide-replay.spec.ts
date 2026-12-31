@@ -1,6 +1,7 @@
 import { expect, type Page, type Request } from '@playwright/test';
 import { authenticateContext, bearerHeaders, registerUser, uniqueUsername } from './helpers/auth';
 import { spaceRoleTest } from './helpers/space-role';
+import { replay } from './helpers/guide';
 
 const test = spaceRoleTest();
 const filtered = '/?space=DEV&search=runbook&sort=title';
@@ -9,21 +10,13 @@ const search = (page: Page) => page.getByTestId('page-search-field').getByRole('
 const rows = (page: Page) => page.locator('[data-result-id]');
 const isSettings = (request: Request) => new URL(request.url()).pathname === '/api/settings';
 
-async function replay(page: Page, key = 'Enter') {
-  const trigger = page.locator('[data-session-menu-trigger]');
-  await trigger.press('Enter');
-  await expect(page.getByRole('menuitem', { name: 'Settings', exact: true })).toBeFocused();
-  await page.keyboard.press('End');
-  await expect(page.getByRole('menuitem', { name: 'Sign out', exact: true })).toBeFocused();
-  await page.keyboard.press('ArrowUp');
-  const item = page.getByRole('menuitem', { name: 'Getting Started Guide' });
-  await expect(item).toBeFocused();
-  await page.keyboard.press(key);
-  await expect(item).toHaveCount(0);
-}
-
 async function dismiss(page: Page) {
-  const confirmed = page.waitForResponse(response => isSettings(response.request()) && response.request().method() === 'GET');
+  let written = false;
+  const confirmed = page.waitForResponse(response => {
+    if (!isSettings(response.request())) return false;
+    if (response.request().method() === 'PUT') written = true;
+    return written && response.request().method() === 'GET';
+  });
   await page.keyboard.press('Tab');
   await expect(page.getByTestId('onboarding-dismiss')).toBeFocused();
   await page.keyboard.press('Enter');
@@ -184,7 +177,7 @@ test('the guide preserves a paged Library, including pending input and empty res
       await expect(guide(page).getByRole('listitem')).toHaveCount(keyword ? 3 : 5);
       await expect(guide(page)).toHaveCSS('outline-style', 'solid');
       await expect(page.locator('html')).toHaveAttribute('data-theme-type', keyword ? 'light' : 'dark');
-      await page.screenshot({ path: info.outputPath(`${mode}.png`) });
+      if (process.env.GUIDE_CAPTURE && !process.env.CI) await page.screenshot({ path: info.outputPath(`${mode}.png`) });
       await expect(page).toHaveURL(pageTwo);
       await expect(search(page)).toHaveValue('runbook');
       expect(await watch.jsonValue()).toEqual({ flash: false, focuses: 1 });
@@ -236,7 +229,7 @@ test('the guide preserves a paged Library, including pending input and empty res
       await expect(guide(page)).toBeFocused();
       await expect(page).toHaveURL(emptyURL);
       await expect(rows(page)).toHaveCount(0);
-      expect(delta(emptyStart)).toEqual(idle);
+      expect(delta(emptyStart)).toEqual({ ...idle, saves: 1 });
       console.log(mode, { loading, coldBack, idle, reveal, throughDismiss, ordinary, back, typed, replayTyped, empty: delta(emptyStart) });
     }
     console.log('cold boot 401s', faults.filter(fault => fault === 'HTTP 401').length);
@@ -312,11 +305,12 @@ test('replay owns focus only until the user moves on, and retries uncertain save
     await expect(guide(page)).toBeFocused();
     await expect(guide(page)).toHaveCSS('outline-width', '2px');
     expect(await guide(page).evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
-    await page.screenshot({ path: info.outputPath('forced-narrow.png') });
+    if (process.env.GUIDE_CAPTURE && !process.env.CI) await page.screenshot({ path: info.outputPath('forced-narrow.png') });
     await dismiss(page);
 
     // First refusal never reaches the server. The second response is lost
-    // after the real commit. A final Retry must not repeat that PUT.
+    // after the real commit. Retry must repeat only those exact bytes.
+    const packets: string[] = [];
     const methods: string[] = [];
     let puts = 0;
     const read = Promise.withResolvers<void>();
@@ -324,6 +318,8 @@ test('replay owns focus only until the user moves on, and retries uncertain save
       const method = route.request().method();
       methods.push(method);
       if (method === 'PUT') {
+        packets.push(route.request().postData()!);
+        if (puts === 2) return route.continue();
         if (++puts === 2) expect((await route.fetch()).ok()).toBe(true);
         await route.fulfill({ status: 503, json: { message: 'Unavailable' } });
       } else {
@@ -361,7 +357,7 @@ test('replay owns focus only until the user moves on, and retries uncertain save
     await expect(page.locator('[data-session-menu-trigger]')).toBeFocused();
     const retry = page.getByRole('button', { name: 'Retry', exact: true });
     await expect(retry).toBeVisible();
-    await page.screenshot({ path: info.outputPath('retry-narrow.png') });
+    if (process.env.GUIDE_CAPTURE && !process.env.CI) await page.screenshot({ path: info.outputPath('retry-narrow.png') });
     await retry.press('Enter');
     const pending = page.getByRole('button', { name: 'Retrying…' });
     await expect(pending).toBeFocused();
@@ -377,7 +373,8 @@ test('replay owns focus only until the user moves on, and retries uncertain save
     await expect(retry).toHaveCount(0);
     await expect(pending).toHaveCount(0);
     expect(await feedback.jsonValue()).toEqual({ events: [message, message, 'handoff'] });
-    expect(methods).toEqual(['GET', 'PUT', 'GET', 'PUT', 'GET']);
+    expect(methods).toEqual(['GET', 'PUT', 'GET', 'PUT', 'GET', 'PUT', 'GET']);
+    expect(new Set(packets).size).toBe(1);
     await expect(page).toHaveURL(guideURL);
     expect(faults.filter(fault => fault === 'HTTP 503')).toHaveLength(2);
     expect(faults.filter(fault => !['HTTP 503', 'console 503', 'HTTP 401', 'console 401'].includes(fault))).toEqual([]);
@@ -427,4 +424,47 @@ test('replay owns focus only until the user moves on, and retries uncertain save
     await role.release();
     expect((await page.request.delete(`/api/spaces/local/${key}`, { headers })).ok()).toBe(true);
   }
+});
+
+test('a reload retires an uncertain dismissal and fences its late delivery without Web Locks', async ({ page }) => {
+  const user = await registerUser(page.request, uniqueUsername('guide_reload'));
+  const headers = bearerHeaders(user);
+  await authenticateContext(page.context(), user);
+  // Loopback is a secure context; exercise the two missing capabilities of
+  // plain HTTP with the browser's real IndexedDB and getRandomValues.
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'locks', { value: undefined });
+    Object.defineProperty(crypto, 'randomUUID', { value: undefined });
+  });
+  await page.goto('/?mode=keyword&search=runbook');
+  await expect(search(page)).toHaveValue('runbook');
+  await replay(page);
+  await expect(guide(page)).toBeFocused();
+  const packets: string[] = [];
+  await page.route('**/api/settings', async route => {
+    if (route.request().method() === 'PUT') {
+      packets.push(route.request().postData()!);
+      if (packets.length === 1) return route.abort();
+    }
+    await route.continue();
+  });
+  await page.getByTestId('onboarding-dismiss').press('Enter');
+  await expect(page.getByText('Could not dismiss the guide. Try again.')).toBeVisible();
+  await page.reload();
+  await expect(guide(page)).toBeVisible();
+  await expect(guide(page)).not.toBeFocused();
+  expect(packets).toHaveLength(1);
+  await replay(page);
+  await expect(guide(page)).toBeFocused();
+  expect(packets.map(body => JSON.parse(body).onboardingState.guideAction)).toMatchObject([
+    { kind: 'choice', order: 1 }, { kind: 'choice', order: 2 },
+  ]);
+  const delayed = await page.request.put('/api/settings', { headers, data: JSON.parse(packets[0]!) });
+  expect(delayed.status()).toBe(409);
+  expect(await delayed.json()).toMatchObject({ outcome: 'superseded', dismissed: false });
+  await page.reload();
+  await expect(guide(page)).toBeVisible();
+  await expect(guide(page)).not.toBeFocused();
+  await expect(page.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0);
+  expect(packets).toHaveLength(2);
 });

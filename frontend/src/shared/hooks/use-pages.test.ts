@@ -25,6 +25,7 @@ import type * as ApiModule from '../lib/api';
 
 import { useAuthStore } from '../../stores/auth-store';
 import { useClearCacheOnLogout } from './useClearCacheOnLogout';
+import { serveGuide } from '../../guide-test-utils';
 
 // The hoisted mock loads the real module through Vitest so ApiError retains
 // its identity while only the request implementation is replaced.
@@ -532,6 +533,8 @@ describe('useReembedPage', () => {
  * paths only.
  */
 describe('onboarding milestone: create or edit a page (#1402)', () => {
+  beforeEach(() => { serveGuide(apiFetchMock); });
+  afterEach(() => vi.restoreAllMocks());
   const author = { id: '1', username: 'author', role: 'user' } as const;
   beforeEach(() => useAuthStore.getState().setAuth('first', author));
   afterEach(() => useAuthStore.getState().clearAuth());

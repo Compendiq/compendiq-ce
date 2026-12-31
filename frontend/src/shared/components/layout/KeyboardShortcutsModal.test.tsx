@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { KeyboardShortcutsModal } from './KeyboardShortcutsModal';
 import { useKeyboardShortcutsStore } from '../../../stores/keyboard-shortcuts-store';
 import { useAuthStore } from '../../../stores/auth-store';
+import { serveGuide } from '../../../guide-test-utils';
 import { SHORTCUTS, TIPTAP_SHORTCUTS } from '../../lib/shortcut-registry';
 
 // #1402: the modal now records the "Learn power shortcuts" milestone, which is
@@ -37,6 +38,7 @@ function settingsPuts() {
 
 describe('KeyboardShortcutsModal', () => {
   beforeEach(() => {
+    serveGuide(apiFetchMock);
     useAuthStore.getState().setAuth('test', { id: '1', username: 'reader', role: 'user' });
     useKeyboardShortcutsStore.setState({ isOpen: false });
     apiFetchMock.mockResolvedValue({});
@@ -45,6 +47,7 @@ describe('KeyboardShortcutsModal', () => {
   afterEach(() => {
     useAuthStore.getState().clearAuth();
     apiFetchMock.mockReset();
+    vi.restoreAllMocks();
   });
 
   it('does not render content when closed', () => {
