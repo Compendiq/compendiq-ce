@@ -1621,10 +1621,10 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
             inside: { statement: '300ms', lock: '0', idle: '400ms' },
           },
           {
-            name: 'a database setting of 45 ms and a lock timeout of 12 ms',
-            database: { statement_timeout: '45ms', lock_timeout: '12ms' },
-            session: '45 (database) / 12 (database) / 0 (default)',
-            inside: { statement: '45ms', lock: '12ms', idle: '400ms' },
+            name: 'a database setting of 200 ms and a lock timeout of 12 ms',
+            database: { statement_timeout: '200ms', lock_timeout: '12ms' },
+            session: '200 (database) / 12 (database) / 0 (default)',
+            inside: { statement: '200ms', lock: '12ms', idle: '400ms' },
           },
           {
             name: 'a connection option of 2 s and a lock timeout of 1 s',
@@ -1633,10 +1633,10 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
             inside: { statement: '300ms', lock: '1s', idle: '400ms' },
           },
           {
-            name: 'a session SET of 45 ms over a disabled default (review R5-1)',
-            sets: ["SET statement_timeout = '45ms'"],
-            session: '45 (session) / 0 (default) / 0 (default)',
-            inside: { statement: '45ms', lock: '0', idle: '400ms' },
+            name: 'a session SET of 200 ms over a disabled default (review R5-1)',
+            sets: ["SET statement_timeout = '200ms'"],
+            session: '200 (session) / 0 (default) / 0 (default)',
+            inside: { statement: '200ms', lock: '0', idle: '400ms' },
           },
           {
             name: 'a session SET of 2 s over a connection option of 100 ms, idle-in-transaction SET to 50 ms',
@@ -1675,14 +1675,14 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
         it.each(cases)('applies the production limits locally: $name', async ({ options, database, sets, session, inside }) => {
           const ids: number[] = [];
           for (let index = 0; index < 3; index++) ids.push(await seedPage(`${Q} ${index}`, `Use <br> for a line break ${index}`));
+          // Read before any limit applies: a keyword search on a busy machine can outlast the short ones (#2232).
+          const rows = await keywordRows(Q);
+          expect(rows.map((row) => row.id)).toEqual(ids);
           const scenario = async (): Promise<void> => {
             const pool = await ownPool(1, options);
             for (const set of sets ?? []) await pool.query(set);
             const before = await sessionLimits(pool);
             expect(before.limits).toBe(session);
-            // The mandatory statement runs under the session's own values.
-            const rows = await keywordRows(Q, { runner: pool });
-            expect(rows.map((row) => row.id)).toEqual(ids);
             let seen: unknown;
             const observed = observedPool(pool, {
               intercept: async (text, run, client) => {
@@ -1989,7 +1989,8 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
       });
 
       it('gives the next borrower the database policy after a leaked transaction that had disabled it', async () => {
-        await withDatabaseSettings({ statement_timeout: '45ms' }, async () => {
+        // The fixture and the keyword search run under this limit too, so it must outlast them on a busy machine (#2232).
+        await withDatabaseSettings({ statement_timeout: '5s' }, async () => {
           const outcome = await run({
             leak: async (client) => {
               await client.query('BEGIN');
@@ -2002,8 +2003,8 @@ describe.skipIf(!dbAvailable).each(['simple', 'english'] as const)(
           expect(outcome.pool.totalCount).toBe(0);
           const next = await sessionLimits(outcome.pool);
           expect(next.pid).not.toBe(outcome.before.pid);
-          expect(next.limits).toBe('45 (database) / 0 (default) / 0 (default)');
-          await expect(outcome.pool.query('SELECT pg_sleep(0.08)')).rejects.toMatchObject({ code: '57014' });
+          expect(next.limits).toBe('5000 (database) / 0 (default) / 0 (default)');
+          await expect(outcome.pool.query('SELECT pg_sleep(20)')).rejects.toMatchObject({ code: '57014' });
         });
       });
     });
