@@ -65,7 +65,7 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
   const openShortcuts = useKeyboardShortcutsStore((s) => s.open);
   // This is the one mount that records `completedAt` — see the hook's
   // `trackCompletion` note for why exactly one instance may.
-  const { ready, steps, completedCount, allComplete, graduated, visible, dismissed, dismiss, replaying, replayed } =
+  const { ready, steps, completedCount, canGraduate, visible, dismissed, dismiss, replayed } =
     useOnboarding({ trackCompletion: true });
 
   /**
@@ -100,9 +100,8 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
    */
   const [celebrating, setCelebrating] = useState(false);
   useEffect(() => {
-    if (!ready) return;
-    if (!replaying && allComplete && !graduated && !dismissed) setCelebrating(true);
-  }, [ready, allComplete, graduated, dismissed, replaying]);
+    if (canGraduate && !dismissed) setCelebrating(true);
+  }, [canGraduate, dismissed]);
 
   /**
    * Steps whose CTA the user has activated on this mount.

@@ -4,7 +4,7 @@ import type { SettingsResponse } from '@compendiq/contracts';
 import { toast } from 'sonner';
 import { useAuthStore } from '../../stores/auth-store';
 import { guideWriter } from '../lib/guide-writer';
-import { guideNonce } from '../lib/guide-storage';
+import { guideNonce, GuideSuperseded, type GuideSlot } from '../lib/guide-storage';
 import { useSettings } from './use-settings';
 import type { GuideFocus } from './use-guide-replay';
 
@@ -87,6 +87,7 @@ export interface GuideSession extends OnboardingActions {
   signal: AbortSignal;
   graduate: () => void;
   reopen: (intent?: GuideFocus) => void;
+  prepareReopen: () => (intent?: GuideFocus) => void;
   releaseFocus: (intent: GuideFocus) => void;
   menuClosed: (intent: GuideFocus) => void;
   snapshot: () => { state: ReplayState; focus?: GuideFocus };
@@ -103,7 +104,7 @@ function createSession(client: QueryClient, userId: string): GuideSession {
   let choice: object | undefined;
   const listeners = new Set<() => void>();
   let status: { state: ReplayState; focus?: GuideFocus } = { state: 'idle' };
-  let replay: object | undefined;
+  let replay: GuideSlot | undefined;
   let tail = Promise.resolve();
   const written = new Set<OnboardingFlag>();
   let queuedMarks = 0;
@@ -113,14 +114,14 @@ function createSession(client: QueryClient, userId: string): GuideSession {
     for (const notify of listeners) notify();
   }
 
-  function enqueue(work: () => Promise<void>, failed?: () => void) {
+  function enqueue(work: () => Promise<void>, failed?: (error: unknown) => void) {
     if (signal.aborted) return;
     tail = tail.then(async () => {
       if (signal.aborted) return;
       try {
         await work();
-      } catch {
-        if (!signal.aborted) failed?.();
+      } catch (error) {
+        if (!signal.aborted) failed?.(error);
       }
     });
   }
@@ -142,13 +143,14 @@ function createSession(client: QueryClient, userId: string): GuideSession {
     replay = undefined;
     const operation = {};
     choice = operation;
+    const slot = writer.reserve(() => choice === operation);
     publish('idle');
     enqueue(async () => {
-      await writer.save(true, () => choice === operation);
-    }, () => {
+      await writer.save(true, slot);
+    }, error => {
       if (choice !== operation) return;
       options?.onError?.();
-      if (!replay) toast.error('Could not dismiss the guide. Try again.');
+      if (!replay && !(error instanceof GuideSuperseded)) toast.error('Could not dismiss the guide. Try again.');
     });
   }
 
@@ -156,28 +158,44 @@ function createSession(client: QueryClient, userId: string): GuideSession {
     const earned = cached();
     if (!earned || earned.onboardingState?.completedAt || !stepsFor(earned).every(step => step.complete)) return;
     const origin = choice;
+    const slot = writer.reserve(() => choice === origin);
     enqueue(async () => {
       if (replay || status.state === 'failed' || choice !== origin) return;
-      await writer.save(true, () => choice === origin, earned);
+      await writer.save(true, slot, earned);
     });
   }
 
-  function reopen(intent?: GuideFocus) {
+  function prepareReopen() {
+    const slot: GuideSlot = writer.reserve(() => replay === slot);
+    return (intent?: GuideFocus) => reopen(slot, intent);
+  }
+
+  function reopen(operation: GuideSlot, intent?: GuideFocus) {
     if (signal.aborted) return;
     status.focus?.cancel();
     if (replay) {
-      publish(status.state, intent);
-      return;
+      try {
+        replay.verify();
+        publish(status.state, intent);
+        return;
+      } catch {
+        // This explicit selection can start fresh after another tab took over.
+        replay = undefined;
+      }
     }
-    const operation = {};
     replay = operation;
     choice = operation;
     publish(status.state === 'failed' ? 'retrying' : 'opening', intent);
     const owns = () => !signal.aborted && replay === operation;
     let opened = false;
-    const fail = () => {
+    const fail = (error?: unknown) => {
       if (!owns()) return;
       replay = undefined;
+      if (error instanceof GuideSuperseded) {
+        status.focus?.cancel();
+        publish('idle');
+        return;
+      }
       // A fast refusal can arrive before Radix restores the trigger. Keep
       // only that return trip alive; a failed save never focuses the guide.
       if (status.focus?.closed) status.focus.cancel();
@@ -187,10 +205,11 @@ function createSession(client: QueryClient, userId: string): GuideSession {
     async function reconcile() {
       if (!owns()) return;
       if (!opened) {
-        await writer.save(false, owns);
+        await writer.save(false, operation);
         if (!owns()) return;
         opened = true;
       }
+      operation.verify();
       // Let marks admitted during the save finish before deciding whether
       // to record completion. Never repeat the explicit choice.
       if (queuedMarks) {
@@ -200,7 +219,7 @@ function createSession(client: QueryClient, userId: string): GuideSession {
       const settings = cached();
       if (!settings || settings.onboardingState.dismissed) return fail();
       if (!settings.onboardingState.completedAt && stepsFor(settings).every(step => step.complete)) {
-        const completed = await writer.save(true, owns, settings);
+        const completed = await writer.save(true, operation, settings);
         if (!owns()) return;
         if (completed.onboardingState.dismissed) return fail();
       }
@@ -212,7 +231,7 @@ function createSession(client: QueryClient, userId: string): GuideSession {
 
   return {
     id: guideNonce(),
-    signal, markComplete, dismiss, graduate, reopen,
+    signal, markComplete, dismiss, graduate, prepareReopen, reopen: intent => prepareReopen()(intent),
     snapshot: () => status,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -238,6 +257,10 @@ function createSession(client: QueryClient, userId: string): GuideSession {
 }
 
 const sessions = new WeakMap<QueryClient, GuideSession>();
+// An auth publication can remount the guide without invalidating Settings.
+// That cached observation is still useful for display, but cannot re-earn
+// a cancelled completion or announce it again in the successor session.
+const retiredObservations = new WeakSet<SettingsResponse>();
 
 function sessionFor(client: QueryClient, userId: string) {
   let session = sessions.get(client);
@@ -250,6 +273,8 @@ function sessionFor(client: QueryClient, userId: string) {
 
 export function resetGuideSession(client: QueryClient) {
   const session = sessions.get(client);
+  const settings = client.getQueryData<SettingsResponse>(['settings']);
+  if (session && settings) retiredObservations.add(settings);
   sessions.delete(client);
   session?.revoke();
 }
@@ -299,6 +324,7 @@ export interface UseOnboarding extends OnboardingActions {
    * the overview is re-entered already-complete.
    */
   graduated: boolean;
+  canGraduate: boolean;
   dismissed: boolean;
   /** Whether the checklist card should be on screen at all. */
   visible: boolean;
@@ -328,17 +354,18 @@ export function useOnboarding({ trackCompletion = false }: UseOnboardingOptions 
   const completedCount = steps.filter((s) => s.complete).length;
   const allComplete = ready && completedCount === steps.length;
   const graduated = state?.completedAt != null;
+  const canGraduate = allComplete && !graduated && !replaying && !retiredObservations.has(settings);
   const dismissed = state?.dismissed === true;
 
   // Ordinary graduation retires the card. A replay owns the timestamp
   // instead, and must never retire the guide the user just asked for.
   const graduationWritten = useRef<typeof session>(undefined);
   useEffect(() => {
-    if (!trackCompletion || !allComplete || graduated || replaying || !session) return;
+    if (!trackCompletion || !canGraduate || !session) return;
     if (graduationWritten.current === session) return;
     graduationWritten.current = session;
     session.graduate();
-  }, [trackCompletion, allComplete, graduated, replaying, session]);
+  }, [trackCompletion, canGraduate, session]);
 
   return {
     replayed,
@@ -348,6 +375,7 @@ export function useOnboarding({ trackCompletion = false }: UseOnboardingOptions 
     completedCount,
     allComplete,
     graduated,
+    canGraduate,
     dismissed,
     visible: ready && !dismissed,
     ...actions,

@@ -9,7 +9,8 @@ const key = `compendiq-guide:u:${guideUser}`;
 function login() {
   const client = new QueryClient();
   const controller = new AbortController();
-  const writer = guideWriter(client, guideUser, controller.signal);
+  const { reserve, save } = guideWriter(client, guideUser, controller.signal);
+  const writer = { save: (dismissed: boolean) => save(dismissed, reserve(live)) };
   return { client, controller, writer };
 }
 
@@ -30,7 +31,7 @@ describe('ordered guide packets', () => {
     if (kind === 'missing') delete settings.guideStamp;
     else settings.guideStamp!.userId = kind === 'malformed' ? 'not a UUID' : crypto.randomUUID();
     const transport = serveGuide(() => settings);
-    await expect(login().writer.save(false, live)).rejects.toThrow();
+    await expect(login().writer.save(false)).rejects.toThrow();
     expect(transport.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET']);
     expect(localStorage.getItem(key)).toBeNull();
   });
@@ -48,7 +49,7 @@ describe('ordered guide packets', () => {
       if (kind === '200 stale') return { ...receipt, outcome: 'recovery_stale' };
       return Response.json(receipt, { status: kind === '201' ? 201 : 409 });
     });
-    await expect(writer.save(false, live)).rejects.toThrow();
+    await expect(writer.save(false)).rejects.toThrow();
     expect(client.getQueryData(['settings'])).toBeUndefined();
     expect(transport.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'PUT']);
   });
@@ -62,7 +63,7 @@ describe('ordered guide packets', () => {
       const receipt = applyGuidePatch(settings, String(init.body));
       return Response.json({ ...receipt, outcome }, { status: 409 });
     });
-    await expect(login().writer.save(false, live)).rejects.toThrow();
+    await expect(login().writer.save(false)).rejects.toThrow();
     expect(packets.map(body => JSON.parse(body).onboardingState.guideAction.baseEpoch))
       .toEqual(outcome === 'recovery_stale' ? [0, 1] : [0]);
   });
@@ -77,7 +78,7 @@ describe('ordered guide packets', () => {
     vi.spyOn(refusal, 'json').mockImplementation(() => { parsing.resolve(); return body.promise; });
     const server = guideFixture();
     const transport = serveGuide((_, init) => init.body ? refusal : server);
-    const first = writer.save(false, live);
+    const first = writer.save(false);
     await parsing.promise;
     old.resolve(guideFixture(false));
     await obsolete;
@@ -85,7 +86,7 @@ describe('ordered guide packets', () => {
     body.resolve({ code: 'guide_account_mismatch' });
     await expect(first).rejects.toThrow();
     transport.mockResolvedValueOnce(Response.json({ ...server, guideStamp: undefined }));
-    await expect(writer.save(false, live)).rejects.toThrow();
+    await expect(writer.save(false)).rejects.toThrow();
     expect(transport.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'PUT', 'GET']);
   });
 
@@ -99,10 +100,10 @@ describe('ordered guide packets', () => {
       if (packets.length === 1) return Response.json({}, { status });
       return applyGuidePatch(server, String(init.body));
     });
-    await expect(writer.save(false, live)).rejects.toThrow();
+    await expect(writer.save(false)).rejects.toThrow();
     expect(packets).toHaveLength(1);
     expect(useAuthStore.getState().accessToken).toBe('first');
-    await writer.save(false, live);
+    await writer.save(false);
     expect(packets).toEqual([packets[0], packets[0]]);
     expect(server.onboardingState.dismissed).toBe(false);
   });
@@ -133,14 +134,14 @@ describe('ordered guide packets', () => {
       }
       return applyGuidePatch(server, packet);
     });
-    await old.writer.save(false, live);
-    const stalled = old.writer.save(true, live);
+    await old.writer.save(false);
+    const stalled = old.writer.save(true);
     await entered.promise;
     if (kind === 'reload') old.controller.abort();
     if (kind === 'clear') localStorage.removeItem(key);
     const next = login();
     expect(packets).toHaveLength(2);
-    await next.writer.save(false, live);
+    await next.writer.save(false);
     const latest = localStorage.getItem(key);
     late.resolve();
     await expect(stalled).rejects.toThrow();
@@ -159,10 +160,10 @@ describe('ordered guide packets', () => {
       return work();
     });
     const { writer } = login();
-    await expect(writer.save(false, live)).rejects.toThrow();
+    await expect(writer.save(false)).rejects.toThrow();
     installGuideLocks();
     vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => { throw new Error('quota'); });
-    await expect(writer.save(false, live)).rejects.toThrow();
+    await expect(writer.save(false)).rejects.toThrow();
     expect(transport.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'GET']);
   });
 });
@@ -187,7 +188,7 @@ it('invalidates at refusal even before the lock result reaches the caller', asyn
   serveGuide((_, init) => init.body
     ? Response.json({ code: 'guide_future' }, { status: 409 })
     : guideFixture());
-  const pending = writer.save(false, live);
+  const pending = writer.save(false);
   await cancelled.promise;
   stale.resolve(guideFixture(false));
   await old;

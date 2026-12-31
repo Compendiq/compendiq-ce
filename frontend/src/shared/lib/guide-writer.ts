@@ -3,7 +3,7 @@ import {
   GuideReceiptSchema, GuideRefusalSchema, OnboardingStatePatchSchema, SettingsResponseSchema,
   UpdateSettingsSchema, type GuidePatch, type GuideReceipt, type GuideStamp, type SettingsResponse,
 } from '@compendiq/contracts';
-import { guideNonce, guideSlot } from './guide-storage';
+import { guideNonce, guideSlot, GuideSuperseded, type GuideSlot } from './guide-storage';
 import { guideRequest } from './guide-request';
 
 const settingsSchema = SettingsResponseSchema.extend({
@@ -16,6 +16,34 @@ const invalid = () => new Error('Could not confirm Getting Started');
 
 function compare(a: GuideStamp, b: GuideStamp) {
   return a.epoch - b.epoch || a.order - b.order || Number(a.automatic) - Number(b.automatic);
+}
+
+/** A live Settings GET can finish after a newer guide confirmation. Preserve
+ * its ordinary fields, but never roll back the same account's guide pair or
+ * earned milestones. A missing stamp is not evidence for a future save. */
+export function reconcileSettingsGuide(old: SettingsResponse | undefined, next: SettingsResponse) {
+  if (!old?.guideStamp || next.guideStamp?.userId !== old.guideStamp.userId) return next;
+  const previous = old.onboardingState;
+  const state = next.onboardingState;
+  const delta = compare(next.guideStamp, old.guideStamp);
+  if (delta < 0 || (!delta && previous.dismissed !== state.dismissed)) {
+    return { ...next, guideStamp: old.guideStamp, onboardingState: previous };
+  }
+  if (!lostProgress(previous, state)) return next;
+  return { ...next, onboardingState: {
+    ...state,
+    completedAt: previous.completedAt ?? state.completedAt,
+    firstAiQueryMade: previous.firstAiQueryMade || state.firstAiQueryMade,
+    pageCreatedOrEdited: previous.pageCreatedOrEdited || state.pageCreatedOrEdited,
+    shortcutsModalViewed: previous.shortcutsModalViewed || state.shortcutsModalViewed,
+  } };
+}
+
+function lostProgress(previous: SettingsResponse['onboardingState'] | undefined, state: SettingsResponse['onboardingState']) {
+  return (previous?.completedAt && previous.completedAt !== state.completedAt)
+    || (previous?.firstAiQueryMade && !state.firstAiQueryMade)
+    || (previous?.pageCreatedOrEdited && !state.pageCreatedOrEdited)
+    || (previous?.shortcutsModalViewed && !state.shortcutsModalViewed);
 }
 
 function recover(expectedUserId: string, baseEpoch: number, dismissed: boolean) {
@@ -69,7 +97,11 @@ interface Attempt {
 export function guideWriter(client: QueryClient, userId: string, signal: AbortSignal) {
   let retry: Attempt | undefined;
   const cached = () => client.getQueryData<SettingsResponse>(settingsKey);
-  const revokeReads = () => { void client.cancelQueries({ queryKey: settingsKey, exact: true }); };
+  // Mounted Settings observers own their initial load and mode confirmation.
+  // No ordinary read supplies authorization for a guide save.
+  const revokeReads = () => {
+    void client.cancelQueries({ queryKey: settingsKey, exact: true, type: 'inactive' });
+  };
 
   async function read(check: () => void, receipt?: GuideReceipt) {
     check();
@@ -82,10 +114,7 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
     if (stamp.userId !== userId || (stamp.automatic && !state.dismissed)) throw invalid();
     const old = cached();
     const previous = old?.onboardingState;
-    if ((previous?.completedAt && previous.completedAt !== state.completedAt)
-      || (previous?.firstAiQueryMade && !state.firstAiQueryMade)
-      || (previous?.pageCreatedOrEdited && !state.pageCreatedOrEdited)
-      || (previous?.shortcutsModalViewed && !state.shortcutsModalViewed)) throw invalid();
+    if (lostProgress(previous, state)) throw invalid();
     if (old?.guideStamp?.userId === userId) {
       const delta = compare(stamp, old.guideStamp);
       if (delta < 0 || (!delta && previous?.dismissed !== state.dismissed)) throw invalid();
@@ -99,20 +128,38 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
     check();
     revokeReads();
     check();
-    client.setQueryData(settingsKey, settings);
-    return settings;
+    const old = cached();
+    // This GET confirms only guide progress. A newer ordinary settings
+    // confirmation may have already landed or still be in flight.
+    const next = old ? {
+      ...old, guideStamp: settings.guideStamp, onboardingState: settings.onboardingState,
+    } : settings;
+    const state = client.getQueryState(settingsKey);
+    client.setQueryData(settingsKey, next, { updatedAt: state?.isInvalidated ? 0 : state?.dataUpdatedAt });
+    return next;
   }
 
-  async function save(dismissed: boolean, current: () => boolean, earned?: SettingsResponse) {
+  function reserve(current: () => boolean) {
     const check = () => {
       signal.throwIfAborted();
       if (!current()) throw invalid();
     };
-    check();
-    const slot = guideSlot(userId, guideNonce(), check);
+    return guideSlot(userId, guideNonce(), check);
+  }
+
+  async function save(dismissed: boolean, slot: GuideSlot, earned?: SettingsResponse) {
     const fresh = await read(slot.verify);
     slot.verify();
     const stamp = fresh.guideStamp;
+    // A selection made *after* takeover is a fresh choice, not permission
+    // to replay the old producer's ambiguous packet. This slot itself has
+    // already proved that ownership has not changed since selection.
+    if (retry && !earned) {
+      try { retry.verify(); } catch (error) {
+        if (!(error instanceof GuideSuperseded)) throw error;
+        retry = undefined;
+      }
+    }
     let attempt: Attempt;
     if (earned) {
       if (fresh.onboardingState.completedAt) return publish(fresh, slot.verify);
@@ -129,7 +176,6 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
       // our recovery won. Retry the identical bytes, never a renumbered PUT.
       const prior = retry;
       retry = undefined;
-      prior.verify();
       if (prior.receipt) {
         if (compare(stamp, prior.receipt.stamp) < 0 || fresh.onboardingState.dismissed !== dismissed) throw invalid();
         return publish(fresh, slot.verify);
@@ -156,10 +202,9 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
           ? { epoch: action.epoch, order: action.order, automatic: false } : slot.fence;
         store(fence, body);
         if (!earned) retry = attempt;
-        slot.verify();
         // Web Locks can deliver their result after fetch has settled. Revoke
         // stale reads at refusal headers, not after lock delivery or decoding.
-        const response = guideRequest(userId, signal, body).then(reply => {
+        const response = guideRequest(userId, signal, body, slot.verify).then(reply => {
           slot.verify();
           if (reply.status !== 200) revokeReads();
           return reply;
@@ -206,5 +251,5 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
     if (!confirmed.onboardingState[flag]) throw invalid();
     publish(confirmed, check);
   }
-  return { save, mark };
+  return { reserve, save, mark };
 }

@@ -1039,14 +1039,17 @@ There are **two independent `/llm/ask` send paths** and no shared send
 function, so both are wired; missing one would leave half of users without
 credit for the milestone.
 
-Guide writes use only the exact `['settings']` query. Background marks are
-silent and deduplicated per login even if their caller unmounts; a failed
+Guide confirmations update only guide fields in existing `['settings']`
+data. Background marks are silent and deduplicated per sign-in
+even if their caller unmounts; a failed
 mark can be tried again on the next success. Ordinary Settings saves keep
 their confirmation. Page mutations carry their originating marker in the
 mutation context; both AI senders close over theirs at submission.
-`useClearCacheOnLogout` revokes the guide session and closes Shortcuts before
-removing or resetting queries. A new login gets a new lifetime even with the
-same account and QueryClient. Refresh of the same session keeps its lifetime.
+`useClearCacheOnLogout` revokes the guide session on every authenticated
+publication, including cross-tab adoption and refresh: none proves the
+same login continued, even with an identical token. Only logout and account
+switch close Shortcuts and wipe or reset ordinary queries. A mounted
+Settings load or mode confirmation remains independent of guide reads.
 
 Ordinary graduation records `completedAt` with the stamp at which the
 applicable steps were earned. Only a first completion without a saved

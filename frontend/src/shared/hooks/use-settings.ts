@@ -1,11 +1,17 @@
-import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { queryOptions, replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { SettingsResponse } from '@compendiq/contracts';
 import { apiFetch } from '../lib/api';
+import { reconcileSettingsGuide } from '../lib/guide-writer';
 
 const settingsQuery = queryOptions({
   queryKey: ['settings'],
   queryFn: ({ signal }) => apiFetch<SettingsResponse>('/settings', { signal }),
+  // Reconcile at commit (not at fetch resolution): a guide save may have
+  // completed while the ordinary settings read was in flight.
+  structuralSharing: (old, next) => replaceEqualDeep(old, reconcileSettingsGuide(
+    old as SettingsResponse | undefined, next as SettingsResponse,
+  )),
   staleTime: 5 * 60 * 1000, // 5 minutes
 });
 

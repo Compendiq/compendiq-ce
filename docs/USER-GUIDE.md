@@ -125,6 +125,8 @@ elsewhere it opens Pages. Your completed steps stay checked.
 Focus moves to the guide when it opens. Press **Tab** to reach **Dismiss
 guide**. If you move on while it opens, it won’t pull you back. If opening
 fails, use **Retry** below the header without clearing your search.
+If your sign-in refreshes while the guide is opening or closing, you may
+need to choose again. Your saved progress stays intact.
 
 ### Creating a Confluence PAT
 

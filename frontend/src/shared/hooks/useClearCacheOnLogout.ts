@@ -54,10 +54,14 @@ export function useClearCacheOnLogout(): void {
     const userId = state.user?.id ?? null;
     const switchedAccount = previous.isAuthenticated && state.isAuthenticated
       && previousUserId !== null && userId !== null && previousUserId !== userId;
+    // Neither a local publication nor a BroadcastChannel adoption proves
+    // login continuity, even for identical credentials. Retire guide work
+    // inside the publication, before any queued continuation can run. The
+    // ordinary cache and shell still survive a same-account refresh.
+    if (previous.isAuthenticated) resetGuideSession(queryClient);
     if (!loggedOut && !switchedAccount) return;
 
-    // Revoke before resetQueries can start any reads for the successor.
-    resetGuideSession(queryClient);
+    // Close before resetQueries can start reads for the successor.
     useKeyboardShortcutsStore.getState().close();
 
     // Everything EXCEPT the setup-status query, which describes the

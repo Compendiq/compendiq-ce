@@ -47,12 +47,26 @@ function issued(raw: string | null, userId: string): GuideStamp | undefined {
   if (fence.success && !fence.data.automatic) return fence.data;
 }
 
-export function guideSlot(userId: string, producer: string, check: () => void) {
+export class GuideSuperseded extends Error {}
+
+export interface GuideSlot {
+  verify: () => void;
+  verifyStorage: () => void;
+  readonly fence: GuideStamp | undefined;
+  run<T>(work: (save: (next: GuideStamp | undefined, pending?: string) => void) => T): Promise<T>;
+}
+
+// Capture at selection, before any queue, route or dialog can defer work.
+// Surface blocked storage via the ordinary async save failure, not an event
+// handler exception. An unreadable slot must never be treated as an empty one.
+export function guideSlot(userId: string, producer: string, check: () => void): GuideSlot {
   const key = `compendiq-guide:u:${userId}`;
-  let snapshot = localStorage.getItem(key);
-  let fence = issued(snapshot, userId);
+  let snapshot: string | null | undefined;
+  try { snapshot = localStorage.getItem(key); } catch { snapshot = undefined; }
+  let fence = issued(snapshot ?? null, userId);
   function verifyStorage() {
-    if (localStorage.getItem(key) !== snapshot) throw new Error('Guide producer changed');
+    if (snapshot === undefined) throw new Error('Guide storage unavailable');
+    if (localStorage.getItem(key) !== snapshot) throw new GuideSuperseded();
   }
   function verify() {
     check();

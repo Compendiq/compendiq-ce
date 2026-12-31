@@ -6,6 +6,7 @@ import { useKeyboardShortcutsStore } from '../../../stores/keyboard-shortcuts-st
 import { useAuthStore } from '../../../stores/auth-store';
 import { serveGuide } from '../../../guide-test-utils';
 import { SHORTCUTS, TIPTAP_SHORTCUTS } from '../../lib/shortcut-registry';
+import { useClearCacheOnLogout } from '../../hooks/useClearCacheOnLogout';
 
 // #1402: the modal now records the "Learn power shortcuts" milestone, which is
 // a `PUT /settings`. Mocked at the network boundary; everything else is real.
@@ -70,6 +71,27 @@ describe('KeyboardShortcutsModal', () => {
     expect(JSON.parse((settingsPuts()[0]![1] as { body: string }).body)).toEqual({
       onboardingState: { shortcutsModalViewed: true },
     });
+  });
+
+  it('does not repeat an open dialog’s pending mark on an identical auth publication', async () => {
+    function Shell() {
+      useClearCacheOnLogout();
+      return <KeyboardShortcutsModal />;
+    }
+    const held = Promise.withResolvers<unknown>();
+    apiFetchMock.mockReturnValueOnce(held.promise);
+    render(<Shell />);
+    act(() => useKeyboardShortcutsStore.getState().open());
+    await waitFor(() => expect(settingsPuts()).toHaveLength(1));
+    await act(async () => {
+      useAuthStore.getState().setAuth('test', useAuthStore.getState().user!);
+      held.resolve({});
+    });
+    expect(screen.getByRole('dialog')).toBeVisible();
+    expect(settingsPuts()).toHaveLength(1);
+    act(() => useKeyboardShortcutsStore.getState().close());
+    act(() => useKeyboardShortcutsStore.getState().open());
+    await waitFor(() => expect(settingsPuts()).toHaveLength(2));
   });
 
   it('records nothing while the modal stays closed', async () => {

@@ -5,6 +5,7 @@ import { createElement } from 'react';
 import type { SettingsResponse } from '@compendiq/contracts';
 import { useOnboarding, useOnboardingActions, useGuideSession, ONBOARDING_STEP_IDS } from './use-onboarding';
 import { useClearCacheOnLogout } from './useClearCacheOnLogout';
+import { useSettings, useUpdateSettings } from './use-settings';
 import { useAuthStore } from '../../stores/auth-store';
 import { applyGuidePatch, guideUser, initialStamp, installGuideLocks, serveGuide } from '../../guide-test-utils';
 
@@ -499,7 +500,8 @@ describe('useOnboarding — completion', () => {
     act(() => {
       queryClient.setQueryData(
         ['settings'],
-        settingsFixture(base, { ...marks, pageCreatedOrEdited: false }),
+        // Earned flags cannot regress, but the user can deselect spaces.
+        settingsFixture({ ...base, selectedSpaces: [] }, marks),
       );
     });
     // The observer notification is batched, so the effect has genuinely re-run
@@ -583,6 +585,123 @@ describe('useOnboarding — completion', () => {
 });
 
 describe('ordered guide reconciliation', () => {
+  it.each(['queue', 'admission', 'navigation'])('retires an older choice on producer takeover during %s', async stage => {
+    const initial = settingsFixture();
+    const server = structuredClone(initial);
+    const a = harness(structuredClone(initial));
+    const b = harness(structuredClone(initial));
+    const first = renderHook(useGuideSession, { wrapper: a.wrapper });
+    const second = renderHook(useGuideSession, { wrapper: b.wrapper });
+    const held = Promise.withResolvers<void>();
+    const arrived = Promise.withResolvers<void>();
+    let defer = true;
+    installGuideLocks(async (_, work) => {
+      if (stage === 'admission' && defer) {
+        defer = false;
+        arrived.resolve();
+        await held.promise;
+      }
+      return work();
+    });
+    apiFetchMock.mockImplementation(async (_, init) => {
+      if (!init.body) return structuredClone(server);
+      if (JSON.parse(init.body).onboardingState.shortcutsModalViewed) {
+        arrived.resolve();
+        await held.promise;
+      }
+      return applyGuidePatch(server, init.body);
+    });
+    const deferred = first.result.current!.prepareReopen();
+    if (stage !== 'navigation') {
+      act(() => {
+        if (stage === 'queue') first.result.current!.markComplete('shortcutsModalViewed');
+        first.result.current!.reopen();
+      });
+      await arrived.promise;
+    }
+    act(() => second.result.current!.dismiss());
+    await waitFor(() => expect(b.queryClient.getQueryData<SettingsResponse>(['settings'])?.onboardingState.dismissed).toBe(true));
+    const winner = localStorage.getItem(`compendiq-guide:u:${guideUser}`);
+    await act(async () => {
+      if (stage === 'navigation') deferred();
+      held.resolve();
+    });
+    await waitFor(() => expect(first.result.current!.snapshot().state).toBe('idle'));
+    expect(localStorage.getItem(`compendiq-guide:u:${guideUser}`)).toBe(winner);
+    expect(server.onboardingState.dismissed).toBe(true);
+    expect(putBodies()).toHaveLength(stage === 'queue' ? 2 : 1);
+    act(() => first.result.current!.reopen());
+    await waitFor(() => expect(first.result.current!.snapshot().state).toBe('ready'));
+    expect(server.onboardingState.dismissed).toBe(false);
+    expect(server.onboardingState.shortcutsModalViewed).toBe(stage === 'queue');
+    expect(server.guideStamp).toMatchObject({ epoch: 1, order: 1 });
+  });
+
+  it('accepts a fresh choice after an uncertain save followed by another producer’s dismissal', async () => {
+    const initial = settingsFixture({}, { dismissed: true });
+    const server = serve(initial);
+    const first = renderHook(useGuideSession, { wrapper: harness(structuredClone(initial)).wrapper });
+    const b = harness(structuredClone(initial));
+    const second = renderHook(useGuideSession, { wrapper: b.wrapper });
+    apiFetchMock.mockResolvedValueOnce(initial).mockRejectedValueOnce(new Error('offline'));
+    act(() => first.result.current!.reopen());
+    await waitFor(() => expect(first.result.current!.snapshot().state).toBe('failed'));
+    act(() => second.result.current!.dismiss());
+    await waitFor(() => expect(b.queryClient.getQueryData<SettingsResponse>(['settings'])?.guideStamp?.epoch).toBe(1));
+    act(() => first.result.current!.reopen());
+    await waitFor(() => expect(first.result.current!.snapshot().state).toBe('ready'));
+    expect(server.onboardingState.dismissed).toBe(false);
+    expect(putBodies()).toMatchObject([
+      { onboardingState: { guideAction: { kind: 'recover' } } },
+      { onboardingState: { guideAction: { kind: 'recover' } } },
+      { onboardingState: { guideAction: { kind: 'choice', epoch: 1, order: 1 } } },
+    ]);
+  });
+
+  it.each(['before', 'after'])('preserves the mode confirmation when a delayed guide GET finishes %s it', async order => {
+    const standalone = settingsFixture({ confluenceEnabled: false });
+    const { wrapper, queryClient } = harness(standalone);
+    const view = renderHook(() => ({
+      settings: useSettings(), update: useUpdateSettings(), session: useGuideSession()!,
+    }), { wrapper });
+    const mark = Promise.withResolvers<SettingsResponse>();
+    const mode = Promise.withResolvers<SettingsResponse>();
+    const marked = settingsFixture({ confluenceEnabled: false }, { shortcutsModalViewed: true });
+    const enabled = settingsFixture({ confluenceEnabled: true }, { shortcutsModalViewed: true });
+    apiFetchMock.mockResolvedValueOnce({}).mockReturnValueOnce(mark.promise)
+      .mockResolvedValueOnce({}).mockReturnValueOnce(mode.promise);
+    act(() => view.result.current.session.markComplete('shortcutsModalViewed'));
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledTimes(2));
+    await act(async () => { await view.result.current.update.mutateAsync({ confluenceEnabled: true }); });
+    const confirm = view.result.current.settings.refetch({ cancelRefetch: false, throwOnError: true });
+    if (order === 'before') await act(async () => mark.resolve(marked));
+    await act(async () => {
+      mode.resolve(enabled);
+      expect((await confirm).data?.confluenceEnabled).toBe(true);
+    });
+    if (order === 'after') await act(async () => mark.resolve(marked));
+    expect(queryClient.getQueryData(['settings'])).toEqual(enabled);
+    expect(apiFetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it.each(['refused', 'accepted'])('keeps the initial settings load live when a guide choice is %s', async outcome => {
+    const { wrapper, queryClient } = harness(undefined);
+    const initial = Promise.withResolvers<SettingsResponse>();
+    const old = settingsFixture({}, { dismissed: true });
+    const server = serve(old);
+    apiFetchMock.mockReturnValueOnce(initial.promise);
+    if (outcome === 'refused') apiFetchMock.mockResolvedValueOnce(old)
+      .mockResolvedValueOnce(Response.json({ code: 'guide_future' }, { status: 409 }));
+    const view = renderHook(() => ({ settings: useSettings(), session: useGuideSession()! }), { wrapper });
+    act(() => view.result.current.session.reopen());
+    await waitFor(() => expect(view.result.current.session.snapshot().state).toBe(outcome === 'refused' ? 'failed' : 'ready'));
+    expect(queryClient.getQueryState(['settings'])?.fetchStatus).toBe('fetching');
+    await act(async () => initial.resolve(old));
+    await waitFor(() => expect(view.result.current.settings.isSuccess).toBe(true));
+    expect(queryClient.getQueryData(['settings'])).toEqual(server);
+    expect(queryClient.getQueryState(['settings'])?.fetchStatus).toBe('idle');
+  });
+
   it('keeps a confirmation alive across route unmount but not across account reset', async () => {
     const { wrapper, queryClient } = harness(settingsFixture({}, { dismissed: true }));
     const { result } = renderHook(() => {

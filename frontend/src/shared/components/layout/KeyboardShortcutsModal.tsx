@@ -60,10 +60,12 @@ export function KeyboardShortcutsModal() {
 
   // #1402, milestone 4. This modal is where every discovery path lands — `?`,
   // Ctrl+/, the User Menu item and the checklist's own CTA — so opening it is
-  // the signal. No dedupe guard: `markComplete` skips the write once the
-  // cached settings report the flag, and the PATCH is idempotent regardless.
+  // the signal. A renewed login while the dialog stays open is not another
+  // opening and cannot inherit a pending mark.
+  const wasOpen = useRef(false);
   useEffect(() => {
-    if (isOpen) markComplete('shortcutsModalViewed');
+    if (isOpen && !wasOpen.current) markComplete('shortcutsModalViewed');
+    wasOpen.current = isOpen;
   }, [isOpen, markComplete]);
 
   /**

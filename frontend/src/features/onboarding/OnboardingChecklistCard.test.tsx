@@ -376,9 +376,10 @@ describe('OnboardingChecklistCard — dismissal', () => {
     );
     expect(screen.queryByTestId('onboarding-checklist')).not.toBeInTheDocument();
 
-    // What the User Menu's Reopen does: `dismissed` goes back to false.
+    // Reopening is a newer choice, not a stale read from before dismissal.
     act(() => {
-      queryClient.setQueryData(['settings'], settingsFixture());
+      const saved = queryClient.getQueryData<SettingsResponse>(['settings'])!.guideStamp!;
+      queryClient.setQueryData(['settings'], settingsFixture({ guideStamp: { ...saved, order: saved.order + 1 } }));
     });
 
     expect(await screen.findByTestId('onboarding-checklist')).toBeInTheDocument();

@@ -178,6 +178,15 @@ test('the guide preserves a paged Library, including pending input and empty res
       await expect(guide(page)).toHaveCSS('outline-style', 'solid');
       await expect(page.locator('html')).toHaveAttribute('data-theme-type', keyword ? 'light' : 'dark');
       if (process.env.GUIDE_CAPTURE && !process.env.CI) await page.screenshot({ path: info.outputPath(`${mode}.png`) });
+      if (!keyword) {
+        const desktop = page.viewportSize()!;
+        await page.setViewportSize({ width: 320, height: 700 });
+        await expect(guide(page)).toBeFocused();
+        await expect(guide(page).getByRole('listitem')).toHaveCount(5);
+        expect(await guide(page).evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+        if (process.env.GUIDE_CAPTURE && !process.env.CI) await page.screenshot({ path: info.outputPath('confluence-phone.png') });
+        await page.setViewportSize(desktop);
+      }
       await expect(page).toHaveURL(pageTwo);
       await expect(search(page)).toHaveValue('runbook');
       expect(await watch.jsonValue()).toEqual({ flash: false, focuses: 1 });

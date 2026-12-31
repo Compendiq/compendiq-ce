@@ -34,6 +34,7 @@ interface Arrival {
   origin: string;
   token: string;
   focus: GuideFocus;
+  open: GuideSession['reopen'];
 }
 
 // A history entry alone is never a command. It must match the unconsumed
@@ -128,7 +129,7 @@ export function useGuideReplay() {
     const focus = watchFocus(session, location, menu, trigger);
     if (location.pathname === '/') return session.reopen(focus);
 
-    const arrival = { origin: location.key, token: guideNonce(), focus };
+    const arrival = { origin: location.key, token: guideNonce(), focus, open: session.prepareReopen() };
     arrivals.set(session, arrival);
     const state = { guideReplay: arrival.token };
     guards.set(state, () => {
@@ -176,7 +177,7 @@ export function useGuideTarget(visible: boolean) {
     const pending = session && arrivals.get(session);
     if (!pending || !matches(pending, location, action)) return;
     arrivals.delete(session);
-    session.reopen(pending.focus.cancelled ? undefined : pending.focus);
+    pending.open(pending.focus.cancelled ? undefined : pending.focus);
   }, [action, location, session]);
   useLayoutEffect(() => {
     const { focus, state } = status;

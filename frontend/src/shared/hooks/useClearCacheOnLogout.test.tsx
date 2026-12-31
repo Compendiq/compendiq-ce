@@ -1,14 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, renderHook, act } from '@testing-library/react';
+import { render, renderHook, act, waitFor } from '@testing-library/react';
 import { applyGuidePatch, guideFixture, guideUser, installGuideLocks } from '../../guide-test-utils';
-import { useGuideSession } from './use-onboarding';
+import { useGuideSession, useOnboarding } from './use-onboarding';
 import { useKeyboardShortcutsStore } from '../../stores/keyboard-shortcuts-store';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { createElement } from 'react';
 import { useClearCacheOnLogout } from './useClearCacheOnLogout';
-import { useAuthStore } from '../../stores/auth-store';
+import { AUTH_STORAGE_KEY, useAuthStore } from '../../stores/auth-store';
 import { useUiStore } from '../../stores/ui-store';
-import { logoutApi } from '../lib/api';
+import { logoutApi, refreshAccessTokenOnce } from '../lib/api';
 
 function Probe() {
   useClearCacheOnLogout();
@@ -223,6 +223,152 @@ describe('useClearCacheOnLogout', () => {
       release.resolve();
       fetch.mockRestore();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(['local', 'identical local', 'broadcast', 'identical broadcast', 'refresh'].flatMap(publication =>
+    ['queue', 'admission', '401', 'success'].map(stage => ({ publication, stage })),
+  ))('retires a guide at $stage on same-account $publication', async ({ publication, stage }) => {
+    localStorage.clear();
+    const user = { id: guideUser, username: 'reader', role: 'user' } as const;
+    const successor = publication.startsWith('identical') ? 'initial' : 'successor';
+    useAuthStore.getState().setAuth('initial', user);
+    const client = new QueryClient();
+    const cached = guideFixture();
+    const server = structuredClone(cached);
+    client.setQueryData(['settings'], cached);
+    client.setQueryData(['pages', 'filtered'], ['second page']);
+    const { result } = renderHook(() => {
+      useClearCacheOnLogout();
+      return useGuideSession()!;
+    }, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> });
+    const origin = result.current;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const requests: { bearer: string | null; body?: string }[] = [];
+    installGuideLocks(async (key, work) => {
+      if (stage === 'admission' && key.startsWith('compendiq-guide:')) {
+        entered.resolve();
+        await release.promise;
+      }
+      return work();
+    });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (url === '/api/auth/refresh' && publication === 'refresh') return Response.json({ accessToken: successor, user });
+      expect(url).toBe('/api/settings');
+      const body = init?.body as string | undefined;
+      requests.push({ bearer: new Headers(init?.headers).get('Authorization'), body });
+      if (!body) return Response.json(server);
+      if (!origin.signal.aborted) {
+        entered.resolve();
+        await release.promise;
+        if (stage === '401') return Response.json({}, { status: 401 });
+      }
+      return Response.json(applyGuidePatch(server, body));
+    });
+    try {
+      const cancel = vi.fn();
+      act(() => {
+        if (stage === 'queue') origin.markComplete('shortcutsModalViewed');
+        origin.reopen({ cancel, cancelled: false, closed: true, visit: vi.fn() });
+      });
+      await entered.promise;
+      const before = requests.length;
+      await act(async () => {
+        if (publication.endsWith('broadcast')) {
+          const peer = new BroadcastChannel(AUTH_STORAGE_KEY);
+          try {
+            const received = Promise.withResolvers<void>();
+            const unsubscribe = useAuthStore.subscribe(() => received.resolve());
+            peer.postMessage({ type: 'token', accessToken: successor, user });
+            await received.promise;
+            unsubscribe();
+          } finally { peer.close(); }
+        } else if (publication === 'refresh') {
+          expect(await refreshAccessTokenOnce()).toBe(successor);
+        } else {
+          useAuthStore.getState().setAuth(successor, user);
+        }
+        expect(origin.signal.aborted).toBe(true);
+        release.resolve();
+        origin.reopen();
+      });
+      expect(requests).toHaveLength(before);
+      expect(requests.every(request => request.bearer === 'Bearer initial')).toBe(true);
+      expect(requests.filter(request => request.body)).toHaveLength(stage === 'admission' ? 0 : 1);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(result.current).not.toBe(origin);
+      expect(result.current.snapshot()).toEqual({ state: 'idle', focus: undefined });
+      expect(client.getQueryData(['settings'])).toBe(cached);
+      expect(client.getQueryData(['pages', 'filtered'])).toEqual(['second page']);
+      expect(useAuthStore.getState().accessToken).toBe(successor);
+      act(() => result.current.reopen());
+      await waitFor(() => expect(result.current.snapshot().state).toBe('ready'));
+      expect(requests.slice(before).map(({ body }) => body ? 'PUT' : 'GET')).toEqual(['GET', 'PUT', 'GET']);
+      expect(requests.slice(before).every(request => request.bearer === `Bearer ${successor}`)).toBe(true);
+      expect(requests[before + 1]!.body).not.toBe(requests[before - 1]!.body);
+      expect(server.onboardingState.dismissed).toBe(false);
+      expect(fetch).toHaveBeenCalledTimes(requests.length + Number(publication === 'refresh'));
+    } finally {
+      release.resolve();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('checks the originating publication again after preparing headers, before entering fetch', async () => {
+    localStorage.clear();
+    const user = { id: guideUser, username: 'reader', role: 'user' } as const;
+    useAuthStore.getState().setAuth('same-token', user);
+    const client = new QueryClient();
+    const { result } = renderHook(() => {
+      useClearCacheOnLogout();
+      return useGuideSession()!;
+    }, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> });
+    installGuideLocks();
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(guideFixture()));
+    const set = Headers.prototype.set;
+    vi.spyOn(Headers.prototype, 'set').mockImplementation(function (this: Headers, name, value) {
+      set.call(this, name, value);
+      if (name === 'Content-Type') useAuthStore.getState().setAuth('same-token', user);
+    });
+    try {
+      const origin = result.current;
+      await act(async () => origin.reopen());
+      expect(origin.signal.aborted).toBe(true);
+      expect(fetch.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET']);
+      expect(result.current.snapshot().state).toBe('idle');
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not re-earn a cancelled completion from the preserved settings cache', async () => {
+    const user = { id: guideUser, username: 'reader', role: 'user' } as const;
+    useAuthStore.getState().setAuth('before', user);
+    const settings = guideFixture(false);
+    Object.assign(settings.onboardingState, { firstAiQueryMade: true, shortcutsModalViewed: true, pageCreatedOrEdited: true });
+    const client = new QueryClient();
+    client.setQueryData(['settings'], settings);
+    const held = Promise.withResolvers<Response>();
+    const fetch = vi.spyOn(globalThis, 'fetch').mockReturnValue(held.promise);
+    try {
+      const { result } = renderHook(() => {
+        useClearCacheOnLogout();
+        return useOnboarding({ trackCompletion: true });
+      }, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> });
+      await waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+      await act(async () => {
+        useAuthStore.getState().setAuth('after', user);
+        held.resolve(Response.json(settings));
+      });
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(result.current.canGraduate).toBe(false);
+      expect(result.current.completedCount).toBe(3);
+      expect(result.current.graduated).toBe(false);
+    } finally {
+      fetch.mockRestore();
     }
   });
 });
