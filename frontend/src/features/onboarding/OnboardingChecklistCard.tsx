@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Compass } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import {
+  useGuideSession,
   useOnboarding,
   type OnboardingStepId,
 } from '../../shared/hooks/use-onboarding';
@@ -65,7 +66,8 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
   const openShortcuts = useKeyboardShortcutsStore((s) => s.open);
   // This is the one mount that records `completedAt` — see the hook's
   // `trackCompletion` note for why exactly one instance may.
-  const { ready, steps, completedCount, canGraduate, visible, dismissed, dismiss, replayed } =
+  const session = useGuideSession();
+  const { ready, steps, completedCount, allComplete, canGraduate, visible, dismissed, dismiss, replayed } =
     useOnboarding({ trackCompletion: true });
 
   /**
@@ -98,10 +100,13 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
    * from the User Menu shows the checked list rather than a second
    * congratulation — by then `completedAt` is set.
    */
-  const [celebrating, setCelebrating] = useState(false);
+  // An auth refresh retires work, not the controls under the user's focus.
+  // Scope transient UI to the same authority as the operation that set it.
+  const [celebration, setCelebration] = useState<AbortSignal>();
+  const celebrating = allComplete && !!celebration && celebration === session?.signal;
   useEffect(() => {
-    if (canGraduate && !dismissed) setCelebrating(true);
-  }, [canGraduate, dismissed]);
+    if (canGraduate && !dismissed) setCelebration(session?.signal);
+  }, [canGraduate, dismissed, session]);
 
   /**
    * Steps whose CTA the user has activated on this mount.
@@ -131,11 +136,12 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
    * the override is dropped again,
    * or a User Menu reopen would find the card locally hidden forever.
    */
-  const [dismissing, setDismissing] = useState(false);
+  const [dismissal, setDismissal] = useState<AbortSignal>();
+  const dismissing = !!dismissal && dismissal === session?.signal;
   const onScreen = !dismissing && (visible || celebrating);
   const guide = useGuideTarget(onScreen && visible && replayed);
   useEffect(() => {
-    if ((dismissed || replayed) && dismissing) setDismissing(false);
+    if ((dismissed || replayed) && dismissing) setDismissal(undefined);
   }, [dismissed, dismissing, replayed]);
 
   /**
@@ -147,11 +153,10 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
    */
   const dismissButtonRef = useRef<HTMLButtonElement | null>(null);
   const focusAfterDismissal = useRef<Element | null>(null);
-  const restoreFocusAfterRollback = useRef(false);
-  const dismissalRemovedFocusedButton = useRef(false);
+  const restoreFocusAfterRollback = useRef<AbortSignal | undefined>(undefined);
   useEffect(() => {
-    if (!onScreen || !restoreFocusAfterRollback.current) return;
-    restoreFocusAfterRollback.current = false;
+    if (!onScreen || !restoreFocusAfterRollback.current || restoreFocusAfterRollback.current.aborted) return;
+    restoreFocusAfterRollback.current = undefined;
     const currentFocus = document.activeElement;
     if (currentFocus === focusAfterDismissal.current) {
       dismissButtonRef.current?.focus();
@@ -164,16 +169,16 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
    * commit right after the press, so `PagesPage` rehomes focus at the moment
    * the button under it disappears rather than a round-trip later.
    */
-  const dismissPressed = useRef(false);
+  const dismissPressed = useRef<AbortSignal | undefined>(undefined);
   useEffect(() => {
-    if (!dismissPressed.current) return;
-    dismissPressed.current = false;
+    if (!dismissPressed.current || dismissPressed.current.aborted) return;
+    dismissPressed.current = undefined;
     onDismissed?.();
     focusAfterDismissal.current = document.activeElement;
     const moved = () => { focusAfterDismissal.current = null; };
     document.addEventListener('focusin', moved, { once: true });
     return () => document.removeEventListener('focusin', moved);
-  }, [onScreen, onDismissed]);
+  }, [onScreen, onDismissed, session]);
 
   if (!ready) return null;
   if (!onScreen) return null;
@@ -197,14 +202,14 @@ export function OnboardingChecklistCard({ onDismissed }: OnboardingChecklistCard
   };
 
   const handleDismiss = () => {
-    dismissalRemovedFocusedButton.current = document.activeElement === dismissButtonRef.current;
-    dismissPressed.current = dismissalRemovedFocusedButton.current;
-    setCelebrating(false);
-    setDismissing(true);
+    const focused = document.activeElement === dismissButtonRef.current ? session?.signal : undefined;
+    dismissPressed.current = focused;
+    setCelebration(undefined);
+    setDismissal(session?.signal);
     dismiss({
       onError: () => {
-        restoreFocusAfterRollback.current = dismissalRemovedFocusedButton.current;
-        setDismissing(false);
+        restoreFocusAfterRollback.current = focused;
+        setDismissal(undefined);
       },
     });
   };

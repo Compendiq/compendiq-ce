@@ -435,6 +435,101 @@ describe('useOnboardingActions — silent auto-marks', () => {
 });
 
 describe('useOnboarding — completion', () => {
+  it.each(['mark', 'reopen'].flatMap(path => [
+    { path, mode: 'missing both', confluenceEnabled: true, hasConfluencePat: false, selectedSpaces: [], done: 3 },
+    { path, mode: 'missing PAT', confluenceEnabled: true, hasConfluencePat: false, selectedSpaces: ['DEV'], done: 4 },
+    { path, mode: 'missing spaces', confluenceEnabled: true, hasConfluencePat: true, selectedSpaces: [], done: 4 },
+    { path, mode: 'connected', confluenceEnabled: true, hasConfluencePat: true, selectedSpaces: ['DEV'], done: 5 },
+    { path, mode: 'standalone', confluenceEnabled: false, hasConfluencePat: false, selectedSpaces: [], done: 3 },
+    { path, mode: 'unfinished standalone', confluenceEnabled: false, hasConfluencePat: false, selectedSpaces: [], done: 2 },
+  ]))('uses the live checklist on $path after a mode change: $mode', async ({
+    path, confluenceEnabled, hasConfluencePat, selectedSpaces, done,
+  }) => {
+    const replay = path === 'reopen';
+    const marks = { dismissed: replay, shortcutsModalViewed: replay, firstAiQueryMade: true, pageCreatedOrEdited: done !== 2 };
+    const initial = settingsFixture({ confluenceEnabled: !confluenceEnabled });
+    if (!replay) Object.assign(initial.onboardingState, marks);
+    else initial.onboardingState.dismissed = true;
+    const server = serve(settingsFixture({ confluenceEnabled, hasConfluencePat, selectedSpaces }, marks));
+    const { wrapper, queryClient } = harness(initial);
+    const { result } = renderHook(() => ({
+      session: useGuideSession()!, guide: useOnboarding({ trackCompletion: true }),
+    }), { wrapper });
+    await act(async () => {
+      if (replay) result.current.session.reopen();
+      else result.current.session.markComplete('shortcutsModalViewed');
+    });
+    const total = confluenceEnabled ? 5 : 3;
+    const complete = done === total;
+    await waitFor(() => {
+      expect(result.current.guide.steps).toHaveLength(total);
+      expect(result.current.guide.completedCount).toBe(done);
+      expect(result.current.guide.graduated).toBe(complete);
+      expect(result.current.guide.replayed).toBe(replay);
+    });
+    expect(result.current.guide.visible).toBe(replay || !complete);
+    expect(server.onboardingState.completedAt != null).toBe(complete);
+    expect(server.onboardingState.dismissed).toBe(complete && !replay);
+    expect(putBodies()).toMatchObject([
+      { onboardingState: replay ? { dismissed: false } : { shortcutsModalViewed: true } },
+      ...(complete ? [{ onboardingState: { guideAction: { kind: 'completion' } } }] : []),
+    ]);
+    expect(queryClient.getQueryData(['settings'])).toMatchObject({ confluenceEnabled: !confluenceEnabled });
+  });
+
+  it.each(['ordinary', 'replay'])('rechecks live eligibility at the %s completion preflight', async path => {
+    const marks = { firstAiQueryMade: true, shortcutsModalViewed: true, pageCreatedOrEdited: true };
+    const server = settingsFixture({ confluenceEnabled: false }, { ...marks, dismissed: path === 'replay' });
+    const { wrapper, queryClient } = harness(path === 'ordinary' ? structuredClone(server) : settingsFixture({}, { dismissed: true }));
+    let reads = 0;
+    apiFetchMock.mockImplementation((_path, init) => {
+      if (init.body) return applyGuidePatch(server, init.body);
+      if (++reads === (path === 'ordinary' ? 1 : 3)) server.confluenceEnabled = true;
+      return structuredClone(server);
+    });
+    const { result } = renderHook(() => ({
+      session: useGuideSession()!, guide: useOnboarding({ trackCompletion: true }),
+    }), { wrapper });
+    if (path === 'replay') act(() => result.current.session.reopen());
+    await waitFor(() => {
+      expect(result.current.guide.steps).toHaveLength(5);
+      expect(result.current.guide.completedCount).toBe(3);
+      expect(result.current.guide.visible).toBe(true);
+      expect(result.current.guide.replayed).toBe(path === 'replay');
+    });
+    expect(server.onboardingState.completedAt).toBeNull();
+    expect(putBodies()).toHaveLength(path === 'ordinary' ? 0 : 1);
+    server.selectedSpaces = ['OPS'];
+    server.hasConfluencePat = true;
+    act(() => queryClient.setQueryData(['settings'], structuredClone(server)));
+    await waitFor(() => expect(result.current.guide.graduated).toBe(true));
+    expect(server.onboardingState.dismissed).toBe(path === 'ordinary');
+  });
+
+  it('does not send a queued completion after Settings confirms more required steps', async () => {
+    const marks = { firstAiQueryMade: true, shortcutsModalViewed: true, pageCreatedOrEdited: true };
+    const initial = settingsFixture({ confluenceEnabled: false }, marks);
+    const { wrapper, queryClient } = harness(initial);
+    serve(initial);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    installGuideLocks(async (_, work) => {
+      entered.resolve();
+      await release.promise;
+      return work();
+    });
+    const { result } = renderHook(() => useOnboarding({ trackCompletion: true }), { wrapper });
+    await entered.promise;
+    await act(async () => {
+      queryClient.setQueryData(['settings'], settingsFixture({ confluenceEnabled: true }, marks));
+      release.resolve();
+    });
+    await waitFor(() => expect(result.current.steps).toHaveLength(5));
+    expect(result.current.visible).toBe(true);
+    expect(result.current.graduated).toBe(false);
+    expect(putBodies()).toEqual([]);
+  });
+
   it('records completedAt exactly once on the transition to all-complete, and retires the card', async () => {
     const marks = { firstAiQueryMade: true, shortcutsModalViewed: true, pageCreatedOrEdited: true };
     serve(settingsFixture({ hasConfluencePat: true, selectedSpaces: ['ENG'] }, marks));
@@ -585,6 +680,59 @@ describe('useOnboarding — completion', () => {
 });
 
 describe('ordered guide reconciliation', () => {
+  it.each(['current', 'moved', 'stale read'])('distinguishes a dismissal acknowledgement from takeover: %s', async scenario => {
+    const server = settingsFixture();
+    const a = harness(structuredClone(server));
+    const b = harness(structuredClone(server));
+    const first = renderHook(useGuideSession, { wrapper: a.wrapper });
+    const second = renderHook(useGuideSession, { wrapper: b.wrapper });
+    const sent = Promise.withResolvers<void>();
+    const acknowledge = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const before = structuredClone(server);
+    let reads = 0;
+    apiFetchMock.mockImplementation(async (_, init) => {
+      if (init.body) {
+        const receipt = applyGuidePatch(server, init.body);
+        if ('dismissed' in receipt && receipt.dismissed) {
+          sent.resolve();
+          await acknowledge.promise;
+        }
+        return receipt;
+      }
+      if (++reads === 2) {
+        reading.resolve();
+        await finish.promise;
+        if (scenario === 'stale read') return before;
+      }
+      return structuredClone(server);
+    });
+    act(() => first.result.current!.dismiss());
+    await sent.promise;
+    const session = second.result.current!;
+    const focus = { cancelled: false, closed: true, visit: vi.fn(), cancel: vi.fn(() => session.releaseFocus(focus)) };
+    act(() => session.reopen(focus));
+    await reading.promise;
+    if (scenario === 'moved') act(() => focus.cancel());
+    await act(async () => acknowledge.resolve());
+    await waitFor(() => expect(a.queryClient.getQueryData<SettingsResponse>(['settings'])?.onboardingState.dismissed).toBe(true));
+    await act(async () => finish.resolve());
+    if (scenario === 'stale read') {
+      expect(session.snapshot().state).toBe('failed');
+      expect(session.snapshot().focus).toBeUndefined();
+      expect(putBodies()).toHaveLength(1);
+      act(() => session.reopen());
+    }
+    await waitFor(() => expect(session.snapshot().state).toBe('ready'));
+    expect(session.snapshot().focus).toBe(scenario === 'current' ? focus : undefined);
+    expect(putBodies()).toMatchObject([
+      { onboardingState: { dismissed: true, guideAction: { kind: 'recover' } } },
+      { onboardingState: { dismissed: false, guideAction: { kind: 'choice', epoch: 1, order: 1 } } },
+    ]);
+    expect(server.onboardingState.dismissed).toBe(false);
+  });
+
   it.each(['queue', 'admission', 'navigation'])('retires an older choice on producer takeover during %s', async stage => {
     const initial = settingsFixture();
     const server = structuredClone(initial);

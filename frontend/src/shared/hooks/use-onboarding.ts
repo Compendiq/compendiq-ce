@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { SettingsResponse } from '@compendiq/contracts';
 import { toast } from 'sonner';
@@ -75,6 +75,8 @@ function stepsFor(settings?: SettingsResponse): OnboardingStep[] {
   return steps;
 }
 
+const eligible = (settings: SettingsResponse) => stepsFor(settings).every(step => step.complete);
+
 type ReplayState = 'idle' | 'opening' | 'failed' | 'retrying' | 'ready';
 
 export interface OnboardingActions {
@@ -84,6 +86,7 @@ export interface OnboardingActions {
 
 export interface GuideSession extends OnboardingActions {
   readonly id: string;
+  evidence: (settings: SettingsResponse) => SettingsResponse | undefined;
   signal: AbortSignal;
   graduate: () => void;
   reopen: (intent?: GuideFocus) => void;
@@ -100,7 +103,8 @@ export interface GuideSession extends OnboardingActions {
 function createSession(client: QueryClient, userId: string): GuideSession {
   const controller = new AbortController();
   const { signal } = controller;
-  const writer = guideWriter(client, userId, signal);
+  const writer = guideWriter(client, userId, signal, () => publish(status.state));
+  let graduating = false;
   let choice: object | undefined;
   const listeners = new Set<() => void>();
   let status: { state: ReplayState; focus?: GuideFocus } = { state: 'idle' };
@@ -155,13 +159,18 @@ function createSession(client: QueryClient, userId: string): GuideSession {
   }
 
   function graduate() {
-    const earned = cached();
-    if (!earned || earned.onboardingState?.completedAt || !stepsFor(earned).every(step => step.complete)) return;
+    const earned = writer.evidence();
+    if (graduating || !earned || earned.onboardingState?.completedAt || !eligible(earned)) return;
+    graduating = true;
     const origin = choice;
     const slot = writer.reserve(() => choice === origin);
     enqueue(async () => {
-      if (replay || status.state === 'failed' || choice !== origin) return;
-      await writer.save(true, slot, earned);
+      try {
+        if (replay || status.state === 'failed' || choice !== origin) return;
+        await writer.save(true, slot, { settings: earned, eligible });
+      } finally {
+        graduating = false;
+      }
     });
   }
 
@@ -216,10 +225,10 @@ function createSession(client: QueryClient, userId: string): GuideSession {
         enqueue(reconcile, fail);
         return;
       }
-      const settings = cached();
+      const settings = writer.evidence();
       if (!settings || settings.onboardingState.dismissed) return fail();
-      if (!settings.onboardingState.completedAt && stepsFor(settings).every(step => step.complete)) {
-        const completed = await writer.save(true, operation, settings);
+      if (!settings.onboardingState.completedAt && eligible(settings)) {
+        const completed = await writer.save(true, operation, { settings, eligible });
         if (!owns()) return;
         if (completed.onboardingState.dismissed) return fail();
       }
@@ -231,6 +240,7 @@ function createSession(client: QueryClient, userId: string): GuideSession {
 
   return {
     id: guideNonce(),
+    evidence: writer.evidence,
     signal, markComplete, dismiss, graduate, prepareReopen, reopen: intent => prepareReopen()(intent),
     snapshot: () => status,
     subscribe(listener: () => void) {
@@ -257,7 +267,7 @@ function createSession(client: QueryClient, userId: string): GuideSession {
 }
 
 const sessions = new WeakMap<QueryClient, GuideSession>();
-// An auth publication can remount the guide without invalidating Settings.
+// An auth publication can retire guide work without invalidating Settings.
 // That cached observation is still useful for display, but cannot re-earn
 // a cancelled completion or announce it again in the successor session.
 const retiredObservations = new WeakSet<SettingsResponse>();
@@ -339,7 +349,7 @@ export function useGuideStatus(session: GuideSession | undefined) {
 }
 
 export function useOnboarding({ trackCompletion = false }: UseOnboardingOptions = {}): UseOnboarding {
-  const { data: settings } = useSettings();
+  const { data: settings, isFetching } = useSettings();
   const actions = useOnboardingActions();
   const state = settings?.onboardingState;
 
@@ -348,22 +358,20 @@ export function useOnboarding({ trackCompletion = false }: UseOnboardingOptions 
   const client = useQueryClient();
   const replayed = replayState === 'ready' && settings === client.getQueryData(['settings']);
   const replaying = replayState !== 'idle' && !replayed;
-  const steps = useMemo(() => stepsFor(settings), [settings]);
+  const evidence = settings && session ? session.evidence(settings) : settings;
+  const steps = useMemo(() => stepsFor(evidence), [evidence]);
 
   const ready = settings !== undefined;
   const completedCount = steps.filter((s) => s.complete).length;
   const allComplete = ready && completedCount === steps.length;
   const graduated = state?.completedAt != null;
-  const canGraduate = allComplete && !graduated && !replaying && !retiredObservations.has(settings);
+  const canGraduate = allComplete && !isFetching && !graduated && !replaying && !retiredObservations.has(settings);
   const dismissed = state?.dismissed === true;
 
   // Ordinary graduation retires the card. A replay owns the timestamp
   // instead, and must never retire the guide the user just asked for.
-  const graduationWritten = useRef<typeof session>(undefined);
   useEffect(() => {
     if (!trackCompletion || !canGraduate || !session) return;
-    if (graduationWritten.current === session) return;
-    graduationWritten.current = session;
     session.graduate();
   }, [trackCompletion, canGraduate, session]);
 

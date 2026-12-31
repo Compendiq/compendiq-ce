@@ -94,9 +94,17 @@ interface Attempt {
 
 /** One writer per login. A new login may use an issued number as a floor,
  * never as permission to finish, resend or display the previous intent. */
-export function guideWriter(client: QueryClient, userId: string, signal: AbortSignal) {
+export function guideWriter(client: QueryClient, userId: string, signal: AbortSignal, changed?: () => void) {
   let retry: Attempt | undefined;
   const cached = () => client.getQueryData<SettingsResponse>(settingsKey);
+  const revision = () => client.getQueryState(settingsKey)?.dataUpdateCount;
+  // A guide confirmation has its own coherent view of the live steps. It
+  // neither changes ordinary Settings nor outlives the next Settings commit.
+  let observation: { revision: number; settings: SettingsResponse } | undefined;
+  function evidence(settings = cached()) {
+    return observation && observation.revision === revision() && settings === cached()
+      ? observation.settings : settings;
+  }
   // Mounted Settings observers own their initial load and mode confirmation.
   // No ordinary read supplies authorization for a guide save.
   const revokeReads = () => {
@@ -105,6 +113,7 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
 
   async function read(check: () => void, receipt?: GuideReceipt) {
     check();
+    const before = revision();
     const response = await guideRequest(userId, signal);
     check();
     if (response.status !== 200) throw invalid();
@@ -121,10 +130,10 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
     }
     if (receipt && (compare(stamp, receipt.stamp) < 0 || state.dismissed !== receipt.dismissed
       || (receipt.outcome === 'completion' && !state.completedAt))) throw invalid();
-    return settings;
+    return { settings, before };
   }
 
-  function publish(settings: SettingsResponse, check: () => void) {
+  function publish({ settings, before }: { settings: SettingsResponse; before?: number }, check: () => void) {
     check();
     revokeReads();
     check();
@@ -135,8 +144,11 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
       ...old, guideStamp: settings.guideStamp, onboardingState: settings.onboardingState,
     } : settings;
     const state = client.getQueryState(settingsKey);
+    const current = before === state?.dataUpdateCount;
     client.setQueryData(settingsKey, next, { updatedAt: state?.isInvalidated ? 0 : state?.dataUpdatedAt });
-    return next;
+    observation = current ? { revision: revision()!, settings } : undefined;
+    changed?.();
+    return current ? settings : next;
   }
 
   function reserve(current: () => boolean) {
@@ -147,8 +159,11 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
     return guideSlot(userId, guideNonce(), check);
   }
 
-  async function save(dismissed: boolean, slot: GuideSlot, earned?: SettingsResponse) {
-    const fresh = await read(slot.verify);
+  async function save(dismissed: boolean, slot: GuideSlot, earned?: {
+    settings: SettingsResponse; eligible: (current: SettingsResponse) => boolean;
+  }) {
+    const preflight = await read(slot.verify);
+    const fresh = preflight.settings;
     slot.verify();
     const stamp = fresh.guideStamp;
     // A selection made *after* takeover is a fresh choice, not permission
@@ -162,8 +177,12 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
     }
     let attempt: Attempt;
     if (earned) {
-      if (fresh.onboardingState.completedAt) return publish(fresh, slot.verify);
-      const base = settingsSchema.parse(earned).guideStamp;
+      // Mode, PAT and selected spaces can change independently of the stamp.
+      // Never retire from an earlier observation of those live steps.
+      if (fresh.onboardingState.completedAt || !earned.eligible(fresh) || preflight.before !== revision()) {
+        return publish(preflight, slot.verify);
+      }
+      const base = settingsSchema.parse(earned.settings).guideStamp;
       if (base.userId !== userId || compare(stamp, base) < 0) throw invalid();
       attempt = {
         patch: { completedAt: new Date().toISOString(), dismissed: true,
@@ -178,7 +197,7 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
       retry = undefined;
       if (prior.receipt) {
         if (compare(stamp, prior.receipt.stamp) < 0 || fresh.onboardingState.dismissed !== dismissed) throw invalid();
-        return publish(fresh, slot.verify);
+        return publish(preflight, slot.verify);
       }
       attempt = { ...prior, verify: slot.verifyStorage };
     } else {
@@ -198,6 +217,8 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
       const action = patch.guideAction;
       const body = JSON.stringify(UpdateSettingsSchema.parse({ onboardingState: patch }));
       const { response } = await slot.run(store => {
+        if (earned && preflight.before !== revision()) return { response: undefined };
+        if (action.kind === 'recover' && slot.fence && slot.fence.epoch > action.baseEpoch) throw invalid();
         const fence = action.kind === 'choice'
           ? { epoch: action.epoch, order: action.order, automatic: false } : slot.fence;
         store(fence, body);
@@ -214,6 +235,11 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
         void response.catch(() => {});
         return { response };
       });
+      if (!response) {
+        const current = evidence();
+        if (!current) throw invalid();
+        return current;
+      }
       const reply = await response;
       slot.verify();
       if (reply.status !== 200 && reply.status !== 409) throw invalid();
@@ -248,8 +274,8 @@ export function guideWriter(client: QueryClient, userId: string, signal: AbortSi
     check();
     if (reply.status !== 200) throw invalid();
     const confirmed = await read(check);
-    if (!confirmed.onboardingState[flag]) throw invalid();
+    if (!confirmed.settings.onboardingState[flag]) throw invalid();
     publish(confirmed, check);
   }
-  return { reserve, save, mark };
+  return { reserve, save, mark, evidence };
 }

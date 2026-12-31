@@ -38,13 +38,17 @@ function exclusive<T>(key: string, work: () => T): Promise<T> {
 
 // Only the fence is portable. Pending bytes can be retried by the live
 // originating intent, never reconstructed from storage after a reload.
-function issued(raw: string | null, userId: string): GuideStamp | undefined {
+function recordFor(raw: string | null, userId: string) {
   if (!raw) return;
   let record;
   try { record = JSON.parse(raw); } catch { return; }
   if (record?.userId !== userId || typeof record.producer !== 'string') return;
   const fence = GuideStampSchema.safeParse(record.fence);
-  if (fence.success && !fence.data.automatic) return fence.data;
+  return {
+    producer: record.producer as string,
+    pending: typeof record.pending === 'string',
+    fence: fence.success && !fence.data.automatic ? fence.data : undefined,
+  };
 }
 
 export class GuideSuperseded extends Error {}
@@ -63,10 +67,21 @@ export function guideSlot(userId: string, producer: string, check: () => void): 
   const key = `compendiq-guide:u:${userId}`;
   let snapshot: string | null | undefined;
   try { snapshot = localStorage.getItem(key); } catch { snapshot = undefined; }
-  let fence = issued(snapshot ?? null, userId);
+  let fence = recordFor(snapshot ?? null, userId)?.fence;
   function verifyStorage() {
     if (snapshot === undefined) throw new Error('Guide storage unavailable');
-    if (localStorage.getItem(key) !== snapshot) throw new GuideSuperseded();
+    const latest = localStorage.getItem(key);
+    if (latest === snapshot) return;
+    const previous = recordFor(snapshot, userId);
+    const next = recordFor(latest, userId);
+    // The predecessor may finish its already-issued choice while our
+    // preflight is in flight. Clearing its pending bytes is not a new
+    // choice. Adopt only its issued fence, never its intent or retry.
+    if (!previous?.pending || previous.producer === producer || !next ||
+        next.producer !== previous.producer || next.pending) throw new GuideSuperseded();
+    if (!next.fence && previous.fence) throw new Error('Guide confirmation lost its ordering fence');
+    snapshot = latest;
+    fence = next.fence;
   }
   function verify() {
     check();

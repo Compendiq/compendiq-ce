@@ -435,6 +435,47 @@ test('replay owns focus only until the user moves on, and retries uncertain save
   }
 });
 
+test('a real refresh leaves the focused Dismiss button connected', async ({ page }, info) => {
+  const user = await registerUser(page.request, uniqueUsername('guide_refresh'));
+  await authenticateContext(page.context(), user);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/pages?*', async route => {
+    started.resolve();
+    await release.promise;
+    await route.fulfill({ status: 401, json: { error: 'Expired' } });
+  }, { times: 1 });
+  try {
+    await page.goto('/?mode=keyword&search=refresh');
+    await started.promise;
+    await replay(page);
+    await expect(guide(page)).toBeFocused();
+    await page.keyboard.press('Tab');
+    const dismiss = page.getByTestId('onboarding-dismiss');
+    await expect(dismiss).toBeFocused();
+    const original = await dismiss.evaluateHandle(button => {
+      const probe = { button, lost: false };
+      button.addEventListener('blur', () => { probe.lost = true; }, { once: true });
+      return probe;
+    });
+    const refreshed = page.waitForResponse('**/api/auth/refresh');
+    const retried = page.waitForResponse(reply => new URL(reply.url()).pathname === '/api/pages' && reply.status() === 200);
+    release.resolve();
+    expect((await refreshed).status()).toBe(200);
+    await retried;
+    await settle(page);
+    expect(await original.evaluate(({ button, lost }) => !lost && button.isConnected && document.activeElement === button)).toBe(true);
+    await expect(dismiss).toBeFocused();
+    await expect(search(page)).toHaveValue('refresh');
+    if (process.env.GUIDE_CAPTURE && !process.env.CI) await page.screenshot({ path: info.outputPath('refresh-focus.png') });
+    await page.keyboard.press('Enter');
+    await expect(guide(page)).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Library', exact: true })).toBeFocused();
+  } finally {
+    release.resolve();
+  }
+});
+
 test('a reload retires an uncertain dismissal and fences its late delivery without Web Locks', async ({ page }) => {
   const user = await registerUser(page.request, uniqueUsername('guide_reload'));
   const headers = bearerHeaders(user);

@@ -11,6 +11,7 @@ import { useAuthStore } from '../../stores/auth-store';
 import { StrictMode } from 'react';
 import { UserMenu } from '../../shared/components/layout/UserMenu';
 import { useGuideNotice } from '../../shared/hooks/use-guide-replay';
+import { useClearCacheOnLogout } from '../../shared/hooks/useClearCacheOnLogout';
 import { OnboardingChecklistCard } from '../onboarding/OnboardingChecklistCard';
 import { applyGuidePatch, guideFixture, guideUser, installGuideLocks } from '../../guide-test-utils';
 
@@ -3605,6 +3606,27 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
   });
 
   const settings = guideFixture(false);
+
+  it.each(['same token', 'new token'])('keeps the focused control connected across a same-account publication: %s', async kind => {
+    function Shell() {
+      useClearCacheOnLogout();
+      return <PagesPage />;
+    }
+    render(<Shell />, { wrapper: createWrapper() });
+    const dismiss = await screen.findByTestId('onboarding-dismiss');
+    dismiss.focus();
+    const blur = vi.fn();
+    dismiss.addEventListener('blur', blur);
+    const focus = vi.spyOn(dismiss, 'focus');
+    act(() => useAuthStore.getState().setAuth(kind === 'same token' ? 'test' : 'next', useAuthStore.getState().user!));
+    expect(screen.getByTestId('onboarding-dismiss')).toBe(dismiss);
+    expect(dismiss).toHaveFocus();
+    expect(blur).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+    act(() => useAuthStore.getState().setAuth('other', { id: '2', username: 'other', role: 'user' }));
+    expect(dismiss.isConnected).toBe(false);
+    expect(await screen.findByTestId('onboarding-dismiss')).not.toHaveFocus();
+  });
 
   it.each(['fast read', 'debounce', 'POP', 'discard', 'exit', 'Search then body', 'wheel', 'Tab', 'blur'])(
     'consumes only a still-owned intent after %s', async event => {

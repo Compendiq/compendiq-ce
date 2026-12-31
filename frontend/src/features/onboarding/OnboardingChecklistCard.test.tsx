@@ -14,6 +14,7 @@ import { applyGuidePatch, guideUser, initialStamp, installGuideLocks, serveGuide
 import { OnboardingChecklistCard } from './OnboardingChecklistCard';
 import { useKeyboardShortcutsStore } from '../../stores/keyboard-shortcuts-store';
 import { useAuthStore } from '../../stores/auth-store';
+import { useClearCacheOnLogout } from '../../shared/hooks/useClearCacheOnLogout';
 import { UserMenu } from '../../shared/components/layout/UserMenu';
 import { KeyboardShortcutsModal } from '../../shared/components/layout/KeyboardShortcutsModal';
 import { CONFLUENCE_SETTINGS_PATH, SPACES_SETTINGS_PATH } from '../../shared/lib/routes';
@@ -301,6 +302,35 @@ describe('OnboardingChecklistCard — CTAs', () => {
 });
 
 describe('OnboardingChecklistCard — dismissal', () => {
+  it.each(['success', 'failure'])('drops an optimistic dismissal and ignores late %s on same-account replacement', async outcome => {
+    function Guard() {
+      useClearCacheOnLogout();
+      return null;
+    }
+    const current = settingsFixture();
+    const pending = Promise.withResolvers<void>();
+    apiFetchMock.mockImplementation(async (_, init) => {
+      if (!init.body) return current;
+      await pending.promise;
+      if (outcome === 'failure') throw new Error('late');
+      return applyGuidePatch(structuredClone(current), init.body);
+    });
+    const { queryClient } = renderCard(current, undefined, <><Guard /><input aria-label="Search" /></>);
+    const button = screen.getByTestId('onboarding-dismiss');
+    button.focus();
+    fireEvent.click(button);
+    await waitFor(() => expect(settingsPuts()).toHaveLength(1));
+    expect(screen.queryByTestId('onboarding-checklist')).toBeNull();
+    const search = screen.getByRole('textbox');
+    search.focus();
+    act(() => useAuthStore.getState().setAuth('test', useAuthStore.getState().user!));
+    expect(screen.getByTestId('onboarding-dismiss')).toBeVisible();
+    await act(async () => pending.resolve());
+    expect(search).toHaveFocus();
+    expect(queryClient.getQueryData(['settings'])).toBe(current);
+    expect(apiFetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('hides itself and persists the dismissal', async () => {
     serveSettings(settingsFixture());
     renderCard(settingsFixture());

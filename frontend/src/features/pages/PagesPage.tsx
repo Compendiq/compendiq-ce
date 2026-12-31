@@ -39,7 +39,7 @@ import { SanitizedHtml } from '../../shared/components/SanitizedHtml';
 import { SETTINGS_PANELS } from '../settings/settings-nav';
 import { CONFLUENCE_SETTINGS_PATH, SPACES_SETTINGS_PATH } from '../../shared/lib/routes';
 import { OnboardingChecklistCard } from '../onboarding/OnboardingChecklistCard';
-import { useGuideSession } from '../../shared/hooks/use-onboarding';
+import { useAuthStore } from '../../stores/auth-store';
 import { useKeyboardShortcuts, type ShortcutDefinition } from '../../shared/hooks/use-keyboard-shortcuts';
 import { FIND_LABEL, FIND_PLACEHOLDER, LIBRARY_HEADING, SEARCH_MODE_DESCRIPTIONS, SEARCH_MODE_LABELS } from './pages-find';
 
@@ -442,7 +442,7 @@ const PageListItem = memo(function PageListItem({
 // ---------------------------------------------------------------------------
 
 export function PagesPage() {
-  const guideSession = useGuideSession();
+  const guideAccount = useAuthStore(state => state.user?.id);
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -1262,7 +1262,7 @@ export function PagesPage() {
           it sits above discovery and the tree and never replaces any of their
           loading / failed / failed-with-cache / empty states. It renders
           nothing once the user dismisses it. */}
-      <OnboardingChecklistCard key={guideSession?.id} onDismissed={handleChecklistDismissed} />
+      <OnboardingChecklistCard key={guideAccount} onDismissed={handleChecklistDismissed} />
 
       {/* Pins are the Library's quickest return path, so keep them in the
           first viewport above discovery controls. Active queries still hide
