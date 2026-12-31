@@ -59,6 +59,9 @@ export class ConfluenceHistoryFixture {
 
   static async start(): Promise<ConfluenceHistoryFixture> {
     const server = createServer();
+    // By default Node closes a connection after some idle seconds. On a busy machine that can meet a request the
+    // client has just sent on it: a dropped connection no test asked for.
+    server.keepAliveTimeout = 0;
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(0, '127.0.0.1', resolve);
