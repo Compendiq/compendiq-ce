@@ -293,15 +293,16 @@ export function useCreatePage() {
   // the form, a template, a Markdown import — lands on this mutation.
   const { markComplete } = useOnboardingActions();
   return useMutation({
+    onMutate: () => ({ markComplete }),
     mutationFn: (data: { spaceKey: string; title: string; bodyHtml: string; parentId?: string; pageType?: PageType; source?: string }) =>
       apiFetch<CreatePageResponse>('/pages', {
         method: 'POST',
         body: JSON.stringify(data),
       }),
-    onSuccess: () => {
+    onSuccess: (_page, _variables, origin) => {
       queryClient.invalidateQueries({ queryKey: ['pages'] });
       queryClient.invalidateQueries({ queryKey: ['spaces'] });
-      markComplete('pageCreatedOrEdited');
+      origin.markComplete('pageCreatedOrEdited');
     },
   });
 }
@@ -416,7 +417,7 @@ export function useUpdatePage() {
       queryClient.setQueryData<PageDetail>(['pages', id], (old) =>
         old ? { ...old, title, bodyHtml, editBase: undefined, editBaseUnconfirmed: true } : old,
       );
-      return { previous };
+      return { previous, markComplete };
     },
     onError: (err, variables, context) => {
       // A successful but unreadable/unusable reply may have committed. Keep
@@ -428,13 +429,13 @@ export function useUpdatePage() {
         queryClient.setQueryData(['pages', variables.id], context.previous);
       }
     },
-    onSettled: (_data, err, variables) => {
+    onSettled: (_data, err, variables, origin) => {
       queryClient.invalidateQueries({ queryKey: ['pages', variables.id] });
       queryClient.invalidateQueries({ queryKey: ['pages'], refetchType: 'none' });
       // The no-error path only: `onSettled` also runs after `onError` rolled
       // the optimistic edit back, and a save that did not land is not a
       // milestone (#1402).
-      if (!err) markComplete('pageCreatedOrEdited');
+      if (!err) origin?.markComplete('pageCreatedOrEdited');
     },
   });
 }

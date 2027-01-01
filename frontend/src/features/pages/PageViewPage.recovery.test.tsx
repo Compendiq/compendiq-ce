@@ -13,6 +13,9 @@ import { toast } from 'sonner';
 import { PageViewPage } from './PageViewPage';
 import { useAuthStore } from '../../stores/auth-store';
 import { useArticleViewStore } from '../../stores/article-view-store';
+import { useGuideNotice, useGuideReplay } from '../../shared/hooks/use-guide-replay';
+import { OnboardingChecklistCard } from '../onboarding/OnboardingChecklistCard';
+import { applyGuidePatch, guideFixture, installGuideLocks } from '../../guide-test-utils';
 
 class Socket {
   static readonly CONNECTING = 0;
@@ -141,11 +144,15 @@ function json(value: unknown, status = 200): Response {
 }
 
 function TestShell() {
+  const replay = useGuideReplay();
+  useGuideNotice();
   return (
     <>
+      <button onClick={() => replay()}>Replay guide</button>
       <Link to="/elsewhere">Leave article</Link>
       <Link to="/pages/43">Next article</Link>
       <Routes>
+        <Route path="/" element={<OnboardingChecklistCard />} />
         <Route path="/pages/:id" element={<PageViewPage />} />
         <Route path="/elsewhere" element={<h1>Elsewhere</h1>} />
       </Routes>
@@ -248,6 +255,8 @@ beforeEach(() => {
   refreshAnswer = 'fresh';
   vi.stubGlobal('WebSocket', Socket);
   Element.prototype.scrollTo = vi.fn();
+  Element.prototype.scrollIntoView = vi.fn();
+  const guideSettings = guideFixture();
   localStorage.clear();
   useAuthStore.getState().setAuth('jwt-test', {
     id: SELF_ID,
@@ -339,12 +348,8 @@ beforeEach(() => {
         source: currentPage.source,
       });
     }
-    if (url === '/api/settings') return json({
-      inlineCompletionEnabled: false,
-      clientInferenceEnabled: false,
-      clientInferenceAdminEnabled: false,
-      clientSpellcheckEnabled: false,
-    });
+    if (url === '/api/settings') return json(method === 'PUT'
+      ? applyGuidePatch(guideSettings, String(init?.body)) : guideSettings);
     if (url === '/api/settings/drawio-url') return json({ drawioEmbedUrl: 'https://draw.example.com' });
     if (url === '/api/pages/filters') return json({ authors: [], labels: [] });
     if (url === '/api/pages/pinned') return json({ items: [], total: 0 });
@@ -373,6 +378,31 @@ afterEach(() => {
 });
 
 describe('PageViewPage save and collaboration recovery', () => {
+  it.each(['keep', 'escape', 'discard', 'other destination'])('correlates guide navigation with the guarded push: %s', async decision => {
+    installGuideLocks();
+    renderPage();
+    await joinWritableSession();
+    await pasteBodyText('Unconfirmed text');
+    const replay = screen.getByRole('button', { name: 'Replay guide' });
+    if (decision === 'other destination') fireEvent.click(screen.getByRole('link', { name: 'Leave article' }));
+    fireEvent.click(replay);
+    const discard = await screen.findByRole('button', { name: 'Discard draft and leave' });
+    const writes = () => fetchMock.mock.calls.filter(([url, init]) => url === '/api/settings' && init?.method === 'PUT');
+    expect(writes()).toHaveLength(0);
+    if (decision === 'keep') fireEvent.click(screen.getByRole('button', { name: 'Keep draft' }));
+    else if (decision === 'escape') fireEvent.keyDown(document, { key: 'Escape' });
+    else fireEvent.click(discard);
+    await waitFor(() => expect(discard).not.toBeInTheDocument());
+    if (decision === 'discard') {
+      await waitFor(() => expect(screen.getByRole('region', { name: 'Getting started' })).toHaveFocus());
+      expect(writes()).toHaveLength(1);
+    } else {
+      if (decision === 'other destination') expect(await screen.findByText('Elsewhere')).toBeInTheDocument();
+      else expect(document.querySelector('.ProseMirror')).toHaveTextContent('Unconfirmed text');
+      expect(writes()).toHaveLength(0);
+    }
+  });
+
   it('keeps a dirty offline draft when navigation is cancelled and warns before unload', async () => {
     renderPage();
     const socket = await joinWritableSession();

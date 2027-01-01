@@ -89,8 +89,8 @@ clients are supported, mixed writers are not.
 support (#2237).** Even a stamp-aware #2231 server strictly parses the
 stamp and rejects the retained recovery marker. For affected accounts,
 `GET /api/settings` omits `guideStamp` and writes with `dismissed` or
-`completedAt` fail with 409 `guide_state_invalid`, including the current
-web app's manual choices and first completion. A milestone-only patch
+`completedAt` fail with 409 `guide_state_invalid`. The current web app
+requires a valid stamp and never falls back to untagged choices. A milestone-only patch
 leaves the marker intact. Keep old writers fenced and roll forward to
 recovery-capable readers and writers. Never strip metadata or assume
 traffic has drained.
@@ -230,8 +230,11 @@ No earlier or later timestamp, or `null`, replaces the first time. A valid
 completion replay returns `already_present` and `skipped` with the current
 pair. A future base is refused even if completion is already recorded.
 
-The current web app sends untagged saves. Untagged clients keep sparse
-mixed settings and `{message: "Settings updated"}` on success. Manual
+The current web app uses ordered visibility and completion saves. A reload
+retains only the account’s issued-order fence, not permission to resume a
+previous login’s attempts. After a fresh read, another manual save requires
+a new explicit choice. Untagged clients keep sparse mixed settings and
+`{message: "Settings updated"}` on success. Manual
 visibility advances the epoch and resets order and automatic, even
 for a same-value choice. An untagged non-null completion with `dismissed:
 true` is automatic instead: it hides on ordinary first graduation, but not

@@ -7,6 +7,8 @@ import { AskModeInput, AskExamplePrompts, ASK_EMPTY_TITLE, ASK_EMPTY_SUBTITLE } 
 import { ASK_FALLBACK_PROMPTS } from './ask-example-prompts';
 import { AiProvider, useAiContext } from '../AiContext';
 import { useAuthStore } from '../../../stores/auth-store';
+import { serveGuide } from '../../../guide-test-utils';
+import { useClearCacheOnLogout } from '../../../shared/hooks/useClearCacheOnLogout';
 import { ApiError } from '../../../shared/lib/api';
 
 Element.prototype.scrollIntoView = vi.fn();
@@ -1404,6 +1406,8 @@ describe('AskMode', () => {
    * half of users never get credit for asking their first question.
    */
   describe('onboarding milestone: first AI question (#1402)', () => {
+    beforeEach(() => { serveGuide(apiFetchMock); });
+    afterEach(() => vi.restoreAllMocks());
     function settingsPuts() {
       return apiFetchMock.mock.calls.filter(
         ([path, init]: [string, { method?: string } | undefined]) =>
@@ -1422,14 +1426,38 @@ describe('AskMode', () => {
       });
     }
 
+    function SessionBoundary() {
+      useClearCacheOnLogout();
+      return <AskModeInput />;
+    }
+
     async function ask() {
-      render(<AskModeInput />, { wrapper: createWrapper() });
+      render(<SessionBoundary />, { wrapper: createWrapper() });
       fireEvent.change(screen.getByPlaceholderText('Ask a question...'), { target: { value: 'q' } });
       await waitFor(() =>
         expect(screen.getByRole('button', { name: 'Send message' })).not.toBeDisabled(),
       );
       fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
     }
+
+    it('does not mark an answer deferred across same-user logout and login', async () => {
+      settleModels();
+      const answer = Promise.withResolvers<void>();
+      streamSSEMock.mockImplementation(async function* () {
+        await answer.promise;
+        yield { content: 'Answer' };
+        yield { final: true, sources: [], done: true };
+      });
+      await ask();
+      await waitFor(() => expect(streamSSEMock).toHaveBeenCalled());
+      act(() => {
+        const user = useAuthStore.getState().user!;
+        useAuthStore.getState().clearAuth();
+        useAuthStore.getState().setAuth('next', user);
+      });
+      await act(async () => answer.resolve());
+      expect(settingsPuts()).toEqual([]);
+    });
 
     it('records the milestone once an answer completes', async () => {
       settleModels();

@@ -1,11 +1,11 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { BarChart3, Compass, Keyboard, LogOut, Settings, User } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../../stores/auth-store';
 import { useKeyboardShortcutsStore } from '../../../stores/keyboard-shortcuts-store';
 import { requestSignOut } from '../../../stores/sign-out-incomplete-store';
-import { useOnboardingActions } from '../../hooks/use-onboarding';
+import { closeGuideMenu, useGuideReplay } from '../../hooks/use-guide-replay';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { ShortcutHint } from '../ShortcutHint';
 
@@ -13,7 +13,8 @@ export function UserMenu({ align = 'end' }: { align?: 'start' | 'end' } = {}) {
   const user = useAuthStore((s) => s.user);
   const navigate = useNavigate();
   const openShortcuts = useKeyboardShortcutsStore((s) => s.open);
-  const { reopen: reopenOnboarding } = useOnboardingActions();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const replay = useGuideReplay();
   const [signOutOpen, setSignOutOpen] = useState(false);
 
   return (
@@ -21,6 +22,7 @@ export function UserMenu({ align = 'end' }: { align?: 'start' | 'end' } = {}) {
       <DropdownMenu.Root>
         <DropdownMenu.Trigger asChild>
           <button
+            ref={trigger}
             type="button"
             className="nm-icon-button"
             data-session-menu-trigger
@@ -37,6 +39,7 @@ export function UserMenu({ align = 'end' }: { align?: 'start' | 'end' } = {}) {
 
         <DropdownMenu.Portal>
           <DropdownMenu.Content
+            onCloseAutoFocus={closeGuideMenu}
             align={align}
             sideOffset={8}
             // z-50 sits above the AI sub-header's z-20 sticky strip; without
@@ -78,14 +81,10 @@ export function UserMenu({ align = 'end' }: { align?: 'start' | 'end' } = {}) {
               Keyboard Shortcuts
               <ShortcutHint shortcutId="shortcuts-help" className="ml-auto" />
             </DropdownMenu.Item>
-            {/* #1402: the way back to a dismissed Getting Started checklist.
-                It lives on the Pages overview, so this both un-dismisses it
-                and goes there — landing on `/` with nothing new on screen
-                would read as a dead menu item. */}
             <DropdownMenu.Item
-              onSelect={() => {
-                reopenOnboarding();
-                navigate('/');
+              onSelect={event => {
+                const menu = (event.target as Element).closest('[role="menu"]');
+                if (menu) replay(menu, trigger.current);
               }}
               className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-sm text-muted-foreground outline-none hover:bg-foreground/5 hover:text-foreground data-[highlighted]:bg-foreground/10 data-[highlighted]:text-foreground transition-colors"
             >

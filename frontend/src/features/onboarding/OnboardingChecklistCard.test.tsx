@@ -10,8 +10,14 @@ import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { SettingsResponse } from '@compendiq/contracts';
+import { applyGuidePatch, guideUser, initialStamp, installGuideLocks, serveGuide } from '../../guide-test-utils';
 import { OnboardingChecklistCard } from './OnboardingChecklistCard';
 import { useKeyboardShortcutsStore } from '../../stores/keyboard-shortcuts-store';
+import { useAuthStore } from '../../stores/auth-store';
+import { useClearCacheOnLogout } from '../../shared/hooks/useClearCacheOnLogout';
+import { useGuideSession, type GuideSession } from '../../shared/hooks/use-onboarding';
+import { UserMenu } from '../../shared/components/layout/UserMenu';
+import { KeyboardShortcutsModal } from '../../shared/components/layout/KeyboardShortcutsModal';
 import { CONFLUENCE_SETTINGS_PATH, SPACES_SETTINGS_PATH } from '../../shared/lib/routes';
 
 const apiFetchMock = vi.fn();
@@ -48,6 +54,12 @@ function settingsFixture(
     inlineCompletionMode: 'word',
     inlineCompletionCodeOnly: false,
     confluencePatPromptDismissed: false,
+    clientInferenceEnabled: false,
+    clientInferenceWithoutServer: false,
+    clientInferenceAdminEnabled: false,
+    clientSpellcheckEnabled: false,
+    clientSpellcheckLanguages: [],
+    guideStamp: initialStamp,
     ...overrides,
     onboardingState: {
       firstAiQueryMade: false,
@@ -89,23 +101,17 @@ function renderCard(
  * stub rather than the card.
  */
 function serveSettings(initial: SettingsResponse) {
-  let current = initial;
+  let current = structuredClone(initial);
   apiFetchMock.mockImplementation((path: string, init?: { method?: string; body?: string }) => {
     if (path !== '/settings') return Promise.resolve({});
     if (init?.method === 'PUT') {
-      const patch = JSON.parse(init.body ?? '{}') as Partial<SettingsResponse>;
-      current = {
-        ...current,
-        ...patch,
-        onboardingState: { ...current.onboardingState, ...(patch.onboardingState ?? {}) },
-      };
-      return Promise.resolve({});
+      return Promise.resolve(applyGuidePatch(current, init.body!));
     }
     return Promise.resolve(current);
   });
   /** Move the served row on, for a milestone that landed somewhere else. */
   return (next: SettingsResponse) => {
-    current = next;
+    current = structuredClone(next);
   };
 }
 
@@ -117,6 +123,10 @@ function settingsPuts() {
 }
 
 beforeEach(() => {
+  localStorage.clear();
+  installGuideLocks();
+  serveGuide(apiFetchMock);
+  useAuthStore.getState().setAuth('test', { id: guideUser, username: 'reader', role: 'user' });
   apiFetchMock.mockReset();
   apiFetchMock.mockResolvedValue({});
   mockNavigate.mockReset();
@@ -124,7 +134,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  useAuthStore.getState().clearAuth();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('OnboardingChecklistCard — presence', () => {
@@ -290,14 +302,98 @@ describe('OnboardingChecklistCard — CTAs', () => {
   });
 });
 
+describe('settled guide display across credential publications', () => {
+  it.each(['Connect', 'All done', 'reopened All done'])('preserves %s and the actual focused node only within the account', async kind => {
+    const completed = kind !== 'Connect';
+    const initial = settingsFixture({ confluenceEnabled: false }, {
+      firstAiQueryMade: completed, pageCreatedOrEdited: completed, shortcutsModalViewed: completed,
+    });
+    const server = serveSettings(completed ? initial : settingsFixture());
+    let session: GuideSession;
+    function Guard() {
+      useClearCacheOnLogout();
+      session = useGuideSession()!;
+      return null;
+    }
+    const { queryClient } = renderCard(initial, undefined, <Guard />);
+    if (completed) {
+      await waitFor(() => expect(queryClient.getQueryData<SettingsResponse>(['settings'])?.onboardingState.dismissed).toBe(true));
+      expect(screen.getByTestId('onboarding-complete')).toBeVisible();
+    }
+    if (kind !== 'All done') {
+      act(() => session.reopen());
+      await waitFor(() => expect(session.snapshot().state).toBe('ready'));
+    }
+    const control = await screen.findByRole('button', { name: completed ? 'Dismiss guide' : 'Connect' });
+    control.focus();
+    const blur = vi.fn();
+    control.addEventListener('blur', blur);
+    const focus = vi.spyOn(control, 'focus');
+    const calls = apiFetchMock.mock.calls.length;
+    const user = useAuthStore.getState().user!;
+    for (const token of ['renewed', 'renewed']) {
+      const origin = session!;
+      await act(async () => useAuthStore.getState().setAuth(token, user));
+      expect(origin.signal.aborted).toBe(true);
+      expect(session!.snapshot().state).toBe('idle');
+      expect(control).toHaveFocus();
+      expect(blur).not.toHaveBeenCalled();
+      expect(focus).not.toHaveBeenCalled();
+      expect(screen.getByTestId('onboarding-progress')).toHaveTextContent(completed ? '3 of 3' : '0 of 5');
+      if (completed) expect(screen.getByTestId('onboarding-complete')).toBeVisible();
+      expect(apiFetchMock).toHaveBeenCalledTimes(calls);
+    }
+    const other = { ...user, id: '00000000-0000-4000-8000-000000000002' };
+    server(settingsFixture({ confluenceEnabled: false, guideStamp: { ...initialStamp, userId: other.id } }));
+    await act(async () => useAuthStore.getState().setAuth('other', other));
+    await waitFor(() => expect(screen.getByTestId('onboarding-progress')).toHaveTextContent('0 of 3'));
+    expect(screen.queryByTestId('onboarding-complete')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Connect' })).toBeNull();
+    server(settingsFixture({ confluenceEnabled: false }));
+    await act(async () => useAuthStore.getState().setAuth('return', user));
+    expect(await screen.findByTestId('onboarding-progress')).toHaveTextContent('0 of 3');
+    expect(screen.queryByTestId('onboarding-complete')).toBeNull();
+  });
+});
+
 describe('OnboardingChecklistCard — dismissal', () => {
+  it.each(['success', 'failure'])('drops an optimistic dismissal and ignores late %s on same-account replacement', async outcome => {
+    function Guard() {
+      useClearCacheOnLogout();
+      return null;
+    }
+    const current = settingsFixture();
+    const pending = Promise.withResolvers<void>();
+    apiFetchMock.mockImplementation(async (_, init) => {
+      if (!init.body) return current;
+      await pending.promise;
+      if (outcome === 'failure') throw new Error('late');
+      return applyGuidePatch(structuredClone(current), init.body);
+    });
+    const { queryClient } = renderCard(current, undefined, <><Guard /><input aria-label="Search" /></>);
+    const button = screen.getByTestId('onboarding-dismiss');
+    button.focus();
+    fireEvent.click(button);
+    await waitFor(() => expect(settingsPuts()).toHaveLength(1));
+    expect(screen.queryByTestId('onboarding-checklist')).toBeNull();
+    const search = screen.getByRole('textbox');
+    search.focus();
+    act(() => useAuthStore.getState().setAuth('test', useAuthStore.getState().user!));
+    expect(screen.getByTestId('onboarding-dismiss')).toBeVisible();
+    await act(async () => pending.resolve());
+    expect(search).toHaveFocus();
+    expect(queryClient.getQueryData(['settings'])).toBe(current);
+    expect(apiFetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('hides itself and persists the dismissal', async () => {
+    serveSettings(settingsFixture());
     renderCard(settingsFixture());
     fireEvent.click(screen.getByTestId('onboarding-dismiss'));
 
     await waitFor(() =>
       expect(JSON.parse((settingsPuts()[0]![1] as { body: string }).body)).toEqual({
-        onboardingState: { dismissed: true },
+        onboardingState: { dismissed: true, guideAction: expect.objectContaining({ kind: 'recover' }) },
       }),
     );
   });
@@ -318,6 +414,7 @@ describe('OnboardingChecklistCard — dismissal', () => {
     const onDismissed = vi.fn();
     renderCard(settingsFixture(), onDismissed);
 
+    screen.getByTestId('onboarding-dismiss').focus();
     fireEvent.click(screen.getByTestId('onboarding-dismiss'));
 
     // The card goes on the press, so the report — and `PagesPage`'s focus
@@ -336,7 +433,7 @@ describe('OnboardingChecklistCard — dismissal', () => {
    * write.
    */
   it('takes the card away on the press, and cannot be pressed twice', async () => {
-    apiFetchMock.mockReturnValue(new Promise(() => {}));
+    apiFetchMock.mockResolvedValueOnce(settingsFixture()).mockReturnValue(new Promise(() => {}));
     renderCard(settingsFixture());
 
     fireEvent.click(screen.getByTestId('onboarding-dismiss'));
@@ -364,9 +461,10 @@ describe('OnboardingChecklistCard — dismissal', () => {
     );
     expect(screen.queryByTestId('onboarding-checklist')).not.toBeInTheDocument();
 
-    // What the User Menu's Reopen does: `dismissed` goes back to false.
+    // Reopening is a newer choice, not a stale read from before dismissal.
     act(() => {
-      queryClient.setQueryData(['settings'], settingsFixture());
+      const saved = queryClient.getQueryData<SettingsResponse>(['settings'])!.guideStamp!;
+      queryClient.setQueryData(['settings'], settingsFixture({ guideStamp: { ...saved, order: saved.order + 1 } }));
     });
 
     expect(await screen.findByTestId('onboarding-checklist')).toBeInTheDocument();
@@ -558,7 +656,7 @@ describe('OnboardingChecklistCard — graduation', () => {
     // state stays on screen rather than deleting itself under the reader.
     await waitFor(() => expect(settingsPuts()).toHaveLength(1));
     await waitFor(() =>
-      expect(apiFetchMock.mock.calls.some(([p, i]) => p === '/settings' && !i)).toBe(true),
+      expect(apiFetchMock.mock.calls.some(([p, i]) => p === '/settings' && !i?.method)).toBe(true),
     );
     expect(screen.getByTestId('onboarding-complete')).toBeInTheDocument();
   });
@@ -574,15 +672,17 @@ describe('OnboardingChecklistCard — graduation', () => {
       pageCreatedOrEdited: true,
       dismissed: true,
     });
-    serveSettings(dismissed);
+    const update = serveSettings(dismissed);
     const { queryClient } = renderCard(dismissed);
     expect(screen.queryByTestId('onboarding-checklist')).not.toBeInTheDocument();
 
     act(() => {
-      queryClient.setQueryData(['settings'], {
+      const earned = {
         ...dismissed,
         onboardingState: { ...dismissed.onboardingState, shortcutsModalViewed: true },
-      });
+      };
+      update(earned);
+      queryClient.setQueryData(['settings'], earned);
     });
 
     // Graduation is still recorded — it just does not resurface the card.
@@ -628,6 +728,9 @@ describe('OnboardingChecklistCard — graduation', () => {
   });
 
   it('lets the reopened, finished guide be closed again', async () => {
+    serveSettings(settingsFixture({ hasConfluencePat: true, selectedSpaces: ['ENG'] }, {
+      firstAiQueryMade: true, shortcutsModalViewed: true, pageCreatedOrEdited: true, completedAt: '2026-01-01T00:00:00.000Z',
+    }));
     renderCard(
       settingsFixture({ hasConfluencePat: true, selectedSpaces: ['ENG'] }, {
         firstAiQueryMade: true,
@@ -705,4 +808,57 @@ describe('OnboardingChecklistCard — ADR-010 compliance', () => {
       expect(button.className).toMatch(/\bh-8\b/);
     }
   });
+});
+
+it('does not reclaim focus after the user moves on during the Shortcuts close', async () => {
+  const settings = settingsFixture();
+  serveSettings(settings);
+  renderCard(settings, undefined, <><KeyboardShortcutsModal /><input aria-label="Library search" /></>);
+  const shortcuts = screen.getByRole('button', { name: 'Show shortcuts' });
+  const search = screen.getByRole('textbox', { name: 'Library search' });
+  shortcuts.focus();
+  fireEvent.click(shortcuts);
+  expect(await screen.findByRole('textbox', { name: 'Search shortcuts' })).toHaveFocus();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+  try {
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(document.body).toHaveFocus();
+    search.focus();
+    search.blur();
+    act(() => {
+      vi.advanceTimersToNextFrame();
+      vi.advanceTimersToNextFrame();
+    });
+    expect(document.body).toHaveFocus();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('reopens a still visible celebration using the persisted dismissal and returns from Shortcuts', async () => {
+  const almost = settingsFixture({ confluenceEnabled: false }, {
+    firstAiQueryMade: true, pageCreatedOrEdited: true,
+  });
+  serveSettings(almost);
+  const { queryClient } = renderCard(almost, undefined, <><UserMenu /><KeyboardShortcutsModal /></>);
+  const shortcuts = screen.getByRole('button', { name: 'Show shortcuts' });
+  shortcuts.focus();
+  fireEvent.click(shortcuts);
+  expect(await screen.findByRole('textbox', { name: 'Search shortcuts' })).toHaveFocus();
+  await waitFor(() => expect(queryClient.getQueryData<SettingsResponse>(['settings'])?.onboardingState.dismissed).toBe(true));
+  expect(screen.getByTestId('onboarding-complete')).toBeInTheDocument();
+  fireEvent.keyDown(document, { key: 'Escape' });
+  await waitFor(() => expect(shortcuts).toHaveFocus());
+  const guide = screen.getByRole('region', { name: 'Getting started' });
+  guide.scrollIntoView = vi.fn();
+  fireEvent.pointerDown(screen.getByRole('button', { name: 'reader menu' }), { button: 0, pointerType: 'mouse' });
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Getting Started Guide' }));
+  await waitFor(() => expect(guide).toHaveFocus());
+  expect(guide.scrollIntoView).toHaveBeenCalledTimes(1);
+  expect(settingsPuts().map(([, init]) => JSON.parse(init.body).onboardingState)).toEqual([
+    { shortcutsModalViewed: true },
+    { completedAt: expect.any(String), dismissed: true, guideAction: expect.objectContaining({ kind: 'completion' }) },
+    { dismissed: false, guideAction: expect.objectContaining({ kind: 'recover' }) },
+  ]);
 });
