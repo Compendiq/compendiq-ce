@@ -4973,28 +4973,49 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         expect(await passAudit()).toEqual([audited({ result: 'not_started', reason: 'lease_held' })]);
       });
 
-      it("two replicas, the other's tick held at its claim's COMMIT and then released → lease_held, never 202; held past the lock deadline → 503 pass_not_started / state_timeout", async () => {
+      it("two replicas, the other's tick held at its claim's COMMIT and then released → lease_held, never 202; held past the lock deadline → 503 pass_not_started / state_timeout", multiPass(async (signal) => {
         await insertPage();
         const other = await otherBackend();
         try {
           for (const released of [true, false]) {
-            // The second round needs a tick with a claim to make: the finished pass's re-check has come.
-            if (!released) await dayOver();
+            if (!released) {
+              // The other tick finishing says nothing about this process's
+              // refused invocation: its witness may still be closing.
+              await stopBodyTextBackfill();
+              signal.throwIfAborted();
+              armBodyTextBackfill();
+              await dayOver();
+            }
+            signal.throwIfAborted();
             const held = pause<[]>();
             const ticking = later(tick(other, 'done', { hooks: atClaimCommit(held.hook) }));
-            await held.reached;
-            const before = await stateRow();
-            passOptions = released ? {} : { limits: { lockTimeoutMs: 300 } };
-            const answering = request();
-            if (released) {
-              await expectBlockedBackend('%admin_settings%');
+            let answering: Promise<Answer> | undefined;
+            try {
+              const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+              await Promise.race([
+                held.reached,
+                ticking.then(() => { throw new Error('Tick ended before claim COMMIT'); }),
+                once(deadline, 'abort'),
+              ]);
+              deadline.throwIfAborted();
+              const before = await stateRow();
+              signal.throwIfAborted();
+              passOptions = released ? {} : { limits: { lockTimeoutMs: 300 } };
+              answering = later(request());
+              if (released) {
+                await expectBlockedBackend('%admin_settings%');
+                held.release();
+                expect(await answering).toEqual(notStarted(409, 'lease_held'));
+              } else {
+                expect(await answering).toEqual(notStarted(503, 'state_timeout'));
+                // Nothing of the request reached the row: it is as the other backend's open claim found it.
+                expect(await stateRow()).toEqual(before);
+              }
+            } finally {
               held.release();
-              expect(await answering).toEqual(notStarted(409, 'lease_held'));
-            } else {
-              expect(await answering).toEqual(notStarted(503, 'state_timeout'));
-              // Nothing of the request reached the row: it is as the other backend's open claim found it.
-              expect(await stateRow()).toEqual(before);
-              held.release();
+              // Join both actors even on assertion failure; below, propagate
+              // any tick failure rather than accepting an interrupted pass.
+              await Promise.allSettled([answering, ticking]);
             }
             await ticking;
           }
@@ -5004,7 +5025,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         expect(await passAudit()).toEqual([
           audited({ result: 'not_started', reason: 'lease_held' }), audited({ result: 'not_started', reason: 'state_timeout' }),
         ]);
-      });
+      }));
 
       it("two replicas, the request's claim held at its COMMIT while the other's tick starts → 202, and the tick is already_running", async () => {
         await insertPage();
@@ -5059,15 +5080,43 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         const LEASE = 3_000;
         await insertPage();
         await run();
-        // The job is owned, and its lease is live as of the start of the request's claim.
+        // Establish the owner before the request, but not the lease clock:
+        // bootstrap and witness setup can take longer than the whole lease.
         await patchState({ status: 'running', owner: randomUUID() });
         passOptions = { limits: { leaseMs: LEASE, lockTimeoutMs: 20_000, statementTimeoutMs: 20_000 } };
         const holder = await withHeldClient();
-        try {
+        const stateLock = 'FROM admin_settings WHERE setting_key = $1 FOR UPDATE';
+        async function anchorLease(claim: pg.Client): Promise<void> {
+          // BEGIN has run. Use the claim's actual transaction timestamp, at
+          // PostgreSQL precision, and commit the fixture on a separate session.
+          const start = await claim.query<{ at: string }>('SELECT transaction_timestamp()::text AS at');
+          await query('UPDATE admin_settings SET updated_at = $2 WHERE setting_key = $1',
+            [BODY_TEXT_BACKFILL_STATE_KEY, start.rows[0]!.at]);
           await holder.client.query(LOCK_STATE, [BODY_TEXT_BACKFILL_STATE_KEY]);
+        }
+        // Let the unmodified claim read reach PostgreSQL only once the third
+        // session owns the row. No query results or clocks are substituted.
+        const send = pg.Client.prototype.query;
+        const spy = vi.spyOn(pg.Client.prototype, 'query').mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+          if (typeof args[0] === 'string' && args[0].includes(stateLock)) {
+            spy.mockRestore();
+            return anchorLease(this).then(() => Reflect.apply(send, this, args)) as never;
+          }
+          return Reflect.apply(send, this, args) as never;
+        });
+        const answering = later(request());
+        try {
+          await expectBlockedBackend(`%${stateLock}%`);
           const before = await stateRow();
-          const answering = request();
-          await expectBlockedBackend('%FROM admin_settings WHERE setting_key = $1 FOR UPDATE%');
+          // Check the server's lock wait start, not when the test runner woke up.
+          const waiting = await holder.client.query<{ live: boolean }>(
+            `SELECT l.waitstart < a.xact_start + $2 * interval '1 millisecond' AS live
+               FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+              WHERE a.xact_start = $1::timestamptz AND NOT l.granted
+                AND pg_backend_pid() = ANY(pg_blocking_pids(a.pid))`,
+            [before!.updated_at, LEASE],
+          );
+          expect(waiting.rows).toEqual([{ live: true }]);
           await leaseOver(LEASE);
           if (renews) {
             await holder.client.query(
@@ -5082,7 +5131,9 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
           expect((await stateRow())!.setting_value).toBe(before!.setting_value);
           if (!renews) expect(await stateRow()).toEqual(before);
         } finally {
+          spy.mockRestore();
           await holder.done();
+          await answering;
         }
         expect(await passAudit()).toEqual([audited({ result: 'not_started', reason: 'lease_held' })]);
         if (renews) return;
