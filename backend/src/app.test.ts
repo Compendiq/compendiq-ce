@@ -586,8 +586,18 @@ describe.skipIf(!canRun)('buildApp — Swagger UI gating', () => {
     expect(response.statusCode).toBe(200);
     expect(response.headers['content-type']).toContain('text/html');
 
-    // Swagger UI's assets come from @fastify/static (10.x, bumped with its glob 14)
-    // through the plugin's wildcard route; pin one so a static-serving break shows here.
+    expect(response.body).toContain('static/swagger-ui-bundle.js');
+    expect(response.body).toContain('static/swagger-ui.css');
+
+    const schema = await app.inject({ method: 'GET', url: '/api/docs/json' });
+    expect(schema.statusCode).toBe(200);
+    expect(schema.json()).toMatchObject({ info: { title: 'Compendiq API' } });
+
+    const bundle = await app.inject({ method: 'GET', url: '/api/docs/static/swagger-ui-bundle.js' });
+    expect(bundle.statusCode).toBe(200);
+    expect(bundle.headers['content-type']).toContain('javascript');
+    expect(bundle.body).toContain('SwaggerUIBundle');
+
     const asset = await app.inject({ method: 'GET', url: '/api/docs/static/swagger-ui.css' });
     expect(asset.statusCode).toBe(200);
     expect(asset.headers['content-type']).toContain('text/css');
@@ -601,8 +611,10 @@ describe.skipIf(!canRun)('buildApp — Swagger UI gating', () => {
 
     const app = await createTestApp();
 
-    const response = await app.inject({ method: 'GET', url: '/api/docs/' });
-    expect(response.statusCode).toBe(404);
+    for (const path of ['', 'json', 'static/swagger-ui-bundle.js', 'static/swagger-ui.css']) {
+      const response = await app.inject({ method: 'GET', url: `/api/docs/${path}` });
+      expect(response.statusCode, path).toBe(404);
+    }
 
     await closeTestApp(app);
   });
