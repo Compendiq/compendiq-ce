@@ -651,19 +651,19 @@ describeDb('ordinary page-write reconciliation', () => {
       [seeded.intentId],
     )).rows[0]!.runtime_id;
     const blocker = await getPool().connect();
-    let pending: Promise<{
-      intentId: string;
-      status: 'reconciled_applied' | 'reconciled_not_applied';
-    }> | undefined;
+    let settlement: Promise<unknown> | undefined;
     try {
       await blocker.query('BEGIN');
       await blocker.query("UPDATE users SET role = 'user' WHERE id = $1", [seeded.recoveryAdminId]);
       const blockerPid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid'))
         .rows[0]!.pid;
-      pending = reconcilePageWriteIntent(seeded.intentId, {
+      const pending = reconcilePageWriteIntent(seeded.intentId, {
         actorId: seeded.recoveryAdminId,
         reason: 'Claim recovery only after committed administrator authority is known',
       });
+      // PostgreSQL can unblock recovery before COMMIT returns to this client.
+      // Observe it now, but assert on the original promise after the lock handoff.
+      settlement = Promise.allSettled([pending]);
       await vi.waitFor(async () => {
         const wait = await query<{ waiting: boolean }>(
           `SELECT EXISTS (
@@ -682,9 +682,14 @@ describeDb('ordinary page-write reconciliation', () => {
         reason: 'recovery_admin_required',
       });
     } finally {
-      await blocker.query('ROLLBACK').catch(() => undefined);
-      blocker.release();
-      await pending?.catch(() => undefined);
+      let rolledBack = false;
+      try {
+        await blocker.query('ROLLBACK');
+        rolledBack = true;
+      } finally {
+        blocker.release(!rolledBack);
+        await settlement;
+      }
     }
     expect(mockRequest).not.toHaveBeenCalled();
     expect((await query<{ runtime_id: string; status: string }>(
