@@ -604,6 +604,87 @@ describe('useOnboarding — completion', () => {
     expect(putBodies()).toEqual([]);
   });
 
+  it.each(['ordinary', 'replay'].flatMap(path =>
+    ['mode', 'unrelated', 'another'].map(save => ({ path, save })),
+  ))('revalidates a completion overtaken by an unconfirmed save: $path, $save', async ({ path, save }) => {
+    const replay = path === 'replay';
+    const initial = settingsFixture({ confluenceEnabled: false }, {
+      firstAiQueryMade: true, shortcutsModalViewed: true, pageCreatedOrEdited: true, dismissed: replay,
+    });
+    const server = structuredClone(initial);
+    const { wrapper } = harness(initial);
+    // A replay is admitted twice for its own choice before it completes.
+    const turn = replay ? 3 : 1;
+    const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    // The PUT is issued synchronously inside admission, so leaving it is
+    // the exact moment at which a completion was either sent or withheld.
+    const left = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    let admissions = 0;
+    installGuideLocks(async (_, work) => {
+      const held = ++admissions - turn;
+      if (held === 0 || (held === 1 && save === 'another')) {
+        entered[held]!.resolve();
+        await release[held]!.promise;
+      }
+      const result = await work();
+      left[held]?.resolve();
+      return result;
+    });
+    const confirm = Promise.withResolvers<void>();
+    let confirming = 0;
+    apiFetchMock.mockImplementation(async (_, init) => {
+      if (init.body) {
+        const patch = JSON.parse(init.body);
+        if (patch.onboardingState) return applyGuidePatch(server, init.body);
+        Object.assign(server, patch);
+        return {};
+      }
+      if (!init.headers) {
+        confirming++;
+        await confirm.promise;
+      }
+      return structuredClone(server);
+    });
+    const { result } = renderHook(() => ({
+      session: useGuideSession()!, update: useUpdateSettings(), guide: useOnboarding({ trackCompletion: true }),
+    }), { wrapper });
+    if (replay) act(() => result.current.session.reopen());
+    await entered[0]!.promise;
+    await act(async () => {
+      await result.current.update.mutateAsync(save === 'mode' ? { confluenceEnabled: true } : { theme: 'paper' });
+      release[0]!.resolve();
+    });
+    if (save === 'another') {
+      await entered[1]!.promise;
+      await act(async () => {
+        await result.current.update.mutateAsync({ confluenceEnabled: true });
+        release[1]!.resolve();
+      });
+    }
+    const completions = () => (putBodies() as Array<{ onboardingState?: { completedAt?: string } }>)
+      .filter(body => body.onboardingState?.completedAt);
+    // The ordinary confirmation is still held: a completion that is still
+    // earned must not wait for it, and one that is not must not be sent.
+    await act(async () => left[save === 'mode' ? 0 : 1]!.promise);
+    const settled = save === 'another' && replay ? 'failed' : replay ? 'ready' : 'idle';
+    await waitFor(() => {
+      expect(result.current.session.snapshot().state).toBe(settled);
+      expect(result.current.guide.graduated).toBe(save === 'unrelated');
+      // The repeated guide read already shows the steps the save added.
+      if (save === 'mode') expect(result.current.guide.steps).toHaveLength(5);
+    });
+    expect(confirming).toBe(save === 'another' ? 2 : 1);
+    expect(completions()).toHaveLength(Number(save === 'unrelated'));
+    await act(async () => confirm.resolve());
+    await waitFor(() => expect(result.current.guide.steps).toHaveLength(save === 'unrelated' ? 3 : 5));
+    expect(result.current.guide.completedCount).toBe(3);
+    expect(completions()).toHaveLength(Number(save === 'unrelated'));
+    expect(server.onboardingState.completedAt != null).toBe(save === 'unrelated');
+    expect(server.onboardingState.dismissed).toBe(save === 'unrelated' && !replay);
+    expect(result.current.guide.visible).toBe(save !== 'unrelated' || replay);
+  });
+
   it('records completedAt exactly once on the transition to all-complete, and retires the card', async () => {
     const marks = { firstAiQueryMade: true, shortcutsModalViewed: true, pageCreatedOrEdited: true };
     serve(settingsFixture({ hasConfluencePat: true, selectedSpaces: ['ENG'] }, marks));

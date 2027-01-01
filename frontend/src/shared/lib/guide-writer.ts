@@ -111,6 +111,13 @@ export function guideWriter(client: QueryClient, display: GuideDisplay, signal: 
   let retry: Attempt | undefined;
   const cached = () => client.getQueryData<SettingsResponse>(settingsKey);
   const revision = () => client.getQueryState(settingsKey)?.dataUpdateCount;
+  // An ordinary save outdates Settings before its refetch commits, so the
+  // revision alone misses it. A later save starts another refetch, which
+  // tells it apart from an invalidation a guide GET already read past.
+  const outdated = (): unknown => {
+    const query = client.getQueryCache().find({ queryKey: settingsKey, exact: true });
+    return query?.state.isInvalidated ? query.promise ?? true : undefined;
+  };
   // A guide confirmation has its own coherent view of the live steps. It
   // neither changes ordinary Settings nor outlives the next Settings commit.
   function evidence(settings = cached()) {
@@ -127,6 +134,7 @@ export function guideWriter(client: QueryClient, display: GuideDisplay, signal: 
   async function read(check: () => void, receipt?: GuideReceipt) {
     check();
     const before = revision();
+    const known = outdated();
     const response = await guideRequest(userId, signal);
     check();
     if (response.status !== 200) throw invalid();
@@ -143,7 +151,7 @@ export function guideWriter(client: QueryClient, display: GuideDisplay, signal: 
     }
     if (receipt && (compare(stamp, receipt.stamp) < 0 || state.dismissed !== receipt.dismissed
       || (receipt.outcome === 'completion' && !state.completedAt))) throw invalid();
-    return { settings, before };
+    return { settings, before, known };
   }
 
   function publish({ settings, before }: { settings: SettingsResponse; before?: number }, check: () => void) {
@@ -176,7 +184,7 @@ export function guideWriter(client: QueryClient, display: GuideDisplay, signal: 
     const result = await send(dismissed, slot, earned);
     if (result) return result;
 
-    // A Settings commit overtook a completion before dispatch. There has
+    // A Settings save or commit overtook a completion before dispatch. There has
     // been no PUT. Revalidate once, outside the lock, under the original
     // choice and session. A refetch must never become a retry loop.
     slot.verify();
@@ -194,9 +202,13 @@ export function guideWriter(client: QueryClient, display: GuideDisplay, signal: 
     slot.verify();
     const stamp = fresh.guideStamp;
     // An unchanged refetch can race even the second read. Only proceed
-    // when both observations still independently qualify at the same stamp.
+    // when both observations still independently qualify at the same stamp,
+    // and never past a save this preflight has not seen.
     function stillCurrent() {
-      if (!earned || preflight.before === revision()) return true;
+      if (!earned) return true;
+      const pending = outdated();
+      if (pending && pending !== preflight.known) return false;
+      if (preflight.before === revision()) return true;
       const latest = evidence();
       return rechecked && latest?.guideStamp?.userId === userId &&
         !compare(latest.guideStamp, stamp) && !latest.onboardingState.completedAt && earned.eligible(latest);
