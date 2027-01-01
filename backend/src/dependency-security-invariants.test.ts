@@ -19,7 +19,8 @@ type LockPackages = Record<
   { version?: string; dependencies?: Record<string, string> } | undefined
 >;
 
-function lockPackages(lockfile = 'package-lock.json'): LockPackages {
+function lockPackages(lockfile: string | LockPackages = 'package-lock.json'): LockPackages {
+  if (typeof lockfile !== 'string') return lockfile;
   return JSON.parse(readFileSync(join(repoRoot, lockfile), 'utf8'))
     .packages as LockPackages;
 }
@@ -40,19 +41,30 @@ function versionAtLeast(version: string, floor: string): boolean {
   return true;
 }
 
-function belowFloor(name: string, floor: string, lockfile?: string): string[] {
+function belowFloor(name: string, floor: string, lockfile?: string | LockPackages): string[] {
   const versions = installed(lockPackages(lockfile), name);
   expect(versions.length).toBeGreaterThan(0);
   return versions.filter((version) => !versionAtLeast(version, floor));
 }
 
 /** Installed versions of `name` inside an advisory's affected range `[from, patched)`. */
-function inAffectedRange(name: string, from: string, patched: string, lockfile?: string): string[] {
+function inAffectedRange(name: string, from: string, patched: string, lockfile?: string | LockPackages): string[] {
   const versions = installed(lockPackages(lockfile), name);
   expect(versions.length).toBeGreaterThan(0);
   return versions.filter(
     (version) => versionAtLeast(version, from) && !versionAtLeast(version, patched),
   );
+}
+
+function matchingViolations(packages: LockPackages) {
+  return {
+    glob: belowFloor('glob', '14.0.9', packages),
+    // ESLint uses minimatch 3, outside the affected range.
+    minimatch: inAffectedRange('minimatch', '7.0.0', '11.0.25', packages),
+    matcher: belowFloor('@isaacs/nonrecursive-glob-match', '1.1.11', packages),
+    // The override admits older 5.x releases than minimatch 11.0.25 does.
+    braces: inAffectedRange('brace-expansion', '5.0.0', '5.1.6', packages),
+  };
 }
 
 type Version = [number, number, number];
@@ -194,11 +206,33 @@ describe('npm advisory floors', () => {
     expect(belowFloor('postcss-selector-parser', '7.1.8')).toEqual([]);
   });
 
-  it('keeps all glob and minimatch copies outside their affected ranges', () => {
-    // GHSA-c6wh-w8c3-cv3g also affects old glob 7; minimatch 3 predates the affected ranges.
-    expect(belowFloor('glob', '14.0.6')).toEqual([]);
-    // Includes GHSA-3924-r96c-gp9w on 11.0.6–11.0.9.
-    expect(inAffectedRange('minimatch', '7.0.0', '11.0.10')).toEqual([]);
+  it('keeps every OTLP gRPC transport at or above 1.14.7', () => {
+    expect(belowFloor('@grpc/grpc-js', '1.14.7')).toEqual([]);
+  });
+
+  it('keeps every copy of glob and its matchers outside the affected ranges', () => {
+    expect(matchingViolations(lockPackages())).toEqual({
+      glob: [], minimatch: [], matcher: [], braces: [],
+    });
+  });
+
+  it('detects stale nested matches even alongside compatible copies', () => {
+    const packages: LockPackages = {
+      'node_modules/glob': { version: '14.0.9' },
+      'node_modules/minimatch': { version: '3.1.5' },
+      'node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.11' },
+      'node_modules/brace-expansion': { version: '5.1.6' },
+      'node_modules/a/node_modules/glob': { version: '14.0.8' },
+      'node_modules/a/node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.10' },
+      'node_modules/a/node_modules/brace-expansion': { version: '5.1.5' },
+    };
+    const affected = ['7.0.0', '11.0.8', '11.0.13', '11.0.22', '11.0.24'];
+    for (const version of [...affected, '11.0.25']) {
+      packages[`node_modules/parent-${version}/node_modules/minimatch`] = { version };
+    }
+    expect(matchingViolations(packages)).toEqual({
+      glob: ['14.0.8'], minimatch: affected, matcher: ['1.1.10'], braces: ['5.1.5'],
+    });
   });
 
   it('resolves mammoth past the style-map tokeniser backtracking (GHSA-fp33-4hh4-xjj5)', () => {
