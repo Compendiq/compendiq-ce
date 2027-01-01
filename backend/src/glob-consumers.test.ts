@@ -33,7 +33,7 @@ describe('glob consumers', () => {
     const { globFiles } = fromCore('./glob.js');
     const { escape } = fromCore('glob');
     const root = escape(assets.replaceAll('\\', '/'));
-    const sourcemaps = { assets: [`${root}/swagger-ui{.css,-bundle.js}`], ignore: ['**/*.css'] };
+    const sourcemaps = { assets: [`${root}/swagger-ui{.css,-bundle.js}`], ignore: [`${root}/**/*.css`] };
     const matches = createUploadFilter({ sourcemaps });
     const bundle = join(assets, 'swagger-ui-bundle.js');
     expect(matches(bundle)).toBe(true);
