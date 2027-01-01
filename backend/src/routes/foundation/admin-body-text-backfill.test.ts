@@ -7,7 +7,7 @@
  * object by hand: every answer is read from PostgreSQL.
  */
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import pg from 'pg';
 import {
@@ -235,16 +235,17 @@ async function setAdminRateLimit(max: number): Promise<void> {
   resetRateLimitCache();
 }
 
-beforeEach(async () => {
+beforeEach(async ({ onTestFinished }) => {
   if (!dbAvailable) return;
-  armBodyTextBackfill();
+  onTestFinished(async () => {
+    listRead.between = null;
+    await stopBodyTextBackfill();
+  });
+  await stopBodyTextBackfill();
   await truncateAllTables();
   await setAdminRateLimit(100_000);
   adminToken = await login('admin');
-});
-
-afterEach(() => {
-  listRead.between = null;
+  armBodyTextBackfill();
 });
 
 const get = (url: string, token: string | null = adminToken) =>
@@ -365,13 +366,12 @@ describe.skipIf(!dbAvailable)('GET /api/admin/body-text-backfill (T2.7)', () => 
     let attemptIds: string[];
     try {
       await writer.query('BEGIN');
-      // The state transaction's NOW() is fixed here, before the failure is recorded.
+      // Offset the transaction timestamp so even same-millisecond writes
+      // remain distinguishable at the resolution of the answer.
       await writer.query('SELECT NOW()');
-      // Well apart at the millisecond resolution of the answer, so no two of its times can coincide.
-      await query('SELECT pg_sleep(0.05)');
       attemptIds = await seedAttempts(1);
       await writer.query(
-        `UPDATE admin_settings SET setting_value = $2, updated_at = NOW() WHERE setting_key = $1`,
+        `UPDATE admin_settings SET setting_value = $2, updated_at = NOW() - interval '1 second' WHERE setting_key = $1`,
         [BODY_TEXT_BACKFILL_STATE_KEY, JSON.stringify(done)],
       );
       await writer.query('COMMIT');
@@ -583,22 +583,35 @@ describe.skipIf(!dbAvailable)('GET /api/admin/body-text-backfill/pages (T2.8)', 
     const listed = await insertPage({ title: 'Listed' });
     await insertOutcome(listed, 'unindexable', 1);
     const escaped: unknown[] = [];
+    // Inspect and terminate from outside the pool. The probe must not add
+    // a pool connection between measuring its size and losing the reader.
+    const observer = new pg.Client({ connectionString: process.env.POSTGRES_URL });
+    await observer.connect();
+    const pool = getPool();
+    const acquired = new Set<pg.PoolClient>();
+    const remember = (client: pg.PoolClient) => { acquired.add(client); };
+    pool.on('acquire', remember);
     const onEscape = (error: unknown): void => { escaped.push(error); };
     process.on('uncaughtException', onEscape);
     let lost = 0;
     try {
-      const pool = getPool();
       listRead.between = async () => {
         // The read's own session: the only one idle inside this snapshot transaction.
-        const sessions = (await query<{ pid: number }>(
+        const sessions = (await observer.query<{ pid: number }>(
           `SELECT pid FROM pg_stat_activity
             WHERE datname = current_database() AND state = 'idle in transaction' AND query LIKE '%coverage_chain_intact%'`,
         )).rows;
         expect(sessions).toHaveLength(1);
         lost = sessions[0]!.pid;
-        await query('SELECT pg_terminate_backend($1)', [lost]);
-        // The closed connection reaches the checked-out client while no statement of the read is active.
-        await new Promise((resolve) => { setTimeout(resolve, 250); });
+        const reader = [...acquired].find((client) => 'processID' in client && client.processID === lost);
+        expect(reader).toBeDefined();
+        // Do not install an error listener: the read itself must contain the
+        // error. Keep the transaction idle until pg reports the socket end.
+        // ES2022 has no Promise.withResolvers.
+        const ended = new Promise<void>((resolve) => { reader!.once('end', resolve); });
+        const killed = await observer.query<{ killed: boolean }>('SELECT pg_terminate_backend($1) AS killed', [lost]);
+        expect(killed.rows[0]!.killed).toBe(true);
+        await ended;
       };
       const before = pool.totalCount;
       // The route's own call (500, a fixed message) ...
@@ -613,16 +626,23 @@ describe.skipIf(!dbAvailable)('GET /api/admin/body-text-backfill/pages (T2.8)', 
       expect((direct as Error).message).toMatch(/not queryable|terminated|terminating connection/i);
       listRead.between = null;
       // Every connection the pool still holds works, and the list is read whole.
-      const pids = (await Promise.all(Array.from({ length: pool.totalCount + 1 }, () =>
-        query<{ pid: number }>('SELECT pg_backend_pid() AS pid, pg_sleep(0.05)')))).map((result) => result.rows[0]!.pid);
-      expect(pids).not.toContain(lost);
+      const clients: pg.PoolClient[] = [];
+      const count = pool.totalCount + 1;
+      try {
+        for (let i = 0; i < count; i++) clients.push(await pool.connect());
+        const pids = await Promise.all(clients.map(async (client) =>
+          (await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid));
+        expect(pids).not.toContain(lost);
+      } finally {
+        for (const client of clients) client.release();
+      }
       const after = await pages();
       expect(after.items.map((item) => item.pageId)).toEqual([listed]);
-      // A late socket event would arrive after the request: give it a turn before reading the record.
-      await new Promise((resolve) => { setTimeout(resolve, 100); });
       expect(escaped).toEqual([]);
     } finally {
       process.off('uncaughtException', onEscape);
+      pool.off('acquire', remember);
+      await observer.end();
     }
   });
 });
@@ -664,11 +684,6 @@ describe.skipIf(!dbAvailable)('POST /api/admin/body-text-backfill/pass (T3.10, t
     await stopBodyTextBackfill();
     armBodyTextBackfill();
   }
-
-  // No pass a case started outlives it.
-  afterEach(async () => {
-    await stopBodyTextBackfill();
-  });
 
   it('401 without a token and 403 for a non-admin: nothing is claimed and no pass request is audited', async () => {
     expect((await post(null)).statusCode).toBe(401);
@@ -728,10 +743,17 @@ describe.skipIf(!dbAvailable)('POST /api/admin/body-text-backfill/pass (T3.10, t
       action: 'request_body_text_backfill_pass', requestId: expect.stringMatching(UUID), result: 'not_started', reason: 'lease_held',
     }]);
     expect(response.body + JSON.stringify(audit)).not.toMatch(new RegExp(`pass_running|${OWNER}`));
+    // The route answers the claim before the invocation finishes closing its
+    // witness. Join that refusal before testing a new claim in this process.
+    await stopBodyTextBackfill();
+    armBodyTextBackfill();
     // Once that lease has run out, a request takes the job over with a fresh pass.
     await query(`UPDATE admin_settings SET updated_at = NOW() - interval '16 minutes' WHERE setting_key = $1`, [BODY_TEXT_BACKFILL_STATE_KEY]);
-    expect((await post()).json()).toEqual({ started: true, pass: 3 });
+    const takeover = await post();
+    expect(takeover.statusCode).toBe(202);
+    expect(takeover.json()).toEqual({ started: true, pass: 3 });
     await passEnded(3);
+    expect(await storedState()).toMatchObject({ status: 'done', pass: 3, owner: null });
   });
 
   it('answers 429 beyond the admin limit, before anything is claimed', async () => {
