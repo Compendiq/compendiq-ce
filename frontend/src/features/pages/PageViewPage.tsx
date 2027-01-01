@@ -1,6 +1,7 @@
 import { loadDrawioSource } from '../../shared/lib/drawio-source';
 import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { UNSAFE_NavigationContext, useNavigate, useParams } from 'react-router-dom';
+import { deferGuidePush, type GuideDecision } from '../../shared/hooks/use-guide-replay';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, m } from 'framer-motion';
 import * as Y from 'yjs';
@@ -346,6 +347,8 @@ export function PageViewPage() {
   const currentArticleHeadingRef = useRef<HTMLHeadingElement>(null);
   const recoveryNavigationGuardRef = useRef(false);
   const pendingNavigationRef = useRef<(() => void) | null>(null);
+  const pendingGuideRef = useRef<GuideDecision | undefined>(undefined);
+  const guideAccepted = useRef(false);
   const [confirmNavigationOpen, setConfirmNavigationOpen] = useState(false);
   const previousPageIdRef = useRef(id);
   const [lightboxSrc, setLightboxSrc] = useState<{ alt: string; src: string } | null>(null);
@@ -588,6 +591,8 @@ export function PageViewPage() {
       setConfirmDiscardOpen(false);
       setConfirmNavigationOpen(false);
       pendingNavigationRef.current = null;
+      pendingGuideRef.current?.keep();
+      pendingGuideRef.current = undefined;
       setConfirmTrashOpen(false);
       setConfluenceModified(null);
       setCollabSession(false);
@@ -903,6 +908,8 @@ export function PageViewPage() {
 
   const cancelGuardedNavigation = useCallback(() => {
     pendingNavigationRef.current = null;
+    pendingGuideRef.current?.keep();
+    pendingGuideRef.current = undefined;
     setConfirmNavigationOpen(false);
   }, []);
 
@@ -911,6 +918,9 @@ export function PageViewPage() {
     pendingNavigationRef.current = null;
     setConfirmNavigationOpen(false);
     discardAndExit();
+    guideAccepted.current = !!pendingGuideRef.current;
+    pendingGuideRef.current?.discard();
+    pendingGuideRef.current = undefined;
     proceed?.();
   }, [discardAndExit]);
 
@@ -928,6 +938,11 @@ export function PageViewPage() {
     let allowNextPop = false;
 
     const guardedPush: GuardableNavigator['push'] = (...args) => {
+      if (recoveryNavigationGuardRef.current) {
+        const guide = deferGuidePush(args[1]);
+        if (pendingNavigationRef.current) guide?.keep();
+        else pendingGuideRef.current = guide;
+      }
       requestGuardedNavigation(() => {
         Reflect.apply(originalPush, navigator, args);
         currentIndex = historyIndex();
@@ -2014,6 +2029,10 @@ export function PageViewPage() {
         onConfirm={confirmGuardedNavigation}
         onCancel={cancelGuardedNavigation}
         onDismiss={cancelGuardedNavigation}
+        onCloseAutoFocus={event => {
+          if (guideAccepted.current) event.preventDefault();
+          guideAccepted.current = false;
+        }}
       />
 
       <ConfirmDialog

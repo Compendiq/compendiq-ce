@@ -1714,8 +1714,8 @@ recovery support. Neither a shutdown grace period, the migration lock nor a
 upgrade all readers before clients opt in to ordered saves. Verify the actual
 synced CE revision before any separate opt-in on another distribution.
 
-**Ordering needs a separate traffic drain (#2237).** The current web app
-still sends untagged saves. Retire old tabs and offline producers, prevent
+**Ordering needs a separate traffic drain (#2237).** Before serving the
+current web app, which uses ordered saves, retire old tabs and offline producers, prevent
 retries and positively drain or fence untagged writes through ingress,
 proxies, queues, servers and open transactions. A GET, timeout or browser
 data wipe cannot prove this. Recovery protects one signed-in ordered client
@@ -1726,8 +1726,8 @@ support (#2237), even for page recovery.** Keep old writers fenced and
 roll forward to recovery-capable readers and writers. The older #2231
 server understands stamps, but its strict parser rejects the retained
 recovery marker. Affected settings GETs omit `guideStamp`. Saves with
-`dismissed` or `completedAt` return 409 `guide_state_invalid`, including
-the current web app's dismiss, reopen and first completion saves. A
+`dismissed` or `completedAt` return 409 `guide_state_invalid`. The current
+web app refuses to save those choices without a valid stamp. A
 milestone-only patch cannot clear the marker. Never strip metadata or
 assume traffic has drained.
 

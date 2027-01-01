@@ -1,7 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { SettingsResponse } from '@compendiq/contracts';
-import { useSettings, useUpdateSettings } from './use-settings';
+import { toast } from 'sonner';
+import { useAuthStore } from '../../stores/auth-store';
+import { guideWriter, type GuideDisplay } from '../lib/guide-writer';
+import { guideNonce, GuideSuperseded, type GuideSlot } from '../lib/guide-storage';
+import { useSettings } from './use-settings';
+import type { GuideFocus } from './use-guide-replay';
 
 /**
  * The Getting Started checklist's state (#1402, phase 2/3).
@@ -53,134 +58,261 @@ export interface OnboardingStep {
   complete: boolean;
 }
 
-/**
- * Flags this session has already written, keyed by the QueryClient they were
- * written through.
- *
- * The cache read below cannot carry the dedupe on its own: `['settings']` is
- * only populated where something mounts `useSettings()`, and **`/ai` mounts
- * nothing that does** — `invalidateQueries` never creates an entry, and an
- * inactive one is marked stale rather than refetched. So on the busiest
- * auto-mark surface in the app the guard read `undefined` forever and every
- * answered question fired another `PUT /settings`.
- *
- * A `WeakMap` rather than a module-level `Set` so the record dies with the
- * QueryClient it belongs to, which keeps it out of every other test file's way.
- *
- * **The QueryClient is NOT rebuilt on sign-out.** `main.tsx` builds exactly one
- * at module scope and login is a pure SPA transition, so this record outlives a
- * logout the way the query cache would — issue #885's class of bug. It is
- * therefore cleared by `useClearCacheOnLogout`, the single choke point every
- * `clearAuth` path already flows through: without that, the second user in a
- * tab has their milestones silently suppressed for the rest of the page load
- * while their server-side flags are still false.
- *
- * The entry is added optimistically and **removed again if the write fails**,
- * which is what keeps the documented retry-on-the-next-occurrence behaviour of
- * a `silentErrors` auto-mark: a flag lost to a network blip must not be
- * suppressed for the rest of the page load. That release runs from the
- * mutation's **hook-level** `onError` and not from `mutate`'s own options,
- * because react-query delivers the latter through the MutationObserver, which
- * `useMutation` detaches on unmount — and `useCreatePage().onSuccess` marks its
- * milestone and navigates away in the same breath, so the caller is normally
- * already gone by the time the write settles.
- */
-const flagsWrittenThisSession = new WeakMap<QueryClient, Set<OnboardingFlag>>();
-
-function sessionWrites(queryClient: QueryClient): Set<OnboardingFlag> {
-  let written = flagsWrittenThisSession.get(queryClient);
-  if (!written) {
-    written = new Set<OnboardingFlag>();
-    flagsWrittenThisSession.set(queryClient, written);
+function stepsFor(settings?: SettingsResponse): OnboardingStep[] {
+  const state = settings?.onboardingState;
+  const steps: OnboardingStep[] = [];
+  if (settings?.confluenceEnabled !== false) {
+    steps.push(
+      { id: 'connect-confluence', complete: settings?.hasConfluencePat === true },
+      { id: 'select-spaces', complete: (settings?.selectedSpaces?.length ?? 0) > 0 },
+    );
   }
-  return written;
+  steps.push(
+    { id: 'ask-ai', complete: state?.firstAiQueryMade === true },
+    { id: 'shortcuts', complete: state?.shortcutsModalViewed === true },
+    { id: 'create-page', complete: state?.pageCreatedOrEdited === true },
+  );
+  return steps;
 }
 
-/**
- * Forget every flag this client has written, so the next user in the tab starts
- * from their own server state. Called by `useClearCacheOnLogout` beside the
- * cache wipe — see the record's own note above for why that is necessary.
- */
-export function resetOnboardingSessionWrites(queryClient: QueryClient): void {
-  flagsWrittenThisSession.delete(queryClient);
-}
+const eligible = (settings: SettingsResponse) => stepsFor(settings).every(step => step.complete);
+
+type ReplayState = 'idle' | 'opening' | 'failed' | 'retrying' | 'ready';
 
 export interface OnboardingActions {
-  /**
-   * Record one milestone. Idempotent and fire-and-forget: the write is skipped
-   * entirely when the cached settings already report the flag or this session
-   * has already written it, so the AI composers and page mutations can call
-   * this on every success without turning every send into a second request.
-   */
   markComplete: (flag: OnboardingFlag) => void;
-  /**
-   * Hide the checklist for this user, persistently.
-   *
-   * `onError` is safe as a mutate-level option here — unlike the auto-marks
-   * above — because the only caller is the checklist card, which `PagesPage`
-   * mounts unconditionally and keeps mounted while it renders nothing. It is
-   * how the card rolls back its optimistic hide.
-   */
   dismiss: (options?: { onError?: () => void }) => void;
-  /** Bring it back — the User Menu's "Getting Started Guide". */
-  reopen: () => void;
 }
 
-/**
- * Actions only: no `useSettings()` subscription, so this is safe to mount
- * inside widely-used hooks (`useCreatePage`, `useUpdatePage`) and components
- * that have no other reason to re-render when settings change.
- *
- * The already-true check reads the query **cache** rather than subscribing to
- * it, which is what buys that: `getQueryData` is a plain read.
- */
+export interface GuideSession extends OnboardingActions {
+  readonly id: string;
+  readonly display: GuideDisplay;
+  evidence: (settings: SettingsResponse) => SettingsResponse | undefined;
+  signal: AbortSignal;
+  graduate: () => void;
+  reopen: (intent?: GuideFocus) => void;
+  prepareReopen: () => (intent?: GuideFocus) => void;
+  releaseFocus: (intent: GuideFocus) => void;
+  menuClosed: (intent: GuideFocus) => void;
+  snapshot: () => { state: ReplayState; focus?: GuideFocus };
+  subscribe: (listener: () => void) => () => void;
+  revoke: () => void;
+}
+
+// One queue per login, not per mount. The callbacks close over this exact
+// lifetime, including when a page mutation or AI stream outlives its caller.
+function createSession(client: QueryClient, display: GuideDisplay): GuideSession {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const writer = guideWriter(client, display, signal, () => publish(status.state));
+  let graduating = false;
+  let choice: object | undefined;
+  const listeners = new Set<() => void>();
+  let status: { state: ReplayState; focus?: GuideFocus } = { state: 'idle' };
+  let replay: GuideSlot | undefined;
+  let tail = Promise.resolve();
+  const written = new Set<OnboardingFlag>();
+  let queuedMarks = 0;
+
+  function publish(state: ReplayState, focus = status.focus) {
+    status = { state, focus };
+    for (const notify of listeners) notify();
+  }
+
+  function enqueue(work: () => Promise<void>, failed?: (error: unknown) => void) {
+    if (signal.aborted) return;
+    tail = tail.then(async () => {
+      if (signal.aborted) return;
+      try {
+        await work();
+      } catch (error) {
+        if (!signal.aborted) failed?.(error);
+      }
+    });
+  }
+
+  const cached = () => client.getQueryData<SettingsResponse>(['settings']);
+  function markComplete(flag: OnboardingFlag) {
+    if (signal.aborted || written.has(flag) || cached()?.onboardingState?.[flag]) return;
+    written.add(flag);
+    queuedMarks++;
+    enqueue(async () => {
+      queuedMarks--;
+      if (!cached()?.onboardingState?.[flag]) await writer.mark(flag);
+    }, () => written.delete(flag));
+  }
+
+  function dismiss(options?: { onError?: () => void }) {
+    if (signal.aborted) return;
+    status.focus?.cancel();
+    replay = undefined;
+    const operation = {};
+    choice = operation;
+    const slot = writer.reserve(() => choice === operation);
+    publish('idle');
+    enqueue(async () => {
+      await writer.save(true, slot);
+    }, error => {
+      if (choice !== operation) return;
+      options?.onError?.();
+      if (!replay && !(error instanceof GuideSuperseded)) toast.error('Could not dismiss the guide. Try again.');
+    });
+  }
+
+  function graduate() {
+    const earned = writer.evidence();
+    if (graduating || !earned || earned.onboardingState?.completedAt || !eligible(earned)) return;
+    graduating = true;
+    const origin = choice;
+    const slot = writer.reserve(() => choice === origin);
+    enqueue(async () => {
+      try {
+        if (replay || status.state === 'failed' || choice !== origin) return;
+        await writer.save(true, slot, { settings: earned, eligible });
+      } finally {
+        graduating = false;
+      }
+    });
+  }
+
+  function prepareReopen() {
+    const slot: GuideSlot = writer.reserve(() => replay === slot);
+    return (intent?: GuideFocus) => reopen(slot, intent);
+  }
+
+  function reopen(operation: GuideSlot, intent?: GuideFocus) {
+    if (signal.aborted) return;
+    status.focus?.cancel();
+    if (replay) {
+      try {
+        replay.verify();
+        publish(status.state, intent);
+        return;
+      } catch {
+        // This explicit selection can start fresh after another tab took over.
+        replay = undefined;
+      }
+    }
+    replay = operation;
+    choice = operation;
+    publish(status.state === 'failed' ? 'retrying' : 'opening', intent);
+    const owns = () => !signal.aborted && replay === operation;
+    let opened = false;
+    const fail = (error?: unknown) => {
+      if (!owns()) return;
+      replay = undefined;
+      if (error instanceof GuideSuperseded) {
+        status.focus?.cancel();
+        publish('idle');
+        return;
+      }
+      // A fast refusal can arrive before Radix restores the trigger. Keep
+      // only that return trip alive; a failed save never focuses the guide.
+      if (status.focus?.closed) status.focus.cancel();
+      publish('failed');
+    };
+
+    async function reconcile() {
+      if (!owns()) return;
+      if (!opened) {
+        await writer.save(false, operation);
+        if (!owns()) return;
+        opened = true;
+      }
+      operation.verify();
+      // Let marks admitted during the save finish before deciding whether
+      // to record completion. Never repeat the explicit choice.
+      if (queuedMarks) {
+        enqueue(reconcile, fail);
+        return;
+      }
+      const settings = writer.evidence();
+      if (!settings || settings.onboardingState.dismissed) return fail();
+      if (!settings.onboardingState.completedAt && eligible(settings)) {
+        const completed = await writer.save(true, operation, { settings, eligible });
+        if (!owns()) return;
+        if (completed.onboardingState.dismissed) return fail();
+      }
+      replay = undefined;
+      publish('ready');
+    }
+    enqueue(reconcile, fail);
+  }
+
+  return {
+    id: guideNonce(),
+    display,
+    evidence: writer.evidence,
+    signal, markComplete, dismiss, graduate, prepareReopen, reopen: intent => prepareReopen()(intent),
+    snapshot: () => status,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    releaseFocus(intent) {
+      if (status.focus !== intent) return;
+      status = { state: status.state };
+      for (const notify of listeners) notify();
+    },
+    menuClosed(intent) {
+      if (status.focus !== intent || signal.aborted) return;
+      intent.closed = true;
+      if (status.state === 'failed') return intent.cancel();
+      publish(status.state);
+    },
+    revoke() {
+      controller.abort();
+      status.focus?.cancel();
+      publish('idle');
+    },
+  };
+}
+
+const sessions = new WeakMap<QueryClient, GuideSession>();
+const displays = new WeakMap<QueryClient, GuideDisplay>();
+// An auth publication can retire guide work without invalidating Settings.
+// That cached observation is still useful for display, but cannot re-earn
+// a cancelled completion or announce it again in the successor session.
+const retiredObservations = new WeakSet<SettingsResponse>();
+
+function sessionFor(client: QueryClient, userId: string) {
+  let session = sessions.get(client);
+  if (!session) {
+    let display = displays.get(client);
+    if (display?.userId !== userId) {
+      display = { userId };
+      displays.set(client, display);
+    }
+    session = createSession(client, display);
+    sessions.set(client, session);
+  }
+  return session;
+}
+
+export function resetGuideSession(client: QueryClient, sameAccount: boolean) {
+  if (!sameAccount) displays.delete(client);
+  const session = sessions.get(client);
+  const settings = client.getQueryData<SettingsResponse>(['settings']);
+  if (session && settings) retiredObservations.add(settings);
+  sessions.delete(client);
+  session?.revoke();
+}
+
+// Observe the epoch itself as well as authentication: a batched logout and
+// login can finish with exactly the same user id and the same QueryClient.
+export function useGuideSession() {
+  const client = useQueryClient();
+  const userId = useAuthStore(s => s.isAuthenticated ? s.user?.id : undefined);
+  const session = userId ? sessionFor(client, userId) : undefined;
+  return useSyncExternalStore(session?.subscribe ?? emptySubscription, () => sessions.get(client));
+}
+
 export function useOnboardingActions(): OnboardingActions {
-  const queryClient = useQueryClient();
-  // Nobody asked for an auto-mark, so neither outcome is worth a toast — see
-  // `UpdateSettingsToastOptions`.
-  const autoMark = useUpdateSettings({
-    silent: true,
-    silentErrors: true,
-    // Hook-level, not `mutate`'s second argument — the caller is usually
-    // unmounted by now (see the session record's note).
-    onWriteError: (_error, body) => {
-      const state = (body as { onboardingState?: Record<string, unknown> }).onboardingState;
-      if (!state) return;
-      const written = sessionWrites(queryClient);
-      for (const flag of Object.keys(state)) written.delete(flag as OnboardingFlag);
-    },
-  });
-  // Dismiss/Reopen are button presses: no confirmation (there is nothing the
-  // user is waiting to see beyond the card appearing or going), but a failure
-  // has to be reported or the button looks broken.
-  const explicit = useUpdateSettings({ silent: true });
-  const autoMarkMutate = autoMark.mutate;
-  const explicitMutate = explicit.mutate;
-
-  const markComplete = useCallback(
-    (flag: OnboardingFlag) => {
-      const cached = queryClient.getQueryData<SettingsResponse>(['settings']);
-      if (cached?.onboardingState?.[flag] === true) return;
-      const written = sessionWrites(queryClient);
-      if (written.has(flag)) return;
-      written.add(flag);
-      autoMarkMutate({ onboardingState: { [flag]: true } });
-    },
-    [queryClient, autoMarkMutate],
-  );
-
-  const dismiss = useCallback(
-    (options?: { onError?: () => void }) =>
-      explicitMutate({ onboardingState: { dismissed: true } }, { onError: options?.onError }),
-    [explicitMutate],
-  );
-
-  const reopen = useCallback(
-    () => explicitMutate({ onboardingState: { dismissed: false } }),
-    [explicitMutate],
-  );
-
-  return { markComplete, dismiss, reopen };
+  const session = useGuideSession();
+  return useMemo(() => ({
+    markComplete: (flag: OnboardingFlag) => session?.markComplete(flag),
+    dismiss: (options?: { onError?: () => void }) => session?.dismiss(options),
+  }), [session]);
 }
 
 export interface UseOnboardingOptions {
@@ -195,6 +327,8 @@ export interface UseOnboardingOptions {
 }
 
 export interface UseOnboarding extends OnboardingActions {
+  replaying: boolean;
+  replayed: boolean;
   /** False until `GET /settings` has answered. Nothing renders before then. */
   ready: boolean;
   steps: OnboardingStep[];
@@ -209,73 +343,56 @@ export interface UseOnboarding extends OnboardingActions {
    * the overview is re-entered already-complete.
    */
   graduated: boolean;
+  canGraduate: boolean;
   dismissed: boolean;
   /** Whether the checklist card should be on screen at all. */
   visible: boolean;
 }
 
+const emptySubscription = () => () => {};
+const initialStatus = { state: 'idle' as const, focus: undefined };
+const idle = () => initialStatus;
+
+export function useGuideStatus(session: GuideSession | undefined) {
+  return useSyncExternalStore(session?.subscribe ?? emptySubscription, session?.snapshot ?? idle);
+}
+
 export function useOnboarding({ trackCompletion = false }: UseOnboardingOptions = {}): UseOnboarding {
-  const { data: settings } = useSettings();
+  const { data: settings, isFetching } = useSettings();
   const actions = useOnboardingActions();
   const state = settings?.onboardingState;
 
-  const confluenceEnabled = settings?.confluenceEnabled !== false;
-
-  const steps = useMemo<OnboardingStep[]>(
-    () => [
-      // Computed, not stored — see the module comment. Dropped entirely in
-      // standalone mode rather than pre-checked: see the same comment.
-      ...(confluenceEnabled
-        ? ([
-            { id: 'connect-confluence', complete: settings?.hasConfluencePat === true },
-            { id: 'select-spaces', complete: (settings?.selectedSpaces?.length ?? 0) > 0 },
-          ] satisfies OnboardingStep[])
-        : []),
-      { id: 'ask-ai', complete: state?.firstAiQueryMade === true },
-      { id: 'shortcuts', complete: state?.shortcutsModalViewed === true },
-      { id: 'create-page', complete: state?.pageCreatedOrEdited === true },
-    ],
-    [confluenceEnabled, settings?.hasConfluencePat, settings?.selectedSpaces, state],
-  );
+  const session = useGuideSession();
+  const { state: replayState } = useGuideStatus(session);
+  const client = useQueryClient();
+  const replayed = replayState === 'ready' && settings === client.getQueryData(['settings']);
+  const replaying = replayState !== 'idle' && !replayed;
+  const evidence = settings && session ? session.evidence(settings) : settings;
+  const steps = useMemo(() => stepsFor(evidence), [evidence]);
 
   const ready = settings !== undefined;
   const completedCount = steps.filter((s) => s.complete).length;
   const allComplete = ready && completedCount === steps.length;
   const graduated = state?.completedAt != null;
+  const canGraduate = allComplete && !isFetching && !graduated && !replaying && !retiredObservations.has(settings);
   const dismissed = state?.dismissed === true;
 
-  /**
-   * One-shot graduation write.
-   *
-   * `completedAt` is set exactly once and never rewritten, so the guard is the
-   * server value plus a ref for the window between the mutation firing and the
-   * `['settings']` invalidation landing — without it, a re-render inside that
-   * window would fire a second identical PATCH.
-   *
-   * `dismissed: true` rides along deliberately: "auto-graduation" means the
-   * card retires itself, and folding it into the same write keeps visibility a
-   * single server-derived fact rather than a local flag two components would
-   * each need their own copy of. The card holds its completion state on screen
-   * for a beat, and the User Menu brings the finished list back at any time.
-   */
-  const graduationWritten = useRef(false);
-  const graduate = useUpdateSettings({ silent: true, silentErrors: true });
-  const graduateMutate = graduate.mutate;
+  // Ordinary graduation retires the card. A replay owns the timestamp
+  // instead, and must never retire the guide the user just asked for.
   useEffect(() => {
-    if (!trackCompletion || !allComplete) return;
-    if (graduated || graduationWritten.current) return;
-    graduationWritten.current = true;
-    graduateMutate({
-      onboardingState: { completedAt: new Date().toISOString(), dismissed: true },
-    });
-  }, [trackCompletion, allComplete, graduated, graduateMutate]);
+    if (!trackCompletion || !canGraduate || !session) return;
+    session.graduate();
+  }, [trackCompletion, canGraduate, session]);
 
   return {
+    replayed,
+    replaying,
     ready,
     steps,
     completedCount,
     allComplete,
     graduated,
+    canGraduate,
     dismissed,
     visible: ready && !dismissed,
     ...actions,

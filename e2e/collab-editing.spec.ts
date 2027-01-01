@@ -1,4 +1,5 @@
 import { test, expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { replay } from './helpers/guide';
 import {
   E2E_PASSWORD,
   bearerHeaders,
@@ -96,6 +97,43 @@ test.describe('Collaborative editing (#1449)', () => {
     const context = await browser.newContext();
     try {
       await setCollabEditingEnabled(context.request, adminSession, false);
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('Getting Started follows only the accepted draft exit', async ({ browser }) => {
+    const { context, session } = await registerInNewContext(browser, 'guide_guard');
+    try {
+      const created = await createStandalonePage(context.request, session, {
+        title: `Guide guard ${STAMP}`, bodyHtml: '<p>Saved content.</p>', visibility: 'shared',
+      });
+      const page = await openAuthenticatedPage(context, session, `/pages/${created.id}`);
+      await enterCollabEdit(page);
+      await typeInEditor(page, ' pending draft');
+      const writes: string[] = [];
+      page.on('request', request => {
+        if (new URL(request.url()).pathname === '/api/settings' && request.method() === 'PUT') {
+          const action = request.postDataJSON().onboardingState?.guideAction;
+          if (action) writes.push(action.kind);
+        }
+      });
+      for (const decision of ['Keep draft', 'Escape', 'Discard draft and leave']) {
+        await replay(page);
+        const discard = page.getByRole('button', { name: 'Discard draft and leave' });
+        await expect(discard).toBeVisible();
+        expect(writes).toEqual([]);
+        if (decision === 'Escape') await page.keyboard.press('Escape');
+        else await page.getByRole('button', { name: decision }).press('Enter');
+        await expect(discard).toHaveCount(0);
+        if (decision !== 'Discard draft and leave') {
+          await expect(editor(page)).toContainText('pending draft');
+          await expect(page).toHaveURL(`/pages/${created.id}`);
+        }
+      }
+      await expect(page).toHaveURL('/');
+      await expect(page.getByRole('region', { name: 'Getting started' })).toBeFocused();
+      expect(writes).toEqual(['recover']);
     } finally {
       await context.close();
     }

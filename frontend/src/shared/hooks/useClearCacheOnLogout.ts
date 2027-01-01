@@ -5,7 +5,8 @@ import { useUiStore } from '../../stores/ui-store';
 import { forgetLastConfluenceSpace } from '../../features/pages/last-confluence-space';
 import { forgetRecentLibrarySpaces } from '../../features/pages/library-space-history';
 import { SETUP_STATUS_QUERY_KEY } from './useSetupStatus';
-import { resetOnboardingSessionWrites } from './use-onboarding';
+import { resetGuideSession } from './use-onboarding';
+import { useKeyboardShortcutsStore } from '../../stores/keyboard-shortcuts-store';
 
 /**
  * Wipe the in-memory TanStack Query cache whenever the session ends.
@@ -53,7 +54,17 @@ export function useClearCacheOnLogout(): void {
     const userId = state.user?.id ?? null;
     const switchedAccount = previous.isAuthenticated && state.isAuthenticated
       && previousUserId !== null && userId !== null && previousUserId !== userId;
+    // Neither a local publication nor a BroadcastChannel adoption proves
+    // login continuity, even for identical credentials. Retire guide work
+    // inside the publication, before any queued continuation can run. The
+    // ordinary cache and shell still survive a same-account refresh.
+    if (previous.isAuthenticated) {
+      resetGuideSession(queryClient, state.isAuthenticated && userId !== null && previousUserId === userId);
+    }
     if (!loggedOut && !switchedAccount) return;
+
+    // Close before resetQueries can start reads for the successor.
+    useKeyboardShortcutsStore.getState().close();
 
     // Everything EXCEPT the setup-status query, which describes the
     // deployment rather than any user and so is outside what this wipe
@@ -73,11 +84,6 @@ export function useClearCacheOnLogout(): void {
     // clear() dropped mutation state too; keep doing that so an interrupted
     // mutation can't surface to whoever logs in next in this tab.
     queryClient.getMutationCache().clear();
-    // The onboarding auto-mark dedupe is keyed by this same never-rebuilt
-    // client (#1402), so it is exactly as stale as the cache above: without
-    // this the next user in the tab has their milestones suppressed for the
-    // rest of the page load while their own flags are still false.
-    resetOnboardingSessionWrites(queryClient);
     forgetLastConfluenceSpace();
     forgetRecentLibrarySpaces();
     useUiStore.getState().setTreeSidebarSpaceKey(undefined);

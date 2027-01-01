@@ -2,7 +2,9 @@ import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef
 import type { RefObject } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { m, AnimatePresence } from 'framer-motion';
-import { ListTree, Menu, X } from 'lucide-react';
+import { AlertTriangle, ListTree, Menu, X } from 'lucide-react';
+import { afterGuidePaint, useGuideNotice, useGuideReplay } from '../../hooks/use-guide-replay';
+import { useGuideSession } from '../../hooks/use-onboarding';
 import { useCommandPaletteStore } from '../../../stores/command-palette-store';
 import { useKeyboardShortcutsStore } from '../../../stores/keyboard-shortcuts-store';
 import { useUiStore } from '../../../stores/ui-store';
@@ -98,7 +100,55 @@ function useOverlayFocusTrap(
   }, [open, onClose, panelRef]);
 }
 
+const guideError = 'Could not open Getting started. Try again.';
+
+function GuideReplayNotice() {
+  const state = useGuideNotice();
+  const replay = useGuideReplay();
+  const [focused, setFocused] = useState(false);
+  // Let the empty live region reach the accessibility tree even on an
+  // immediate second refusal. On success, let the guide take focus in a
+  // painted tree that still contains the old, disabled Retry button.
+  const [presented, setPresented] = useState(state);
+  useEffect(() => {
+    if (state === 'failed' || state === 'ready') {
+      return afterGuidePaint(() => setPresented(state));
+    }
+    setPresented(state);
+  }, [state]);
+  const pending = state === 'retrying' || (state === 'ready' && presented === 'retrying');
+  const failed = state === 'failed';
+  return (
+    <>
+      {/* Explicit live semantics keep this node exposed during Radix's
+          hideOthers and avoid a status-bar event amid the menu teardown. */}
+      <div aria-live="polite" aria-atomic="true" className="sr-only">
+        {failed && presented === 'failed' ? guideError : ''}
+      </div>
+      {(failed || pending || focused) && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-sm">
+          <AlertTriangle size={16} className="shrink-0 text-warning" aria-hidden="true" />
+          <span aria-hidden="true" className="min-w-0 flex-1 basis-48">
+            {failed ? guideError : pending ? 'Opening Getting started…' : 'Getting started is open.'}
+          </span>
+          <button
+            type="button"
+            className="nm-button-ghost h-8 text-xs"
+            aria-disabled={pending}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            onClick={() => { if (!pending) replay(); }}
+          >
+            {pending ? 'Retrying…' : failed ? 'Retry' : 'Show guide'}
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
 export function AppLayout({ children }: { children: ReactNode }) {
+  const guideSession = useGuideSession();
   const location = useLocation();
   const navigate = useNavigate();
   const openCommandPalette = useCommandPaletteStore((s) => s.open);
@@ -540,6 +590,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
         {/* #2182: the sign-out-did-not-complete state; first, because the
             user is acting on it. Its status node is always mounted. */}
         <SignOutIncompleteNotice />
+        <GuideReplayNotice key={guideSession?.id} />
         <ServiceStatus />
         <TrialBanner />
       </div>

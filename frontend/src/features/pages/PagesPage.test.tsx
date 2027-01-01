@@ -7,6 +7,13 @@ import { PagesPage } from './PagesPage';
 import { FIND_LABEL, FIND_PLACEHOLDER } from './pages-find';
 import { installVirtualizerRectShim } from '../../test-utils';
 import { CONFLUENCE_SETTINGS_PATH, SPACES_SETTINGS_PATH } from '../../shared/lib/routes';
+import { useAuthStore } from '../../stores/auth-store';
+import { StrictMode } from 'react';
+import { UserMenu } from '../../shared/components/layout/UserMenu';
+import { useGuideNotice } from '../../shared/hooks/use-guide-replay';
+import { useClearCacheOnLogout } from '../../shared/hooks/useClearCacheOnLogout';
+import { OnboardingChecklistCard } from '../onboarding/OnboardingChecklistCard';
+import { applyGuidePatch, guideFixture, guideUser, installGuideLocks } from '../../guide-test-utils';
 
 // No <Toaster/> is mounted in these unit tests (it lives at the app root,
 // main.tsx), so a real `toast()` call renders nothing this suite can query.
@@ -3585,14 +3592,111 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
 
   beforeEach(() => {
     localStorage.clear();
+    installGuideLocks();
+    useAuthStore.getState().setAuth('test', { id: guideUser, username: 'editor', role: 'user' });
     mockFetchWithEmbeddingStatus(mockEmbeddingStatusIdle);
     restoreRects = installVirtualizerRectShim();
   });
 
   afterEach(() => {
+    useAuthStore.getState().clearAuth();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     restoreRects();
   });
+
+  const settings = guideFixture(false);
+
+  it.each(['same token', 'new token'])('keeps the focused control connected across a same-account publication: %s', async kind => {
+    function Shell() {
+      useClearCacheOnLogout();
+      return <PagesPage />;
+    }
+    render(<Shell />, { wrapper: createWrapper() });
+    const dismiss = await screen.findByTestId('onboarding-dismiss');
+    dismiss.focus();
+    const blur = vi.fn();
+    dismiss.addEventListener('blur', blur);
+    const focus = vi.spyOn(dismiss, 'focus');
+    act(() => useAuthStore.getState().setAuth(kind === 'same token' ? 'test' : 'next', useAuthStore.getState().user!));
+    expect(screen.getByTestId('onboarding-dismiss')).toBe(dismiss);
+    expect(dismiss).toHaveFocus();
+    expect(blur).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+    act(() => useAuthStore.getState().setAuth('other', { id: '2', username: 'other', role: 'user' }));
+    expect(dismiss.isConnected).toBe(false);
+    expect(await screen.findByTestId('onboarding-dismiss')).not.toHaveFocus();
+  });
+
+  it.each(['fast read', 'debounce', 'POP', 'discard', 'exit', 'Search then body', 'wheel', 'Tab', 'blur'])(
+    'consumes only a still-owned intent after %s', async event => {
+      const read = Promise.withResolvers<Response>();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      client.setQueryData(['settings'], settings);
+      const server = structuredClone(settings);
+      vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(read.promise).mockImplementation(async (_, init) =>
+        Response.json(init?.body ? applyGuidePatch(server, String(init.body)) : server));
+      function Shell() {
+        const state = useGuideNotice();
+        const location = useLocation();
+        return <><UserMenu /><input aria-label="Search" /><output>{state}</output>
+          {location.pathname === '/' && <OnboardingChecklistCard />}</>;
+      }
+      const router = createMemoryRouter([{ path: '*', element: <Shell /> }], {
+        initialEntries: ['/?search=earlier', '/?search=runbook'],
+      });
+      render(<StrictMode><QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider></StrictMode>);
+      const trigger = screen.getByRole('button', { name: 'editor menu' });
+      const region = screen.getByRole('region', { name: 'Getting started' });
+      const focus = vi.spyOn(region, 'focus');
+      const scroll = vi.fn();
+      region.scrollIntoView = scroll;
+      const frames: FrameRequestCallback[] = [];
+      vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => frames.push(callback));
+      const paint = () => act(() => { frames.splice(0).forEach(callback => callback(performance.now())); });
+      fireEvent.keyDown(trigger, { key: 'Enter' });
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Getting Started Guide' }));
+      await waitFor(() => expect(trigger).toHaveFocus());
+      expect(router.state.location.search).toBe('?search=runbook');
+      expect(focus).not.toHaveBeenCalled();
+      const input = screen.getByRole('textbox');
+      if (event === 'debounce') await act(() => router.navigate('/?search=runbooks', { replace: true }));
+      if (event === 'POP') await act(() => router.navigate(-1));
+      if (event === 'exit') {
+        await act(() => router.navigate('/ai'));
+        await act(() => router.navigate('/'));
+      }
+      if (event === 'Search then body') { input.focus(); input.blur(); }
+      if (event === 'wheel') fireEvent.wheel(document);
+      if (event === 'Tab') fireEvent.keyDown(trigger, { key: 'Tab' });
+      if (event === 'blur') fireEvent.blur(window);
+      if (event === 'discard') {
+        const dialog = document.createElement('div');
+        dialog.setAttribute('role', 'alertdialog');
+        dialog.textContent = 'Discard draft and leave?';
+        await act(async () => { document.body.append(dialog); });
+        dialog.remove();
+      }
+      if (event !== 'fast read') {
+        paint();
+        paint();
+        expect(focus).not.toHaveBeenCalled();
+      }
+      await act(async () => read.resolve(Response.json(settings)));
+      await screen.findByText('ready');
+      if (event === 'fast read') {
+        paint();
+        expect(trigger).toHaveFocus();
+        expect(scroll).not.toHaveBeenCalled();
+        paint();
+      }
+      const owned = event === 'debounce' || event === 'fast read';
+      if (owned) expect(region).toHaveFocus();
+      else expect(screen.getByRole('region', { name: 'Getting started' })).not.toHaveFocus();
+      expect(focus).toHaveBeenCalledTimes(owned ? 1 : 0);
+      expect(scroll).toHaveBeenCalledTimes(owned ? 1 : 0);
+    },
+  );
 
   it('sits between the Library heading and the search toolbar', async () => {
     render(<PagesPage />, { wrapper: createWrapper() });
@@ -3625,7 +3729,7 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
   it('hands focus to the Library heading when the checklist removes itself', async () => {
     // The shared mock answers `{}` for `/settings` on every method, so a
     // dismissal could never come back dismissed. This one persists it.
-    let dismissed = false;
+    const server = structuredClone(settings);
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : (input as Request).url;
       const json = (body: unknown) =>
@@ -3636,16 +3740,7 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
       if (url.includes('/sync/status')) return json({ status: 'idle' });
       if (url.includes('/pages/pinned')) return json({ items: [], total: 0 });
       if (url.includes('/settings')) {
-        if (init?.method === 'PUT') {
-          const patch = JSON.parse(String(init.body)) as {
-            onboardingState?: { dismissed?: boolean };
-          };
-          if (patch.onboardingState?.dismissed !== undefined) {
-            dismissed = patch.onboardingState.dismissed;
-          }
-          return json({});
-        }
-        return json({ onboardingState: { dismissed } });
+        return json(init?.body ? applyGuidePatch(server, String(init.body)) : server);
       }
       return json(mockPagesResponse);
     });
@@ -3673,7 +3768,7 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
    * is a worse interruption than the one the rehome exists to fix.
    */
   it('leaves focus alone when the dismissal did not take it', async () => {
-    let dismissed = false;
+    const server = structuredClone(settings);
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : (input as Request).url;
       const json = (body: unknown) =>
@@ -3684,16 +3779,7 @@ describe('PagesPage — Getting Started checklist (#1402)', () => {
       if (url.includes('/sync/status')) return json({ status: 'idle' });
       if (url.includes('/pages/pinned')) return json({ items: [], total: 0 });
       if (url.includes('/settings')) {
-        if (init?.method === 'PUT') {
-          const patch = JSON.parse(String(init.body)) as {
-            onboardingState?: { dismissed?: boolean };
-          };
-          if (patch.onboardingState?.dismissed !== undefined) {
-            dismissed = patch.onboardingState.dismissed;
-          }
-          return json({});
-        }
-        return json({ onboardingState: { dismissed } });
+        return json(init?.body ? applyGuidePatch(server, String(init.body)) : server);
       }
       return json(mockPagesResponse);
     });

@@ -15,6 +15,9 @@ import { AiProvider, useAiContext } from '../AiContext';
 import { DockPanel } from './DockPanel';
 import { useAiDockStore } from '../../../stores/ai-dock-store';
 import { expectComposerFocusOrder } from '../../../test-utils';
+import { serveGuide } from '../../../guide-test-utils';
+import { useAuthStore } from '../../../stores/auth-store';
+import { useClearCacheOnLogout } from '../../../shared/hooks/useClearCacheOnLogout';
 
 Element.prototype.scrollIntoView = vi.fn();
 
@@ -57,6 +60,7 @@ let modelsFail = false;
  * the only way to observe which thread the in-flight bubble belongs to (#1361).
  */
 function DockThreadTools() {
+  useClearCacheOnLogout();
   const navigate = useNavigate();
   const { setMessages, runStream } = useAiContext();
   return (
@@ -858,6 +862,29 @@ describe('AiDock (#1126)', () => {
    * to hook once, so the milestone is marked in both and asserted in both.
    */
   describe('onboarding milestone: first AI question (#1402)', () => {
+    beforeEach(() => { serveGuide(apiFetchMock); });
+    afterEach(() => vi.restoreAllMocks());
+    beforeEach(() => useAuthStore.getState().setAuth('test', { id: '1', username: 'reader', role: 'user' }));
+    afterEach(() => useAuthStore.getState().clearAuth());
+
+    it('does not mark a dock answer completed after the account changes', async () => {
+      const answer = Promise.withResolvers<void>();
+      streamSSEMock.mockImplementation(async function* () {
+        await answer.promise;
+        yield { content: 'Deferred answer' };
+        yield { done: true, final: true, sources: [] };
+      });
+      renderDock();
+      await openAndSettle();
+      fireEvent.change(composer(), { target: { value: 'question' } });
+      fireEvent.click(screen.getByTestId('ai-dock-send'));
+      await waitFor(() => expect(streamSSEMock).toHaveBeenCalled());
+      act(() => useAuthStore.getState().setAuth('next', { id: '2', username: 'other', role: 'user' }));
+      await act(async () => answer.resolve());
+      await screen.findByText('Deferred answer');
+      expect(settingsPuts()).toEqual([]);
+    });
+
     function settingsPuts() {
       return apiFetchMock.mock.calls.filter(
         ([path, init]: [string, { method?: string } | undefined]) =>

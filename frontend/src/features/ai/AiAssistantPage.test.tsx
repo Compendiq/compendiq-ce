@@ -231,13 +231,26 @@ describe('AiAssistantPage', () => {
   // about your knowledge base" over a conversation that is still loading says
   // the conversation is empty.
   describe('reopened-conversation states (#1361)', () => {
-    it('shows a polite loading status instead of the empty state', () => {
+    it('shows a polite loading status instead of the empty state', async () => {
+      // Keep the detail request pending while asserting loading. Otherwise
+      // the list fallback resolves with [] during sign-out in teardown.
+      const detail = Promise.withResolvers<unknown>();
+      const defaults = apiFetchMock.getMockImplementation()!;
+      apiFetchMock.mockImplementation((path: string) =>
+        path === '/llm/conversations/conv-1' ? detail.promise : defaults(path));
       render(<AiAssistantPage />, { wrapper: createWrapper(['/ai/c/conv-1']) });
 
       const status = screen.getByTestId('ai-thread-loading');
       expect(status).toHaveAttribute('role', 'status');
       expect(status).toHaveTextContent('Loading conversation…');
       expect(screen.queryByText('Ask questions about your knowledge base')).not.toBeInTheDocument();
+
+      await act(async () => detail.resolve({
+        id: 'conv-1', historyTruncated: false,
+        messages: [{ role: 'user', content: 'Which spaces are synced?' }],
+      }));
+      expect(await screen.findByText('Which spaces are synced?')).toBeInTheDocument();
+      expect(screen.queryByTestId('ai-thread-loading')).not.toBeInTheDocument();
     });
 
     it('shows the destructive block with a Retry that re-arms the fetch', async () => {

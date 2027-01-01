@@ -118,7 +118,15 @@ standalone user who has done nothing yet reads `0 of 3 done` and still has to
 ask a question, look at the shortcuts and create or edit a page.
 
 To bring it back at any time — finished or dismissed — open the account menu in
-the top right and choose **Getting Started Guide**.
+the top right and choose **Getting Started Guide**. On Pages this keeps your
+search, including text you just typed, filters, sort and results page. From
+elsewhere it opens Pages. Your completed steps stay checked.
+
+Focus moves to the guide when it opens. Press **Tab** to reach **Dismiss
+guide**. If you move on while it opens, it won’t pull you back. If opening
+fails, use **Retry** below the header without clearing your search.
+If your sign-in refreshes while the guide is opening or closing, you may
+need to choose again. Your saved progress stays intact.
 
 ### Creating a Confluence PAT
 
