@@ -347,7 +347,7 @@ describe('DrawioEditor', () => {
     );
 
     const iframe = screen.getByTestId('drawio-iframe') as HTMLIFrameElement;
-    expect(iframe.src).toContain('/drawio/');
+    expect(new URL(iframe.src)).toMatchObject({ origin: window.location.origin, pathname: '/drawio/' });
     expect(iframe.src).toContain('embed=1');
     expect(iframe.src).toContain('proto=json');
     expect(iframe.src).toContain('offline=1');
@@ -479,8 +479,24 @@ describe('DrawioEditor', () => {
         vi.advanceTimersByTime(15_000);
       });
 
-      expect(screen.getByTestId('drawio-error')).toBeTruthy();
+      expect(screen.getByRole('alert')).toHaveTextContent('bundled draw.io editor at /drawio/');
       expect(screen.queryByTestId('drawio-loading')).toBeNull();
+    });
+
+    it('identifies a configured editor without exposing its URL or blaming the bundle', () => {
+      render(
+        <DrawioEditor
+          xml={defaultXml}
+          onSave={defaultOnSave}
+          onClose={defaultOnClose}
+          drawioUrl="https://draw.example.org/private-path?tenant=private-value"
+        />,
+      );
+      act(() => { vi.advanceTimersByTime(15_000); });
+
+      const error = screen.getByRole('alert');
+      expect(error).toHaveTextContent('configured draw.io editor');
+      expect(error).not.toHaveTextContent(/draw\.example\.org|private|\/drawio\/|bundled/i);
     });
 
     it('does NOT transition to error if init event arrives before 15s', async () => {
@@ -588,13 +604,15 @@ describe('DrawioEditor', () => {
           xml={defaultXml}
           onSave={defaultOnSave}
           onClose={defaultOnClose}
-          drawioUrl={customUrl}
+          drawioUrl={`${customUrl}/editor?lang=fr#diagram`}
         />,
       );
 
       const iframe = screen.getByTestId('drawio-iframe') as HTMLIFrameElement;
-      expect(iframe.src).toContain('my-drawio.internal');
-      expect(iframe.src).toContain('embed=1');
+      const url = new URL(iframe.src);
+      expect(url).toMatchObject({ origin: customOrigin, pathname: '/editor/', hash: '#diagram' });
+      expect(url.searchParams.get('lang')).toBe('fr');
+      expect(url.searchParams.get('embed')).toBe('1');
     });
 
     it('accepts messages from the custom drawioUrl origin', async () => {
@@ -667,6 +685,7 @@ describe('DrawioEditor', () => {
       );
 
       const iframe = screen.getByTestId('drawio-iframe') as HTMLIFrameElement;
+      expect(new URL(iframe.src)).toMatchObject({ origin: window.location.origin, pathname: '/drawio/' });
       Object.defineProperty(iframe, 'contentWindow', {
         value: { postMessage: postMessageSpy },
         writable: true,

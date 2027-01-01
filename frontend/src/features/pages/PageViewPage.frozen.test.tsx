@@ -24,6 +24,7 @@ vi.mock('sonner', () => ({
 
 const DIAGRAM_HTML =
   '<p>Body</p><div class="confluence-drawio" data-diagram-name="flow"><img alt="flow" src="/api/local-attachments/42/flow.png" /></div>';
+const DIAGRAM_XML = '<mxGraphModel><root><mxCell id="0"/></root></mxGraphModel>';
 
 const basePage = {
   id: '42',
@@ -77,6 +78,7 @@ function json(value: unknown, status = 200): Response {
 }
 
 let currentPage: typeof basePage;
+let drawioEmbedUrl: string;
 let fetchMock: Mock;
 let client: QueryClient;
 
@@ -99,6 +101,7 @@ function renderPage() {
 
 beforeEach(() => {
   currentPage = { ...basePage };
+  drawioEmbedUrl = '';
   Element.prototype.scrollTo = vi.fn();
   localStorage.clear();
   useAuthStore.getState().setAuth('jwt-test', { id: 'self', username: 'me', role: 'user' });
@@ -107,6 +110,7 @@ beforeEach(() => {
     const url = typeof input === 'string' ? input : input.toString();
     if (url.startsWith('/api/pages/42?') || url === '/api/pages/42') return json(currentPage);
     if (url === '/api/collab/config') return json({ enabled: false });
+    if (url === '/api/local-attachments/42/flow.drawio') return new Response(DIAGRAM_XML);
     if (url.startsWith('/api/local-attachments/')) {
       return new Response(new Blob(['png']), { status: 200 });
     }
@@ -116,7 +120,7 @@ beforeEach(() => {
       clientInferenceAdminEnabled: false,
       clientSpellcheckEnabled: false,
     });
-    if (url === '/api/settings/drawio-url') return json({ drawioEmbedUrl: 'https://draw.example.com' });
+    if (url === '/api/settings/drawio-url') return json({ drawioEmbedUrl });
     if (url === '/api/pages/filters') return json({ authors: [], labels: [] });
     if (url === '/api/pages/pinned') return json({ items: [], total: 0 });
     if (url === '/api/pages/42/connections') return json({ linked: [], section: [], related: [] });
@@ -131,6 +135,25 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+});
+
+describe('reading-view diagram editing', () => {
+  it.each([
+    ['', window.location.origin, '/drawio/'],
+    ['https://draw.example.com/custom', 'https://draw.example.com', '/custom/'],
+  ])('opens the saved diagram with override "%s" only at the selected origin', async (override, origin, pathname) => {
+    drawioEmbedUrl = override;
+    renderPage();
+    fireEvent.click(await screen.findByTestId('drawio-edit-btn'));
+
+    const frame = await screen.findByTitle<HTMLIFrameElement>('Draw.io Diagram Editor');
+    expect(new URL(frame.src)).toMatchObject({ origin, pathname });
+    const post = vi.spyOn(frame.contentWindow!, 'postMessage');
+    fireEvent(window, new MessageEvent('message', { origin, source: frame.contentWindow, data: '{"event":"init"}' }));
+
+    expect(post).toHaveBeenCalledWith(JSON.stringify({ action: 'load', xml: DIAGRAM_XML }), origin);
+    expect(screen.queryByTestId('drawio-loading')).toBeNull();
+  });
 });
 
 describe('frozen article write guards', () => {

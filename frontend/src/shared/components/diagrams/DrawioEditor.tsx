@@ -5,7 +5,26 @@ import { ConfirmDialog } from '../ConfirmDialog';
 /** Self-hosted draw.io served from /drawio/ by the same nginx.
  *  offline=1&stealth=1 disables all cloud integrations (Drive, OneDrive, etc.). */
 const DRAWIO_ORIGIN = typeof window !== 'undefined' ? window.location.origin : '';
-const DRAWIO_URL = `${DRAWIO_ORIGIN}/drawio/?embed=1&proto=json&spin=1&ui=atlas&saveAndExit=1&offline=1&stealth=1`;
+const EMBED_PARAMS = 'embed=1&proto=json&spin=1&ui=atlas&saveAndExit=1';
+const BUNDLED_EDITOR = {
+  origin: DRAWIO_ORIGIN,
+  url: `${DRAWIO_ORIGIN}/drawio/?${EMBED_PARAMS}&offline=1&stealth=1`,
+};
+
+function resolveEditor(override?: string) {
+  if (!override) return BUNDLED_EDITOR;
+  // Derive the frame and postMessage target together, even for a malformed stored value.
+  let url: URL;
+  try {
+    url = new URL(override);
+  } catch {
+    return BUNDLED_EDITOR;
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return BUNDLED_EDITOR;
+  if (!url.pathname.endsWith('/')) url.pathname += '/';
+  new URLSearchParams(EMBED_PARAMS).forEach((value, key) => url.searchParams.set(key, value));
+  return { origin: url.origin, url: url.href };
+}
 
 /** Timeout in ms to wait for the draw.io iframe 'init' event before showing the error state */
 const DRAWIO_INIT_TIMEOUT_MS = 15_000;
@@ -17,18 +36,14 @@ interface DrawioEditorProps {
   onSave: (dataUri: string, xml: string) => Promise<void>;
   /** Called when the user closes the editor without saving */
   onClose: () => void;
-  /**
-   * Optional URL of the draw.io embed server.
-   * Used in deployments where embed.diagrams.net is blocked by a firewall.
-   * Falls back to DRAWIO_ORIGIN if omitted or if the provided value is not a valid URL.
-   */
+  /** Optional reading-view override. The article editor always uses the bundle. */
   drawioUrl?: string;
 }
 
 type EditorPhase = 'loading' | 'ready' | 'saving' | 'error';
 
 /**
- * Full-screen iframe overlay that loads the self-hosted draw.io embed editor.
+ * Full-screen iframe overlay that loads the draw.io embed editor.
  *
  * Protocol:
  * 1. iframe sends { event: 'init' } when ready
@@ -54,26 +69,8 @@ export function DrawioEditor({ xml, onSave, onClose, drawioUrl }: DrawioEditorPr
   // Timeout ref for the init timeout
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Compute effective origin and URL from the optional drawioUrl prop.
-  // A defensive try/catch prevents a crash if the stored value is somehow
-  // an invalid URL despite Zod .url() validation on the write path.
-  const effectiveOrigin = useMemo(() => {
-    if (drawioUrl) {
-      try {
-        return new URL(drawioUrl).origin;
-      } catch {
-        return DRAWIO_ORIGIN;
-      }
-    }
-    return DRAWIO_ORIGIN;
-  }, [drawioUrl]);
-
-  const effectiveUrl = useMemo(() => {
-    if (drawioUrl) {
-      return `${drawioUrl.replace(/\/$/, '')}/?embed=1&proto=json&spin=1&ui=atlas&saveAndExit=1`;
-    }
-    return DRAWIO_URL;
-  }, [drawioUrl]);
+  const editor = useMemo(() => resolveEditor(drawioUrl), [drawioUrl]);
+  const { origin: effectiveOrigin, url: effectiveUrl } = editor;
 
   const postToDrawio = useCallback(
     (msg: Record<string, unknown>) => {
@@ -224,9 +221,10 @@ export function DrawioEditor({ xml, onSave, onClose, drawioUrl }: DrawioEditorPr
           <div className="mx-4 flex max-w-md flex-col items-center gap-4 rounded-lg border border-white/10 bg-black/80 p-8 text-center">
             <AlertTriangle className="h-10 w-10 text-warning" />
             <h3 className="text-lg font-medium text-white">Could not load diagram editor</h3>
-            <p className="text-sm text-white/60">
-              The self-hosted draw.io editor did not respond. Check that the /drawio/ static files
-              are deployed correctly in the nginx container.
+            <p role="alert" className="text-sm text-white/80">
+              {editor === BUNDLED_EDITOR
+                ? 'The bundled draw.io editor at /drawio/ did not respond. Ask your administrator to check the bundled files.'
+                : 'The configured draw.io editor did not respond. Ask your administrator to check the editor URL and whether the site allows it to open in a frame.'}
             </p>
             <div className="flex gap-3">
               <button
