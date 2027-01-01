@@ -16,13 +16,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createConnection, createServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
 import sensible from '@fastify/sensible';
 import { BodyTextBackfillPagesResponseSchema, type BodyTextBackfillStatus } from '@compendiq/contracts';
 import pg, { type PoolClient } from 'pg';
 import { createClient, type RedisClientType } from 'redis';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi, type TestContext } from 'vitest';
 import {
   insertTestRuntime,
   isDbAvailable,
@@ -318,12 +319,35 @@ async function dbNow(): Promise<number> {
 
 const run = (options: BodyTextBackfillOptions = {}): Promise<BodyTextBackfillSummary> => runBodyTextBackfill(options);
 
+// Vitest abandons the callback on timeout. Join the whole sequence (including
+// its SQL cleanup), not just the invocation that happened to be in flight.
+function multiPass(body: (signal: AbortSignal) => Promise<void>) {
+  return ({ signal, onTestFinished }: TestContext) => {
+    const work = body(signal);
+    onTestFinished(async () => {
+      if (!signal.aborted) return;
+      await stopBodyTextBackfill();
+      await Promise.allSettled([work]);
+    });
+    return work;
+  };
+}
+
+// A failed assertion can enter a replica's finally before Vitest runs any
+// cleanup hooks. Open the barriers before waiting for either backend to stop.
+const pauseReleases = new Set<() => void>();
+function releasePauses(): void {
+  for (const release of pauseReleases) release();
+  pauseReleases.clear();
+}
+
 /** Resolves when the job reached a hook; the job then waits until `release`. */
 function pause<A extends unknown[]>(): { reached: Promise<void>; release: () => void; hook: (...args: A) => Promise<void> } {
   let reachedResolve!: () => void;
   let releaseResolve!: () => void;
   const reached = new Promise<void>((resolve) => { reachedResolve = resolve; });
   const released = new Promise<void>((resolve) => { releaseResolve = resolve; });
+  pauseReleases.add(releaseResolve);
   let used = false;
   return {
     reached,
@@ -647,6 +671,7 @@ async function replica(): Promise<{
     run: job.runBodyTextBackfill,
     job,
     close: async () => {
+      releasePauses();
       await job.stopBodyTextBackfill();
       await pg.closePool();
     },
@@ -675,15 +700,19 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
     setPageBaselineReadinessProvider(async () => ({ ready: true, blockers: [] }));
   });
 
-  beforeEach(async () => {
-    armBodyTextBackfill();
+  beforeEach(async ({ signal, onTestFinished }) => {
+    signal.addEventListener('abort', releasePauses, { once: true });
+    onTestFinished(async () => {
+      signal.removeEventListener('abort', releasePauses);
+      releasePauses();
+      await stopBodyTextBackfill();
+      spawned.hook = null;
+      vi.restoreAllMocks();
+      for (const dir of temporaryDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+    });
+    await stopBodyTextBackfill();
     await truncateAllTables();
-  });
-
-  afterEach(() => {
-    spawned.hook = null;
-    vi.restoreAllMocks();
-    for (const dir of temporaryDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+    armBodyTextBackfill();
   });
 
   afterAll(async () => {
@@ -2899,15 +2928,17 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         const versionId = await insertVersion(slow, { version: 2, html: pair.html, text: pair.text });
         const later = await insertPage();
         const loaded: number[] = [];
+        const slice = pause();
+        spawned.hook = (child) => { child.once('exit', slice.release); };
         const summary = await run({
           // 3 s: every other transaction of the run (claim, reads, closes, release) must finish inside it.
           limits: { ...STREAMED, transactionTimeoutMs: 3_000 },
           hooks: {
             onLoad: (info) => { loaded.push(info.ownerId); },
             onStreamSlice: async (info) => {
-              // The deadline under test: the first slice is held until it has passed.
+              // Keep the first slice until the deadline kills its parser.
               if (info.ownerId === slow && info.field === 'html' && info.from === 1) {
-                await new Promise((resolve) => { setTimeout(resolve, 3_800); });
+                await slice.hook();
               }
             },
           },
@@ -3042,8 +3073,8 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
             gate.release();
             await running.catch(() => undefined);
           }
-          // The late step resumes now: it finds its transfer abandoned.
-          await new Promise((resolve) => { setTimeout(resolve, 200); });
+          // Drain the released hook's promise chain and the unhandled-rejection turn.
+          await nextTurn();
           expect(statements.mock.calls).toEqual([]);
           statements.mockRestore();
           expect(slices).toEqual([1]);
@@ -3733,23 +3764,27 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       expect(Date.parse(doc.nextFullPassAfter!)).toBe(Date.parse(doc.passStartedAt!) + DAY);
     });
 
-    it('at one clock instant with the daily time due: stale running/retry → fresh full pass; stale running/scan → resumed; idle/retry → fresh full pass', async () => {
+    // One real repair plus three independent claims against the same due
+    // instant. Each invocation starts a cold parser; keep their budget local.
+    it('at one clock instant with the daily time due: stale running/retry → fresh full pass; stale running/scan → resumed; idle/retry → fresh full pass', multiPass(async (signal) => {
       await insertPage();
-      await run();
+      expect((await run()).outcome).toBe('done');
       const base = await state();
       const due = new Date((await dbNow()) - 1000).toISOString();
       for (const [status, phase, fresh] of [
         ['running', 'retry', true], ['running', 'scan', false], ['idle', 'retry', true],
       ] as const) {
+        signal.throwIfAborted();
         await query(`UPDATE admin_settings SET setting_value = $2, updated_at = NOW() - interval '20 minutes' WHERE setting_key = $1`, [
           BODY_TEXT_BACKFILL_STATE_KEY,
           JSON.stringify({ ...base, status, phase, owner: status === 'running' ? randomUUID() : null, nextFullPassAfter: due,
             cursor: 0, unresolved: { ids: [], overflow: false, count: 0, sample: [] } }),
         ]);
         const summary = await run();
+        expect(summary.outcome).toBe('done');
         expect({ status, phase, pass: summary.pass }).toEqual({ status, phase, pass: fresh ? base.pass + 1 : base.pass });
       }
-    });
+    }), 60_000);
 
     it('an owner found too large in the retry phase is counted once and leaves the list', async () => {
       const pageId = await insertPage();
@@ -3951,7 +3986,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       }
       // A fired callback would invoke the job (refused by the latch, but
       // still one terminal line); a cancelled one invokes nothing.
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await stopBodyTextBackfill();
       expect(lines).toEqual([]);
       expect((await query('SELECT 1 FROM admin_settings WHERE setting_key = $1', [BODY_TEXT_BACKFILL_STATE_KEY])).rows).toEqual([]);
       armBodyTextBackfill();
@@ -3996,7 +4031,6 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       }
       await expect.poll(() => lines.length, { timeout: 15_000 }).toBeGreaterThan(0);
       await stopBodyTextBackfill();
-      await new Promise((resolve) => setTimeout(resolve, 200));
       expect(lines).toEqual([expect.objectContaining({
         level: 'error', message: 'body_text backfill run finished',
         fields: expect.objectContaining({ outcome: 'failed', code: 'state_invalid' }),
@@ -4013,7 +4047,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
   // ─── 11. Reporting ────────────────────────────────────────────────────────
 
   describe('11. reporting', () => {
-    it('per-commit progress, residual and final lines for ordinary, all-skip and interrupted runs; summary ≤ 500 characters; canary and raw error text absent from logs, errors and the stored result', async () => {
+    it('per-commit progress, residual and final lines for ordinary, all-skip and interrupted runs; summary ≤ 500 characters; canary and raw error text absent from logs, errors and the stored result', multiPass(async (signal) => {
       const canary = 'zz-private-canary-1965';
       const lines: { level: string; message: string; payload: string }[] = [];
       for (const level of ['info', 'warn', 'error', 'debug'] as const) {
@@ -4028,20 +4062,22 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       const ordinary = await runBodyTextBackfill({ limits: { ceilingBytes: 4096 } });
       expect((await pageRow(canaryPage)).body_text).toBe(`@import "${canary}";Use &lt;br&gt;`);
       // Run 2, all-skip: the re-check pass finds nothing to write.
+      signal.throwIfAborted();
       const allSkip = await processBodyTextBackfillJob({ restart: true });
       // Run 3, interrupted by a raw PostgreSQL error that quotes page text.
-      await query(`CREATE OR REPLACE FUNCTION zz_backfill_test_raw() RETURNS trigger AS $$
-        BEGIN RAISE EXCEPTION 'raw failure %', '${canary}'; END $$ LANGUAGE plpgsql`);
-      await query(`CREATE TRIGGER zz_backfill_test_raw BEFORE UPDATE OF body_text ON pages FOR EACH ROW EXECUTE FUNCTION zz_backfill_test_raw()`);
-      await insertPage();
+      signal.throwIfAborted();
       let thrown: unknown;
       try {
+        await query(`CREATE OR REPLACE FUNCTION zz_backfill_test_raw() RETURNS trigger AS $$
+          BEGIN RAISE EXCEPTION 'raw failure %', '${canary}'; END $$ LANGUAGE plpgsql`);
+        await query('CREATE TRIGGER zz_backfill_test_raw BEFORE UPDATE OF body_text ON pages FOR EACH ROW EXECUTE FUNCTION zz_backfill_test_raw()');
+        await insertPage();
         await processBodyTextBackfillJob({ restart: true });
       } catch (error) {
         thrown = error;
       } finally {
-        await query('DROP TRIGGER zz_backfill_test_raw ON pages');
-        await query('DROP FUNCTION zz_backfill_test_raw()');
+        await query('DROP TRIGGER IF EXISTS zz_backfill_test_raw ON pages');
+        await query('DROP FUNCTION IF EXISTS zz_backfill_test_raw()');
       }
       const progress = lines.filter((line) => line.message === 'body_text backfill progress');
       expect(progress.length).toBeGreaterThanOrEqual(4);
@@ -4067,9 +4103,11 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
           'changed', 'page_too_large'].map((key) => [key, Number.MAX_SAFE_INTEGER])),
       });
       expect(huge.length).toBeLessThanOrEqual(500);
-    });
+    }));
 
-    it('#2115: the outcome, coverage and failed-attempt tables, the admin reads built from them and the failure-record lines carry ids and fixed codes only: no page text and no raw error text', async () => {
+    // Three cold parsers, two real trigger failures and their separate record
+    // transactions must all run in this case, against the same rows and log.
+    it('#2115: the outcome, coverage and failed-attempt tables, the admin reads built from them and the failure-record lines carry ids and fixed codes only: no page text and no raw error text', multiPass(async (signal) => {
       const canary = 'zz-private-canary-2115';
       const lines: string[] = [];
       for (const level of ['info', 'warn', 'error', 'debug'] as const) {
@@ -4084,23 +4122,29 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       await insertVersion(exempt, { source: 'confluence', version: 3, title: canary, html: null, text });
       // A page over the limits, its copies carrying the canary.
       const tooLarge = await insertPage({ title: canary, html: '<p>plain</p>', text: 'plain', deletedAt: new Date() });
-      for (let version = 1; version <= 3; version += 1) await insertVersion(tooLarge, { version, title: canary, html, text });
+      await query(
+        `INSERT INTO page_versions (page_id, source, version_number, title, body_html, body_text)
+         SELECT $1, 'local', n, $2, $3, $4 FROM generate_series(1, 3) AS n`,
+        [tooLarge, canary, html, text],
+      );
       const limits = { maxAffectedCopies: 2 };
       expect(counts(await run({ limits }))).toMatchObject({ paired_exempt: 1, page_too_large: 1 });
       // A failed run whose raw PostgreSQL error quotes page text, and whose record is refused with such an error too.
-      await query(`CREATE OR REPLACE FUNCTION zz_backfill_test_raw() RETURNS trigger AS $$
-        BEGIN RAISE EXCEPTION 'raw failure %', '${canary}'; END $$ LANGUAGE plpgsql`);
-      await query(`CREATE TRIGGER zz_backfill_test_raw BEFORE UPDATE OF body_text ON pages FOR EACH ROW EXECUTE FUNCTION zz_backfill_test_raw()`);
-      await insertPage({ title: canary });
+      signal.throwIfAborted();
       try {
+        await query(`CREATE OR REPLACE FUNCTION zz_backfill_test_raw() RETURNS trigger AS $$
+          BEGIN RAISE EXCEPTION 'raw failure %', '${canary}'; END $$ LANGUAGE plpgsql`);
+        await query('CREATE TRIGGER zz_backfill_test_raw BEFORE UPDATE OF body_text ON pages FOR EACH ROW EXECUTE FUNCTION zz_backfill_test_raw()');
+        await insertPage({ title: canary });
         await expect(run({ restart: true, limits })).rejects.toMatchObject({ code: 'sql_P0001' });
+        signal.throwIfAborted();
         await query(`CREATE TRIGGER zz_backfill_test_raw_record BEFORE INSERT ON body_text_backfill_failed_attempts
                      FOR EACH ROW EXECUTE FUNCTION zz_backfill_test_raw()`);
         await expect(run({ restart: true, limits })).rejects.toMatchObject({ code: 'sql_P0001' });
       } finally {
-        await query('DROP TRIGGER zz_backfill_test_raw ON pages');
+        await query('DROP TRIGGER IF EXISTS zz_backfill_test_raw ON pages');
         await query('DROP TRIGGER IF EXISTS zz_backfill_test_raw_record ON body_text_backfill_failed_attempts');
-        await query('DROP FUNCTION zz_backfill_test_raw()');
+        await query('DROP FUNCTION IF EXISTS zz_backfill_test_raw()');
       }
       const tables = {
         outcomes: (await query('SELECT * FROM body_text_backfill_page_outcomes ORDER BY page_id')).rows,
@@ -4119,7 +4163,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       ].join('\n');
       expect(everything).not.toContain(canary);
       expect(everything).not.toContain('raw failure');
-    });
+    }), 60_000);
   });
 
   // ─── 12. Resolution paths (#2116) ─────────────────────────────────────────
@@ -4233,11 +4277,6 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
 
     beforeEach(() => {
       passOptions = {};
-    });
-
-    // No pass a request started outlives its case.
-    afterEach(async () => {
-      await stopBodyTextBackfill();
     });
 
     async function adminToken(): Promise<string> {
@@ -4742,6 +4781,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
           job, terminal: terminalLines(log.logger), passOptions: {},
           app: await passApp(routes.adminBodyTextBackfillRoutes, () => backend.passOptions),
           close: async () => {
+            releasePauses();
             await backend.app.close();
             await job.stopBodyTextBackfill();
             await postgres.closePool();
@@ -4754,13 +4794,6 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       let token = '';
       let answers: string[] = [];
       let previousMode: string | undefined;
-      /** Barriers of the case in work; its teardown opens them, so a failed case leaves no run waiting at one. */
-      const gates: { release: () => void }[] = [];
-      function gate<A extends unknown[]>() {
-        const held = pause<A>();
-        gates.push(held);
-        return held;
-      }
       /** A promise a case awaits later: if the case fails first, its rejection is not left unhandled. */
       function later<T>(promise: Promise<T>): Promise<T> {
         promise.catch(() => undefined);
@@ -4782,7 +4815,6 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       });
 
       afterEach(async () => {
-        for (const held of gates.splice(0)) held.release();
         if (previousMode === undefined) delete process.env.USE_BULLMQ;
         else process.env.USE_BULLMQ = previousMode;
         // No answer and no audit row says that a pass is running.
@@ -4895,7 +4927,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
 
       it('this process already inside a run (a tick held by a hook) → 409 pass_not_started / local_run_active at once, no statement of the job sent; 202 once the tick has ended', async () => {
         await insertPage();
-        const held = gate<[number]>();
+        const held = pause<[number]>();
         const ticking = later(tick(main, 'done', { hooks: { atOpen: held.hook } }));
         await held.reached;
         const before = await stateRow();
@@ -4927,7 +4959,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         await insertPage();
         const other = await otherBackend();
         try {
-          const held = gate<[number]>();
+          const held = pause<[number]>();
           const ticking = later(tick(other, 'done', { hooks: { atOpen: held.hook } }));
           await held.reached;
           const before = await stateRow();
@@ -4948,7 +4980,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
           for (const released of [true, false]) {
             // The second round needs a tick with a claim to make: the finished pass's re-check has come.
             if (!released) await dayOver();
-            const held = gate<[]>();
+            const held = pause<[]>();
             const ticking = later(tick(other, 'done', { hooks: atClaimCommit(held.hook) }));
             await held.reached;
             const before = await stateRow();
@@ -4981,7 +5013,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         armBodyTextBackfill();
         const other = await otherBackend();
         try {
-          const held = gate<[]>();
+          const held = pause<[]>();
           passOptions = { hooks: atClaimCommit(held.hook) };
           const answering = request();
           await held.reached;
@@ -5003,7 +5035,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         const other = await otherBackend();
         try {
           // Whichever claims is held inside its pass until both have answered.
-          const held = [gate<[number]>(), gate<[number]>()];
+          const held = [pause<[number]>(), pause<[number]>()];
           passOptions = { hooks: { atOpen: held[0]!.hook } };
           other.passOptions = { hooks: { atOpen: held[1]!.hook } };
           const both = await Promise.all([request(app), request(other.app)]);
@@ -5035,7 +5067,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
           await holder.client.query(LOCK_STATE, [BODY_TEXT_BACKFILL_STATE_KEY]);
           const before = await stateRow();
           const answering = request();
-          await expectBlockedBackend('%admin_settings%');
+          await expectBlockedBackend('%FROM admin_settings WHERE setting_key = $1 FOR UPDATE%');
           await leaseOver(LEASE);
           if (renews) {
             await holder.client.query(
@@ -5054,6 +5086,9 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         }
         expect(await passAudit()).toEqual([audited({ result: 'not_started', reason: 'lease_held' })]);
         if (renews) return;
+        // The refusal reports the claim, not the end of its witness session.
+        await stopBodyTextBackfill();
+        armBodyTextBackfill();
         // A claim that starts after the lease has run out takes the job over with a fresh pass.
         expect(await request()).toEqual(started(2));
         await passEnded(2);
@@ -5063,7 +5098,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         await insertPage();
         const other = await otherBackend();
         try {
-          const held = gate<[]>();
+          const held = pause<[]>();
           const ticking = later(tick(other, 'done', {
             hooks: { beforeCommit: async (step) => { if (step === 'release') await held.hook(); } },
           }));
@@ -5215,7 +5250,7 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         await insertPage();
         await tick(main, 'done');
         const other = await otherBackend();
-        const held = gate<[number]>();
+        const held = pause<[number]>();
         let otherRun: Promise<BodyTextBackfillSummary> | null = null;
         let answer!: Answer;
         try {
@@ -5247,9 +5282,11 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
 
       it('a claim that has not settled within the wait (60 s, scaled to 300 ms; the claim is held at its COMMIT) → 503 pass_unknown / still_deciding; the claim is not cancelled: once released the pass runs and the settled audit row records started', async () => {
         const pageId = await insertPage();
-        const held = gate<[]>();
+        const held = pause<[]>();
         passOptions = { waitMs: 300, hooks: atClaimCommit(held.hook) };
-        expect(await request()).toEqual(unknown('still_deciding'));
+        const answering = request();
+        await held.reached;
+        expect(await answering).toEqual(unknown('still_deciding'));
         const first = await passAudit();
         expect(first).toEqual([audited({ result: 'unknown', reason: 'still_deciding' })]);
         // Only the bootstrap's neutral row is committed: the claim is still open.
@@ -5391,6 +5428,8 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
       readBodyTextBackfillPages({ limit: 100, ...filter });
 
     afterEach(async () => {
+      releasePauses();
+      await stopBodyTextBackfill();
       // Fixtures some cases create; always removed so no other case can see them.
       await query('DROP TRIGGER IF EXISTS zz_bt_refuse_state ON admin_settings');
       await query('DROP TRIGGER IF EXISTS zz_bt_refuse_record ON body_text_backfill_failed_attempts');
@@ -6757,9 +6796,9 @@ describe.skipIf(!dbAvailable)('body_text backfill (#1965) — real PostgreSQL', 
         await attempt.reached;
         let stopped = false;
         const stopping = stopBodyTextBackfill().then(() => { stopped = true; });
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        expect(stopped).toBe(false);
+        // A separate round trip completes while the recorder is still gated.
         expect(await failedAttempts()).toEqual([]);
+        expect(stopped).toBe(false);
         attempt.release();
         await stopping;
         expect(await attempt.ended).toMatchObject({ code: 'state_invalid' });
