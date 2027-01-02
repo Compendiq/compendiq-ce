@@ -227,6 +227,15 @@ function rejoinStatusMessage(attempt: CollabRejoinAttempt, available: boolean): 
   return available ? 'You can rejoin now.' : 'Rejoin becomes available after a minute.';
 }
 
+// Read once per opening, not from a live query: changing an active iframe's
+// src would discard the user's edits. A later opening gets the latest setting.
+async function loadDrawioUrl(signal: AbortSignal) {
+  const settings = await apiFetch<{ drawioEmbedUrl: string }>('/settings/drawio-url', {
+    signal, cache: 'no-store',
+  });
+  return settings.drawioEmbedUrl;
+}
+
 export function PageViewPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -258,14 +267,6 @@ export function PageViewPage() {
     page.createdByUserId != null &&
     currentUserId != null &&
     String(page.createdByUserId) === String(currentUserId);
-
-
-  // Fetch the configured draw.io embed URL (falls back to default inside DrawioEditor if undefined)
-  const { data: drawioSettings } = useQuery({
-    queryKey: ['settings', 'drawio-url'],
-    queryFn: () => apiFetch<{ drawioEmbedUrl: string }>('/settings/drawio-url'),
-    staleTime: 10 * 60 * 1000,
-  });
 
   const contentRef = useRef<HTMLDivElement>(null);
   const draftKey = id ? pageDraftKey(id) : undefined;
@@ -352,6 +353,7 @@ export function PageViewPage() {
   const [confirmNavigationOpen, setConfirmNavigationOpen] = useState(false);
   const previousPageIdRef = useRef(id);
   const [lightboxSrc, setLightboxSrc] = useState<{ alt: string; src: string } | null>(null);
+  const diagramRequestRef = useRef(0);
   const [drawioEditingDiagram, setDrawioEditingDiagram] = useState<string | null>(null);
   const [drawioXml, setDrawioXml] = useState<string>('');
   const [confirmTrashOpen, setConfirmTrashOpen] = useState(false);
@@ -570,6 +572,8 @@ export function PageViewPage() {
     if (previousPageIdRef.current !== id) {
       previousPageIdRef.current = id;
       editSessionRef.current += 1;
+      diagramRequestRef.current += 1;
+      setDrawioEditingDiagram(null);
       // ArticleViewer publishes the destination headings asynchronously.
       // Clear page A's structure immediately so the app-level inspector cannot
       // expose a stale Outline while page B is loading or has no headings.
@@ -1259,6 +1263,7 @@ export function PageViewPage() {
     // PNG with embedded XML. Never substitute an empty diagram on failure.
     const attachmentPageId = page?.confluenceId ?? id;
     if (!attachmentPageId) return;
+    const request = ++diagramRequestRef.current;
     const basePath = page?.confluenceId ? '/api/attachments' : '/api/local-attachments';
     let xml: string;
     try {
@@ -1267,14 +1272,17 @@ export function PageViewPage() {
       const baseUrl = `${basePath}/${encodeURIComponent(attachmentPageId)}/${encodeURIComponent(diagramName)}`;
       xml = await loadDrawioSource({ sourceUrl: `${baseUrl}.drawio`, previewUrl: `${baseUrl}.png` });
     } catch (error) {
+      if (request !== diagramRequestRef.current) return;
       toast.error(`Failed to open draw.io editor: ${error instanceof Error ? error.message : 'Unknown error'}`, { duration: 8000 });
       return;
     }
+    if (request !== diagramRequestRef.current) return;
     setDrawioXml(xml);
     setDrawioEditingDiagram(diagramName);
   }, [id, page?.confluenceId, contentWriteRefusal]);
 
   const handleDrawioClose = useCallback(() => {
+    diagramRequestRef.current += 1;
     setDrawioEditingDiagram(null);
   }, []);
 
@@ -1982,7 +1990,7 @@ export function PageViewPage() {
           xml={drawioXml}
           onSave={handleDrawioSave}
           onClose={handleDrawioClose}
-          drawioUrl={drawioSettings?.drawioEmbedUrl}
+          loadDrawioUrl={loadDrawioUrl}
         />
       )}
 

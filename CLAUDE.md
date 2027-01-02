@@ -616,6 +616,12 @@ Changing the input clears both the prior result and selection immediately; the
 pending state covers debounce as well as the request. Preserve the sequence
 guard for out-of-order responses and only select a result after it resolves.
 
+**Draw.io (#2233).** Keep the reading-view override empty by default:
+`GET /api/settings/drawio-url` returns an empty string for the bundled
+same-origin `/drawio/` editor. Admin settings use `null` to clear it.
+The article editor always uses the bundle. Keep `frame-src 'self'` by
+default; external editors need operator opt-in (see `docs/ADMIN-GUIDE.md`).
+
 **Ordinary page saves are based on the editing session (#1746).**
 `PageViewPage` sends the `PUT /pages/:id` `version` from `editBaseVersionRef`,
 never from the live `['pages', id]` query that focus, remount and invalidation

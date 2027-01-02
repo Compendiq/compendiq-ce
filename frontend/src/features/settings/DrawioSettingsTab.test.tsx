@@ -33,6 +33,16 @@ describe('DrawioSettingsTab', () => {
     vi.restoreAllMocks();
   });
 
+  it('explains the bundled default and the separate policy change for external editors', async () => {
+    mockFetchWith({ drawioEmbedUrl: null });
+    render(<DrawioSettingsTab />, { wrapper: createWrapper() });
+
+    const input = await screen.findByRole('textbox', { name: 'Embed Server URL' });
+    expect(input).toHaveValue('');
+    expect(input).toHaveAttribute('placeholder', expect.stringContaining('/drawio/'));
+    expect(input).toHaveAccessibleDescription(/bundled editor at \/drawio\/.*frame-src 'self'.*read-only.*recreate/i);
+  });
+
   it('renders with existing drawioEmbedUrl from admin settings', async () => {
     mockFetchWith({ drawioEmbedUrl: 'https://drawio.internal.example.com' });
     render(<DrawioSettingsTab />, { wrapper: createWrapper() });

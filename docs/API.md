@@ -33,6 +33,7 @@ Access tokens are obtained via the login endpoint and have a configurable expiry
 | `GET /api/health` | Health checks (live, ready, start probes) |
 | `POST /api/auth/*` | Authentication (register, login, refresh, logout) |
 | `GET/PUT /api/settings` | User settings (Confluence URL, PAT, model selection) |
+| `GET /api/settings/drawio-url` | Authenticated reading-view override: `drawioEmbedUrl` is a URL string or `""` for the bundled `/drawio/` editor. Admin settings return `null` when unset; send `null` to `PUT /api/admin/settings` to reset, not an empty string. |
 | `GET/PUT/DELETE /api/notion/connection` | Notion internal integration token (`hasToken` only; secret never returned) |
 | `GET /api/notion/tree` | Authenticated Notion workspace tree (pages **and** databases selectable; a database carries `recommendedMode` `table`/`pages` plus `rowContent`, `isWiki`, `rowCount`, `columns`; Board layouts and other unsupported types carry `skipReason`; Board cards remain selectable articles) |
 | `POST /api/notion/import` | Start a one-shot import of selected Notion pages and databases as standalone pages (202 `{ status: 'importing' }`; `databaseModes` picks `skip`/`table`/`pages` per database). Results are not on this response. |

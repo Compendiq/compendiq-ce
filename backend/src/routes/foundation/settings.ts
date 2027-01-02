@@ -199,7 +199,8 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     const result = await query<{ setting_value: string }>(
       `SELECT setting_value FROM admin_settings WHERE setting_key = 'drawio_embed_url'`,
     );
-    return { drawioEmbedUrl: result.rows[0]?.setting_value ?? 'https://embed.diagrams.net' };
+    // Keep the string response. An empty override selects the browser's bundled, offline editor.
+    return { drawioEmbedUrl: result.rows[0]?.setting_value?.trim() ?? '' };
   });
 
   // GET /api/settings/ai-safety — returns active AI safety configuration for info banners.
