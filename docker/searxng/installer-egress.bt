@@ -1,0 +1,107 @@
+// Ubuntu x86-64, Docker's systemd cgroup v2 driver. The parent slice
+// survives changes in container PID, network namespace and scope ID.
+// Filter before examining sockets. No events, addresses or names leave BPF.
+// The harness substitutes only the project bridges and fixed DNS comparisons.
+
+kprobe:security_socket_connect
+/str(curtask->cgroups->dfl_cgrp->self.parent->cgroup->kn->name) == str($1)/
+{
+  $family = *(uint16 *)arg1;
+  if ($family == 2) {
+    $ip = *(uint32 *)(arg1 + 4);
+    $resolver = $ip == 0x0b00007f && *(uint16 *)(arg1 + 2) == 0x3500 &&
+                ((struct socket *)arg0)->type == 2;
+    if ($ip == 0x0100007f || $resolver || PROJECT_BRIDGES) {
+      if (@armed) { @connect = 1; }
+    } else {
+      if (@armed) { @bad = 1; } else { @deny4 = 1; }
+    }
+  } else if ($family == 10) {
+    // The installer bridges are IPv4 only. Allow ::1, not arbitrary ULA.
+    if (*(uint64 *)(arg1 + 8) != 0 || *(uint64 *)(arg1 + 16) != 0x0100000000000000) {
+      if (@armed) { @bad = 1; } else { @deny6 = 1; }
+    }
+  } else if ($family != 1 && $family != 0 && $family != 16) {
+    // AF_UNIX, disconnect (AF_UNSPEC) and local AF_NETLINK are not egress.
+    @bad = 1;
+  }
+}
+
+// Check explicit send destinations before access/route decisions too.
+// A connected socket's peer was already checked at connect time.
+kprobe:security_socket_sendmsg
+/str(curtask->cgroups->dfl_cgrp->self.parent->cgroup->kn->name) == str($1)/
+{
+  $addr = (uint64)((struct msghdr *)arg1)->msg_name;
+  if ($addr != 0) {
+    $family = *(uint16 *)$addr;
+    if ($family == 2) {
+      $ip = *(uint32 *)($addr + 4);
+      $resolver = $ip == 0x0b00007f && *(uint16 *)($addr + 2) == 0x3500 &&
+                  ((struct socket *)arg0)->type == 2;
+      if ($ip != 0x0100007f && !$resolver && !(PROJECT_BRIDGES)) {
+        if (@armed) { @bad = 1; } else { @datagram = 1; }
+      }
+    } else if ($family == 10) {
+      if (*(uint64 *)($addr + 8) != 0 || *(uint64 *)($addr + 16) != 0x0100000000000000) {
+        @bad = 1;
+      }
+    } else if ($family != 1 && $family != 16) {
+      @bad = 1;
+    }
+  }
+}
+
+// Docker can forward from the host. Classify at the original UDP send,
+// including connected writes and each element of sendmmsg (which can skip
+// repeated security_socket_sendmsg checks). TCP DNS is not allowlisted.
+kprobe:udp_sendmsg
+/str(curtask->cgroups->dfl_cgrp->self.parent->cgroup->kn->name) == str($1)/
+{
+  $msg = (struct msghdr *)arg1;
+  $ip = (uint32)0;
+  $port = (uint16)0;
+  $addr = (uint64)$msg->msg_name;
+  if ($addr != 0) {
+    $ip = *(uint32 *)($addr + 4);
+    $port = *(uint16 *)($addr + 2);
+  } else {
+    $ip = ((struct sock *)arg0)->__sk_common.skc_daddr;
+    $port = ((struct sock *)arg0)->__sk_common.skc_dport;
+  }
+  if ($ip == 0x0b00007f && $port == 0x3500) {
+    // Only a single contiguous user buffer containing one IN A/AAAA
+    // question for an expected Compose alias is internal. Fail closed on
+    // other formats, unreadable metadata and unexpected resolver traffic.
+    $base = (uint64)0;
+    if ($msg->msg_iter.iter_type == 0) {
+      $base = (uint64)$msg->msg_iter.ubuf;
+    } else if ($msg->msg_iter.iter_type == 1 && $msg->msg_iter.nr_segs == 1) {
+      $base = (uint64)$msg->msg_iter.__iov->iov_base;
+    }
+    if ($base != 0 && $msg->msg_iter.iov_offset == 0 &&
+        *(uptr((uint64 *)($base + 4))) == 0x100 && (INTERNAL_QUESTION)) {
+      if (@armed) { @dns = 1; } else { @alias = 1; }
+    } else {
+      if (@armed) { @bad = 1; } else { @outside = 1; }
+    }
+  }
+}
+
+// The only pre-start task in this slice is a control on the internal data
+// bridge. Require both negative and positive controls before starting Compose.
+interval:s:1
+{
+  if (!@ready) { @ready = 1; printf("ready\n"); }
+  if (!@armed && @deny4 && @deny6 && @datagram && @alias && @outside) {
+    @armed = 1;
+    printf("armed\n");
+  }
+}
+
+END
+{
+  if (@armed && @connect && @dns && !@bad) { printf("pass\n"); }
+  clear(@ready); clear(@armed); clear(@deny4); clear(@deny6); clear(@datagram);
+  clear(@alias); clear(@outside); clear(@connect); clear(@dns); clear(@bad);
+}

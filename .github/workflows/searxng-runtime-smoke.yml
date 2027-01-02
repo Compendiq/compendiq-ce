@@ -29,3 +29,14 @@ jobs:
       # and engine offline, checking attempts as well as results.
       - name: Build and exercise the derived image offline
         run: docker/searxng/smoke-offline-startup.sh
+
+      - name: Check fresh installer startup, live opt-in and enabled upgrade
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          if [[ ! -x /usr/bin/bpftrace ]]; then
+            ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+            sudo -n apt-get "${ubuntu[@]}" -qq update >/dev/null 2>&1
+            sudo -n apt-get "${ubuntu[@]}" -qq install -y --no-install-recommends bpftrace >/dev/null 2>&1
+          fi
+          python3 docker/searxng/smoke-installer.py
