@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -56,13 +57,26 @@ function inAffectedRange(name: string, from: string, patched: string, lockfile?:
   );
 }
 
+// Use Fastify's semver to check stable release lines and the actual consumer ranges.
+const fromBackend = createRequire(import.meta.url);
+const { satisfies } = createRequire(fromBackend.resolve('fastify'))('semver') as {
+  satisfies(version: string, range: string): boolean;
+};
+
+function outsideRange(name: string, range: string, packages: LockPackages): string[] {
+  const versions = installed(packages, name);
+  expect(versions.length).toBeGreaterThan(0);
+  return versions.filter((version) => !satisfies(version, range));
+}
+
 function matchingViolations(packages: LockPackages) {
   return {
-    glob: belowFloor('glob', '14.0.9', packages),
-    // ESLint uses minimatch 3, outside the affected range.
-    minimatch: inAffectedRange('minimatch', '7.0.0', '11.0.25', packages),
+    glob: outsideRange('glob', '^15.0.14', packages),
+    scurry: outsideRange('path-scurry', '^4.1.5', packages),
+    // ESLint uses minimatch 3, but it must not satisfy a glob dependency.
+    minimatch: outsideRange('minimatch', '<7 || ^11.0.26', packages),
     matcher: belowFloor('@isaacs/nonrecursive-glob-match', '1.1.11', packages),
-    // The override admits older 5.x releases than minimatch 11.0.25 does.
+    // The override admits older 5.x releases than modern minimatch does.
     braces: inAffectedRange('brace-expansion', '5.0.0', '5.1.6', packages),
   };
 }
@@ -212,27 +226,55 @@ describe('npm advisory floors', () => {
 
   it('keeps every copy of glob and its matchers outside the affected ranges', () => {
     expect(matchingViolations(lockPackages())).toEqual({
-      glob: [], minimatch: [], matcher: [], braces: [],
+      glob: [], scurry: [], minimatch: [], matcher: [], braces: [],
     });
+  });
+
+  it('resolves each glob and modern minimatch dependency in its own declared range', () => {
+    for (const [path, pkg] of Object.entries(lockPackages())) {
+      const isGlob = path.endsWith('/node_modules/glob') || path === 'node_modules/glob';
+      const isModernMinimatch = path.endsWith('/minimatch') && pkg?.version?.startsWith('11.');
+      if (!isGlob && !isModernMinimatch) continue;
+      const fromPackage = createRequire(join(repoRoot, path, 'package.json'));
+      const dependencies = pkg!.dependencies!;
+      if (isGlob) {
+        expect(satisfies(fromPackage('minimatch/package.json').version, '^11.0.26'), path).toBe(true);
+      }
+      for (const [name, range] of Object.entries(dependencies)) {
+        const { version } = fromPackage(`${name}/package.json`) as { version: string };
+        expect(satisfies(version, range), `${path} needs ${name} ${range}, found ${version}`).toBe(true);
+      }
+    }
   });
 
   it('detects stale nested matches even alongside compatible copies', () => {
     const packages: LockPackages = {
-      'node_modules/glob': { version: '14.0.9' },
+      'node_modules/glob': { version: '15.0.14' },
+      'node_modules/path-scurry': { version: '4.1.5' },
       'node_modules/minimatch': { version: '3.1.5' },
       'node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.11' },
       'node_modules/brace-expansion': { version: '5.1.6' },
-      'node_modules/a/node_modules/glob': { version: '14.0.8' },
+      'node_modules/a/node_modules/glob': { version: '14.0.9' },
+      'node_modules/b/node_modules/glob': { version: '15.0.13' },
+      'node_modules/c/node_modules/glob': { version: '15.0.14-rc.1' },
+      'node_modules/a/node_modules/path-scurry': { version: '4.1.4' },
       'node_modules/a/node_modules/@isaacs/nonrecursive-glob-match': { version: '1.1.10' },
       'node_modules/a/node_modules/brace-expansion': { version: '5.1.5' },
     };
-    const affected = ['7.0.0', '11.0.8', '11.0.13', '11.0.22', '11.0.24'];
-    for (const version of [...affected, '11.0.25']) {
+    const affected = ['7.0.0', '11.0.8', '11.0.13', '11.0.22', '11.0.24', '11.0.25', '11.0.26-rc.1'];
+    for (const version of [...affected, '11.0.26']) {
       packages[`node_modules/parent-${version}/node_modules/minimatch`] = { version };
     }
     expect(matchingViolations(packages)).toEqual({
-      glob: ['14.0.8'], minimatch: affected, matcher: ['1.1.10'], braces: ['5.1.5'],
+      glob: ['14.0.9', '15.0.13', '15.0.14-rc.1'], scurry: ['4.1.4'],
+      minimatch: affected, matcher: ['1.1.10'], braces: ['5.1.5'],
     });
+
+    packages['node_modules/glob'] = { version: '14.0.8' };
+    packages['node_modules/minimatch'] = { version: '11.0.25' };
+    const staleRoot = matchingViolations(packages);
+    expect(staleRoot.glob).toEqual(['14.0.8', '14.0.9', '15.0.13', '15.0.14-rc.1']);
+    expect(staleRoot.minimatch).toEqual(['11.0.25', ...affected]);
   });
 
   it('resolves mammoth past the style-map tokeniser backtracking (GHSA-fp33-4hh4-xjj5)', () => {
@@ -344,7 +386,9 @@ describe('npm advisory floors', () => {
 const parentBlockedOverrides = [
   { dep: 'chrome-launcher', parent: '@lhci/cli', patched: '0.14.0', scoped: true, selector: 'chrome-launcher@^0.13.4' },
   { dep: 'katex', parent: 'mermaid', patched: '0.18.2' },
-  { dep: 'rimraf', parent: 'gaxios', patched: '6.1.4', scoped: true },
+  { dep: 'rimraf', parent: 'gaxios', patched: '6.1.7', scoped: true },
+  { dep: 'glob', parent: '@fastify/static', patched: '15.0.14', scoped: true, selector: 'glob@14' },
+  { dep: 'glob', parent: '@sentry/bundler-plugins', patched: '15.0.14', scoped: true, selector: 'glob@14' },
   { dep: 'postcss-selector-parser', parent: '@tailwindcss/typography', patched: '7.1.8' },
 ];
 
