@@ -12,10 +12,10 @@ USER root
 # changes there would never reach upgraded installations.
 COPY settings.yml.template limiter.toml tracker-patterns-baseline.json tracker-patterns-baseline.LICENSE /usr/local/share/compendiq/
 COPY searxng-supervisor.py render-limiter.py /usr/local/bin/
-COPY patch-tracker-patterns.py patch-botdetection.py /tmp/
-RUN python3 /tmp/patch-tracker-patterns.py /usr/local/searxng/searx/data/tracker_patterns.py && \
+COPY patch-startup.py patch-botdetection.py /tmp/
+RUN python3 /tmp/patch-startup.py /usr/local/searxng/searx && \
     python3 /tmp/patch-botdetection.py /usr/local/searxng/searx/botdetection/trusted_proxies.py && \
-    rm /tmp/patch-tracker-patterns.py /tmp/patch-botdetection.py && \
+    rm /tmp/patch-startup.py /tmp/patch-botdetection.py && \
     chown searxng:searxng /usr/local/share/compendiq/settings.yml.template \
       /usr/local/share/compendiq/limiter.toml \
       /usr/local/share/compendiq/tracker-patterns-baseline.json \

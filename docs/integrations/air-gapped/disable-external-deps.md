@@ -65,25 +65,32 @@ No third-party analytics are bundled. Nothing to disable.
 
 All fonts, icons, and runtime libraries are self-hosted inside the frontend image. No CDN lookups are issued at runtime. The draw.io webapp is also bundled into the image (see `frontend/Dockerfile`'s draw.io stage).
 
-## MCP docs service
+## Web search (MCP Docs and SearXNG)
 
-`mcp-docs` is a separate sidecar that fetches documentation from internet sources. For an air-gapped deploy, **comment it out entirely** in `docker/docker-compose.yml`:
+Leave web search **off** (the default). Both the standard Compose file and
+the installer start `mcp-docs` and `searxng`. Keep both services: `mcp-docs`
+waits for SearXNG's local health check. Starting or restarting the bundled
+search service does not fetch tracker rules or look up public search servers.
+Docker image downloads are separate; side-load the images before startup.
 
-```yaml
-# services:
-#   mcp-docs:
-#     image: ghcr.io/compendiq/compendiq-ce-mcp-docs:<version>
-#     ...
-```
+SearXNG always uses the ClearURLs rules bundled in its image, even online.
+The rules refresh only when you install a release with an updated snapshot,
+not on a timer or restart. Radio Browser discovers servers on a radio query,
+not at startup.
 
-Compendiq runs fine without it — the doc-lookup features gracefully degrade to "not configured".
+An upgrade preserves an existing admin opt-in. Check it before disconnecting:
+searches, URL fetches and explicit admin tests can contact external services.
+The installer generates a shared token, so enabling MCP Docs on a connected
+installer-managed stack needs no restart. Manual Compose leaves the token
+unset. Before setting it or enabling search, verify that `MCP_DOCS_URL` and
+the saved Admin MCP Docs URL (which takes precedence) are trusted. Set a
+fresh random `MCP_DOCS_TOKEN` in the private Compose env file and recreate
+both `backend` and `mcp-docs` together if configuring the token manually.
+See [MCP sidecar authentication](../../architecture/05-deployment.md#mcp-sidecar-authentication).
 
-## SearXNG (optional)
-
-SearXNG is included in the default compose for the web-search feature. Its default engines list includes Google / Bing / etc. which all need internet. For air-gapped:
-
-- Either **disable SearXNG** entirely (comment out the service), or
-- **Configure SearXNG to query only internal engines** (a self-hosted Elasticsearch, etc.). The SearXNG admin docs cover this; nothing Compendiq-specific beyond pointing at the internal engine.
+For internal searches only, set `SEARXNG_URL` to a trusted SearXNG instance
+configured with internal engines. This does not restrict URL fetches; keep
+network egress restrictions in place.
 
 ## What's left after all of this?
 
@@ -97,7 +104,13 @@ Any other outbound connection is a bug — file an issue tagged `air-gapped` wit
 
 ## Verification
 
-Run the stack idle for 60 seconds, then:
+To check startup, observe DNS queries and outbound connection attempts from
+all six containers on an isolated install, starting before the services.
+Include a login and a SearXNG restart over at least 150 seconds. Distinguish
+internal service names, health checks and configured local destinations from
+external traffic. Blocked connections still count as attempts.
+
+For a separate snapshot of established connections on a Linux host:
 
 ```bash
 # Any connection from the backend container to anywhere but the three

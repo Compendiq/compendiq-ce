@@ -18,14 +18,25 @@ permissions:
   contents: read
 
 jobs:
-  offline-fallback:
-    name: Offline tracker fallback
+  offline-startup:
+    name: Offline startup and on-demand discovery
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       # Builds against the current upstream image. The strict patcher makes
-      # upstream module drift fail at build time; the runtime step then blocks
-      # all networking and proves the bundled rules still clean a real URL.
+      # upstream module drift fail at build time. Exercise the real loader
+      # and engine offline, checking attempts as well as results.
       - name: Build and exercise the derived image offline
-        run: docker/searxng/smoke-offline-fallback.sh
+        run: docker/searxng/smoke-offline-startup.sh
+
+      - name: Check fresh installer startup, live opt-in and enabled upgrade
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          if [[ ! -x /usr/bin/bpftrace ]]; then
+            ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+            sudo -n apt-get "${ubuntu[@]}" -qq update >/dev/null 2>&1
+            sudo -n apt-get "${ubuntu[@]}" -qq install -y --no-install-recommends bpftrace >/dev/null 2>&1
+          fi
+          python3 docker/searxng/smoke-installer.py

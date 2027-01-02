@@ -16,7 +16,7 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const searxngDir = join(repoRoot, 'docker', 'searxng');
 const limiterSource = join(searxngDir, 'limiter.toml');
 const limiterRenderer = join(searxngDir, 'render-limiter.py');
-const trackerPatcher = join(searxngDir, 'patch-tracker-patterns.py');
+const startupPatcher = join(searxngDir, 'patch-startup.py');
 const trackerBaseline = join(searxngDir, 'tracker-patterns-baseline.json');
 
 function renderLimiter(trustedProxies?: string) {
@@ -49,6 +49,7 @@ function parseToml(path: string): Record<string, unknown> {
 }
 
 const upstreamTrackerFixture = `import re
+from collections.abc import Iterator
 
 class HTTPError(Exception):
     pass
@@ -64,7 +65,7 @@ class Log:
 log = Log()
 
 def http_get(url, timeout):
-    raise HTTPError(url)
+    raise AssertionError("unexpected ClearURLs request: " + url)
 
 RuleType = tuple[str, list[str], list[str]]
 
@@ -76,7 +77,10 @@ class TrackerPatternsDB:
         url_ignore = 1
         del_args = 2
 
-    def iter_clear_list(self):
+    def __init__(self):
+        self.cache = get_cache()
+
+    def iter_clear_list(self) -> Iterator[RuleType]:
         resp = None
         for url in self.CLEAR_LIST_URL:
             log.debug("TRACKER_PATTERNS: Trying to fetch %s...", url)
@@ -103,7 +107,24 @@ class TrackerPatternsDB:
                 [exc.replace("\\\\\\\\", "\\\\") for exc in rule.get("exceptions", [])],
                 rule.get("rules", []),
             )
+
+    def filter_args(self, url, query_args):
+        for rule in self.rules():
+            if re.match(rule[self.Fields.url_regexp], url):
+                for name, val in query_args.copy():
+                    for pattern in rule[self.Fields.del_args]:
+                        if re.match(pattern, name):
+                            query_args.remove((name, val))
+        return query_args
 `;
+
+function patchTracker(modulePath: string) {
+  return spawnSync('python3', ['-c', `
+import pathlib, runpy, sys
+patcher = runpy.run_path(sys.argv[1])
+patcher["patch"](pathlib.Path(sys.argv[2]), patcher["tracker_patterns"])
+`, startupPatcher, modulePath], { encoding: 'utf8' });
+}
 
 it('enables contact-dependent engines only while the instance contact is set', () => {
   const result = spawnSync('python3', ['-c', `
@@ -197,14 +218,14 @@ describe('SearXNG limiter configuration (#1440)', () => {
   });
 });
 
-describe('SearXNG tracker-pattern fallback (#1440)', () => {
+describe('SearXNG local tracker patterns (#1440, #2234)', () => {
   it('bundles a pinned, licensed baseline with useful tracker rules', () => {
     const baseline = JSON.parse(readFileSync(trackerBaseline, 'utf8')) as {
       _provenance: { source_commit: string; license: string };
-      providers: Record<string, { rules: string[] }>;
+      providers: { globalRules: { rules: string[] } };
     };
     expect(baseline._provenance).toEqual(expect.objectContaining({
-      source_commit: '11086f40512774dcadef54079f1ba023bfacf940',
+      source_commit: expect.stringMatching(/^[a-f0-9]{40}$/),
       license: 'LGPL-3.0-or-later',
     }));
     expect(baseline.providers.globalRules.rules).toEqual(expect.arrayContaining([
@@ -214,13 +235,15 @@ describe('SearXNG tracker-pattern fallback (#1440)', () => {
     ]));
   });
 
-  it('loads the bundled baseline when every remote ClearURLs request fails', () => {
+  it('loads global and provider rules without a remote attempt, including after a rebuild', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'compendiq-searxng-tracker-'));
     const modulePath = join(tempDir, 'tracker_patterns.py');
     writeFileSync(modulePath, upstreamTrackerFixture);
     try {
-      const patched = spawnSync('python3', [trackerPatcher, modulePath], { encoding: 'utf8' });
-      expect(patched.status, patched.stderr).toBe(0);
+      for (let build = 0; build < 2; build++) {
+        const patched = patchTracker(modulePath);
+        expect(patched.status, patched.stderr).toBe(0);
+      }
 
       const exercised = spawnSync(
         'python3',
@@ -230,18 +253,22 @@ describe('SearXNG tracker-pattern fallback (#1440)', () => {
 spec = importlib.util.spec_from_file_location("tracker_patterns", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-module.TRACKER_PATTERNS_FALLBACK = sys.argv[2]
-rules = list(module.TrackerPatternsDB().iter_clear_list())
-print(json.dumps(rules))`,
+def open_baseline(path, **kwargs):
+    assert path == "/usr/local/share/compendiq/tracker-patterns-baseline.json"
+    return open(sys.argv[2], **kwargs)
+module.open = open_baseline
+db = module.TrackerPatternsDB()
+db.init()
+print(json.dumps(db.filter_args("https://www.google.com/search", [
+    ("sourceid", "a"), ("q", "keep"), ("mc_cid", "b"), ("utm_source", "c"),
+])))`,
           modulePath,
           trackerBaseline,
         ],
         { encoding: 'utf8' },
       );
       expect(exercised.status, exercised.stderr).toBe(0);
-      const rules = JSON.parse(exercised.stdout) as [string, string[], string[]][];
-      expect(rules.length).toBeGreaterThan(0);
-      expect(rules.some((rule) => rule[2].includes('(?:%3F)?utm(?:_[a-z_]*)?'))).toBe(true);
+      expect(JSON.parse(exercised.stdout)).toEqual([['q', 'keep']]);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -256,7 +283,7 @@ print(json.dumps(rules))`,
     mkdirSync(pycache);
     writeFileSync(staleBytecode, 'stale upstream bytecode');
     try {
-      const patched = spawnSync('python3', [trackerPatcher, modulePath], { encoding: 'utf8' });
+      const patched = patchTracker(modulePath);
       expect(patched.status, patched.stderr).toBe(0);
       expect(existsSync(staleBytecode)).toBe(false);
     } finally {
@@ -269,7 +296,7 @@ print(json.dumps(rules))`,
     const modulePath = join(tempDir, 'tracker_patterns.py');
     writeFileSync(modulePath, upstreamTrackerFixture.replace('if resp is None:', 'if not resp:'));
     try {
-      const patched = spawnSync('python3', [trackerPatcher, modulePath], { encoding: 'utf8' });
+      const patched = patchTracker(modulePath);
       expect(patched.status).not.toBe(0);
       expect(patched.stderr).toContain('upstream tracker_patterns.py changed');
     } finally {

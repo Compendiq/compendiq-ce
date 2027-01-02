@@ -103,10 +103,18 @@ local **Ollama** / LM Studio / vLLM, or a hosted API such as **OpenAI** or
    forge its client IP. Invalid entries fail container startup instead of
    being ignored.
 
-   Tracker cleanup still works when all three upstream ClearURLs endpoints are
-   unreachable: the derived image loads its pinned, licensed baseline of
-   common tracking parameters. The remote lists remain primary when available;
-   the fallback does not disable TLS verification or replace successful data.
+   Web search is off by default. The installer generates a shared token, so
+   an admin can enable MCP Docs without restarting services. Manual Compose
+   leaves the token unset. Before configuring it or enabling search, verify
+   that `MCP_DOCS_URL` and the saved Admin MCP Docs URL (which takes precedence)
+   point to a trusted sidecar. For manual setup, generate a fresh secret
+   with `openssl rand -hex 32`, set `MCP_DOCS_TOKEN` in the private Compose
+   env file and recreate **both** `backend` and `mcp-docs` with that file.
+   See [MCP sidecar authentication](architecture/05-deployment.md#mcp-sidecar-authentication).
+
+   SearXNG loads tracker rules from the image, never from the network. Rules
+   change with releases that update the bundled snapshot. Radio Browser looks
+   up servers only on demand.
 
 5. **Provide an LLM endpoint.** Either pull local Ollama models on the host:
 
