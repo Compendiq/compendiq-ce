@@ -1,12 +1,26 @@
 // Ubuntu x86-64, Docker's systemd cgroup v2 driver. The parent slice
 // survives changes in container PID, network namespace and scope ID.
-// Filter before examining sockets. No events, addresses or names leave BPF.
-// The harness substitutes only the project bridges and fixed DNS comparisons.
+// Filter before examining sockets. Only fixed role/check numbers leave BPF.
+// Compare the pre-created scopes only on rejection. Unknown scopes (including
+// any late control activity) MUST still fail; attribution never permits traffic.
+macro reject(@bad, @failed, reason) {
+  @bad = 1;
+  $scope = str(curtask->cgroups->dfl_cgrp->kn->name);
+  $role = 0;
+  if (strncmp($scope, str($2), 23) == 0) { $role = 1; }
+  else if (strncmp($scope, str($3), 23) == 0) { $role = 2; }
+  else if (strncmp($scope, str($4), 23) == 0) { $role = 3; }
+  else if (strncmp($scope, str($5), 23) == 0) { $role = 4; }
+  else if (strncmp($scope, str($6), 23) == 0) { $role = 5; }
+  else if (strncmp($scope, str($7), 23) == 0) { $role = 6; }
+  @failed[$role, reason] = 1;
+}
 
 kprobe:security_socket_connect
 /str(curtask->cgroups->dfl_cgrp->self.parent->cgroup->kn->name) == str($1)/
 {
   $family = *(uint16 *)arg1;
+  $reason = 0;
   if ($family == 2) {
     $ip = *(uint32 *)(arg1 + 4);
     $resolver = $ip == 0x0b00007f && *(uint16 *)(arg1 + 2) == 0x3500 &&
@@ -14,17 +28,22 @@ kprobe:security_socket_connect
     if ($ip == 0x0100007f || $resolver || PROJECT_BRIDGES) {
       if (@armed) { @connect = 1; }
     } else {
-      if (@armed) { @bad = 1; } else { @deny4 = 1; }
+      if (@armed) {
+        $reason = $ip == 0 ? 1 : (($ip & 255) == 127 ? 2 : 3);
+      } else { @deny4 = 1; }
     }
   } else if ($family == 10) {
     // The installer bridges are IPv4 only. Allow ::1, not arbitrary ULA.
     if (*(uint64 *)(arg1 + 8) != 0 || *(uint64 *)(arg1 + 16) != 0x0100000000000000) {
-      if (@armed) { @bad = 1; } else { @deny6 = 1; }
+      if (@armed) {
+        $reason = *(uint64 *)(arg1 + 8) == 0 && *(uint32 *)(arg1 + 16) == 0xffff0000 ? 4 : 5;
+      } else { @deny6 = 1; }
     }
   } else if ($family != 1 && $family != 0 && $family != 16) {
     // AF_UNIX, disconnect (AF_UNSPEC) and local AF_NETLINK are not egress.
-    @bad = 1;
+    $reason = 6;
   }
+  if ($reason) { reject(@bad, @failed, $reason); }
 }
 
 // Check explicit send destinations before access/route decisions too.
@@ -33,6 +52,7 @@ kprobe:security_socket_sendmsg
 /str(curtask->cgroups->dfl_cgrp->self.parent->cgroup->kn->name) == str($1)/
 {
   $addr = (uint64)((struct msghdr *)arg1)->msg_name;
+  $reason = 0;
   if ($addr != 0) {
     $family = *(uint16 *)$addr;
     if ($family == 2) {
@@ -40,16 +60,17 @@ kprobe:security_socket_sendmsg
       $resolver = $ip == 0x0b00007f && *(uint16 *)($addr + 2) == 0x3500 &&
                   ((struct socket *)arg0)->type == 2;
       if ($ip != 0x0100007f && !$resolver && !(PROJECT_BRIDGES)) {
-        if (@armed) { @bad = 1; } else { @datagram = 1; }
+        if (@armed) { $reason = 7; } else { @datagram = 1; }
       }
     } else if ($family == 10) {
       if (*(uint64 *)($addr + 8) != 0 || *(uint64 *)($addr + 16) != 0x0100000000000000) {
-        @bad = 1;
+        $reason = 8;
       }
     } else if ($family != 1 && $family != 16) {
-      @bad = 1;
+      $reason = 9;
     }
   }
+  if ($reason) { reject(@bad, @failed, $reason); }
 }
 
 // Docker can forward from the host. Classify at the original UDP send,
@@ -79,11 +100,20 @@ kprobe:udp_sendmsg
     } else if ($msg->msg_iter.iter_type == 1 && $msg->msg_iter.nr_segs == 1) {
       $base = (uint64)$msg->msg_iter.__iov->iov_base;
     }
-    if ($base != 0 && $msg->msg_iter.iov_offset == 0 &&
-        *(uptr((uint64 *)($base + 4))) == 0x100 && (INTERNAL_QUESTION)) {
+    $reason = 0;
+    if ($base == 0 || $msg->msg_iter.iov_offset != 0) {
+      $reason = 10;
+    } else if (*(uptr((uint64 *)($base + 4))) != 0x100) {
+      $reason = 11;
+    } else if (INTERNAL_QUESTION) {
       if (@armed) { @dns = 1; } else { @alias = 1; }
     } else {
-      if (@armed) { @bad = 1; } else { @outside = 1; }
+      $reason = (OTHER_COMPOSE_QUESTION) ? 12 : 13;
+    }
+    if ($reason) {
+      if (@armed) { reject(@bad, @failed, $reason); }
+      else if ($reason == 13) { @outside = 1; }
+      else { @bad = 1; }
     }
   }
 }
@@ -105,9 +135,13 @@ END
     printf("incomplete\n");
   } else if (@bad) {
     printf("policy\n");
+    for ($entry : @failed) {
+      printf("%d:%d\n", $entry.0.0, $entry.0.1);
+    }
   } else {
     printf("pass\n");
   }
   clear(@ready); clear(@armed); clear(@deny4); clear(@deny6); clear(@datagram);
+  clear(@failed);
   clear(@alias); clear(@outside); clear(@connect); clear(@dns); clear(@bad);
 }

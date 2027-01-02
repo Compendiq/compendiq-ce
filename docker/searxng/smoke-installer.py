@@ -15,6 +15,23 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVICES = ('frontend', 'backend', 'postgres', 'redis', 'mcp-docs', 'searxng')
+# Only these fixed labels may reach the CI log. Codes match installer-egress.bt.
+ROLES = ('unattributed', *SERVICES)
+CHECKS = {
+    1: 'unspecified IPv4 connect',
+    2: 'loopback connect policy',
+    3: 'IPv4 connect policy',
+    4: 'mapped IPv4 connect policy',
+    5: 'IPv6 connect policy',
+    6: 'connect address family',
+    7: 'IPv4 send policy',
+    8: 'IPv6 send policy',
+    9: 'send address family',
+    10: 'resolver buffer format',
+    11: 'resolver question header',
+    12: 'unexpected Compose lookup',
+    13: 'resolver question policy',
+}
 IMAGES = ('frontend', 'backend', 'mcp-docs', 'searxng')
 PROJECT = 'startup' + secrets.token_hex(6)
 SLICE = PROJECT + '.slice'
@@ -121,8 +138,24 @@ def program():
         bridges.append(f'(($ip & {mask}) == {base} && $ip != {gateway})')
     # nginx resolves backend; the application and sidecar resolve their stores.
     aliases = ' || '.join(map(dns_question, ('backend', 'redis', 'postgres')))
+    # Distinguish other project aliases without allowing them: they might not
+    # exist on the sender's bridge, so Docker could still forward the lookup.
+    other = ' || '.join(map(dns_question, ('frontend', 'mcp-docs', 'searxng')))
     source = Path(__file__).with_name('installer-egress.bt').read_text()
-    return source.replace('PROJECT_BRIDGES', '(' + ' || '.join(bridges) + ')').replace('INTERNAL_QUESTION', aliases)
+    return (source.replace('PROJECT_BRIDGES', '(' + ' || '.join(bridges) + ')')
+            .replace('INTERNAL_QUESTION', aliases).replace('OTHER_COMPOSE_QUESTION', other))
+
+
+def service_scopes():
+    # docker- plus 16 hex digits; the same scope name is reused on restart.
+    # Pass prefixes as data, never as code or diagnostic labels.
+    scopes = []
+    for service in SERVICES:
+        container = run(*COMPOSE, 'ps', '-aq', service)
+        require(len(container) == 64 and all(c in '0123456789abcdef' for c in container))
+        scopes.append('docker-' + container[:16])
+    require(len(set(scopes)) == len(SERVICES))
+    return scopes
 
 
 # Only the internal bridge: no route off the runner, even for the controls.
@@ -154,10 +187,18 @@ def check_verdict(status, output):
     with check('Observer exit'):
         require(status == 0)
     with check('Observer verdict'):
-        verdict = output.strip()
+        verdict, *details = output.strip().splitlines()
         require(verdict in (b'pass', b'incomplete', b'policy'))
+        require(bool(details) == (verdict == b'policy'))
+        if details:
+            labels = {f'{i}:{code}'.encode(): f'{role} {label}'
+                      for i, role in enumerate(ROLES) for code, label in CHECKS.items()}
+            require(all(detail in labels for detail in details))
     with check('Installation observation coverage'):
         require(verdict != b'incomplete')
+    if details:
+        for detail in sorted(set(details)):
+            print(f'{labels[detail]}: FAIL', flush=True)
     with check('Installer socket and DNS checks'):
         require(verdict == b'pass')
 
@@ -166,11 +207,13 @@ def check_verdict(status, output):
 def observation():
     with check('Isolated bridge configuration'):
         source = program()
+    with check('Project service scopes'):
+        scopes = service_scopes()
     # Use a separate session so cancellation cannot interrupt cleanup. Keep
     # a hard deadline even if the caller exits without running its finally.
     with check('Launch observer'):
         probe = sp.Popen(['sudo', '-n', '/usr/bin/timeout', '--preserve-status', '-k', '5', '360',
-                          '/usr/bin/bpftrace', '-q', '-B', 'line', '-e', source, SLICE],
+                          '/usr/bin/bpftrace', '-q', '-B', 'line', '-e', source, SLICE, *scopes],
                          stdout=sp.PIPE, stderr=sp.DEVNULL, start_new_session=True)
 
     def expect(marker):
