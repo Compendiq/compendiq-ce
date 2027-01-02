@@ -49,6 +49,7 @@ function parseToml(path: string): Record<string, unknown> {
 }
 
 const upstreamTrackerFixture = `import re
+from collections.abc import Iterator
 
 class HTTPError(Exception):
     pass
@@ -76,7 +77,10 @@ class TrackerPatternsDB:
         url_ignore = 1
         del_args = 2
 
-    def iter_clear_list(self):
+    def __init__(self):
+        self.cache = get_cache()
+
+    def iter_clear_list(self) -> Iterator[RuleType]:
         resp = None
         for url in self.CLEAR_LIST_URL:
             log.debug("TRACKER_PATTERNS: Trying to fetch %s...", url)
@@ -103,6 +107,15 @@ class TrackerPatternsDB:
                 [exc.replace("\\\\\\\\", "\\\\") for exc in rule.get("exceptions", [])],
                 rule.get("rules", []),
             )
+
+    def filter_args(self, url, query_args):
+        for rule in self.rules():
+            if re.match(rule[self.Fields.url_regexp], url):
+                for name, val in query_args.copy():
+                    for pattern in rule[self.Fields.del_args]:
+                        if re.match(pattern, name):
+                            query_args.remove((name, val))
+        return query_args
 `;
 
 function patchTracker(modulePath: string) {
@@ -236,7 +249,7 @@ describe('SearXNG local tracker patterns (#1440, #2234)', () => {
         'python3',
         [
           '-c',
-          `import importlib.util, json, re, sys
+          `import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("tracker_patterns", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -244,24 +257,18 @@ def open_baseline(path, **kwargs):
     assert path == "/usr/local/share/compendiq/tracker-patterns-baseline.json"
     return open(sys.argv[2], **kwargs)
 module.open = open_baseline
-rules = list(module.TrackerPatternsDB().iter_clear_list())
-def removes(url, name):
-    return any(re.match(pattern, url) and not any(re.match(e, url) for e in exceptions)
-               and any(re.match(arg, name) for arg in args)
-               for pattern, exceptions, args in rules)
-print(json.dumps([
-    removes("https://example.org/", "utm_source"),
-    removes("https://www.youtube.com/watch", "si"),
-    removes("https://www.youtube.com/signin?next=1", "si"),
-    removes("https://example.org/", "si"),
-]))`,
+db = module.TrackerPatternsDB()
+db.init()
+print(json.dumps(db.filter_args("https://www.google.com/search", [
+    ("sourceid", "a"), ("q", "keep"), ("mc_cid", "b"), ("utm_source", "c"),
+])))`,
           modulePath,
           trackerBaseline,
         ],
         { encoding: 'utf8' },
       );
       expect(exercised.status, exercised.stderr).toBe(0);
-      expect(JSON.parse(exercised.stdout)).toEqual([true, true, false, false]);
+      expect(JSON.parse(exercised.stdout)).toEqual([['q', 'keep']]);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

@@ -152,8 +152,9 @@ for its health check. The backend owns the web-search opt-in, not a Compose
 profile. Startup uses only the image's pinned ClearURLs snapshot. Radio
 Browser initializes its cache locally and discovers servers on demand.
 The image build checks both upstream patch points, including when rebuilding
-from a release with the older remote-first loader. Enabling search or
-upgrading an enabled installation needs no extra service start.
+from a release with the older remote-first loader. With [sidecar authentication](#mcp-sidecar-authentication)
+configured, enabling search or upgrading an enabled installation needs no
+extra service start.
 
 ## Container hardening (issue #1050)
 

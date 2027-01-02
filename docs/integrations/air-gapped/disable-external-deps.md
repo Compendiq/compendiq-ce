@@ -80,10 +80,17 @@ not at startup.
 
 An upgrade preserves an existing admin opt-in. Check it before disconnecting:
 searches, URL fetches and explicit admin tests can contact external services.
-On a connected installation, enabling MCP Docs needs no Compose change or
-restart. For internal searches only, set `SEARXNG_URL` to a trusted SearXNG
-instance configured with internal engines. This does not restrict URL fetches;
-keep network egress restrictions in place.
+The installer generates a shared token, so enabling MCP Docs on a connected
+installer-managed stack needs no restart. Manual Compose leaves the token
+unset. Before setting it or enabling search, verify that `MCP_DOCS_URL` and
+the saved Admin MCP Docs URL (which takes precedence) are trusted. Set a
+fresh random `MCP_DOCS_TOKEN` in the private Compose env file and recreate
+both `backend` and `mcp-docs` together if configuring the token manually.
+See [MCP sidecar authentication](../../architecture/05-deployment.md#mcp-sidecar-authentication).
+
+For internal searches only, set `SEARXNG_URL` to a trusted SearXNG instance
+configured with internal engines. This does not restrict URL fetches; keep
+network egress restrictions in place.
 
 ## What's left after all of this?
 

@@ -8,6 +8,33 @@ from pathlib import Path
 import sys
 
 BASELINE = "/usr/local/share/compendiq/tracker-patterns-baseline.json"
+CACHE_START = '''    def __init__(self):
+        self.cache = get_cache()
+'''
+ITERATOR = '    def iter_clear_list(self) -> Iterator[RuleType]:\n'
+# SQLite drops rows on expiry or a change of server secret without clearing
+# the separate "loaded" property. A release snapshot needs no expiry at all.
+MEMORY = '''    def __init__(self):
+        self._rules = None
+
+    def init(self):
+        if self._rules is None:
+            self.load()
+
+    def load(self):
+        # Publish only after the entire snapshot has parsed and validated.
+        rules = tuple(self.iter_clear_list())
+        for pattern, exceptions, arguments in rules:
+            re.compile(pattern)
+            for expression in (*exceptions, *arguments):
+                re.compile(expression)
+        self._rules = rules
+
+    def rules(self) -> Iterator[RuleType]:
+        self.init()
+        return iter(self._rules)
+
+'''
 FETCH = '''        resp = None
         for url in self.CLEAR_LIST_URL:
 '''
@@ -32,8 +59,15 @@ RELEASED = '''        if resp is not None and resp.status_code == 200:
 LOCAL = f'''        with open("{BASELINE}", encoding="utf-8") as baseline:
             data = json.load(baseline)
 
-        for rule in data["providers"].values():
+        providers = data["providers"]
+        if not providers.get("globalRules", {{}}).get("rules"):
+            raise ValueError("Missing bundled ClearURLs global rules")
+        for rule in providers.values():
+            if not isinstance(rule.get("rules", []), list) or not isinstance(rule.get("exceptions", []), list):
+                raise ValueError("Invalid bundled ClearURLs rule")
 '''
+REMOVE = '                            query_args.remove((name, val))\n'
+REMOVE_ONCE = REMOVE + '                            break\n'
 WARMUP = '''
     # In an environment with competing processes, the initial loading of the
     # cache is required only once.
@@ -51,18 +85,23 @@ WARMUP = '''
 
 
 def tracker_patterns(source: str) -> str:
-    if source.count(LOCAL) == 1 and FETCH not in source:
+    if source.count(MEMORY + ITERATOR + LOCAL) == 1 and source.count(REMOVE_ONCE) == 1 and FETCH not in source:
         return source
     # Replace the fetch loop itself, not just its error handling (#1440).
     end = RELEASED if RELEASED in source else UPSTREAM
     if (
-        source.count(FETCH) != 1
+        source.count(CACHE_START) != 1
+        or source.count(ITERATOR + FETCH) != 1
+        or source.count(FETCH) != 1
         or source.count(end) != 1
-        or source.index(FETCH) >= source.index(end)
+        or not source.index(CACHE_START) < source.index(FETCH) < source.index(end)
+        or source.count(REMOVE) != 1
         or source.count("import re\n") != 1
     ):
         raise RuntimeError("upstream tracker_patterns.py changed: expected one ClearURLs loader")
-    source = source[:source.index(FETCH)] + LOCAL + source[source.index(end) + len(end):]
+    source = source[:source.index(CACHE_START)] + MEMORY + ITERATOR + LOCAL + source[source.index(end) + len(end):]
+    # More than one expression can match a name (e.g. source and sourceid).
+    source = source.replace(REMOVE, REMOVE_ONCE)
     if end == RELEASED:
         source = source.replace(f'TRACKER_PATTERNS_FALLBACK = "{BASELINE}"\n\n', '')
     else:

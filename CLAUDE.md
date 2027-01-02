@@ -750,9 +750,10 @@ Readability first. Explicit over clever. ESLint flat config per workspace; TS st
 ## Environment
 
 Bundled SearXNG starts with the stack but must not contact outside services
-at startup (#2234). Use the release's tracker rules and discover radio servers
-only on demand. Preserve admin opt-in without a restart and offline rebuilds
-from released images. See `docs/claude/content-pipeline.md`.
+at startup (#2234). Keep release tracker rules independent of cache expiry
+and discover radio servers only on demand. Preserve admin opt-in without
+a restart on token-configured stacks and offline rebuilds from released
+images. See `docs/claude/content-pipeline.md`.
 
 With Enterprise `rag_permission_enforcement`, sync rechecks already
 restricted Confluence pages on `RESTRICTION_REFRESH_INTERVAL_HOURS` (default
