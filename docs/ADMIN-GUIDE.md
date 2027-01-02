@@ -153,6 +153,38 @@ curl http://localhost:8081/api/health
 | `JWT_SECRET` | JWT signing secret. Must be 32+ characters. Server refuses to start in production with default value. |
 | `PAT_ENCRYPTION_KEY` | AES-256-GCM key for encrypting Confluence PATs. Must be 32+ characters. Server refuses to start in production with default value. |
 
+### Draw.io diagram editor
+
+**Settings → System → Integrations → Draw.io Diagrams** controls the reading
+view. Leave **Embed Server URL** blank for the bundled editor at `/drawio/`
+on the same origin. No environment variable or external service is needed.
+The article editor always uses the bundle.
+
+Only choose an external editor you trust with diagram content. All signed-in
+users can read the URL, so never include credentials or tokens. Saving a URL
+does not change the Content Security Policy (CSP). For a released image:
+
+1. From your Compose directory, run
+   `docker compose cp frontend:/etc/nginx/security-headers.conf ./security-headers.conf`.
+   Use the same Compose files and project name as your installation.
+2. In the copy, change only the `frame-src 'self';` directive in the CSP
+   header to `frame-src 'self' https://diagrams.example.org;`, substituting
+   the editor's exact HTTPS origin (include any non-default port). Keep
+   `'self'` and all other directives. Do not use wildcards. Any additional
+   CSP at your proxy must also permit this origin, and the editor must allow
+   embedding by your site.
+3. Add `./security-headers.conf:/etc/nginx/security-headers.conf:ro` to the
+   `frontend` service's `volumes` in your Compose override. Make the file
+   readable by nginx, then run `docker compose up -d --no-deps --force-recreate frontend`
+   with the override included. Reload the page and verify the response CSP.
+4. Save the editor's embed URL in Settings and open a diagram in the reading
+   view. On each image upgrade, start with the new image's original header
+   file **without the override** and reapply the narrow change so script
+   hashes and other policy updates stay current.
+
+To return to the bundle, clear the field and save. Remove the override mount
+and recreate the frontend to restore the original policy.
+
 ### Database
 
 | Variable | Default | Description |

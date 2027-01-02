@@ -385,9 +385,8 @@ export const AdminSettingsSchema = z.object({
   embeddingChunkSize: z.number().int().min(128).max(2048),
   embeddingChunkOverlap: z.number().int().min(0).max(512),
   /**
-   * URL of the draw.io embed server used in the diagram editor.
-   * Null means the default (https://embed.diagrams.net) is used.
-   * Useful for corporate/firewalled environments that need a self-hosted draw.io instance.
+   * Reading-view draw.io embed server override. Null selects the bundled
+   * same-origin /drawio/ editor, which the article editor always uses.
    * The backend returns an explicit `null` when unset (see GET /api/admin/settings),
    * so the read schema must accept `null` rather than `undefined`.
    */
