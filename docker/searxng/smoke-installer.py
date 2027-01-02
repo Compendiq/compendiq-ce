@@ -23,6 +23,18 @@ COMPOSE = ('docker', 'compose', '-p', PROJECT, '-f', 'docker-compose.yml', '-f',
 UP = ('up', '-d', '--wait', '--wait-timeout', '120', '--no-build', '--pull', 'never')
 
 
+@contextlib.contextmanager
+def check(label):
+    # Labels are constants, never command arguments, subprocess output or
+    # exception text. Report failures before cleanup can mask their origin.
+    try:
+        yield
+    except (Exception, KeyboardInterrupt):
+        print(f'{label}: FAIL', flush=True)
+        raise
+    print(f'{label}: PASS', flush=True)
+
+
 def require(ok):
     if not ok:
         raise RuntimeError('check failed')
@@ -57,16 +69,22 @@ def install(version):
 
 
 def build():
-    install(PREVIOUS)
-    run(*COMPOSE, 'pull', timeout=420)
-    install(PROJECT)
+    with check('Release installer configuration'):
+        install(PREVIOUS)
+    with check('Image acquisition'):
+        run(*COMPOSE, 'pull', timeout=420)
+    with check('Current installer configuration'):
+        install(PROJECT)
     # Same contexts and default build arguments as docker-compose.build.yml.
     # The manual Compose file also requires an operator-owned docker/.env.
     for service in ('frontend', 'backend', 'mcp-docs'):
-        run('docker', 'build', '--tag', image(service), '-f', ROOT / service / 'Dockerfile',
-            ROOT, timeout=600)
-    run('docker', 'tag', 'compendiq-searxng-startup-smoke:' + os.environ['GITHUB_SHA'], image('searxng'))
-    run(*COMPOSE, 'create', '--pull', 'never', '--no-build')
+        with check(f'Build {service}'):
+            run('docker', 'build', '--tag', image(service), '-f', ROOT / service / 'Dockerfile',
+                ROOT, timeout=600)
+    with check('Reuse offline smoke image'):
+        run('docker', 'tag', 'compendiq-searxng-startup-smoke:' + os.environ['GITHUB_SHA'], image('searxng'))
+    with check('Create fresh installation'):
+        run(*COMPOSE, 'create', '--pull', 'never', '--no-build')
 
 
 def dns_question(alias):
@@ -130,34 +148,55 @@ with s.socket(s.AF_INET, s.SOCK_DGRAM) as sock:
 '''
 
 
+def check_verdict(status, output):
+    # A missing verdict, truncated output or an interrupted observer must not
+    # be reported as either a successful check or a policy violation.
+    with check('Observer exit'):
+        require(status == 0)
+    with check('Observer verdict'):
+        verdict = output.strip()
+        require(verdict in (b'pass', b'incomplete', b'policy'))
+    with check('Installation observation coverage'):
+        require(verdict != b'incomplete')
+    with check('Installer socket and DNS checks'):
+        require(verdict == b'pass')
+
+
 @contextlib.contextmanager
 def observation():
-    source = program()
+    with check('Isolated bridge configuration'):
+        source = program()
     # Use a separate session so cancellation cannot interrupt cleanup. Keep
     # a hard deadline even if the caller exits without running its finally.
-    probe = sp.Popen(['sudo', '-n', '/usr/bin/timeout', '--preserve-status', '-k', '5', '360',
-                      '/usr/bin/bpftrace', '-q', '-B', 'line', '-e', source, SLICE],
-                     stdout=sp.PIPE, stderr=sp.DEVNULL, start_new_session=True)
+    with check('Launch observer'):
+        probe = sp.Popen(['sudo', '-n', '/usr/bin/timeout', '--preserve-status', '-k', '5', '360',
+                          '/usr/bin/bpftrace', '-q', '-B', 'line', '-e', source, SLICE],
+                         stdout=sp.PIPE, stderr=sp.DEVNULL, start_new_session=True)
 
     def expect(marker):
         require(select.select([probe.stdout], [], [], 30)[0])
         require(probe.stdout.readline().strip() == marker)
 
     try:
-        expect(b'ready')
-        run('docker', 'run', '--rm', '--pull', 'never', '--network', PROJECT + '_data',
-            '--cgroup-parent', SLICE, '--cap-drop', 'ALL', '--log-driver', 'none',
-            '--security-opt', 'no-new-privileges', '--entrypoint', '/usr/local/searxng/.venv/bin/python',
-            image('searxng'), '-c', CONTROL, timeout=15)
-        expect(b'armed')
+        with check('Observer readiness'):
+            expect(b'ready')
+        with check('Run isolated controls'):
+            run('docker', 'run', '--rm', '--pull', 'never', '--network', PROJECT + '_data',
+                '--cgroup-parent', SLICE, '--cap-drop', 'ALL', '--log-driver', 'none',
+                '--security-opt', 'no-new-privileges', '--entrypoint', '/usr/local/searxng/.venv/bin/python',
+                image('searxng'), '-c', CONTROL, timeout=15)
+        with check('Observer control detection'):
+            expect(b'armed')
         yield
-        require(probe.poll() is None)
+        with check('Observer stayed active'):
+            require(probe.poll() is None)
     finally:
-        if probe.poll() is None:
-            # Only this unreaped child; sudo relays TERM to the bounded probe.
-            run('sudo', '-n', '/usr/bin/kill', '-TERM', str(probe.pid), timeout=5)
-        output, _ = probe.communicate(timeout=15)
-    require(probe.returncode == 0 and output.strip() == b'pass')
+        with check('Stop observer'):
+            if probe.poll() is None:
+                # Only this unreaped child; sudo relays TERM to the bounded probe.
+                run('sudo', '-n', '/usr/bin/kill', '-TERM', str(probe.pid), timeout=5)
+            output, _ = probe.communicate(timeout=15)
+    check_verdict(probe.returncode, output)
 
 
 def healthy(version):
@@ -192,75 +231,98 @@ def api(path, token=None, body=None, method='GET'):
 
 def login(account, fresh):
     if fresh:
-        api('setup/admin', body=account, method='POST')
-    token = api('auth/login', body=account, method='POST')['accessToken']
-    require(api('admin/mcp-docs', token)['enabled'] is (not fresh))
+        with check('Create synthetic administrator'):
+            api('setup/admin', body=account, method='POST')
+    with check('Synthetic login'):
+        token = api('auth/login', body=account, method='POST')['accessToken']
+    with check('Default search setting' if fresh else 'Retained search setting'):
+        require(api('admin/mcp-docs', token)['enabled'] is (not fresh))
     return token
 
 
 def enable(token):
-    api('admin/mcp-docs', token, {'enabled': True}, 'PUT')
-    require(api('admin/mcp-docs', token)['enabled'] is True)
+    with check('Enable search'):
+        api('admin/mcp-docs', token, {'enabled': True}, 'PUT')
+        require(api('admin/mcp-docs', token)['enabled'] is True)
 
 
 def search(token):
     # Check the actual sidecar cache, not just the admin route's HTTP status.
-    password, = [line.split('=', 1)[1] for line in Path('.env').read_text().splitlines()
-                 if line.startswith('REDIS_PASSWORD=')]
+    with check('Search cache configuration'):
+        password, = [line.split('=', 1)[1] for line in Path('.env').read_text().splitlines()
+                     if line.startswith('REDIS_PASSWORD=')]
+        require(password)
 
     def cached():
         return run(*COMPOSE, 'exec', '-T', '-e', 'REDISCLI_AUTH', 'redis', 'redis-cli',
                    '--scan', '--pattern', 'mcp:docs:search:*', env=dict(os.environ, REDISCLI_AUTH=password))
-    require(not cached())
-    result = api('admin/searxng/test', token, method='POST')
-    require(result['ok'] is True and result['resultCount'] > 0 and cached())
+
+    with check('Empty search cache'):
+        require(not cached())
+    with check('Live search request'):
+        result = api('admin/searxng/test', token, method='POST')
+        require(result['ok'] is True)
+    with check('Nonempty live search'):
+        require(result['resultCount'] > 0)
+    with check('Search cache populated'):
+        require(cached())
 
 
 def fresh_install(account):
     with observation():
         start = time.monotonic()
-        run(*COMPOSE, *UP, '--no-recreate')
-        before = healthy(PROJECT)
+        with check('Start fresh installation'):
+            run(*COMPOSE, *UP, '--no-recreate')
+        with check('Initial health, scope and images'):
+            before = healthy(PROJECT)
         token = login(account, fresh=True)
-        run(*COMPOSE, 'restart', 'searxng')
-        run(*COMPOSE, *UP, '--no-recreate')
-        time.sleep(max(30, 150 - (time.monotonic() - start)))
-        after = healthy(PROJECT)
-        require({s for s in SERVICES if before[s] != after[s]} == {'searxng'})
-        require(api('admin/mcp-docs', token)['enabled'] is False)
-    print('Installer socket and DNS checks: PASS', flush=True)
+        with check('Restart search service'):
+            run(*COMPOSE, 'restart', 'searxng')
+            run(*COMPOSE, *UP, '--no-recreate')
+        with check('Complete observation window'):
+            time.sleep(max(30, 150 - (time.monotonic() - start)))
+        with check('Post-restart health, scope and images'):
+            after = healthy(PROJECT)
+            require({s for s in SERVICES if before[s] != after[s]} == {'searxng'})
+        with check('Search still disabled'):
+            require(api('admin/mcp-docs', token)['enabled'] is False)
     enable(token)
     search(token)
-    require(healthy(PROJECT) == after)
-    print('Live opt-in: PASS', flush=True)
+    with check('Live opt-in without restart'):
+        require(healthy(PROJECT) == after)
 
 
 def upgrade(account):
-    install(PREVIOUS)
-    run(*COMPOSE, *UP)
-    healthy(PREVIOUS)
+    with check('Start previous release'):
+        install(PREVIOUS)
+        run(*COMPOSE, *UP)
+        healthy(PREVIOUS)
     enable(login(account, fresh=True))
-    install(PROJECT)
-    run(*COMPOSE, *UP)
-    healthy(PROJECT)
+    with check('Upgrade enabled installation'):
+        install(PROJECT)
+        run(*COMPOSE, *UP)
+        healthy(PROJECT)
     search(login(account, fresh=False))
     print('Enabled upgrade: PASS', flush=True)
 
 
 def main():
-    require(os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_OS') == 'Linux')
-    require(run('docker', 'info', '-f', '{{.CgroupDriver}}:{{.CgroupVersion}}') == 'systemd:2')
+    with check('Hosted Linux and Docker prerequisites'):
+        require(os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_OS') == 'Linux')
+        require(run('docker', 'info', '-f', '{{.CgroupDriver}}:{{.CgroupVersion}}') == 'systemd:2')
     account = {'username': 'smokeadmin', 'password': secrets.token_hex(20) + 'aB1!'}
     with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
         try:
             build()
             fresh_install(account)
-            run(*COMPOSE, 'down', '-v')
+            with check('Remove fresh installation'):
+                run(*COMPOSE, 'down', '-v')
             upgrade(account)
         finally:
             try:
                 if Path('check.yml').exists():
-                    run(*COMPOSE, 'down', '-v')
+                    with check('Remove installer resources'):
+                        run(*COMPOSE, 'down', '-v')
             finally:
                 sp.run(['docker', 'image', 'rm', *map(image, IMAGES)], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
 

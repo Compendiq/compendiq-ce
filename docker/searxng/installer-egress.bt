@@ -93,7 +93,7 @@ kprobe:udp_sendmsg
 interval:s:1
 {
   if (!@ready) { @ready = 1; printf("ready\n"); }
-  if (!@armed && @deny4 && @deny6 && @datagram && @alias && @outside) {
+  if (!@armed && !@bad && @deny4 && @deny6 && @datagram && @alias && @outside) {
     @armed = 1;
     printf("armed\n");
   }
@@ -101,7 +101,13 @@ interval:s:1
 
 END
 {
-  if (@armed && @connect && @dns && !@bad) { printf("pass\n"); }
+  if (!@armed || !@connect || !@dns) {
+    printf("incomplete\n");
+  } else if (@bad) {
+    printf("policy\n");
+  } else {
+    printf("pass\n");
+  }
   clear(@ready); clear(@armed); clear(@deny4); clear(@deny6); clear(@datagram);
   clear(@alias); clear(@outside); clear(@connect); clear(@dns); clear(@bad);
 }
