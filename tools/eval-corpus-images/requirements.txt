@@ -4,7 +4,7 @@
 # test_build's EncoderCanary) requires a controlled corpus refresh; see README.
 # One that only changes deflate bytes does not: pinned rebuilds compare pixels.
 requests==2.34.2
-Pillow==13.0.0
+Pillow==13.1.0
 markdownify==1.2.3
 beautifulsoup4==4.15.0
 PyYAML==6.0.3

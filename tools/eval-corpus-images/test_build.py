@@ -141,8 +141,8 @@ PIXELS = [(i * 13 % 256, i * 29 % 256, i * 47 % 256) for i in range(16)]
 
 class PixelDigest(unittest.TestCase):
     def test_deflate_level_moves_bytes_not_pixels(self):
-        # The zlib-ng (macOS wheel) vs zlib 1.2.13 (manylinux wheel) case:
-        # identical pixels, different deflate output.
+        # Pillow 13.0.0's macOS and manylinux wheels used different zlib
+        # implementations: identical pixels, different deflate output.
         fast, small = png(PIXELS, compress_level=0), png(PIXELS, optimize=True)
         self.assertNotEqual(fast, small)
         self.assertEqual(pixel_digest(fast), pixel_digest(small))
