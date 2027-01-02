@@ -103,10 +103,10 @@ local **Ollama** / LM Studio / vLLM, or a hosted API such as **OpenAI** or
    forge its client IP. Invalid entries fail container startup instead of
    being ignored.
 
-   Tracker cleanup still works when all three upstream ClearURLs endpoints are
-   unreachable: the derived image loads its pinned, licensed baseline of
-   common tracking parameters. The remote lists remain primary when available;
-   the fallback does not disable TLS verification or replace successful data.
+   Web search is off by default. Leave both sidecars running: an admin can
+   enable MCP Docs without restarting them. SearXNG loads tracker rules from
+   the image, never from the network. Rules change with releases that update
+   the bundled snapshot. Radio Browser looks up servers only on demand.
 
 5. **Provide an LLM endpoint.** Either pull local Ollama models on the host:
 

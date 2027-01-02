@@ -1188,9 +1188,10 @@ defaults to loopback only; never re-add a blanket Docker subnet. A deployment
 that actually proxies SearXNG may set `SEARXNG_TRUSTED_PROXIES` to
 comma-separated proxy IPs/CIDRs. The renderer must validate each entry and
 fail startup on malformed input; never trust all forwarded headers. The
-derived image keeps upstream ClearURLs fetches primary and patches only their
-all-failed branch to load the pinned local baseline. Keep the patch strict so
-an upstream integration-point change fails the image build.
+derived image loads only the bundled ClearURLs snapshot. Preserve provider
+rules and exceptions on refresh. Defer Radio Browser discovery to a query;
+do not drop its categories. Keep both patches strict, clear unchecked
+bytecode and support rebuilds over a release with the old fallback.
 
 `search_web` caches only the requested bounded result width and category
 list: its Redis key is the sanitized query plus that effective width plus the

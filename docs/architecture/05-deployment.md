@@ -147,11 +147,13 @@ startup validates and normalizes every entry before generating
 dedicated proxy-network CIDR belongs in the trusted list. A catch-all CIDR or
 the application network would let callers forge their apparent IP.
 
-The derived SearXNG image keeps upstream's three HTTPS ClearURLs sources as
-the primary rule source. If every request fails, a narrow build-time patch
-loads a pinned LGPL baseline bundled with the image. The image build verifies
-the expected upstream patch point and fails rather than silently shipping an
-unapplied fallback when the upstream module changes.
+The default and installer stacks always start SearXNG; `mcp-docs` waits
+for its health check. The backend owns the web-search opt-in, not a Compose
+profile. Startup uses only the image's pinned ClearURLs snapshot. Radio
+Browser initializes its cache locally and discovers servers on demand.
+The image build checks both upstream patch points, including when rebuilding
+from a release with the older remote-first loader. Enabling search or
+upgrading an enabled installation needs no extra service start.
 
 ## Container hardening (issue #1050)
 
