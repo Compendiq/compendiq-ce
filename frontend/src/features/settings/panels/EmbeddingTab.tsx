@@ -43,8 +43,6 @@ export function EmbeddingTab() {
       apiFetch('/admin/settings', { method: 'PUT', body: JSON.stringify(body) }),
     onSuccess: (_data, variables) => {
       queryClient.invalidateQueries({ queryKey: ['admin-settings'] });
-      // Also invalidate the drawio-url query so PageViewPage picks up the new URL
-      queryClient.invalidateQueries({ queryKey: ['settings', 'drawio-url'] });
       setChunkSize(undefined);
       setChunkOverlap(undefined);
       setReembedHistoryRetention(undefined);

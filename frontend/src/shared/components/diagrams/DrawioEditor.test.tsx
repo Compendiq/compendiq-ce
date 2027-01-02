@@ -11,6 +11,7 @@ describe('DrawioEditor', () => {
   function postFromDrawio(data: Record<string, unknown>, origin = DRAWIO_ORIGIN) {
     const event = new MessageEvent('message', {
       origin,
+      source: screen.getByTestId<HTMLIFrameElement>('drawio-iframe').contentWindow,
       data: JSON.stringify(data),
     });
     window.dispatchEvent(event);
@@ -206,6 +207,7 @@ describe('DrawioEditor', () => {
     // Message from wrong origin
     const event = new MessageEvent('message', {
       origin: 'https://evil.example.com',
+      source: iframe.contentWindow,
       data: JSON.stringify({ event: 'init' }),
     });
     window.dispatchEvent(event);
@@ -224,6 +226,7 @@ describe('DrawioEditor', () => {
     // Send non-JSON data from correct origin
     const event = new MessageEvent('message', {
       origin: DRAWIO_ORIGIN,
+      source: screen.getByTestId<HTMLIFrameElement>('drawio-iframe').contentWindow,
       data: 'not-json',
     });
 
@@ -483,20 +486,54 @@ describe('DrawioEditor', () => {
       expect(screen.queryByTestId('drawio-loading')).toBeNull();
     });
 
-    it('identifies a configured editor without exposing its URL or blaming the bundle', () => {
+    it('gives a late configured frame its own deadline and ignores stale init messages after Retry', async () => {
+      const pending = Promise.withResolvers<string>();
       render(
         <DrawioEditor
           xml={defaultXml}
           onSave={defaultOnSave}
           onClose={defaultOnClose}
-          drawioUrl="https://draw.example.org/private-path?tenant=private-value"
+          loadDrawioUrl={() => pending.promise}
         />,
       );
-      act(() => { vi.advanceTimersByTime(15_000); });
+      act(() => { vi.advanceTimersByTime(14_000); });
+      expect(screen.queryByTestId('drawio-iframe')).toBeNull();
+      await act(async () => pending.resolve('https://draw.example.org/private-path?tenant=private-value'));
+      const stale = screen.getByTestId<HTMLIFrameElement>('drawio-iframe').contentWindow;
+      act(() => { vi.advanceTimersByTime(14_999); });
+      expect(screen.getByTestId('drawio-loading')).toBeVisible();
+      act(() => { vi.advanceTimersByTime(1); });
 
       const error = screen.getByRole('alert');
       expect(error).toHaveTextContent('configured draw.io editor');
       expect(error).not.toHaveTextContent(/draw\.example\.org|private|\/drawio\/|bundled/i);
+      fireEvent.click(screen.getByTestId('drawio-retry-btn'));
+      const origin = 'https://draw.example.org';
+      const frame = screen.getByTestId<HTMLIFrameElement>('drawio-iframe');
+      expect(new URL(frame.src).origin).toBe(origin);
+      fireEvent(window, new MessageEvent('message', { origin, source: stale, data: '{"event":"init"}' }));
+      expect(screen.getByTestId('drawio-loading')).toBeVisible();
+      act(() => { vi.advanceTimersByTime(15_000); });
+      expect(screen.getByRole('alert')).toHaveTextContent('configured draw.io editor');
+    });
+
+    it('bounds a stalled settings request and ignores its late response after Retry', async () => {
+      const pending = Promise.withResolvers<string>();
+      const lookup = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue('');
+      render(
+        <DrawioEditor xml={defaultXml} onSave={defaultOnSave} onClose={defaultOnClose} loadDrawioUrl={lookup} />,
+      );
+      act(() => { vi.advanceTimersByTime(15_000); });
+      expect(screen.getByRole('alert')).toHaveTextContent('editor settings');
+      expect(screen.queryByTestId('drawio-iframe')).toBeNull();
+      await act(async () => { fireEvent.click(screen.getByTestId('drawio-retry-btn')); });
+      const frame = screen.getByTestId<HTMLIFrameElement>('drawio-iframe');
+      act(() => postFromDrawio({ event: 'init' }));
+      await act(async () => pending.resolve('https://old.example.org'));
+      act(() => { vi.advanceTimersByTime(15_000); });
+      expect(screen.getByTestId('drawio-iframe')).toBe(frame);
+      expect(new URL(frame.src)).toMatchObject({ origin: window.location.origin, pathname: '/drawio/' });
+      expect(screen.queryByTestId('drawio-error')).toBeNull();
     });
 
     it('does NOT transition to error if init event arrives before 15s', async () => {
@@ -590,43 +627,39 @@ describe('DrawioEditor', () => {
     });
   });
 
-  // ========================
-  // Custom drawioUrl prop tests
-  // ========================
-
-  describe('custom drawioUrl prop', () => {
+  describe('reading-view editor selection', () => {
     const customOrigin = 'https://my-drawio.internal';
     const customUrl = `${customOrigin}`;
 
-    it('renders iframe with custom URL when drawioUrl prop is provided', () => {
+    it('renders the configured iframe after resolving the override', async () => {
       render(
         <DrawioEditor
           xml={defaultXml}
           onSave={defaultOnSave}
           onClose={defaultOnClose}
-          drawioUrl={`${customUrl}/editor?lang=fr#diagram`}
+          loadDrawioUrl={async () => `${customUrl}/editor?lang=fr#diagram`}
         />,
       );
 
-      const iframe = screen.getByTestId('drawio-iframe') as HTMLIFrameElement;
+      const iframe = await screen.findByTestId<HTMLIFrameElement>('drawio-iframe');
       const url = new URL(iframe.src);
       expect(url).toMatchObject({ origin: customOrigin, pathname: '/editor/', hash: '#diagram' });
       expect(url.searchParams.get('lang')).toBe('fr');
       expect(url.searchParams.get('embed')).toBe('1');
     });
 
-    it('accepts messages from the custom drawioUrl origin', async () => {
+    it('accepts messages from the configured origin', async () => {
       const postMessageSpy = vi.fn();
       render(
         <DrawioEditor
           xml={defaultXml}
           onSave={defaultOnSave}
           onClose={defaultOnClose}
-          drawioUrl={customUrl}
+          loadDrawioUrl={async () => customUrl}
         />,
       );
 
-      const iframe = screen.getByTestId('drawio-iframe') as HTMLIFrameElement;
+      const iframe = await screen.findByTestId<HTMLIFrameElement>('drawio-iframe');
       Object.defineProperty(iframe, 'contentWindow', {
         value: { postMessage: postMessageSpy },
         writable: true,
@@ -645,18 +678,18 @@ describe('DrawioEditor', () => {
       expect(screen.queryByTestId('drawio-loading')).toBeNull();
     });
 
-    it('rejects messages from the default origin when custom drawioUrl is set', async () => {
+    it('rejects messages from the default origin when an override is set', async () => {
       const postMessageSpy = vi.fn();
       render(
         <DrawioEditor
           xml={defaultXml}
           onSave={defaultOnSave}
           onClose={defaultOnClose}
-          drawioUrl={customUrl}
+          loadDrawioUrl={async () => customUrl}
         />,
       );
 
-      const iframe = screen.getByTestId('drawio-iframe') as HTMLIFrameElement;
+      const iframe = await screen.findByTestId<HTMLIFrameElement>('drawio-iframe');
       Object.defineProperty(iframe, 'contentWindow', {
         value: { postMessage: postMessageSpy },
         writable: true,
@@ -673,18 +706,18 @@ describe('DrawioEditor', () => {
       expect(screen.getByTestId('drawio-loading')).toBeTruthy();
     });
 
-    it('falls back to default origin when drawioUrl is an invalid URL', async () => {
+    it('falls back to the default origin for an invalid URL', async () => {
       const postMessageSpy = vi.fn();
       render(
         <DrawioEditor
           xml={defaultXml}
           onSave={defaultOnSave}
           onClose={defaultOnClose}
-          drawioUrl="not-a-valid-url"
+          loadDrawioUrl={async () => 'not-a-valid-url'}
         />,
       );
 
-      const iframe = screen.getByTestId('drawio-iframe') as HTMLIFrameElement;
+      const iframe = await screen.findByTestId<HTMLIFrameElement>('drawio-iframe');
       expect(new URL(iframe.src)).toMatchObject({ origin: window.location.origin, pathname: '/drawio/' });
       Object.defineProperty(iframe, 'contentWindow', {
         value: { postMessage: postMessageSpy },

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Loader2, RefreshCw, X } from 'lucide-react';
 import { ConfirmDialog } from '../ConfirmDialog';
 
@@ -26,8 +26,8 @@ function resolveEditor(override?: string) {
   return { origin: url.origin, url: url.href };
 }
 
-/** Timeout in ms to wait for the draw.io iframe 'init' event before showing the error state */
-const DRAWIO_INIT_TIMEOUT_MS = 15_000;
+/** Settings and iframe startup each have their own deadline. */
+const DRAWIO_LOAD_TIMEOUT_MS = 15_000;
 
 interface DrawioEditorProps {
   /** Raw draw.io XML of the diagram to edit */
@@ -36,8 +36,8 @@ interface DrawioEditorProps {
   onSave: (dataUri: string, xml: string) => Promise<void>;
   /** Called when the user closes the editor without saving */
   onClose: () => void;
-  /** Optional reading-view override. The article editor always uses the bundle. */
-  drawioUrl?: string;
+  /** Reading view resolves the override before mounting a frame. The article editor always uses the bundle. */
+  loadDrawioUrl?: (signal: AbortSignal) => Promise<string>;
 }
 
 type EditorPhase = 'loading' | 'ready' | 'saving' | 'error';
@@ -53,7 +53,7 @@ type EditorPhase = 'loading' | 'ready' | 'saving' | 'error';
  * 5. iframe sends { event: 'export', data: <data-uri> }
  * 6. We call onSave(dataUri, xml) then send { action: 'exit' }
  */
-export function DrawioEditor({ xml, onSave, onClose, drawioUrl }: DrawioEditorProps) {
+export function DrawioEditor({ xml, onSave, onClose, loadDrawioUrl }: DrawioEditorProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [phase, setPhase] = useState<EditorPhase>('loading');
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
@@ -61,45 +61,56 @@ export function DrawioEditor({ xml, onSave, onClose, drawioUrl }: DrawioEditorPr
   // The dialog renders via portal ON TOP of the overlay — the iframe (and the
   // user's unsaved diagram state) stays mounted while the dialog is open.
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
-  // Key used to force-remount the iframe on retry
-  const [iframeKey, setIframeKey] = useState(0);
+  const [editor, setEditor] = useState(loadDrawioUrl ? null : BUNDLED_EDITOR);
 
   // Store the latest XML from save events so we can pair it with the export
   const pendingXmlRef = useRef<string>('');
-  // Timeout ref for the init timeout
-  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const editor = useMemo(() => resolveEditor(drawioUrl), [drawioUrl]);
-  const { origin: effectiveOrigin, url: effectiveUrl } = editor;
 
   const postToDrawio = useCallback(
     (msg: Record<string, unknown>) => {
-      iframeRef.current?.contentWindow?.postMessage(JSON.stringify(msg), effectiveOrigin);
+      if (editor) iframeRef.current?.contentWindow?.postMessage(JSON.stringify(msg), editor.origin);
     },
-    [effectiveOrigin],
+    [editor],
   );
 
-  // 15-second timeout: if init never arrives, transition to error state
+  // An unresolved or failed lookup is not a request to use the bundle.
+  // Abort on close or timeout, including when the request ignores cancellation.
   useEffect(() => {
-    timeoutRef.current = setTimeout(() => {
-      // Functional setState: only transition loading→error, not ready→error
-      setPhase((prev) => (prev === 'loading' ? 'error' : prev));
-    }, DRAWIO_INIT_TIMEOUT_MS);
-
+    if (phase !== 'loading' || editor || !loadDrawioUrl) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timeout = setTimeout(() => {
+      controller.abort();
+      setPhase('error');
+    }, DRAWIO_LOAD_TIMEOUT_MS);
+    void loadDrawioUrl(signal).then(
+      (url) => { if (!signal.aborted) setEditor(resolveEditor(url)); },
+      () => { if (!signal.aborted) setPhase('error'); },
+    );
     return () => {
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-        timeoutRef.current = null;
-      }
+      clearTimeout(timeout);
+      controller.abort();
     };
-  // Re-run when iframeKey changes (i.e. on retry) to reset the timeout
-  }, [iframeKey]);
+  }, [phase, editor, loadDrawioUrl]);
+
+  useEffect(() => {
+    const frame = iframeRef.current;
+    if (phase !== 'loading' || !frame) return;
+    // CSP and network failures can leave a blank document without an error event.
+    const fail = () => setPhase((current) => current === 'loading' ? 'error' : current);
+    const timeout = setTimeout(fail, DRAWIO_LOAD_TIMEOUT_MS);
+    frame.addEventListener('error', fail);
+    return () => {
+      clearTimeout(timeout);
+      frame.removeEventListener('error', fail);
+    };
+  }, [phase, editor]);
 
   // Handle messages from the draw.io iframe
   useEffect(() => {
     function handleMessage(event: MessageEvent) {
-      // Security: only accept messages from the configured draw.io origin
-      if (event.origin !== effectiveOrigin) return;
+      // A closed or retried frame can still have messages queued at the same origin.
+      if (!editor || event.origin !== editor.origin || !event.source || event.source !== iframeRef.current?.contentWindow) return;
 
       let data: { event?: string; xml?: string; data?: string };
       try {
@@ -110,12 +121,7 @@ export function DrawioEditor({ xml, onSave, onClose, drawioUrl }: DrawioEditorPr
 
       switch (data.event) {
         case 'init':
-          // Clear the init timeout — we got a response
-          if (timeoutRef.current) {
-            clearTimeout(timeoutRef.current);
-            timeoutRef.current = null;
-          }
-          // Editor is ready; load the diagram XML
+          if (phase !== 'loading') return;
           postToDrawio({ action: 'load', xml });
           setPhase('ready');
           break;
@@ -162,7 +168,7 @@ export function DrawioEditor({ xml, onSave, onClose, drawioUrl }: DrawioEditorPr
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [xml, onSave, onClose, postToDrawio, effectiveOrigin]);
+  }, [xml, onSave, onClose, postToDrawio, editor, phase]);
 
   // Warn on Escape or browser close with unsaved changes
   useEffect(() => {
@@ -193,11 +199,6 @@ export function DrawioEditor({ xml, onSave, onClose, drawioUrl }: DrawioEditorPr
     };
   }, [hasUnsavedChanges, confirmDiscardOpen, onClose]);
 
-  const handleRetry = useCallback(() => {
-    setPhase('loading');
-    setIframeKey((k) => k + 1);
-  }, []);
-
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
@@ -222,13 +223,15 @@ export function DrawioEditor({ xml, onSave, onClose, drawioUrl }: DrawioEditorPr
             <AlertTriangle className="h-10 w-10 text-warning" />
             <h3 className="text-lg font-medium text-white">Could not load diagram editor</h3>
             <p role="alert" className="text-sm text-white/80">
-              {editor === BUNDLED_EDITOR
-                ? 'The bundled draw.io editor at /drawio/ did not respond. Ask your administrator to check the bundled files.'
-                : 'The configured draw.io editor did not respond. Ask your administrator to check the editor URL and whether the site allows it to open in a frame.'}
+              {!editor
+                ? 'Could not load the draw.io editor settings. Check your connection and try again.'
+                : editor === BUNDLED_EDITOR
+                  ? 'The bundled draw.io editor at /drawio/ did not respond. Ask your administrator to check the bundled files.'
+                  : 'The configured draw.io editor did not respond. Ask your administrator to check the editor URL and whether the site allows it to open in a frame.'}
             </p>
             <div className="flex gap-3">
               <button
-                onClick={handleRetry}
+                onClick={() => setPhase('loading')}
                 className="flex items-center gap-2 rounded-lg bg-white/10 px-4 py-2 text-sm text-white transition-colors hover:bg-white/20"
                 data-testid="drawio-retry-btn"
               >
@@ -248,15 +251,16 @@ export function DrawioEditor({ xml, onSave, onClose, drawioUrl }: DrawioEditorPr
         </div>
       )}
 
-      <iframe
-        key={iframeKey}
-        ref={iframeRef}
-        src={effectiveUrl}
-        className="h-full w-full border-0"
-        title="Draw.io Diagram Editor"
-        data-testid="drawio-iframe"
-        sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-modals allow-downloads"
-      />
+      {editor && phase !== 'error' && (
+        <iframe
+          ref={iframeRef}
+          src={editor.url}
+          className="h-full w-full border-0"
+          title="Draw.io Diagram Editor"
+          data-testid="drawio-iframe"
+          sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-modals allow-downloads"
+        />
+      )}
 
       {/* Discard guard for Escape with unsaved changes. Rendered alongside
           the iframe (the dialog portals to <body>), so the editor never

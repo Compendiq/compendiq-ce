@@ -912,8 +912,7 @@ describe('PageViewPage', () => {
       expect(screen.getByTestId('drawio-save-trigger')).toBeInTheDocument();
     });
 
-    // Clear mount-time apiFetch calls (e.g. /settings/drawio-url) so the
-    // next recorded call is the diagram save.
+    // Isolate the diagram save from mount-time API calls.
     vi.mocked(apiFetch).mockClear();
     fireEvent.click(screen.getByTestId('drawio-save-trigger'));
 

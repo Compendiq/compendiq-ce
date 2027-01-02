@@ -24,7 +24,6 @@ export function DrawioSettingsTab() {
       apiFetch('/admin/settings', { method: 'PUT', body: JSON.stringify(body) }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['admin-settings'] });
-      queryClient.invalidateQueries({ queryKey: ['settings', 'drawio-url'] });
       setDrawioEmbedUrl(undefined);
       toast.success('Draw.io integration settings saved.');
     },
