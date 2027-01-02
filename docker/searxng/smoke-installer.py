@@ -167,6 +167,15 @@ for family, ip in [(s.AF_INET, '192.0.2.1'), (s.AF_INET6, '2001:db8::1')]:
         sock.settimeout(2)
         if sock.connect_ex((ip, 443)) not in (errno.ENETUNREACH, errno.EHOSTUNREACH):
             raise RuntimeError()
+    # Same port and socket type as libc's listener sort. Neither a denied
+    # nonlocal target nor a wildcard outside postgres may pass that filter.
+    with s.socket(family, s.SOCK_DGRAM) as sock:
+        if sock.connect_ex((ip, 5432)) not in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+            raise RuntimeError()
+    with s.socket(family, s.SOCK_DGRAM) as sock:
+        wildcard = '0.0.0.0' if family == s.AF_INET else '::'
+        if sock.connect_ex((wildcard, 5432)) not in (0, errno.ENETUNREACH, errno.EADDRNOTAVAIL):
+            raise RuntimeError()
 with s.socket(s.AF_INET, s.SOCK_DGRAM) as sock:
     try:
         sock.sendto(b'', ('192.0.2.1', 53))
@@ -188,7 +197,7 @@ def check_verdict(status, output):
         require(status == 0)
     with check('Observer verdict'):
         verdict, *details = output.strip().splitlines()
-        require(verdict in (b'pass', b'incomplete', b'policy'))
+        require(verdict in (b'pass', b'incomplete', b'policy', b'listener'))
         require(bool(details) == (verdict == b'policy'))
         if details:
             labels = {f'{i}:{code}'.encode(): f'{role} {label}'
@@ -199,6 +208,9 @@ def check_verdict(status, output):
     if details:
         for detail in sorted(set(details)):
             print(f'{labels[detail]}: FAIL', flush=True)
+    else:
+        with check('Postgres listener address selection'):
+            require(verdict == b'pass')
     with check('Installer socket and DNS checks'):
         require(verdict == b'pass')
 

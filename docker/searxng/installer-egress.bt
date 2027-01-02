@@ -21,24 +21,48 @@ kprobe:security_socket_connect
 {
   $family = *(uint16 *)arg1;
   $reason = 0;
+  // PG17 listen_addresses='*': ListenServerPort calls
+  // getaddrinfo(NULL, "5432", AI_PASSIVE).
+  // glibc nss/getaddrinfo.c sorts the two wildcard bind candidates by
+  // UDP connect/getsockname, disconnecting between them. Linux routes both
+  // to self. Match that sequence once, only in the postgres scope ($4).
+  // No change to sendmsg policy, TCP, or any non-wildcard destination.
+  $sock = (struct socket *)arg0;
+  $udp = $sock->type == 2 && $sock->sk->sk_protocol == 17;
+  $listener = $udp && *(uint16 *)(arg1 + 2) == 0x3815; // htons(5432)
+  $pg = @armed && $udp && comm == "postgres" &&
+        strncmp(str(curtask->cgroups->dfl_cgrp->kn->name), str($4), 23) == 0;
   if ($family == 2) {
     $ip = *(uint32 *)(arg1 + 4);
+    $any4 = $listener && arg2 == 16 && $ip == 0;
     $resolver = $ip == 0x0b00007f && *(uint16 *)(arg1 + 2) == 0x3500 &&
                 ((struct socket *)arg0)->type == 2;
     if ($ip == 0x0100007f || $resolver || PROJECT_BRIDGES) {
       if (@armed) { @connect = 1; }
-    } else {
-      if (@armed) {
-        $reason = $ip == 0 ? 1 : (($ip & 255) == 127 ? 2 : 3);
-      } else { @deny4 = 1; }
-    }
+    } else if ($pg && $any4 && @selection == 2) {
+      @selection = 3;
+    } else if (@armed) {
+      $reason = $ip == 0 ? 1 : (($ip & 255) == 127 ? 2 : 3);
+    } else if ($any4) { @unscoped4 = 1; }
+    else if ($udp) { @denyUdp4 = 1; }
+    else { @deny4 = 1; }
   } else if ($family == 10) {
     // The installer bridges are IPv4 only. Allow ::1, not arbitrary ULA.
-    if (*(uint64 *)(arg1 + 8) != 0 || *(uint64 *)(arg1 + 16) != 0x0100000000000000) {
+    $high = *(uint64 *)(arg1 + 8);
+    $low = *(uint64 *)(arg1 + 16);
+    $any6 = $listener && arg2 == 28 && $high == 0 && $low == 0 &&
+            *(uint32 *)(arg1 + 4) == 0 && *(uint32 *)(arg1 + 24) == 0;
+    if ($pg && $any6 && @selection == 0) {
+      @selection = 1;
+    } else if ($high != 0 || $low != 0x0100000000000000) {
       if (@armed) {
-        $reason = *(uint64 *)(arg1 + 8) == 0 && *(uint32 *)(arg1 + 16) == 0xffff0000 ? 4 : 5;
-      } else { @deny6 = 1; }
+        $reason = $high == 0 && *(uint32 *)(arg1 + 16) == 0xffff0000 ? 4 : 5;
+      } else if ($any6) { @unscoped6 = 1; }
+      else if ($udp) { @denyUdp6 = 1; }
+      else { @deny6 = 1; }
     }
+  } else if ($family == 0 && arg2 == 16 && $pg && @selection == 1) {
+    @selection = 2;
   } else if ($family != 1 && $family != 0 && $family != 16) {
     // AF_UNIX, disconnect (AF_UNSPEC) and local AF_NETLINK are not egress.
     $reason = 6;
@@ -123,7 +147,8 @@ kprobe:udp_sendmsg
 interval:s:1
 {
   if (!@ready) { @ready = 1; printf("ready\n"); }
-  if (!@armed && !@bad && @deny4 && @deny6 && @datagram && @alias && @outside) {
+  if (!@armed && !@bad && @deny4 && @deny6 && @denyUdp4 && @denyUdp6 &&
+      @unscoped4 && @unscoped6 && @datagram && @alias && @outside) {
     @armed = 1;
     printf("armed\n");
   }
@@ -138,10 +163,13 @@ END
     for ($entry : @failed) {
       printf("%d:%d\n", $entry.0.0, $entry.0.1);
     }
+  } else if (@selection != 3) {
+    printf("listener\n");
   } else {
     printf("pass\n");
   }
   clear(@ready); clear(@armed); clear(@deny4); clear(@deny6); clear(@datagram);
+  clear(@selection); clear(@unscoped4); clear(@unscoped6); clear(@denyUdp4); clear(@denyUdp6);
   clear(@failed);
   clear(@alias); clear(@outside); clear(@connect); clear(@dns); clear(@bad);
 }
